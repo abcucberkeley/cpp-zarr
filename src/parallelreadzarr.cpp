@@ -18,8 +18,8 @@
 #include "pathutil.h"
 #include "zlib.h"
 #include "zstd.h"
-#ifndef _WIN32
 #include <cerrno>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -59,6 +59,8 @@ class ShardFile {
 #else
     int fd = -1;
 #endif
+    // (the errno of its last open that failed, else 0)
+    int openErr = 0;
 public:
     ShardFile(){}
     ShardFile(const ShardFile&) = delete;
@@ -66,14 +68,19 @@ public:
     ~ShardFile(){ close(); }
     bool open(const std::string &path){
         close();
+        errno = 0;
     #ifdef _WIN32
         openPath(f, path, std::ios::binary);
+        openErr = f.is_open() ? 0 : errno;
         return f.is_open();
     #else
         fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        openErr = fd >= 0 ? 0 : errno;
         return fd >= 0;
     #endif
     }
+    // Why its last open failed (its errno; see missingOnOpen)
+    int openError() const { return openErr; }
     void close(){
     #ifdef _WIN32
         if(f.is_open()) f.close();
@@ -256,13 +263,31 @@ bool arrayOnNetwork(const std::string &folder){
     return net;
 }
 
-// A file descriptor, closed with it
+// Descriptors the read pool holds open for the threads that read their files themselves (runs it
+// only opens, see readFilesAhead), across the process's reads
+std::atomic<int64_t> parkedFds{0};
+// The most it may hold: a quarter of the process's limit on open files (the soft RLIMIT_NOFILE, read
+// again for every run), and at most 1024. Past it the pool leaves a file to its thread, which opens
+// it when it comes to it. (Each run held a descriptor for each of its files, up to 16, until its
+// thread came to them, so that 36-64 one-thread reads at once could run out of descriptors under the
+// usual limit of 1024.)
+int64_t parkedFdsCap(){
+    struct rlimit rl;
+    if(getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) return 1024;
+    return std::min<int64_t>(1024, (int64_t)(rl.rlim_cur/4));
+}
+
+// A file descriptor, closed with it (parked: one the pool holds for a thread, counted in parkedFds)
 struct FdCloser {
     int fd;
+    bool parked = false;
     explicit FdCloser(const int f) : fd(f) {}
     FdCloser(const FdCloser&) = delete;
     FdCloser& operator=(const FdCloser&) = delete;
-    ~FdCloser(){ if(fd >= 0) ::close(fd); }
+    ~FdCloser(){
+        if(fd >= 0) ::close(fd);
+        if(parked) parkedFds.fetch_sub(1, std::memory_order_relaxed);
+    }
 };
 
 // Read n bytes at offset off into buf; false if they could not all be read
@@ -334,6 +359,8 @@ struct FileRun {
     // Whether a read of item k waited for its data; and a run whose files the pool only opens, each
     // one's descriptor, for the thread to read it itself (see readFilesAhead)
     std::atomic<bool> waited[most];
+    // (the errno of item k's open, where it failed for another reason than the file's not being there)
+    std::atomic<int> openErr[most];
     bool openOnly = false;
 #ifdef __linux__
     std::vector<std::shared_ptr<FdCloser>> fds;
@@ -347,6 +374,7 @@ struct FileRun {
             left[k].store(0, std::memory_order_relaxed);
             good[k].store(true, std::memory_order_relaxed);
             waited[k].store(false, std::memory_order_relaxed);
+            openErr[k].store(0, std::memory_order_relaxed);
         }
     }
     // Whether the caller is the first to start item k's reading (and so reads it)
@@ -983,7 +1011,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     struct ShardState {
         ShardFile file;
         std::string path;
-        bool open = false, indexRead = false, firstReadTimed = false, cold = false;
+        bool open = false, missing = false, indexRead = false, firstReadTimed = false, cold = false;
         uint64_t* index = nullptr;
         int64_t aheadNext = 0, lastItem = -2;
         std::deque<std::pair<int64_t, uint64_t>> asked;
@@ -1145,8 +1173,16 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         if(!Zarr.get_shard()){
             fileName = Zarr.get_fileName()+"/"+subfolderName+"/"+Zarr.chunkKey(name);
             std::ifstream file;
+            errno = 0;
             openPath(file, fileName, std::ios::binary);
-            if(!file.is_open()) return -1;
+            // A chunk that was never written reads as the fill value; a file that is there but cannot
+            // be opened is an error (see missingOnOpen)
+            if(!file.is_open()){
+                const int e = errno;
+                if(missingOnOpen(fileName, e)) return -1;
+                fail("The chunk file "+fileName+" could not be opened ("+openFailure(e)+")\n");
+                return -2;
+            }
             file.seekg(0, std::ios::end);
             fileLen = (int64_t)file.tellg();
             data = alloc((uint64_t)fileLen);
@@ -1157,6 +1193,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
             fileName = Zarr.get_fileName()+"/"+subfolderName+"/"+Zarr.chunkKey(Zarr.chunkNameToShardName(name));
             if(fileName != ss.path){
                 ss.open = ss.file.open(fileName);
+                ss.missing = !ss.open && missingOnOpen(fileName, ss.file.openError());
                 ss.path = fileName;
                 ss.indexRead = false;
                 ss.firstReadTimed = false;
@@ -1165,8 +1202,15 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 ss.lastItem = -2;
                 ss.asked.clear();
             }
-            // A shard that was never written reads as the fill value
-            if(!ss.open) return -1;
+            // A shard that was never written reads as the fill value; one that is there but cannot be
+            // opened is an error (see missingOnOpen)
+            if(!ss.open){
+                if(ss.missing) return -1;
+                const int e = ss.file.openError();
+                ss.path.clear();
+                fail("The shard "+fileName+" could not be opened ("+openFailure(e)+")\n");
+                return -2;
+            }
             // Its index, checked: its checksum, and every entry inside the file
             if(!ss.indexRead){
                 const auto indexStart = std::chrono::steady_clock::now();
@@ -1746,21 +1790,25 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
             return true;
         };
         // A run's files read by the pool: each opened, and read whole into its own buffer (a big one
-        // in pieces at once, closed after the last); a file that cannot be opened was never written
-        // (as in the other reads). A file whose reading the thread started first (see useRun) is left
+        // in pieces at once, closed after the last); a file that is not there was never written (as in
+        // the other reads), one that cannot be opened for another reason is an error (see
+        // missingOnOpen). A file whose reading the thread started first (see useRun) is left
         // to it. Or only opened by the pool (openOnly), but for the first file of a call's first run,
         // which the thread opens itself at once rather than wait for the pool to come to it: with every
         // CPU busy, the pool's opens of those made 24 one-thread reads at once of 8 files each (see
         // poolReads) take 1.05-1.24 times as long from NFS storage. The files of the runs after it the
         // pool opens while the thread decodes the run before (opened by the thread, the first of each
         // made warm reads of whole arrays with one thread on one CPU take up to 1.27 times as long).
+        // (The descriptors it holds for the threads are capped: see parkedFdsCap.)
         auto start = [&](FileRun &r, const bool openOnly, const bool first){
             r.openOnly = openOnly;
+            const int64_t parkCap = openOnly ? parkedFdsCap() : 0;
             if(!openOnly) for(int64_t k = 0; k < r.count; k++) r.reserve(k, fileRoom);
             for(int64_t k = 0; k < r.count; k++){
                 r.taken[k].store(false, std::memory_order_relaxed);
                 r.good[k].store(true, std::memory_order_relaxed);
                 r.left[k].store(1, std::memory_order_relaxed);
+                r.openErr[k].store(0, std::memory_order_relaxed);
             }
             for(int64_t k = openOnly && first ? 1 : 0; k < r.count; k++){
                 FileRun* const rp = &r;
@@ -1770,16 +1818,41 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 const int threads = readThreads;
                 // (each read ends twice: for the item, and for the run)
                 rp->pend.add(1);
-                auto job = [rp, pend, k, path, pc, threads, openOnly]{
+                auto job = [rp, pend, k, path, pc, threads, openOnly, parkCap]{
+                    // (past the cap on the descriptors it holds, the file is left to the thread)
+                    if(openOnly && parkedFds.fetch_add(1, std::memory_order_relaxed) >= parkCap){
+                        parkedFds.fetch_sub(1, std::memory_order_relaxed);
+                        pend->done(true);
+                        return;
+                    }
                     if(!rp->take(k)){
+                        if(openOnly) parkedFds.fetch_sub(1, std::memory_order_relaxed);
                         pend->done(true);
                         return;
                     }
                     bool ok = false;
                     try{
-                        const std::shared_ptr<FdCloser> f = std::make_shared<FdCloser>(::open(path->c_str(), O_RDONLY | O_CLOEXEC));
+                        errno = 0;
+                        const int fd = ::open(path->c_str(), O_RDONLY | O_CLOEXEC);
+                        const int e = fd >= 0 ? 0 : errno;
+                        std::shared_ptr<FdCloser> f;
+                        try{
+                            f = std::make_shared<FdCloser>(fd);
+                        }
+                        catch(...){
+                            if(fd >= 0) ::close(fd);
+                            if(openOnly) parkedFds.fetch_sub(1, std::memory_order_relaxed);
+                            throw;
+                        }
+                        if(openOnly){
+                            if(fd >= 0) f->parked = true;
+                            else parkedFds.fetch_sub(1, std::memory_order_relaxed);
+                        }
                         struct stat st;
-                        if(f->fd < 0) ok = true;
+                        if(f->fd < 0){
+                            ok = missingOnOpen(*path, e);
+                            if(!ok) rp->openErr[k].store(e ? e : EIO, std::memory_order_relaxed);
+                        }
                         else if(fstat(f->fd, &st) == 0){
                             const uint64_t n = st.st_size > 0 ? (uint64_t)st.st_size : 0;
                             rp->len[k] = (int64_t)n;
@@ -1830,9 +1903,15 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         // A file of a run read by the thread itself, whole (into its own buffer, for a run whose files
         // the pool only opens: fd, the descriptor the pool opened, or -1); false if it could not be read
         auto readHere = [&](FileRun &r, ReadScratch &sc, const int64_t k, const int fd) -> bool {
+            errno = 0;
             const FdCloser f(fd >= 0 ? -1 : ::open(r.path[k].c_str(), O_RDONLY | O_CLOEXEC));
             const int d = fd >= 0 ? fd : f.fd;
-            if(d < 0) return true;
+            if(d < 0){
+                const int e = errno;
+                if(missingOnOpen(r.path[k], e)) return true;
+                r.openErr[k].store(e ? e : EIO, std::memory_order_relaxed);
+                return false;
+            }
             uint64_t n = (uint64_t)std::max<int64_t>(0, r.len[k]);
             if(fd < 0){
                 struct stat st;
@@ -1861,7 +1940,9 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                     if(r.good[k].load(std::memory_order_relaxed) && !readHere(r, sc, k, f->fd)) r.good[k].store(false, std::memory_order_relaxed);
                 }
                 if(!r.good[k].load(std::memory_order_relaxed)){
-                    fail("The chunk file "+r.path[k]+" could not be read (it may be damaged, or not match the array's metadata)\n");
+                    const int e = r.openErr[k].load(std::memory_order_relaxed);
+                    if(e) fail("The chunk file "+r.path[k]+" could not be opened ("+openFailure(e)+")\n");
+                    else fail("The chunk file "+r.path[k]+" could not be read (it may be damaged, or not match the array's metadata)\n");
                     return false;
                 }
                 const std::vector<uint64_t> &cAV = r.cav[k];
@@ -1954,8 +2035,12 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                     catch(const std::exception &e){
                         fail(std::string("Read error: ")+e.what()+"\n");
                     }
-                    // (no read of the pool may still be writing to the buffers once they go back)
-                    for(FileRun &r : scratch->ahead) waitFor([&]{ return r.pend.idle(); }, []{ return false; });
+                    // (no read of the pool may still be writing to the buffers once they go back; and the
+                    // descriptors it holds for files the thread did not come to, after an error, are closed)
+                    for(FileRun &r : scratch->ahead){
+                        waitFor([&]{ return r.pend.idle(); }, []{ return false; });
+                        for(auto &f : r.fds) f.reset();
+                    }
                     try{
                         readScratchPool.give(omp_get_thread_num(), std::move(scratch));
                     }

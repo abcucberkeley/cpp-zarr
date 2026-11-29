@@ -1,6 +1,7 @@
 #include "gpureadzarr.h"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -46,6 +47,7 @@ class File {
 #else
     int fd = -1;
 #endif
+    int openErr = 0;
 public:
     File(){}
     File(const File&) = delete;
@@ -58,12 +60,22 @@ public:
         h = wide.empty() ? INVALID_HANDLE_VALUE
                          : CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if(h != INVALID_HANDLE_VALUE) openErr = 0;
+        else{
+            const DWORD g = wide.empty() ? ERROR_FILE_NOT_FOUND : GetLastError();
+            openErr = g == ERROR_FILE_NOT_FOUND || g == ERROR_PATH_NOT_FOUND ? ENOENT : g == ERROR_ACCESS_DENIED ? EACCES :
+                      g == ERROR_TOO_MANY_OPEN_FILES ? EMFILE : EIO;
+        }
         return h != INVALID_HANDLE_VALUE;
     #else
+        errno = 0;
         fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        openErr = fd >= 0 ? 0 : errno;
         return fd >= 0;
     #endif
     }
+    // Why its last open failed (an errno; see missingOnOpen)
+    int openError() const { return openErr; }
     void close(){
     #ifdef _WIN32
         if(h != INVALID_HANDLE_VALUE) CloseHandle(h);
@@ -661,7 +673,12 @@ void planFiles(Plan &P){
 // Finds each file's stored chunks: a chunk file's size, or a shard's index (checked)
 void findChunks(FileJob &f, const Region &r){
     File file;
-    if(!file.open(f.path)) return;   // (a missing chunk or shard reads as the fill value)
+    // (a chunk or shard that was never written reads as the fill value; one that is there but cannot be
+    // opened is an error, see missingOnOpen)
+    if(!file.open(f.path)){
+        if(missingOnOpen(f.path, file.openError())) return;
+        throw Fail(std::string(r.sharded ? "The shard " : "The chunk file ")+f.path+" could not be opened ("+openFailure(file.openError())+")");
+    }
     const int64_t sz = file.size();
     if(sz < 0){ f.error = "could not be read"; return; }
     if(!r.sharded){

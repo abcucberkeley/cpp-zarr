@@ -20,5 +20,14 @@ FILE* fopenPath(const std::string &path, const char* mode);
 // As remove and mkdir (0, or -1 with errno set)
 int removePath(const std::string &path);
 int mkdirPath(const std::string &path);
+// Whether a chunk or shard file that could not be opened is missing, so that it reads as the fill
+// value, by the errno its open set (e; 0 if it set none): only when the file, or a folder on its
+// path, is not there (ENOENT, ENOTDIR), as zarr-python decides. Any other failure (too many open
+// files, no permission, an I/O error) is an error. (On Windows, where a stream's open may leave
+// errno unset, also when the path's attributes cannot be read because it, or a folder on its path,
+// is not there.)
+bool missingOnOpen(const std::string &path, int e);
+// What an open that failed with errno e (0: none set) ran into, for an error message
+std::string openFailure(int e);
 
 #endif

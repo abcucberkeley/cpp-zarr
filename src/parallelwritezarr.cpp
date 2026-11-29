@@ -12,8 +12,8 @@
 #include <sys/time.h>
 #endif
 #include <fstream>
-#ifndef _WIN32
 #include <cerrno>
+#ifndef _WIN32
 #include <climits>
 #include <fcntl.h>
 #include <sys/uio.h>
@@ -550,7 +550,18 @@ static uint8_t writeZarr(zarr &Zarr, void* zarrArr,
         sh.ready.assign(perShard, 0);
         sh.waiting.resize(perShard);
         sh.oldIndex.assign(2*perShard, emptyEntry);
+        // (a shard that is not there holds nothing yet; one that is there but cannot be opened is an
+        // error, see missingOnOpen: written over, its other chunks would be lost)
+        errno = 0;
         if(crop) openPath(sh.old, sh.path, std::ios::binary);
+        if(crop && !sh.old.is_open()){
+            const int e = errno;
+            if(!missingOnOpen(sh.path, e)){
+                sh.failed = true;
+                reportError("The shard "+sh.path+" could not be opened ("+openFailure(e)+")\n");
+                return false;
+            }
+        }
         if(sh.old.is_open()){
             sh.old.seekg(0, std::ios::end);
             const uint64_t len = (uint64_t)sh.old.tellg();
@@ -952,7 +963,17 @@ static uint8_t writeZarr(zarr &Zarr, void* zarrArr,
                 // and the fill value past the array's edge
                 const std::string path = Zarr.get_fileName()+"/"+subfolderName+"/"+Zarr.chunkKey(name);
                 std::ifstream file;
+                errno = 0;
                 openPath(file, path, std::ios::binary);
+                // (a chunk that is not there holds the fill value; one that is there but cannot be opened
+                // is an error, see missingOnOpen: written over, its elements outside the region would be lost)
+                if(!file.is_open()){
+                    const int e = errno;
+                    if(!missingOnOpen(path, e)){
+                        reportError("The chunk file "+path+" could not be opened ("+openFailure(e)+")\n");
+                        return false;
+                    }
+                }
                 if(file.is_open()){
                     file.seekg(0, std::ios::end);
                     const std::streamoff len = file.tellg();

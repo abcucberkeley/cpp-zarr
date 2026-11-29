@@ -1240,6 +1240,42 @@ def main():
               + ('' if good else f" (child's status {status})"))
         ok = ok and good
 
+    # A chunk file that is there but cannot be opened (no permission) fails the read with one thread and with
+    # several (into an out= array, with the library's error, which names it), where one that is not there reads
+    # as the fill value (POSIX; not as root, who may open it anyway)
+    if os.name == 'posix' and os.geteuid() != 0:
+        pd = os.path.join(tmp, "open_denied.zarr")
+        pa = (rng.random((64, 64, 64)) * 1000).astype(np.uint16) + 1
+        cppzarr.write_zarr(pd, pa, chunks=[16, 16, 16])
+        chunk_files = sorted(os.path.join(r, f) for r, _, fs in os.walk(pd) for f in fs
+                             if f not in ('.zarray', '.zattrs', '.zgroup', 'zarr.json'))
+        denied = chunk_files[len(chunk_files) // 2]
+        seen = []
+        good = True
+        os.chmod(denied, 0)
+        try:
+            for th in (1, 4):
+                for into in (None, np.empty(pa.shape, pa.dtype)):
+                    try:
+                        cppzarr.read_zarr(pd, num_threads=th, out=into)
+                        seen.append(f'{th} threads{"" if into is None else ", out="}: no error')
+                        good = False
+                    except Exception as e:
+                        if into is not None and (os.path.basename(pd) not in str(e) or 'could not be opened' not in str(e)):
+                            seen.append(f'{th} threads, out=: {e}')
+                            good = False
+        finally:
+            os.chmod(denied, 0o644)
+        os.rename(denied, denied + '_away')
+        try:
+            got = cppzarr.read_zarr(pd, num_threads=4)
+            good = good and int((got == 0).sum()) == 16 ** 3 and np.array_equal(got[got != 0], pa[got != 0])
+        finally:
+            os.rename(denied + '_away', denied)
+        print(f"a chunk file that cannot be opened fails the read, one that is not there reads as the fill value  "
+              f"{'OK' if good else 'FAIL'}{'' if good else f' ({seen})'}")
+        ok = ok and good
+
     # Reading into GPU memory (with an NVIDIA GPU, nvCOMP, and CuPy or PyTorch): the same
     # values as reading into host memory, for every data type and codec, sharded or not,
     # regions that cut chunks, missing chunks, both orders, CuPy arrays and PyTorch tensors,

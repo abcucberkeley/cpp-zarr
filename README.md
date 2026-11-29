@@ -196,9 +196,12 @@ cppzarr.read_zarr_batch([r + (batch[i],) for i, r in enumerate(regions)], num_th
 # On network storage (NFS and the like), reads keep more reads of the storage in flight than
 # they have threads (Linux): in calls of 2 to 5 threads, once a thread finds its shard's
 # chunks come from the server, it asks for its next ones ahead, and in calls of up to 8 threads
-# a pool of threads opens and reads the next chunk files of arrays without shards (while the
-# process has no CPU to spare for the pool, a thread whose files come from the page cache reads
-# them itself, the pool only opening them).
+# a pool of threads opens and reads the next chunk files of arrays without shards (a thread whose
+# files come from the page cache reads them itself, the pool only opening them, while the
+# process's reads have lately had threads for three quarters or more of the CPUs it may use, and
+# in calls of several threads, of chunks of 256 KB or more, with fewer than 64 files and 16 MB of
+# them a thread). A chunk file or shard that is not there reads as the fill value; one that is
+# there but cannot be opened (no permission, too many open files) fails the read with an error.
 # CPPZARR_READ_AHEAD_MB (4) sets how far a thread reads ahead (0: not at all; in shards half as
 # far while the process's reads have more than 16 threads), CPPZARR_READS the most threads the
 # pool uses: by default 64 for a process that may use all of its machine's CPUs, and fewer for

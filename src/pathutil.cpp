@@ -1,4 +1,6 @@
 #include "pathutil.h"
+#include <cerrno>
+#include <system_error>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -57,6 +59,15 @@ int mkdirPath(const std::string &path){
     const std::wstring wide = widePath(path);
     return wide.empty() ? _mkdir(path.c_str()) : _wmkdir(wide.c_str());
 }
+
+bool missingOnOpen(const std::string &path, const int e){
+    if(e == ENOENT || e == ENOTDIR) return true;
+    if(e != 0) return false;
+    const std::wstring wide = widePath(path);
+    if((wide.empty() ? GetFileAttributesA(path.c_str()) : GetFileAttributesW(wide.c_str())) != INVALID_FILE_ATTRIBUTES) return false;
+    const DWORD g = GetLastError();
+    return g == ERROR_FILE_NOT_FOUND || g == ERROR_PATH_NOT_FOUND;
+}
 #else
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -80,4 +91,13 @@ int removePath(const std::string &path){
 int mkdirPath(const std::string &path){
     return mkdir(path.c_str(), 0777);
 }
+
+bool missingOnOpen(const std::string &path, const int e){
+    (void)path;
+    return e == ENOENT || e == ENOTDIR;
+}
 #endif
+
+std::string openFailure(const int e){
+    return e ? std::generic_category().message(e) : std::string("unknown error");
+}

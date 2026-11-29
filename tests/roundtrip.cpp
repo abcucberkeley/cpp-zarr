@@ -37,7 +37,10 @@
 #include <sys/utsname.h>
 #endif
 #ifndef _WIN32
+#include <fcntl.h>
 #include <pwd.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 #ifdef _WIN32
@@ -689,6 +692,170 @@ int main(int argc, char** argv){
             if (!ok) failures++;
         }
     }
+
+    // A chunk or shard file that is not there reads as the fill value, but one that is there and cannot
+    // be opened (no permission, too many open files) fails the read with an error that names it, as
+    // zarr-python reads them: chunk files and shards, read with 1 and 4 threads (on network storage 4
+    // threads take the read-ahead of chunk files, whose pool opens the files); a crop write into such an
+    // array fails too and leaves the file as it was; and (Linux) in a child process with no descriptor
+    // to spare, a read fails with an error rather than give fill values, and with a few or some to spare
+    // it reads right or fails with an error.
+#ifndef _WIN32
+    {
+        typedef std::vector<uint64_t> V;
+        const V shape = {64, 64, 64}, zeros = {0, 0, 0};
+        const uint64_t n = shape[0]*shape[1]*shape[2];
+        std::mt19937 orng(4242);
+        std::vector<uint16_t> A(n);
+        for (auto& v : A) v = 1 + orng() % 60000;   // never 7, the fill value
+        const int threadsWere = omp_get_max_threads();
+        auto make = [&](const std::string& path, bool sharded){
+            std::error_code ec; std::filesystem::remove_all(path, ec);
+            zarr Zw;
+            Zw.set_fileName(path);
+            if (sharded){ Zw.set_zarr_format(3); Zw.set_shard(true); }
+            Zw.set_order("F"); Zw.set_cname("lz4"); Zw.set_dtype("<u2"); Zw.set_fill_value("7");
+            Zw.set_shape(shape);
+            if (sharded){ Zw.set_chunks({32, 32, 32}); Zw.set_chunk_shape({16, 16, 16}); }
+            else { Zw.set_dimension_separator("."); Zw.set_chunks({16, 16, 16}); }
+            Zw.write_zarray();
+            Zw.set_chunkInfo(zeros, shape);
+            if (parallelWriteZarr(Zw, A.data(), zeros, shape, shape, 16, false, false, false))
+                throw std::string("write: ") + Zw.get_errString();
+            // (the file of chunk 1,0,0: x 16-31, y and z 0-15; or of shard 1,0,0: x 32-63, y and z 0-31)
+            return path + (sharded ? "/c/1/0/0" : "/1.0.0");
+        };
+        const uint16_t fill = 7;
+        // whether an error names the file (the array's folder and the file's key) as one that could not be opened
+        auto namesIt = [&](const std::string& why, const std::string& path, bool sharded){
+            return why.find("could not be opened") != std::string::npos && why.find(std::filesystem::path(path).filename().string()) != std::string::npos &&
+                   why.find(sharded ? "c/1/0/0" : "1.0.0") != std::string::npos;
+        };
+        // the whole array read with the given threads: the read's return code and error, and the data
+        auto readAll = [&](const std::string& path, int threads, std::vector<uint16_t>& got, std::string& why){
+            omp_set_num_threads(threads);
+            zarr Zr(path);
+            Zr.set_chunkInfo(zeros, shape);
+            got.assign(n, 0);
+            // (missing chunks given the fill value, as into memory that does not hold it)
+            const uint8_t rc = parallelReadZarr(Zr, got.data(), zeros, shape, shape, 16, true, false, false, &fill);
+            why = Zr.get_errString();
+            omp_set_num_threads(threadsWere);
+            return rc;
+        };
+        auto inFile = [&](bool sharded, uint64_t x, uint64_t y, uint64_t z){
+            return sharded ? x >= 32 && y < 32 && z < 32 : x >= 16 && x < 32 && y < 16 && z < 16;
+        };
+        for (bool sharded : {false, true}){
+            const char* kind = sharded ? "shard" : "chunk file";
+            const std::string path = dir + std::string("/rt_openfail_") + (sharded ? "shards" : "files") + ".zarr";
+            std::string file;
+            try { file = make(path, sharded); }
+            catch (const std::string& e) { std::fprintf(stderr, "    %s\n", e.c_str()); }
+            if (file.empty() || !std::filesystem::exists(file)){
+                total++; failures++;
+                std::printf("FAIL  an array to test %ss that cannot be opened (no file %s)\n", kind, file.c_str());
+                continue;
+            }
+            // not there: the fill value
+            for (int threads : {1, 4}){
+                total++;
+                const std::string moved = file + ".away";
+                std::filesystem::rename(file, moved);
+                std::vector<uint16_t> got;
+                std::string why;
+                bool ok = readAll(path, threads, got, why) == 0;
+                for (uint64_t z = 0; ok && z < shape[2]; z++) for (uint64_t y = 0; ok && y < shape[1]; y++)
+                    for (uint64_t x = 0; ok && x < shape[0]; x++){
+                        const uint64_t i = x + y*shape[0] + z*shape[0]*shape[1];
+                        ok = got[i] == (inFile(sharded, x, y, z) ? 7 : A[i]);
+                    }
+                std::filesystem::rename(moved, file);
+                std::printf("%s  a %s that is not there reads as the fill value (%d thread%s)\n", ok ? "PASS" : "FAIL", kind,
+                            threads, threads > 1 ? "s" : "");
+                if (!ok) failures++;
+            }
+            // there but not readable (mode 000; root may open it anyway)
+            if (geteuid() != 0){
+                const auto perms = std::filesystem::status(file).permissions();
+                auto bytesOf = [](const std::string& f){
+                    std::ifstream in(f, std::ios::binary);
+                    return std::string(std::istreambuf_iterator<char>(in), {});
+                };
+                const std::string before = bytesOf(file);
+                std::filesystem::permissions(file, std::filesystem::perms::none);
+                for (int threads : {1, 4}){
+                    total++;
+                    std::vector<uint16_t> got;
+                    std::string why;
+                    const uint8_t rc = readAll(path, threads, got, why);
+                    const bool ok = rc != 0 && namesIt(why, path, sharded);
+                    std::printf("%s  a %s that cannot be opened fails the read (%d thread%s)%s%s\n", ok ? "PASS" : "FAIL", kind, threads,
+                                threads > 1 ? "s" : "", ok ? "" : ": ", ok ? "" : (rc ? why.c_str() : "read with no error"));
+                    if (!ok) failures++;
+                }
+                total++;
+                bool ok = false;
+                try {
+                    // (a region that covers part of the file's chunk or shard, which the writer reads first; the
+                    // other chunks it covers may be written before the write fails)
+                    const V s = {20, 4, 4}, e = {40, 20, 20};
+                    std::vector<uint16_t> B((e[0]-s[0])*(e[1]-s[1])*(e[2]-s[2]), 9);
+                    zarr Zc(path);
+                    Zc.set_chunkInfo(s, e);
+                    const uint8_t rc = parallelWriteZarr(Zc, B.data(), s, e, {e[0]-s[0], e[1]-s[1], e[2]-s[2]}, 16, true, true, false);
+                    std::filesystem::permissions(file, perms);
+                    ok = rc != 0 && namesIt(Zc.get_errString(), path, sharded) && bytesOf(file) == before;
+                    if (!ok) std::fprintf(stderr, "    crop write: rc %d, %s\n", (int)rc, Zc.get_errString().c_str());
+                } catch (...) { ok = false; }
+                std::filesystem::permissions(file, perms);
+                std::printf("%s  a crop write into a %s that cannot be opened fails and leaves it\n", ok ? "PASS" : "FAIL", kind);
+                if (!ok) failures++;
+            }
+#ifdef __linux__
+            // too many open files, in a child process (the limit lowered to the lowest free descriptor, then
+            // with 3 and 64 to spare): an error, or with descriptors to spare the right data; never fill values
+            // (the array written again: the failed crop write may have written some of its other chunks)
+            try { make(path, sharded); }
+            catch (const std::string& e) { std::fprintf(stderr, "    %s\n", e.c_str()); }
+            for (int spare : {0, 3, 64}){
+                total++;
+                std::fflush(stdout);
+                const pid_t pid = fork();
+                if (pid == 0){
+                    int code = 9;
+                    try {
+                        alarm(120);
+                        zarr Zr(path);
+                        Zr.set_chunkInfo(zeros, shape);
+                        std::vector<uint16_t> got(n, 0);
+                        omp_set_num_threads(4);
+                        const int lowest = ::open("/dev/null", O_RDONLY);
+                        if (lowest >= 0) close(lowest);
+                        struct rlimit rl;
+                        getrlimit(RLIMIT_NOFILE, &rl);
+                        rl.rlim_cur = (rlim_t)(lowest + spare);
+                        if (lowest < 0 || setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(8);
+                        const uint8_t rc = parallelReadZarr(Zr, got.data(), zeros, shape, shape, 16, true, false, false, &fill);
+                        const std::string why = Zr.get_errString();
+                        if (rc != 0) code = why.find("could not be opened") != std::string::npos ? 0 : 2;
+                        else code = got == A ? (spare == 0 ? 3 : 0) : 1;
+                        if (code) std::fprintf(stderr, "    child (%d to spare): rc %d, %s\n", spare, (int)rc, why.c_str());
+                    } catch (...) { code = 7; }
+                    std::fflush(stderr);
+                    _exit(code);
+                }
+                int status = 0;
+                const bool ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                std::printf("%s  with %d descriptors to spare, a read of %ss fails with an error or reads right%s\n", ok ? "PASS" : "FAIL",
+                            spare, kind, ok ? "" : (" (child's status " + std::to_string(status) + ")").c_str());
+                if (!ok) failures++;
+            }
+#endif
+            std::error_code ec; std::filesystem::remove_all(path, ec);
+        }
+    }
+#endif
 
     // Arrays of other numbers of dimensions: 1D, 2D, 4D and 5D, both orders, with
     // partial edge chunks; sub-region reads; an unaligned crop write; and the
