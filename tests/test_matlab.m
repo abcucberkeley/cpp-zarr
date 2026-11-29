@@ -671,7 +671,9 @@ function test_matlab(mexDir)
 
     % On Linux, arrays of 32 MiB or more that reads make are asked to be backed by huge pages, as the
     % library's own outputs are (hg among the VmFlags of the mapping holding them, /proc/self/smaps),
-    % unless CPPZARR_MADVISE_HUGEPAGE is 0 (unset, on Linux 4.6 and later); smaller ones are not
+    % where the kernel gives transparent huge pages only to memory that asks for them (enabled
+    % "madvise", on Linux 4.6 and later) or with CPPZARR_MADVISE_HUGEPAGE=1, and not with 0; smaller
+    % ones never
     if isunix && ~ismac && isfolder('/sys/kernel/mm/transparent_hugepage')
         checkHugePageHints(tmp);
     end
@@ -709,6 +711,11 @@ function checkHugePageHints(tmp)
         [~, rel] = system('uname -r');
         v = sscanf(rel, '%d.%d');
         want = numel(v) == 2 && (v(1) > 4 || (v(1) == 4 && v(2) >= 6));
+        mode = '';
+        if isfile('/sys/kernel/mm/transparent_hugepage/enabled')
+            mode = fileread('/sys/kernel/mm/transparent_hugepage/enabled');
+        end
+        want = want && contains(mode, '[madvise]');
     else
         want = str2double(hp) ~= 0;
     end
@@ -736,7 +743,7 @@ function checkHugePageHints(tmp)
     if want
         fprintf('PASS  huge-page hint on read outputs of 32 MiB or more\n');
     else
-        fprintf('PASS  no huge-page hint on read outputs (CPPZARR_MADVISE_HUGEPAGE=0, or Linux before 4.6)\n');
+        fprintf('PASS  no huge-page hint on read outputs (transparent huge pages not only for memory that asks, CPPZARR_MADVISE_HUGEPAGE=0, or Linux before 4.6)\n');
     end
 end
 

@@ -1157,8 +1157,10 @@ def main():
 
     # On Linux, the outputs a read makes of 32 MiB or more (those of batches too) are asked to be backed
     # by huge pages, as NumPy asks for its arrays (MADV_HUGEPAGE: hg among the VmFlags of the mapping
-    # that holds them), unless CPPZARR_MADVISE_HUGEPAGE=0, and smaller ones are not; the values read
-    # are the same (each setting in a process of its own, as the library reads it once)
+    # that holds them), where the kernel gives transparent huge pages only to memory that asks for them
+    # (enabled "madvise"; with "always" it gives them unasked), or with CPPZARR_MADVISE_HUGEPAGE=1, and
+    # not with 0; smaller ones never; the values read are the same (each setting in a process of its
+    # own, as the library reads it once)
     if sys.platform.startswith('linux'):
         import hashlib
         hp = os.path.join(tmp, "hugepages.zarr")
@@ -1185,9 +1187,13 @@ def main():
         m = re.match(r'(\d+)\.(\d+)', os.uname().release)
         release = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
         thp = os.path.isdir('/sys/kernel/mm/transparent_hugepage')
+        try:
+            asked = '[madvise]' in open('/sys/kernel/mm/transparent_hugepage/enabled').read()
+        except OSError:
+            asked = False
         want = hashlib.sha256(hv.tobytes()).hexdigest()
         good, seen = True, []
-        for setting, hinted in ((None, thp and release >= (4, 6)), ('0', False), ('1', thp)):
+        for setting, hinted in ((None, thp and release >= (4, 6) and asked), ('0', False), ('1', thp)):
             env = {k: v for k, v in os.environ.items() if k != 'CPPZARR_MADVISE_HUGEPAGE'}
             if setting is not None:
                 env['CPPZARR_MADVISE_HUGEPAGE'] = setting
@@ -1195,7 +1201,8 @@ def main():
             seen.append(child.stdout.strip() or child.stderr.strip()[-300:])
             good = good and child.stdout.split() == ['False', str(hinted), 'True', want]
         shutil.rmtree(hp, ignore_errors=True)
-        print(f"outputs of 32 MiB or more asked to be backed by huge pages, unless CPPZARR_MADVISE_HUGEPAGE=0  "
+        print(f"outputs of 32 MiB or more asked to be backed by huge pages where only those asked get them, or with "
+              f"CPPZARR_MADVISE_HUGEPAGE=1  "
               f"{'OK' if good else 'FAIL'}{'' if good else f' ({seen})'}")
         ok = ok and good
 

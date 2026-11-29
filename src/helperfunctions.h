@@ -129,8 +129,9 @@ void splitComplex(const double* src, double* re, double* im, const uint64_t n);
 
 // Memory of n bytes that the caller is about to fill, an output it makes for a read (as the mex files make
 // MATLAB's arrays), asked to be backed by huge pages as the library asks for the outputs it makes itself: on
-// Linux, outputs of 32 MiB or more, on their whole huge pages (madvise MADV_HUGEPAGE), unless
-// CPPZARR_MADVISE_HUGEPAGE is 0 (unset, on Linux 4.6 and later). Elsewhere it does nothing.
+// Linux, outputs of 32 MiB or more, on their whole huge pages (madvise MADV_HUGEPAGE), where the system gives
+// transparent huge pages only to memory that asks for them (enabled "madvise"; unset CPPZARR_MADVISE_HUGEPAGE,
+// on Linux 4.6 and later), or with CPPZARR_MADVISE_HUGEPAGE=1, and not with 0. Elsewhere it does nothing.
 void adviseOutputHugePages(void* p, const uint64_t n);
 
 // Parse a zarr fill_value string for memset-style fills. Returns 0 for anything

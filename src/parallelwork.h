@@ -21,6 +21,7 @@
 #ifdef __linux__
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
@@ -52,7 +53,19 @@ inline void freeLazily(void* p, const uint64_t n){
 // The size of the huge pages outputs the library makes are asked to be backed by (Linux's transparent
 // huge pages: 2 MB on x86-64), or 0 when they are not asked: CPPZARR_MADVISE_HUGEPAGE=0 says no, any
 // other number yes; unset, yes on Linux 4.6 and later (NumPy's rule for its NUMPY_MADVISE_HUGEPAGE:
-// older kernels were slow to make huge pages)
+// older kernels were slow to make huge pages) where transparent huge pages back only memory that asks
+// for them (enabled "madvise", as on Ubuntu), and no where they back any memory (enabled "always", as
+// on RHEL 8). There an output gets huge pages unasked, of the faulting thread's NUMA node while that node
+// has free 2 MB blocks, and asking only moved them: on a 48-core node whose first NUMA node had about
+// 120 free 2 MB blocks and the second about 2,900 (its page cache held 940 of 1,000 GB), the huge pages
+// of outputs asked for them went all to the second node, also for a reader on the first, and whole
+// reads of 128-880 MB took up to 1.19 times as long with 48 threads and 1.08 times with one as unasked
+// (1.10-1.72 and 1.13-1.43 times in an earlier run). Where only memory that asks gets them (emulated
+// on that node by outputs set MADV_NOHUGEPAGE), asking still pays: outputs in 4 KB pages took up to
+// 1.25 times as long to read with 24 threads, 1.09-1.69 times with 48 and up to 1.16 times with one,
+// and 5-50 ms longer to free. (Unasked, an output bigger than its node's free 2 MB blocks there gets
+// 4 KB pages for the rest: an 880 MB one took 1.12 times as long to read with one thread as asked, and
+// 10-35 ms longer to free.)
 inline uint64_t hugePageAdvice(){
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     static const uint64_t size = []() -> uint64_t {
@@ -65,6 +78,13 @@ inline uint64_t hugePageAdvice(){
             int major = 0, minor = 0;
             if(uname(&u) != 0 || std::sscanf(u.release, "%d.%d", &major, &minor) != 2) return 0;
             if(major < 4 || (major == 4 && minor < 6)) return 0;
+            // (the setting in use is the one in brackets: "always [madvise] never")
+            char mode[128] = {0};
+            FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
+            if(!f) return 0;
+            const bool got = std::fgets(mode, sizeof(mode), f) != nullptr;
+            std::fclose(f);
+            if(!got || !std::strstr(mode, "[madvise]")) return 0;
         }
         unsigned long long huge = 0;
         if(FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "r")){
@@ -82,17 +102,14 @@ inline uint64_t hugePageAdvice(){
 
 // Memory a read is about to fill, of an output of 32 MiB or more that the library makes (not one
 // the caller gives), asked to be backed by huge pages (Linux's MADV_HUGEPAGE, on the whole huge
-// pages in it), as NumPy asks for its arrays. Transparent huge pages back memory not so asked only
-// while the faulting thread's NUMA node has free 2 MB blocks at hand (enabled "always", defrag
-// "madvise", as on RHEL 8), or not at all (enabled "madvise", as on Ubuntu): on a node short of
-// them, outputs of 5 GB read with 24 threads were faulted in 4 KB pages in part (95,000-145,000
-// faults a read, against 9,000-12,000) and took 2.1-2.9 times as long to free, and outputs all in
-// 4 KB pages read 2-49% slower than in huge pages (5 GB ones 8-49%). Only outputs of 32 MiB or
-// more, which glibc's malloc always maps on their own (its mmap threshold rises to at most 32 MiB),
-// and only whole huge pages: smaller outputs come from its heaps once it has freed some, where a
-// hint on an output's pages split the heap's mapping within huge pages, which then lost them
-// (batches of 16 reads of 8 MiB took 1.4-1.6 times the page faults and 2-3.5% longer with 4 and 12
-// threads). Memory already faulted in is left as it is.
+// pages in it), as NumPy asks for its arrays, where the system gives them only to memory that asks
+// (see hugePageAdvice): there an output not asked is faulted in 4 KB pages, and outputs all in 4 KB
+// pages read 2-49% slower than in huge pages (5 GB ones 8-49%). Only outputs of 32 MiB or more,
+// which glibc's malloc always maps on their own (its mmap threshold rises to at most 32 MiB), and only
+// whole huge pages: smaller outputs come from its heaps once it has freed some, where a hint on an
+// output's pages split the heap's mapping within huge pages, which then lost them (batches of 16
+// reads of 8 MiB took 1.4-1.6 times the page faults and 2-3.5% longer with 4 and 12 threads). Memory
+// already faulted in is left as it is.
 inline void adviseHugePages(void* p, const uint64_t n){
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if(!p || n < (uint64_t(32) << 20)) return;

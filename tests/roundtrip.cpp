@@ -145,8 +145,10 @@ static int hugePageHint(const void* addr){
 }
 
 // Whether the library asks for huge pages for the outputs it makes (its rule, restated):
-// CPPZARR_MADVISE_HUGEPAGE=0 no, another number yes, unset yes on Linux 4.6 and later, where
-// the kernel has transparent huge pages
+// CPPZARR_MADVISE_HUGEPAGE=0 no, another number yes, unset yes on Linux 4.6 and later where the
+// kernel gives transparent huge pages only to memory that asks for them (enabled "madvise"), where
+// the kernel has transparent huge pages. (On a system whose setting is "always", the suite is also run
+// with CPPZARR_MADVISE_HUGEPAGE=1, so that the hint is checked there too.)
 static bool hugePagesWanted(){
 #ifdef __linux__
     if (!std::filesystem::exists("/sys/kernel/mm/transparent_hugepage")) return false;
@@ -155,7 +157,10 @@ static bool hugePagesWanted(){
     struct utsname u;
     int major = 0, minor = 0;
     if (uname(&u) != 0 || std::sscanf(u.release, "%d.%d", &major, &minor) != 2) return false;
-    return major > 4 || (major == 4 && minor >= 6);
+    if (major < 4 || (major == 4 && minor < 6)) return false;
+    std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string mode;
+    return std::getline(f, mode) && mode.find("[madvise]") != std::string::npos;
 #else
     return false;
 #endif
@@ -1723,7 +1728,7 @@ int main(int argc, char** argv){
             return ok;
         });
 
-        check("outputs a read makes of 32 MiB or more, filled with zeros or with another fill value, are asked to be backed by huge pages on Linux (MADV_HUGEPAGE, as NumPy asks for its arrays) unless CPPZARR_MADVISE_HUGEPAGE=0, smaller ones are not, and they read the same values; the same of memory a caller makes, given to adviseOutputHugePages", [&](){
+        check("outputs a read makes of 32 MiB or more, filled with zeros or with another fill value, are asked to be backed by huge pages on Linux (MADV_HUGEPAGE, as NumPy asks for its arrays) where transparent huge pages are given only to memory that asks (enabled \"madvise\"), or with CPPZARR_MADVISE_HUGEPAGE=1, and not with 0, smaller ones never, and they read the same values; the same of memory a caller makes, given to adviseOutputHugePages", [&](){
             const bool want = hugePagesWanted();
             bool ok = true;
             for (const char* fill : {"0", "7"}){
