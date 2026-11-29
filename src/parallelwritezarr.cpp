@@ -111,6 +111,8 @@ const uint64_t helpMin = CPPZARR_WRITE_HELP_MIN;
 struct WriteScratch {
     std::unique_ptr<uint8_t[]> unc, comp;
     uint64_t uncCap = 0, compCap = 0;
+    // (whether a call used them since they were last given back lazily: see shrink)
+    bool used = false;
     // (the bytes of unc and comp counted as kept: see keepBuffers)
     uint64_t kept = 0;
     std::vector<uint8_t> stored, copyBuf;
@@ -136,6 +138,7 @@ struct WriteScratch {
     // 512 KB chunk at a time on a 48-core node took up to 2.2 times as long after a write of
     // 4 MB chunks had left its buffers.)
     void buffers(const uint64_t n, const uint64_t nc){
+        used = true;
         if(n <= (1 << 20)) dropBig();
         if(uncCap < n){
             unc.reset();
@@ -167,7 +170,8 @@ struct WriteScratch {
                 comp.reset();
                 uncCap = compCap = 0;
             }
-            else{
+            else if(used){
+                // (only buffers a call used since: see the read pool's ReadScratch)
                 freeLazily(unc.get(), uncCap);
                 freeLazily(comp.get(), compCap);
             }
@@ -178,6 +182,7 @@ struct WriteScratch {
             ZSTD_freeCCtx(zctx);
             zctx = nullptr;
         }
+        used = false;
     }
 };
 ScratchPool<WriteScratch> writeScratchPool;

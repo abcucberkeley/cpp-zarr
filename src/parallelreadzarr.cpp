@@ -301,8 +301,10 @@ struct FileRun {
     std::vector<const std::string*> name;
     std::vector<std::string> path;
     std::vector<std::unique_ptr<uint8_t[]>> buf;
-    // (each buffer's size, and the most bytes read into it since it was made)
+    // (each buffer's size, the most bytes read into it since it was made, and whether bytes were read
+    // into it since it was last given back lazily: see freeBigLazily)
     std::vector<uint64_t> cap, filled;
+    std::vector<uint8_t> written;
     std::vector<int64_t> len;
     std::atomic<int> left[most];
     std::atomic<bool> good[most];
@@ -362,6 +364,7 @@ struct FileRun {
             buf.emplace_back();
             cap.push_back(0);
             filled.push_back(0);
+            written.push_back(0);
         }
     }
     // Room for at least n bytes of item k, made if it has less
@@ -377,6 +380,7 @@ struct FileRun {
     uint8_t* room(const int64_t k, const uint64_t n){
         reserve(k, n);
         filled[k] = std::max(filled[k], n);
+        written[k] = 1;
         return buf[k].get();
     }
     // The bytes of its buffers over least kept between calls, as counted (see ReadScratch)
@@ -385,9 +389,18 @@ struct FileRun {
         for(size_t k = 0; k < buf.size(); k++) if(cap[k] > least) b += std::min(cap[k], filled[k]+(2 << 20));
         return b;
     }
-    // Its buffers over least, kept, given back lazily while idle (see freeLazily)
+    // Its buffers over least, kept, given back lazily while idle (see freeLazily): those read into since
+    // they were last given back (the others are still free to take: given back again in every call, each
+    // a madvise that interrupts every CPU the process's threads run on, they made reads of small regions of
+    // shards from NFS with 4 and 12 threads about 0.1 ms longer, 1.1-1.3 times as long, in processes that had
+    // read arrays of chunk files of 1 MB with up to 8 threads before)
     void freeBigLazily(const uint64_t least){
-        for(size_t k = 0; k < buf.size(); k++) if(cap[k] > least) freeLazily(buf[k].get(), filled[k]);
+        for(size_t k = 0; k < buf.size(); k++){
+            if(cap[k] > least && written[k]){
+                freeLazily(buf[k].get(), filled[k]);
+                written[k] = 0;
+            }
+        }
     }
     // Its buffers over least freed
     void dropBig(const uint64_t least){
@@ -395,6 +408,7 @@ struct FileRun {
             if(cap[k] > least){
                 buf[k].reset();
                 cap[k] = filled[k] = 0;
+                written[k] = 0;
             }
         }
     }
@@ -420,11 +434,12 @@ struct ReadScratch {
     ZSTD_DCtx* zctx = nullptr;
     // The run of chunk files being decoded and the one after it, read ahead
     FileRun ahead[2];
-    // The buffer the thread reads the files the pool only opens into, one after another, and whether
-    // its next run is read so (see readFilesAhead)
+    // The buffer the thread reads the files the pool only opens into, one after another (and whether it
+    // was read into since it was last given back lazily: see shrink), and whether its next run is read
+    // so (see readFilesAhead)
     std::unique_ptr<uint8_t[]> own;
     uint64_t ownCap = 0, ownFilled = 0;
-    bool readOwn = false;
+    bool ownWritten = false, readOwn = false;
     // (the bytes of the runs' buffers over 1 MB counted as kept: see keepBuffers)
     uint64_t kept = 0;
     ReadScratch(){}
@@ -454,6 +469,7 @@ struct ReadScratch {
             ownFilled = 0;
         }
         ownFilled = std::max(ownFilled, n);
+        ownWritten = true;
         return own.get();
     }
     // Room for at least n bytes; when it has to grow it takes least at once (as much as
@@ -540,13 +556,17 @@ struct ReadScratch {
                 r.buf.resize(FileRun::most);
                 r.cap.resize(FileRun::most);
                 r.filled.resize(FileRun::most);
+                r.written.resize(FileRun::most);
             }
             mine += r.bigBytes(keep);
         }
         if(!keepBuffers(kept, mine, true)) dropBigRuns();
         else{
             for(FileRun &r : ahead) r.freeBigLazily(keep);
-            if(ownCap > keep) freeLazily(own.get(), ownFilled);
+            if(ownCap > keep && ownWritten){
+                freeLazily(own.get(), ownFilled);
+                ownWritten = false;
+            }
         }
     }
 };
