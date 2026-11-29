@@ -285,6 +285,29 @@ long threadWaits(){
     struct rusage ru;
     return getrusage(RUSAGE_THREAD, &ru) == 0 ? (long)ru.ru_nvcsw : 0;
 }
+
+// The most threads the process's reads had at once lately (in the last 50 ms), noted as calls start
+// (see the main reads' reading ahead): the threads of many one-thread calls at once (a pool of
+// threads, read_zarr_batch) are often between calls (Python's wait for its lock to start the next),
+// so that the count of the moment was often less than they keep busy
+inline uint64_t nowNs(){
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+const uint64_t recentWindowNs = 50000000;
+std::atomic<int64_t> recentReadThreads{0};
+std::atomic<uint64_t> recentReadAt{0};
+inline void noteReadThreads(const int64_t now){
+    const uint64_t t = nowNs();
+    if(now >= recentReadThreads.load(std::memory_order_relaxed) || t-recentReadAt.load(std::memory_order_relaxed) > recentWindowNs){
+        recentReadThreads.store(now, std::memory_order_relaxed);
+        recentReadAt.store(t, std::memory_order_relaxed);
+    }
+}
+inline int64_t recentReads(){
+    const int64_t now = activeReadThreads.load(std::memory_order_relaxed);
+    if(nowNs()-recentReadAt.load(std::memory_order_relaxed) > recentWindowNs) return now;
+    return std::max(now, recentReadThreads.load(std::memory_order_relaxed));
+}
 #endif
 
 // A run of a reader thread's chunk files read ahead by the read pool (see readFilesAhead): the
@@ -434,12 +457,13 @@ struct ReadScratch {
     ZSTD_DCtx* zctx = nullptr;
     // The run of chunk files being decoded and the one after it, read ahead
     FileRun ahead[2];
-    // The buffer the thread reads the files the pool only opens into, one after another (and whether it
-    // was read into since it was last given back lazily: see shrink), and whether its next run is read
-    // so (see readFilesAhead)
+    // The buffer the thread reads the files of a run into when it reads them itself, one after another
+    // (and whether it was read into since it was last given back lazily: see shrink); and whether the
+    // thread's last run's files all came from the page cache (none of their reads waited for its data,
+    // see readFilesAhead)
     std::unique_ptr<uint8_t[]> own;
     uint64_t ownCap = 0, ownFilled = 0;
-    bool ownWritten = false, readOwn = false;
+    bool ownWritten = false, warm = false;
     // (the bytes of the runs' buffers over 1 MB counted as kept: see keepBuffers)
     uint64_t kept = 0;
     ReadScratch(){}
@@ -1628,7 +1652,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     // (this call's threads counted among the process's reads' while it reads)
     struct ActiveReads {
         const int64_t n;
-        explicit ActiveReads(const int64_t k) : n(k) { activeReadThreads.fetch_add(n); }
+        explicit ActiveReads(const int64_t k) : n(k) { noteReadThreads(activeReadThreads.fetch_add(n)+n); }
         ~ActiveReads(){ activeReadThreads.fetch_sub(n); }
     } activeReads(numWorkers);
     static const uint64_t readAheadBytes = [](){
@@ -1653,10 +1677,9 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
             const char* e = std::getenv("CPPZARR_READ_PIECE_MB");
             return (uint64_t)std::max(4096.0, (e && *e ? std::atof(e) : 1.0)*(1 << 20));
         }();
-        // A thread's next run: its next item and those after it in its block, up to aheadBytes
-        // (as counted) or 16 files. False when it has no items left. Each item's buffer is made
-        // here, on the reading thread, as big as a chunk file of the array can be (as storedRoom),
-        // so that the pool's threads only read into it: glibc gives each thread its own malloc
+        // The buffer of each file of a run the pool reads is made on the reading thread (see start), as
+        // big as a chunk file of the array can be (as storedRoom), so that the pool's threads only
+        // read into it: glibc gives each thread its own malloc
         // arena, and the arenas kept the buffers the pool's threads had made and freed. A process
         // of 8 threads that read an array of 256^3 chunk files 20 times from VAST or two other NFS
         // servers then peaked at 4.1-4.3 GB, against 1.7 GB with 1.7.3 (now 1.8 GB), and a 4-CPU
@@ -1664,20 +1687,44 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         // within a cap (see ReadScratch). (A file bigger than that, not one a Zarr writer makes,
         // still gets a buffer its size from whichever thread reads it.)
         const uint64_t fileRoom = sB+sB/128+4096;
-        // A thread whose files come from the page cache (none of its last run's reads waited for
-        // its data) reads its next ones itself, one after another into one buffer, while the
-        // process's reads have no CPU to spare (as many threads as the CPUs it may use): the pool
-        // only opens them (which on NFS asks the server). Copied ahead by the pool, on the CPUs
-        // that decode, the copies took longer, and the files had left the CPU's caches by the time
-        // they were decoded: warm reads of 256^3 chunk files from NFS with one thread on one CPU
-        // took 1.05 times as long as without reading ahead, where on two CPUs they took 0.85
-        // times as long. A read that waits for its data has the thread read ahead again.
+        // Whether the pool reads a thread's next run of files (true) or only opens them (which on NFS
+        // asks the server) while the thread reads them itself, one after another into one buffer: the
+        // pool reads them while they come from the server (a read of the thread's last run waited for
+        // its data, or it has had none), and from the page cache only while the process's reads leave
+        // CPUs to spare (fewer threads lately than three quarters of the CPUs it may use), in a call of
+        // one thread, where a thread has much to read (64 or more of the call's files, or 16 MB or more
+        // of them, as counted) or where the files are small (chunks under 256 KB, which take less time
+        // to decode than to open): the pool's copies then run on CPUs that would otherwise wait. Copied
+        // ahead by the pool on the CPUs that decode, the copies took longer, and the files had left the
+        // CPU's caches by the time they were decoded: warm reads of 256^3 chunk files from NFS with one
+        // thread on one CPU took 1.05 times as long as without reading ahead (on two CPUs 0.85 times);
+        // with every CPU busy, 24 and 48 one-thread reads at once of 1x64^3 regions of an array of 64^3
+        // chunk files (read_zarr_batch, or a pool of threads; 8 files a read) took 1.07-1.20 times as
+        // long as 1.7.3's from NFS storage read by the pool, and 0.82-1.06 times opened by it; and with
+        // CPUs to spare, reads of 128x256x256 regions of it with 4 and 8 threads (about 19 and 10 files
+        // a thread) took 1.13-1.37 times as long from two NFS servers read by the pool, and 0.88-1.11
+        // times opened by it in runs half as long.
+        // (The count of threads of the moment missed most busy CPUs: see recentReads.) A read that waits
+        // for its data has the thread read ahead again.
         static const int64_t allowedCpus = std::max<int64_t>(1, std::llround(processCpuShare()*std::max(1u, std::thread::hardware_concurrency())));
-        auto spare = [&]{ return activeReadThreads.load(std::memory_order_relaxed) < allowedCpus; };
-        auto claim = [&](FileRun &r, const int w) -> bool {
+        const double threadFiles = (double)nItems/(double)std::max<int32_t>(1, team);
+        const bool much = team <= 1 || sB < (256 << 10) || threadFiles >= 64 || threadFiles*(double)std::max<uint64_t>(sB, 4096) >= (16 << 20);
+        auto poolReads = [&](const ReadScratch &sc) -> bool {
+            return !sc.warm || (much && 4*recentReads() < 3*allowedCpus);
+        };
+        // A thread's next run (false when it has no files left): its next file and those after it in
+        // its block, up to aheadBytes (as counted; half as many for a run the pool only opens) or 16
+        // files, and in a call of several threads, of chunks of 256 KB or more, at most half of what is
+        // left of the thread's block, so that threads that run out of work can still take some of it
+        // (the files of a run cannot be taken by others: claimed whole, the 8-thread reads of such
+        // regions took 1.2 times as long from the page cache, on NFS storage)
+        auto claim = [&](FileRun &r, const int w, const bool openOnly) -> bool {
+            const uint64_t budget = openOnly ? std::max<uint64_t>(4096, aheadBytes/2) : aheadBytes;
             r.count = 0;
             int64_t it = work.next(w);
             if(it < 0) return false;
+            int64_t mostHere = FileRun::most;
+            if(team > 1 && sB >= (256 << 10)) mostHere = std::min<int64_t>(mostHere, std::max<int64_t>(1, (work.ownEnd(w)-it+1)/2));
             r.first = it;
             uint64_t bytes = 0;
             while(true){
@@ -1692,7 +1739,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 r.waited[k].store(false, std::memory_order_relaxed);
                 r.count++;
                 bytes += std::max<uint64_t>(sB, 4096);
-                if(bytes >= aheadBytes || r.count >= FileRun::most) break;
+                if(bytes >= budget || r.count >= mostHere) break;
                 it = work.nextOwn(w);
                 if(it < 0) break;
             }
@@ -1700,9 +1747,14 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         };
         // A run's files read by the pool: each opened, and read whole into its own buffer (a big one
         // in pieces at once, closed after the last); a file that cannot be opened was never written
-        // (as in the other reads). A file whose reading the thread started first (see useRun) is
-        // left to it.
-        auto start = [&](FileRun &r, const bool openOnly){
+        // (as in the other reads). A file whose reading the thread started first (see useRun) is left
+        // to it. Or only opened by the pool (openOnly), but for the first file of a call's first run,
+        // which the thread opens itself at once rather than wait for the pool to come to it: with every
+        // CPU busy, the pool's opens of those made 24 one-thread reads at once of 8 files each (see
+        // poolReads) take 1.05-1.24 times as long from NFS storage. The files of the runs after it the
+        // pool opens while the thread decodes the run before (opened by the thread, the first of each
+        // made warm reads of whole arrays with one thread on one CPU take up to 1.27 times as long).
+        auto start = [&](FileRun &r, const bool openOnly, const bool first){
             r.openOnly = openOnly;
             if(!openOnly) for(int64_t k = 0; k < r.count; k++) r.reserve(k, fileRoom);
             for(int64_t k = 0; k < r.count; k++){
@@ -1710,7 +1762,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 r.good[k].store(true, std::memory_order_relaxed);
                 r.left[k].store(1, std::memory_order_relaxed);
             }
-            for(int64_t k = 0; k < r.count; k++){
+            for(int64_t k = openOnly && first ? 1 : 0; k < r.count; k++){
                 FileRun* const rp = &r;
                 Pending* const pend = &r.pend;
                 const std::string* const path = &r.path[k];
@@ -1882,17 +1934,19 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                     FileRun* cur = &scratch->ahead[0];
                     FileRun* next = &scratch->ahead[1];
                     try{
-                        bool have = !err && claim(*cur, w);
-                        if(have) start(*cur, scratch->readOwn && !spare());
+                        bool own = !poolReads(*scratch);
+                        bool have = !err && claim(*cur, w, own);
+                        if(have) start(*cur, own, true);
                         while(have && !err){
-                            const bool more = !err && claim(*next, w);
-                            if(more) start(*next, scratch->readOwn && !spare());
+                            own = !poolReads(*scratch);
+                            const bool more = !err && claim(*next, w, own);
+                            if(more) start(*next, own, false);
                             if(!useRun(*cur, *scratch, decoded, boxExt)) break;
                             // (its buffers are used again once every read of it has ended)
                             waitFor([&]{ return cur->pend.idle(); }, []{ return false; });
                             bool waited = false;
                             for(int64_t k = 0; k < cur->count; k++) waited = waited || cur->waited[k].load(std::memory_order_relaxed);
-                            scratch->readOwn = !waited && !spare();
+                            scratch->warm = !waited;
                             std::swap(cur, next);
                             have = more;
                         }
