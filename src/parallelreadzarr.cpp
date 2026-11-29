@@ -1761,7 +1761,14 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         // files, and in a call of several threads, of chunks of 256 KB or more, at most half of what is
         // left of the thread's block, so that threads that run out of work can still take some of it
         // (the files of a run cannot be taken by others: claimed whole, the 8-thread reads of such
-        // regions took 1.2 times as long from the page cache, on NFS storage)
+        // regions took 1.2 times as long from the page cache, on NFS storage). A run the pool only opens,
+        // in such a call with fewer than 16 files a thread, is one file: the pool opens a thread's next
+        // file while it reads and decodes the one before, and others can take the rest of its block. (In
+        // runs of up to 4 files, 8-thread reads of 128x256x256 regions of an array of 64^3 lz4 chunk
+        // files from the page cache, 9-10 files a thread, took 1.06-1.09 times as long as 1.7.3's from an
+        // NFS server: each open asks the server, and with more of them at once each took about 250 us
+        // instead of 80, while threads that had run out of work waited for the others' runs.)
+        const bool fewEach = team > 1 && sB >= (256 << 10) && threadFiles < 16;
         auto claim = [&](FileRun &r, const int w, const bool openOnly) -> bool {
             const uint64_t budget = openOnly ? std::max<uint64_t>(4096, aheadBytes/2) : aheadBytes;
             r.count = 0;
@@ -1769,6 +1776,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
             if(it < 0) return false;
             int64_t mostHere = FileRun::most;
             if(team > 1 && sB >= (256 << 10)) mostHere = std::min<int64_t>(mostHere, std::max<int64_t>(1, (work.ownEnd(w)-it+1)/2));
+            if(openOnly && fewEach) mostHere = 1;
             r.first = it;
             uint64_t bytes = 0;
             while(true){
