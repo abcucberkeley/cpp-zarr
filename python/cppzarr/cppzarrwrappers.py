@@ -399,8 +399,13 @@ _ELEMENTS_PER_THREAD = 32 << 20
 # Reads of more than one thread each run at most half of a batch at once (but two), so that the
 # batch takes at least two rounds of them: in one, it waits for its slowest read (8 hypercubes from
 # the page cache took 1.13 times as long with all 8 at once). Smaller reads, whose time goes more to
-# waiting for the storage, all run at once as the threads allow.
+# waiting for the storage, all run at once as the threads allow. Only where all at once would give
+# each read at most _LEAST_ROUNDS_THREADS threads: a read of more shares its own work out over them,
+# and half the batch at once doubled its threads instead (4 hypercubes of 128 MiB read with 24 and 48
+# threads, two at a time with 12 and 24 threads each, took 1.2-1.4 times as long as all four at once
+# with 6 and 12 each, from NFS storage on 24- and 48-core nodes, cold and from the page cache).
 _LEAST_ROUNDS = 2
+_LEAST_ROUNDS_THREADS = 4
 
 
 def _reads_per_thread():
@@ -598,7 +603,7 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
     many = total > _READ_AHEAD_THREADS
     per_read = min(total, max(1, round(sizes[len(sizes) // 2] / (_ELEMENTS_PER_THREAD_MANY if many else _ELEMENTS_PER_THREAD))))
     at_once = max(1, min(len(requests), round(total / per_read)))
-    if per_read > 1 and _LEAST_ROUNDS > 1 and not many:
+    if per_read > 1 and _LEAST_ROUNDS > 1 and not many and total // at_once <= _LEAST_ROUNDS_THREADS:
         at_once = min(at_once, max(2, -(-len(requests) // _LEAST_ROUNDS)))
     # (reads of more than one thread each share the threads evenly, or run one at a time: 4
     # hypercubes read 3 and 2 threads a read, two at a time, took 1.2 times as long with 5 threads as
