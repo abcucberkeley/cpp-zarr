@@ -69,6 +69,7 @@ bool missingOnOpen(const std::string &path, const int e){
     return g == ERROR_FILE_NOT_FOUND || g == ERROR_PATH_NOT_FOUND;
 }
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -95,6 +96,13 @@ int mkdirPath(const std::string &path){
 bool missingOnOpen(const std::string &path, const int e){
     (void)path;
     return e == ENOENT || e == ENOTDIR;
+}
+
+int openRetrying(const char* path, const int flags, const int mode){
+    int fd;
+    do fd = ::open(path, flags, mode);
+    while(fd < 0 && errno == EINTR);
+    return fd;
 }
 #endif
 

@@ -1,6 +1,7 @@
 #include "gpuwritezarr.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +13,6 @@
 #include <tuple>
 #include <omp.h>
 #ifndef _WIN32
-#include <cerrno>
 #include <climits>
 #include <fcntl.h>
 #include <sys/uio.h>
@@ -201,8 +201,16 @@ bool readShardIndex(const std::string &path, const uint64_t perShard, const bool
     const uint64_t entryBytes = 2*perShard*sizeof(uint64_t), indexBytes = entryBytes+(checksum ? 4 : 0);
     index.assign(2*perShard, emptyEntry);
     std::ifstream f;
+    errno = 0;
     openPath(f, path, std::ios::binary);
-    if(!f.is_open()) return true;
+    // (a shard that is not there holds nothing yet; one that is there but cannot be opened is an
+    // error, see missingOnOpen: written over, its other inner chunks would be lost)
+    if(!f.is_open()){
+        const int e = errno;
+        if(missingOnOpen(path, e)) return true;
+        problem = "could not be opened ("+openFailure(e)+")";
+        return false;
+    }
     f.seekg(0, std::ios::end);
     const uint64_t len = (uint64_t)f.tellg();
     if(len < indexBytes){
@@ -281,12 +289,12 @@ struct ShardFile {
         }
         if(!f.is_open()) return false;
 #else
-        fd = ::open(writePath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        fd = openRetrying(writePath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
         if(fd < 0 && errno == ENOENT){
             const size_t slash = writePath.find_last_of('/');
             if(slash != std::string::npos){
                 mkdirRecursive(writePath.substr(0, slash).c_str());
-                fd = ::open(writePath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+                fd = openRetrying(writePath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
             }
         }
         if(fd < 0) return false;
@@ -773,7 +781,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                         if(indexes.count(shardOf[k])) continue;
                         std::string problem;
                         if(!readShardIndex(shardOf[k], (uint64_t)perShard, indexAtStart, indexChecksum, indexes[shardOf[k]], problem))
-                            throw Fail("The shard "+shardOf[k]+" "+problem+" (it may be damaged, or not match the array's metadata)");
+                            throw Fail("The shard "+shardOf[k]+" "+problem+(problem.rfind("could not be opened", 0) == 0 ? "" :
+                                       " (it may be damaged, or not match the array's metadata)"));
                     }
                 }
                 std::vector<std::string> errs(partial.size());
@@ -799,9 +808,15 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                             }
                             else path = fileName+"/"+Zarr.get_subfoldersString(Zarr.get_chunkAxisVals(name))+"/"+Zarr.chunkKey(name);
                             std::ifstream file;
+                            errno = 0;
                             openPath(file, path, std::ios::binary);
+                            // (a chunk file that is not there holds the fill value; one that is there but
+                            // cannot be opened is an error, see missingOnOpen: written over, its elements
+                            // outside the region would be lost; the shard, whose index was read, is there)
                             if(!file.is_open()){
-                                if(sharded) errs[k] = "Could not read the shard "+path;
+                                const int e = errno;
+                                if(sharded) errs[k] = "The shard "+path+" could not be opened ("+openFailure(e)+")";
+                                else if(!missingOnOpen(path, e)) errs[k] = "The chunk file "+path+" could not be opened ("+openFailure(e)+")";
                                 continue;
                             }
                             if(!sharded){

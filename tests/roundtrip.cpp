@@ -851,6 +851,47 @@ int main(int argc, char** argv){
                             spare, kind, ok ? "" : (" (child's status " + std::to_string(status) + ")").c_str());
                 if (!ok) failures++;
             }
+            // and a one-thread read with 8 descriptors to spare reads right: on network storage the read pool's
+            // opens run out of them, and the files are left to the reading thread, which opens one at a time
+            // (with 2 to spare, reads from a local disk, which take no pool, ran out of them too)
+            {
+                total++;
+                std::fflush(stdout);
+                const pid_t pid = fork();
+                if (pid == 0){
+                    int code = 9;
+                    try {
+                        alarm(120);
+                        zarr Zr(path);
+                        Zr.set_chunkInfo(zeros, shape);
+                        std::vector<uint16_t> got(n, 0);
+                        omp_set_num_threads(1);
+                        // (the limit just above the 8 lowest free descriptors, whatever holes there are)
+                        int fds[8], highest = -1;
+                        for (int& d : fds){ d = ::open("/dev/null", O_RDONLY); highest = std::max(highest, d); }
+                        for (int d : fds) if (d >= 0) close(d);
+                        struct rlimit rl;
+                        getrlimit(RLIMIT_NOFILE, &rl);
+                        rl.rlim_cur = (rlim_t)(highest + 1);
+                        if (highest < 0 || setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(8);
+                        code = 0;
+                        for (int i = 0; i < 3 && code == 0; i++){
+                            const uint8_t rc = parallelReadZarr(Zr, got.data(), zeros, shape, shape, 16, true, false, false, &fill);
+                            if (rc != 0 || got != A){
+                                code = rc ? 2 : 1;
+                                std::fprintf(stderr, "    child (one thread, 8 to spare), read %d: rc %d, %s\n", i, (int)rc, Zr.get_errString().c_str());
+                            }
+                        }
+                    } catch (...) { code = 7; }
+                    std::fflush(stderr);
+                    _exit(code);
+                }
+                int status = 0;
+                const bool ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                std::printf("%s  with 8 descriptors to spare, one-thread reads of %ss read right%s\n", ok ? "PASS" : "FAIL", kind,
+                            ok ? "" : (" (child's status " + std::to_string(status) + ")").c_str());
+                if (!ok) failures++;
+            }
 #endif
             std::error_code ec; std::filesystem::remove_all(path, ec);
         }

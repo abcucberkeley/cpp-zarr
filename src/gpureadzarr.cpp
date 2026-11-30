@@ -69,7 +69,7 @@ public:
         return h != INVALID_HANDLE_VALUE;
     #else
         errno = 0;
-        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        fd = openRetrying(path.c_str(), O_RDONLY | O_CLOEXEC);
         openErr = fd >= 0 ? 0 : errno;
         return fd >= 0;
     #endif
@@ -752,7 +752,7 @@ void readGds(const Api* a, const Cufile* cf, CUcontext ctx, CUstream copyStream,
         (void)i;
         throw Fail("GPUDirect Storage is only available on Linux");
     #else
-        files.fds[i] = ::open(paths[i]->c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        files.fds[i] = openRetrying(paths[i]->c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if(files.fds[i] < 0) throw Fail("The file "+*paths[i]+" could not be opened");
         CUfileDescr_t d{};
         d.type = 1;                  // CU_FILE_HANDLE_TYPE_OPAQUE_FD

@@ -25,9 +25,15 @@ int mkdirPath(const std::string &path);
 // path, is not there (ENOENT, ENOTDIR), as zarr-python decides. Any other failure (too many open
 // files, no permission, an I/O error) is an error. (On Windows, where a stream's open may leave
 // errno unset, also when the path's attributes cannot be read because it, or a folder on its path,
-// is not there.)
+// is not there. Windows' C runtime also reports some network and path-length errors, a network path
+// or share that is not there or a name too long, as ENOENT, so that there those count as missing.)
 bool missingOnOpen(const std::string &path, int e);
 // What an open that failed with errno e (0: none set) ran into, for an error message
 std::string openFailure(int e);
+#ifndef _WIN32
+// open(2), asked again while a signal interrupts it (EINTR), as the reads' pread loops do: -1 with
+// errno set, as open's
+int openRetrying(const char* path, int flags, int mode = 0);
+#endif
 
 #endif

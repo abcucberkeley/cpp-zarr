@@ -18,6 +18,9 @@
 #include <random>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "gpu/cudaapi.h"
 #include "gpureadzarr.h"
 #include "gpuwritezarr.h"
@@ -649,6 +652,51 @@ int main(int argc, char** argv){
             else printf("host memory: %s", Zb.get_errString().c_str());
         }
     }
+#ifndef _WIN32
+    // a crop write that keeps part of a chunk file or shard that is there but cannot be opened (mode 000)
+    // fails, as the CPU writer's does, and leaves the file's bytes (POSIX; not as root, who may open it)
+    if(geteuid() != 0){
+        for(const bool sharded : {false, true}){
+            total++;
+            const std::string kind = sharded ? "shard" : "chunk file";
+            const std::string a = dir+"/w_denied_"+(sharded ? "sh" : "ch")+"_cpu.zarr", b = dir+"/w_denied_"+(sharded ? "sh" : "ch")+"_gpu.zarr";
+            if(!makeArrays(a, b, shape, sharded ? shard : chunks, inner, sharded, 1, "zstd", "blosc", 1, "<u2", sharded ? 3 : 2, "F", "0")) continue;
+            const std::vector<uint8_t> d = makeData(shape, sharded ? inner : chunks, 2, rng, 0);
+            if(!writeBoth(a, b, d, {0, 0, 0}, shape, false, 0, nullptr, "denied "+kind)) continue;
+            // (the file of chunk 1,0,0, or of shard 0,0,0, which the region below cuts; chunk 0,0,0 is all
+            // zero, so not stored)
+            const std::string file = b+(sharded ? "/c/0/0/0" : "/1.0.0");
+            if(!fs::exists(file)){
+                fail("denied "+kind, "no file "+file);
+                continue;
+            }
+            const std::vector<uint8_t> before = readFile(file);
+            const auto perms = fs::status(file).permissions();
+            fs::permissions(file, fs::perms::none);
+            const std::vector<uint64_t> s0 = {18, 3, 4}, e0 = {26, 12, 14};
+            std::vector<uint64_t> ws(3), strides;
+            uint64_t n = 1;
+            for(int k2 = 0; k2 < 3; k2++){ ws[k2] = e0[k2]-s0[k2]; n *= ws[k2]; }
+            const std::vector<uint8_t> part(n*2, 9);
+            const CUdeviceptr dp = upload(part, ws, 2, 0, strides);
+            zarr Zb(b);
+            Zb.set_chunkInfo(s0, e0);
+            // (on the default stream: the reset above took the stream made at the start)
+            const uint8_t r = gpuWriteZarr(Zb, (const void*)(uintptr_t)dp, s0, e0, ws, strides, 16, true, true, true, nullptr);
+            A->cuMemFree(dp);
+            fs::permissions(file, perms);
+            const std::string err = r ? Zb.get_errString() : "";
+            if(!r) fail("denied "+kind, "the crop write onto a "+kind+" that cannot be opened worked");
+            else if(err.find("could not be opened") == std::string::npos) fail("denied "+kind, "the crop write failed with: "+err);
+            else if(readFile(file) != before) fail("denied "+kind, "the "+kind+" was changed");
+            else printf("PASS  a crop write onto a %s that cannot be opened fails and leaves it: %s", kind.c_str(), err.c_str());
+            std::error_code ec;
+            fs::remove_all(a, ec);
+            fs::remove_all(b, ec);
+        }
+    }
+    else printf("(as root: the crop writes onto files that cannot be opened are left out)\n");
+#endif
     printf("\n%d/%d GPU write checks matched\n", total-failures, total);
     return failures ? 1 : 0;
 }

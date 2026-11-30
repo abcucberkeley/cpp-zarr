@@ -74,7 +74,7 @@ public:
         openErr = f.is_open() ? 0 : errno;
         return f.is_open();
     #else
-        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        fd = openRetrying(path.c_str(), O_RDONLY | O_CLOEXEC);
         openErr = fd >= 0 ? 0 : errno;
         return fd >= 0;
     #endif
@@ -333,6 +333,34 @@ inline int64_t recentReads(){
     if(nowNs()-recentReadAt.load(std::memory_order_relaxed) > recentWindowNs) return now;
     return std::max(now, recentReadThreads.load(std::memory_order_relaxed));
 }
+
+// When the read pool last ran out of descriptors (an open of the pool's, or of a thread whose files the
+// pool reads, failed with EMFILE or ENFILE; nowNs), and whether that was less than a second ago: then the
+// pool opens no files and new calls take the reads without it, so that a process near its limit on open
+// files reads as without the pool (whose opens took the descriptors its threads' own opens then lacked:
+// one-thread reads of arrays of chunk files from NFS storage, with 4 to 16 descriptors to spare, failed
+// every time, where 1.7.3's read right)
+std::atomic<uint64_t> fdsShortAt{0};
+inline bool fdsShort(){
+    const uint64_t t = fdsShortAt.load(std::memory_order_relaxed);
+    return t != 0 && nowNs()-t < 1000000000ull;
+}
+
+// A child process made by fork() has none of the parent's other threads, so none of their reads, nor
+// the descriptors the pool held for them (their scratches, in use at the fork, are never given back
+// there): its counts of them start at 0. (A read in progress at the fork was on another thread: the
+// library itself never forks.)
+struct ReadCountsAcrossFork {
+    ReadCountsAcrossFork(){
+        pthread_atfork(nullptr, nullptr, []{
+            activeReadThreads.store(0, std::memory_order_relaxed);
+            recentReadThreads.store(0, std::memory_order_relaxed);
+            recentReadAt.store(0, std::memory_order_relaxed);
+            parkedFds.store(0, std::memory_order_relaxed);
+            fdsShortAt.store(0, std::memory_order_relaxed);
+        });
+    }
+} readCountsAcrossFork;
 #endif
 
 // A run of a reader thread's chunk files read ahead by the read pool (see readFilesAhead): the
@@ -359,8 +387,10 @@ struct FileRun {
     // Whether a read of item k waited for its data; and a run whose files the pool only opens, each
     // one's descriptor, for the thread to read it itself (see readFilesAhead)
     std::atomic<bool> waited[most];
-    // (the errno of item k's open, where it failed for another reason than the file's not being there)
+    // (the errno of item k's open, where it failed for another reason than the file's not being there;
+    // and whether the pool could not open it for want of descriptors, so that the thread opens it)
     std::atomic<int> openErr[most];
+    std::atomic<bool> again[most];
     bool openOnly = false;
 #ifdef __linux__
     std::vector<std::shared_ptr<FdCloser>> fds;
@@ -375,6 +405,7 @@ struct FileRun {
             good[k].store(true, std::memory_order_relaxed);
             waited[k].store(false, std::memory_order_relaxed);
             openErr[k].store(0, std::memory_order_relaxed);
+            again[k].store(false, std::memory_order_relaxed);
         }
     }
     // Whether the caller is the first to start item k's reading (and so reads it)
@@ -956,7 +987,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     // Ask for a whole file
     auto readAheadFile = [&](const std::string &fileName){
     #ifdef __linux__
-        const int fd = open(fileName.c_str(), O_RDONLY | O_CLOEXEC);
+        const int fd = openRetrying(fileName.c_str(), O_RDONLY | O_CLOEXEC);
         if(fd < 0) return;
         struct stat st;
         if(fstat(fd, &st) == 0 && st.st_size > 0) readAhead(fd, {{0, (uint64_t)st.st_size}});
@@ -975,7 +1006,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 const std::string &name = Zarr.get_chunkNames((listed-1)*k/3);
                 const std::string fileName = Zarr.get_fileName()+"/"+Zarr.get_subfoldersString(Zarr.get_chunkAxisVals(name))+"/"+
                                              Zarr.chunkKey(name);
-                const int fd = open(fileName.c_str(), O_RDONLY | O_CLOEXEC);
+                const int fd = openRetrying(fileName.c_str(), O_RDONLY | O_CLOEXEC);
                 if(fd < 0) continue;
                 uint8_t b = 0;
                 struct iovec v = {&b, 1};
@@ -1703,7 +1734,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         const char* e = std::getenv("CPPZARR_READ_AHEAD_MB");
         return (uint64_t)std::max(0.0, (e && *e ? std::atof(e) : 4.0)*(1 << 20));
     }();
-    if(!Zarr.get_shard() && numWorkers <= 8 && nItems >= 8*(int64_t)numWorkers && readAheadBytes > 0 && fewReadThreads()){
+    if(!Zarr.get_shard() && numWorkers <= 8 && nItems >= 8*(int64_t)numWorkers && readAheadBytes > 0 && fewReadThreads() && !fdsShort()){
         static const int asked = [](){
             const char* e = std::getenv("CPPZARR_READS");
             return e && *e ? std::max(0, std::atoi(e)) : -1;
@@ -1817,8 +1848,9 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 r.good[k].store(true, std::memory_order_relaxed);
                 r.left[k].store(1, std::memory_order_relaxed);
                 r.openErr[k].store(0, std::memory_order_relaxed);
+                r.again[k].store(false, std::memory_order_relaxed);
             }
-            for(int64_t k = openOnly && first ? 1 : 0; k < r.count; k++){
+            for(int64_t k = fdsShort() ? r.count : openOnly && first ? 1 : 0; k < r.count; k++){
                 FileRun* const rp = &r;
                 Pending* const pend = &r.pend;
                 const std::string* const path = &r.path[k];
@@ -1827,7 +1859,12 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 // (each read ends twice: for the item, and for the run)
                 rp->pend.add(1);
                 auto job = [rp, pend, k, path, pc, threads, openOnly, parkCap]{
-                    // (past the cap on the descriptors it holds, the file is left to the thread)
+                    // (while descriptors are short, and past the cap on those it holds, the file is left to
+                    // the thread)
+                    if(fdsShort()){
+                        pend->done(true);
+                        return;
+                    }
                     if(openOnly && parkedFds.fetch_add(1, std::memory_order_relaxed) >= parkCap){
                         parkedFds.fetch_sub(1, std::memory_order_relaxed);
                         pend->done(true);
@@ -1841,7 +1878,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                     bool ok = false;
                     try{
                         errno = 0;
-                        const int fd = ::open(path->c_str(), O_RDONLY | O_CLOEXEC);
+                        const int fd = openRetrying(path->c_str(), O_RDONLY | O_CLOEXEC);
                         const int e = fd >= 0 ? 0 : errno;
                         std::shared_ptr<FdCloser> f;
                         try{
@@ -1858,8 +1895,17 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                         }
                         struct stat st;
                         if(f->fd < 0){
-                            ok = missingOnOpen(*path, e);
-                            if(!ok) rp->openErr[k].store(e ? e : EIO, std::memory_order_relaxed);
+                            // (out of descriptors, the process's or the system's: the thread opens the file
+                            // itself, see useRun)
+                            if(e == EMFILE || e == ENFILE){
+                                fdsShortAt.store(nowNs(), std::memory_order_relaxed);
+                                rp->again[k].store(true, std::memory_order_relaxed);
+                                ok = true;
+                            }
+                            else{
+                                ok = missingOnOpen(*path, e);
+                                if(!ok) rp->openErr[k].store(e ? e : EIO, std::memory_order_relaxed);
+                            }
                         }
                         else if(fstat(f->fd, &st) == 0){
                             const uint64_t n = st.st_size > 0 ? (uint64_t)st.st_size : 0;
@@ -1912,10 +1958,21 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         // the pool only opens: fd, the descriptor the pool opened, or -1); false if it could not be read
         auto readHere = [&](FileRun &r, ReadScratch &sc, const int64_t k, const int fd) -> bool {
             errno = 0;
-            const FdCloser f(fd >= 0 ? -1 : ::open(r.path[k].c_str(), O_RDONLY | O_CLOEXEC));
+            FdCloser f(fd >= 0 ? -1 : openRetrying(r.path[k].c_str(), O_RDONLY | O_CLOEXEC));
+            int e = f.fd >= 0 ? 0 : errno;
+            // (out of descriptors: the pool opens no more files (see fdsShort), and once this thread's runs
+            // have no reads of the pool left, the file is opened again, up to 10 times 1 ms apart, as the
+            // pool's reads of other threads end)
+            for(int tries = 0; fd < 0 && f.fd < 0 && (e == EMFILE || e == ENFILE) && tries < 10; tries++){
+                fdsShortAt.store(nowNs(), std::memory_order_relaxed);
+                for(FileRun &x : sc.ahead) waitFor([&]{ return x.pend.idle(); }, []{ return false; });
+                if(tries) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                errno = 0;
+                f.fd = openRetrying(r.path[k].c_str(), O_RDONLY | O_CLOEXEC);
+                e = f.fd >= 0 ? 0 : errno;
+            }
             const int d = fd >= 0 ? fd : f.fd;
             if(d < 0){
-                const int e = errno;
                 if(missingOnOpen(r.path[k], e)) return true;
                 r.openErr[k].store(e ? e : EIO, std::memory_order_relaxed);
                 return false;
@@ -1942,6 +1999,12 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
             for(int64_t k = 0; k < r.count && !err; k++){
                 if(r.take(k)) r.ended(k, readHere(r, sc, k, -1));
                 r.await(k);
+                // (a file the pool could not open for want of descriptors: opened here, an error only if
+                // this open fails too, so that a process near its limit reads as without the pool)
+                if(r.again[k].load(std::memory_order_relaxed)){
+                    r.again[k].store(false, std::memory_order_relaxed);
+                    if(!readHere(r, sc, k, -1)) r.good[k].store(false, std::memory_order_relaxed);
+                }
                 // (a file the pool only opened)
                 if(r.fds[k]){
                     const std::shared_ptr<FdCloser> f = std::move(r.fds[k]);
