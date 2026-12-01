@@ -718,17 +718,23 @@ function test_matlab(mexDir)
             fwrite(fid, [fr(1:4) uint8([bitand(d, 7) (w - 10) * 8]) fr(at:at + did - 1) fr(at + did + fcs:end)], 'uint8');
             fclose(fid);
         end
-        for bb = {[1 1 1 zs], [1 1 1 256 256 296]}
-            if w == 18
-                assert(isequal(parallelReadZarr(fw, 'bbox', bb{1}), zd(:, :, 1:bb{1}(6))), 'a zstd chunk with a window of 256 KiB read wrong');
-            else
-                failed = false;
-                try
-                    parallelReadZarr(fw, 'bbox', bb{1});
-                catch e
-                    failed = contains(e.message, 'Decompression error');
+        % (1 and 8 threads, as given: by default MATLAB's reads take every CPU, and with 12 or more the three
+        % chunks are decoded whole, each in one call)
+        for th = [1 8]
+            for bb = {[1 1 1 zs], [1 1 1 256 256 296]}
+                if w == 18
+                    assert(isequal(parallelReadZarr(fw, 'bbox', bb{1}, 'threads', th), zd(:, :, 1:bb{1}(6))), ...
+                           'a zstd chunk with a window of 256 KiB read wrong');
+                else
+                    failed = false;
+                    try
+                        parallelReadZarr(fw, 'bbox', bb{1}, 'threads', th);
+                    catch e
+                        failed = contains(e.message, 'Decompression error');
+                    end
+                    assert(failed, 'a zstd chunk whose matches reach beyond its frame''s window was not reported (bbox %s, %d threads)', ...
+                           mat2str(bb{1}), th);
                 end
-                assert(failed, 'a zstd chunk whose matches reach beyond its frame''s window was not reported (bbox %s)', mat2str(bb{1}));
             end
         end
     end
