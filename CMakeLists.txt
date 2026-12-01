@@ -125,17 +125,30 @@ set(JSON_BuildTests OFF CACHE INTERNAL "")
 # configure it with the 3.5 policies; older CMake versions ignore it.
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
+# Each dependency has two mirrors after its GitHub URL, tried in order when a download fails (GitHub's
+# servers at times answer with an error, HTTP 618 among them). Every mirror serves the same file, byte for
+# byte, as the GitHub URL before it: GitHub's archive of the tag (/archive/), or zlib's release tarball,
+# as URL_HASH checks. A mirror must match that hash: a project's release tarball, or a mirror's repacked
+# one, is another file than GitHub's archive of its tag.
 FetchContent_Declare(cblosc
     URL      https://github.com/Blosc/c-blosc/archive/refs/tags/v1.21.6.tar.gz
+             https://distfiles.gentoo.org/distfiles/5f/c-blosc-1.21.6.gh.tar.gz
+             https://distfiles.macports.org/blosc/c-blosc-1.21.6.tar.gz
     URL_HASH SHA256=9fcd60301aae28f97f1301b735f966cc19e7c49b6b4321b839b4579a0c156f38)
 FetchContent_Declare(cblosc2
     URL      https://github.com/Blosc/c-blosc2/archive/refs/tags/v2.23.1.tar.gz
+             https://distfiles.gentoo.org/distfiles/19/c-blosc2-2.23.1.gh.tar.gz
+             https://src.fedoraproject.org/repo/pkgs/blosc2/c-blosc2-2.23.1.tar.gz/sha512/c6dd74c6f31649d361395b4817a2ca2e0da5353c5cd3ef7ce5f3969251b3393aaf3c2941cc77dd41a9672efb8acc7f68a9e5e8acf86b978123eed13a1225f827/c-blosc2-2.23.1.tar.gz
     URL_HASH SHA256=3a1a55d1e3794fb2b51a12e722d611b3e577443abb7ff9951666511f576ea3da)
 FetchContent_Declare(nlohmann_json
     URL      https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
+             https://distfiles.gentoo.org/distfiles/14/nlohmann_json-3.12.0.tar.gz
+             https://distfiles.macports.org/nlohmann-json/json-3.12.0.tar.gz
     URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187)
 FetchContent_Declare(zlib
     URL      https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+             https://zlib.net/fossils/zlib-1.3.1.tar.gz
+             https://distfiles.gentoo.org/distfiles/c7/zlib-1.3.1.tar.gz
     URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23)
 
 FetchContent_MakeAvailable(cblosc cblosc2 nlohmann_json)
