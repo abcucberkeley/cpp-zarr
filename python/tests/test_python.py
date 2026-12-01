@@ -1309,7 +1309,7 @@ def main():
         ob = os.path.join(tmp, "output_maps_big.zarr")
         cppzarr.write_zarr(ob, rng.integers(1, 60000, size=(20, 1024, 1024), dtype=np.uint16), chunks=(1, 512, 512), cname='zstd')
         code = """
-import hashlib, sys, threading
+import gc, hashlib, sys, threading
 if sys.argv[6] == 'nothp':
     # (no transparent huge pages for this process: PR_SET_THP_DISABLE, before the library looks)
     import ctypes
@@ -1328,6 +1328,13 @@ def pages(a):
         elif inside and f[0] == 'AnonHugePages:':
             return size, int(f[1]) << 10
     return 0, 0
+def settle():
+    # (a batch's outputs, and the capsules that give their memory back, are made on the batch's threads;
+    # free-threaded Python frees an object made by another thread than the one that lets it go only when
+    # its own thread next runs Python code, or at a collection: the array at one, then its capsule at the
+    # next. With the GIL, at once.)
+    for _ in range(3):
+        gc.collect()
 start = pybind11_kept_bytes()[0]
 ref7 = cppzarr.read_zarr(q7, out=np.full((8, 1024, 1024), 123, np.uint16))
 ref0 = cppzarr.read_zarr(q0, out=np.full((8, 1024, 1024), 123, np.uint16))
@@ -1356,10 +1363,12 @@ for i in range(len(batch)):
 t = threading.Thread(target=batch.clear)
 t.start()
 t.join()
+settle()
 batch = cppzarr.read_zarr_batch([(q7, None, None)] * 3 + [(q0, None, None)] * 3, num_threads=3)
 right = right and all(np.array_equal(one, ref) for one, ref in zip(batch, [ref7] * 3 + [ref0] * 3))
 batch_reused = set(one.ctypes.data for one in batch) <= addrs
 del batch
+settle()
 kept2 = pybind11_kept_bytes()[0] - start
 more = []
 for _ in range(2):
