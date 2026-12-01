@@ -163,7 +163,8 @@ FetchContent_Declare(zstd
 # zstd 1.6.0 as a static library of this build, from zstd's sources alone (its own CMake project, in
 # build/cmake, is not used), compiled as c-blosc and c-blosc2 compiled their bundled copies: the library's
 # common, compress, decompress and dictBuilder sources at the C compiler's Release flags in C99 with GNU
-# extensions, hidden visibility, the x86-64 assembly of its Huffman decoder, no multithreading and no legacy
+# extensions (on Windows c-blosc2 gave its copy no standard, GCC's default gnu17; no change of meaning was
+# found, and Windows' speed was not measured), hidden visibility, the x86-64 assembly of its Huffman decoder, no multithreading and no legacy
 # decoders (ZSTD_LEGACY_SUPPORT is 0 unless defined; frames of zstd 0.1 to 0.7 were never read). Its exports
 # are as they were with the bundled copies: zstd.h gives its API default visibility, which the Linux library
 # keeps out of its exports (--exclude-libs, below) and the macOS library exports, and the Windows DLL exports
