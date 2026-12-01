@@ -3140,6 +3140,87 @@ int main(int argc, char** argv){
             return ok;
         });
 
+        // zstd 1.6.0 (CVE-2026-124851): a frame decoded a part at a time, whose matches reach farther back
+        // than the window its header declares, is reported. Such a frame is not one a conforming encoder
+        // writes: older versions decoded it from the bytes the decoder still held in its buffer from earlier
+        // in the frame, and a frame made for it could so copy bytes the decoder had held before, of earlier
+        // chunks or never written, into the read's output with no error. Here the chunk (16 MiB of random
+        // values repeating every 192 KiB, so that its matches reach 192 KiB back) is rewritten to declare a
+        // window of 128 KiB: once the decoder's buffer has turned round, its matches reach beyond the window,
+        // and the read fails. (The buffer is the size the biggest frame its thread decoded before needed, up
+        // to 4.5 MB in this program, and turns round only in a frame bigger than it: hence 16 MiB. And three
+        // chunks: fewer chunks than a quarter of the threads are decoded whole, each in one call, which reads
+        // only what that call wrote.) The same chunks declaring a window of 256 KiB, which holds their
+        // matches, read right.
+        check("a chunk of the zstd codec itself whose matches reach beyond the window its frame declares is reported (zstd 1.6.0), 1 and 8 threads", [&](){
+            const V shape = {256, 256, 384}, chunks = {256, 256, 128};
+            auto make = [&](const std::string& name, int windowLog){
+                Arr a{dir + "/rt_dec_" + name + ".zarr", shape, {}};
+                std::error_code ec;
+                std::filesystem::remove_all(a.path, ec);
+                zarr Z;
+                Z.set_fileName(a.path);
+                Z.set_cname("zstd"); Z.set_clevel(1); Z.set_order("F"); Z.set_chunks(chunks);
+                Z.set_dtype("<u2"); Z.set_shape(shape);
+                Z.write_zarray();
+                json m;
+                { std::ifstream f(a.path + "/.zarray"); m = json::parse(f); }
+                m["compressor"] = {{"id", "zstd"}, {"level", 3}};
+                std::ofstream(a.path + "/.zarray") << m.dump();
+                // random values, each the one 192 KiB before it after the first 192 KiB
+                const uint64_t period = 98304;
+                a.data.resize(shape[0]*shape[1]*shape[2]);
+                std::mt19937 gen(20261201);
+                for (uint64_t i = 0; i < period; i++) a.data[i] = (uint16_t)(gen() >> 16);
+                for (uint64_t i = period; i < a.data.size(); i++) a.data[i] = a.data[i - period];
+                zarr W(a.path);
+                W.set_chunkInfo({0, 0, 0}, shape);
+                if (parallelWriteZarr(W, a.data.data(), {0, 0, 0}, shape, shape, 16, true, false, false))
+                    throw std::string("write: ") + W.get_errString();
+                // Each frame (zstd's, not blosc's) rewritten without its content size, with a window
+                // descriptor of 2^windowLog bytes instead of the single-segment flag
+                for (const char* name : {"/0/0/0", "/0/0/1", "/0/0/2"}){
+                const std::string chunk = a.path + name;
+                std::string f;
+                { std::ifstream in(chunk, std::ios::binary); f.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()); }
+                if (f.size() < 8 || f.compare(0, 4, std::string("\x28\xb5\x2f\xfd", 4)) != 0)
+                    throw std::string("the chunk is not a zstd frame");
+                static const size_t didBytes[4] = {0, 1, 2, 4};
+                const uint8_t d = (uint8_t)f[4];
+                const bool single = d & 0x20;
+                const size_t fcsBytes = (d >> 6) == 0 ? (single ? 1 : 0) : (size_t)1 << (d >> 6);
+                const size_t didAt = single ? 5 : 6, fcsAt = didAt + didBytes[d & 3];
+                std::string out = f.substr(0, 4);
+                out += (char)(d & 0x07);
+                out += (char)((windowLog - 10) << 3);
+                out += f.substr(didAt, didBytes[d & 3]) + f.substr(fcsAt + fcsBytes);
+                std::ofstream(chunk, std::ios::binary | std::ios::trunc) << out;
+                }
+                return a;
+            };
+            const Arr narrow = make("zstd_window_128k", 17), wide = make("zstd_window_256k", 18);
+            bool ok = true;
+            for (int threads : {1, 8}) for (const V& e : {shape, V{256, 256, 296}}){
+                omp_set_num_threads(threads);
+                std::vector<uint16_t> got(e[0]*e[1]*e[2]);
+                zarr Z(narrow.path);
+                Z.set_chunkInfo({0, 0, 0}, e);
+                const bool failed = parallelReadZarr(Z, got.data(), {0, 0, 0}, e, e, 16, true, false, false) != 0;
+                if (!failed) std::fprintf(stderr, "    matches beyond the frame's window: the read of [0 0 0]-[%d %d %d] did not fail with %d threads%s\n",
+                                          (int)e[0], (int)e[1], (int)e[2], threads,
+                                          std::equal(got.begin(), got.end(), narrow.data.begin()) ? " (it returned the data)" : "");
+                ok = ok && failed && Z.get_errString().find("Decompression error") != std::string::npos;
+                // (a window that holds its matches: reads right)
+                if (!regionOk(wide, {0, 0, 0}, e, false)){
+                    std::fprintf(stderr, "    a window of 256 KiB: the read of [0 0 0]-[%d %d %d] with %d threads failed or read wrong\n",
+                                 (int)e[0], (int)e[1], (int)e[2], threads);
+                    ok = false;
+                }
+            }
+            omp_set_num_threads(maxThreads);
+            return ok;
+        });
+
         check("a damaged chunk in a read that decodes in pieces is reported, in any group of chunks, 1, 8 and 16 threads", [&](){
             bool ok = true;
             // (18 chunks: with 8 threads in 3 groups of 6, with 16 in 2 groups of 9.) An

@@ -22,7 +22,7 @@ endif()
 
 project(
   cpp-zarr
-  VERSION 1.8.0
+  VERSION 1.8.1
   LANGUAGES CXX)
 
 # Warnings, added to the flags given on the command line or in CXXFLAGS
@@ -50,7 +50,7 @@ include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=." CPPZARR_HAS_FILE_PREFIX_MAP)
 if(CPPZARR_HAS_FILE_PREFIX_MAP)
     set(CPPZARR_PREFIX_MAPS "${CMAKE_SOURCE_DIR}=." "${CMAKE_BINARY_DIR}=.")
-    foreach(dep CBLOSC CBLOSC2 NLOHMANN_JSON ZLIB)
+    foreach(dep CBLOSC CBLOSC2 NLOHMANN_JSON ZLIB ZSTD)
         if(FETCHCONTENT_SOURCE_DIR_${dep})
             get_filename_component(depDir "${FETCHCONTENT_SOURCE_DIR_${dep}}" ABSOLUTE)
             string(TOLOWER ${dep} depName)
@@ -114,10 +114,13 @@ set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(BUILD_FUZZERS OFF CACHE BOOL "" FORCE)
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-# The reader also calls zstd itself (Zarr v3's zstd codec), using the zstd bundled
-# with c-blosc2 that its library already contains
+# zstd: one copy for the whole library, built here from zstd's own release (zstdstaticCPPZARR, below), and
+# neither of the copies c-blosc and c-blosc2 bundle (1.5.6 and 1.5.7). Both take it as an external zstd:
+# PREFER_EXTERNAL_ZSTD makes them look for one, and what their searches would find is given below, so that
+# they search nothing and can find no other zstd on the machine. The reader and writer call it too (the zstd
+# codec itself).
 set(DEACTIVATE_ZSTD OFF CACHE BOOL "" FORCE)
-set(PREFER_EXTERNAL_ZSTD OFF CACHE BOOL "" FORCE)
+set(PREFER_EXTERNAL_ZSTD ON CACHE BOOL "" FORCE)
 # nlohmann/json: don't build its test suite
 set(JSON_BuildTests OFF CACHE INTERNAL "")
 # c-blosc still declares cmake_minimum_required(VERSION 2.8.12), which CMake 4
@@ -150,8 +153,77 @@ FetchContent_Declare(zlib
              https://zlib.net/fossils/zlib-1.3.1.tar.gz
              https://distfiles.gentoo.org/distfiles/c7/zlib-1.3.1.tar.gz
     URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23)
+# (zstd's release tarball; GitHub serves the repository as meta/zstd, facebook/zstd redirecting there)
+FetchContent_Declare(zstd
+    URL      https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
+             https://distfiles.gentoo.org/distfiles/45/zstd-1.6.0.tar.gz
+             https://sources.buildroot.net/zstd/zstd-1.6.0.tar.gz
+    URL_HASH SHA256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8)
+
+# zstd 1.6.0 as a static library of this build, from zstd's sources alone (its own CMake project, in
+# build/cmake, is not used), compiled as c-blosc and c-blosc2 compiled their bundled copies: the library's
+# common, compress, decompress and dictBuilder sources at the C compiler's Release flags in C99 with GNU
+# extensions, hidden visibility, the x86-64 assembly of its Huffman decoder, no multithreading and no legacy
+# decoders (ZSTD_LEGACY_SUPPORT is 0 unless defined; frames of zstd 0.1 to 0.7 were never read). Its exports
+# are as they were with the bundled copies: zstd.h gives its API default visibility, which the Linux library
+# keeps out of its exports (--exclude-libs, below) and the macOS library exports, and the Windows DLL exports
+# every global symbol, as MinGW's linker does for a DLL whose code marks none for export. Its tracing hooks are
+# off (ZSTD_TRACE=0): where there are weak symbols (ELF) they are references that another binary of the
+# process could define.
+FetchContent_GetProperties(zstd)
+if(NOT zstd_POPULATED)
+    FetchContent_Populate(zstd)
+endif()
+set(CPPZARR_ZSTD_DIR "${zstd_SOURCE_DIR}/lib")
+file(STRINGS "${CPPZARR_ZSTD_DIR}/zstd.h" CPPZARR_ZSTD_VERSION REGEX "^#define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) +[0-9]+")
+string(REGEX REPLACE "[^0-9;]+" "" CPPZARR_ZSTD_VERSION "${CPPZARR_ZSTD_VERSION}")
+string(REPLACE ";" "." CPPZARR_ZSTD_VERSION "${CPPZARR_ZSTD_VERSION}")
+if(NOT CPPZARR_ZSTD_VERSION VERSION_EQUAL 1.6.0)
+    message(FATAL_ERROR "cpp-zarr is built with zstd 1.6.0; ${CPPZARR_ZSTD_DIR} holds ${CPPZARR_ZSTD_VERSION}")
+endif()
+# (C enabled here, after the OpenMP check, as for zlib below)
+enable_language(C)
+file(GLOB CPPZARR_ZSTD_SRCS
+    "${CPPZARR_ZSTD_DIR}/common/*.c" "${CPPZARR_ZSTD_DIR}/compress/*.c"
+    "${CPPZARR_ZSTD_DIR}/decompress/*.c" "${CPPZARR_ZSTD_DIR}/dictBuilder/*.c")
+add_library(zstdstaticCPPZARR STATIC ${CPPZARR_ZSTD_SRCS})
+# (as c-blosc and c-blosc2 decide it: the assembly where the compiler is not MSVC and the target is x86)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
+    enable_language(ASM)
+    target_sources(zstdstaticCPPZARR PRIVATE "${CPPZARR_ZSTD_DIR}/decompress/huf_decompress_amd64.S")
+else()
+    target_compile_definitions(zstdstaticCPPZARR PRIVATE ZSTD_DISABLE_ASM)
+endif()
+target_include_directories(zstdstaticCPPZARR PUBLIC "${CPPZARR_ZSTD_DIR}")
+set_target_properties(zstdstaticCPPZARR PROPERTIES C_VISIBILITY_PRESET hidden C_STANDARD 99 C_EXTENSIONS ON)
+target_compile_definitions(zstdstaticCPPZARR PRIVATE ZSTD_TRACE=0)
+
+# What c-blosc's and c-blosc2's searches for zstd find: their find modules (cmake/FindZstd.cmake,
+# cmake/FindZSTD.cmake) take ZSTD_INCLUDE_DIR and ZSTD_LIBRARY as found when they are set, and c-blosc2,
+# which first asks for a zstd CMake package (find_package(ZSTD CONFIG NAMES zstd)), is given one of this
+# build's that defines nothing, in ZSTD_DIR: without it, it would take a zstd package installed on the
+# machine. Each then links ZSTD_LIBRARY, this build's target, and compiles none of its bundled zstd.
+# (ZSTD_LIBRARY is a STRING: an untyped cache entry given to find_library can be turned into a path.)
+set(ZSTD_INCLUDE_DIR "${CPPZARR_ZSTD_DIR}" CACHE PATH "zstd's headers for c-blosc and c-blosc2: this build's" FORCE)
+set(ZSTD_LIBRARY zstdstaticCPPZARR CACHE STRING "zstd's library for c-blosc and c-blosc2: this build's target" FORCE)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/zstd_package/zstdConfig.cmake"
+    "# cpp-zarr's zstd is its target zstdstaticCPPZARR (see cpp-zarr's CMakeLists.txt): nothing to define here\n")
+set(ZSTD_DIR "${CMAKE_CURRENT_BINARY_DIR}/zstd_package" CACHE PATH "The zstd package c-blosc2 finds: this build's" FORCE)
 
 FetchContent_MakeAvailable(cblosc cblosc2 nlohmann_json)
+
+# Both blosc libraries use this build's zstd: each falls back to its bundled copy, with no error, when its
+# search for an external one finds nothing
+foreach(lib blosc_static blosc2_static)
+    get_target_property(libSources ${lib} SOURCES)
+    get_target_property(libIncludes ${lib} INCLUDE_DIRECTORIES)
+    get_target_property(libLinks ${lib} LINK_LIBRARIES)
+    if("${libSources};${libIncludes}" MATCHES "internal-complibs/zstd" OR NOT ";${libLinks};" MATCHES ";zstdstaticCPPZARR;")
+        message(FATAL_ERROR "${lib} does not take cpp-zarr's zstd ${CPPZARR_ZSTD_VERSION} (zstdstaticCPPZARR): "
+                            "it links ${libLinks}, or compiles or includes its bundled zstd")
+    endif()
+endforeach()
+message(STATUS "zstd ${CPPZARR_ZSTD_VERSION} (zstdstaticCPPZARR) for c-blosc, c-blosc2 and cpp-zarr")
 
 # c-blosc compiles its own pthreads into blosc.c for every Windows build (win32/pthread.c), under
 # pthread_create's and pthread_cond_*'s own names. Linked into the library together with MinGW's C++
@@ -188,9 +260,8 @@ set(ZLIB_SRCS
     adler32.c compress.c crc32.c deflate.c
     infback.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c)
 list(TRANSFORM ZLIB_SRCS PREPEND "${zlib_SOURCE_DIR}/")
-# Enable C only here (for zlib's C sources), after the OpenMP check, so the
-# project stays C++ and OpenMP is never required for the C compiler.
-enable_language(C)
+# (C is enabled above, for zstd's sources, after the OpenMP check, so the project
+# stays C++ and OpenMP is never required for the C compiler.)
 add_library(zlibstaticCPPZARR STATIC ${ZLIB_SRCS})
 target_include_directories(zlibstaticCPPZARR PUBLIC ${zlib_SOURCE_DIR} ${ZLIB_GEN_DIR})
 
@@ -211,12 +282,10 @@ if(UNIX)
 endif()
 
 # blosc/blosc2 propagate their include dirs through their targets, but stay explicit.
-# zstd.h comes from the zstd bundled with c-blosc2.
-file(GLOB CPPZARR_ZSTD_DIR LIST_DIRECTORIES true "${cblosc2_SOURCE_DIR}/internal-complibs/zstd-*")
+# (zstd.h comes with zstdstaticCPPZARR.)
 target_include_directories(cppZarr_shared PRIVATE
     ${cblosc_SOURCE_DIR}/blosc
     ${cblosc2_SOURCE_DIR}/include
-    ${CPPZARR_ZSTD_DIR}
 )
 
 # Link against the fetched static libraries by target name.
@@ -224,6 +293,7 @@ target_link_libraries(cppZarr_shared PRIVATE
     #"-Wl,--allow-multiple-definition"   # enable if standalone zlib & blosc's bundled zlib clash at link
     blosc2_static
     blosc_static
+    zstdstaticCPPZARR
     zlibstaticCPPZARR
     nlohmann_json::nlohmann_json
     -static-libstdc++

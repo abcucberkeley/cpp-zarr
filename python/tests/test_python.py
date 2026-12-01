@@ -589,6 +589,74 @@ def main():
     print(f"create_zarr  {'OK' if good else 'FAIL'}" + ('' if good else f" ({'; '.join(bad)})"))
     ok = ok and good
 
+    # zstd 1.6.0 (CVE-2026-124851): a chunk of the zstd codec itself (not blosc) decoded a part at a time,
+    # whose frame declares a window smaller than its matches reach, is reported. Older versions decoded such a
+    # frame from bytes the decoder still held from earlier in it, and a frame made for that could copy bytes
+    # of earlier chunks, or never written, into the output with no error. The chunk (16 MiB of random values
+    # repeating every 192 KiB, so that its matches reach 192 KiB back) is rewritten without its content size,
+    # with a window of 128 KiB: once the decoder's buffer has turned round its matches reach beyond the window.
+    # (The buffer is the size the biggest frame its thread decoded before needed, and turns round only in a
+    # bigger frame: hence 16 MiB. And three chunks: fewer chunks than a quarter of the threads are decoded
+    # whole, each in one call, which reads only what that call wrote.) With a window of 256 KiB, which holds
+    # its matches, it reads right.
+    good, why = True, []
+    zshape = (256, 256, 384)
+    period = 98304
+    flat = np.empty(256 * 256 * 384, np.uint16)
+    flat[:period] = np.random.default_rng(20261201).integers(0, 65536, size=period, dtype=np.uint16)
+    flat[period:] = np.resize(flat[:period], flat.size - period)
+    zdata = flat.reshape(zshape, order='F')
+
+    def zstd_window_array(name, window_log):
+        p = os.path.join(tmp, name)
+        cppzarr.create_zarr(p, zshape, np.uint16, chunks=[256, 256, 128], order='F')
+        meta = load_json(os.path.join(p, '.zarray'))
+        meta['compressor'] = {'id': 'zstd', 'level': 3}
+        with open(os.path.join(p, '.zarray'), 'w') as f:
+            json.dump(meta, f)
+        cppzarr.write_zarr(p, zdata, start_coords=[0, 0, 0], end_coords=list(zshape))
+        for k in range(3):
+            chunk = os.path.join(p, '0', '0', str(k))
+            with open(chunk, 'rb') as f:
+                frame = f.read()
+            if frame[:4] != b'\x28\xb5\x2f\xfd':
+                raise Exception(f'{name}: the chunk is not a zstd frame (starts {frame[:4].hex()})')
+            # (the frame header: no content size, a window descriptor of 2^window_log bytes)
+            d = frame[4]
+            single = bool(d & 0x20)
+            did = [0, 1, 2, 4][d & 3]
+            fcs = (1 if single else 0) if d >> 6 == 0 else 1 << (d >> 6)
+            at = 5 if single else 6
+            with open(chunk, 'wb') as f:
+                f.write(frame[:4] + bytes([d & 0x07, (window_log - 10) << 3]) + frame[at:at + did] + frame[at + did + fcs:])
+        return p
+
+    narrow, wide = zstd_window_array('zstd_window_128k.zarr', 17), zstd_window_array('zstd_window_256k.zarr', 18)
+    for threads in (1, 8):
+        for end in (list(zshape), [256, 256, 296]):
+            # (into a new array, and into out=, whose errors carry the library's message)
+            for into in (None, np.empty(end, np.uint16, order='F')):
+                try:
+                    back = cppzarr.read_zarr(narrow, start_coords=[0, 0, 0], end_coords=end, num_threads=threads, out=into)
+                    good = False
+                    why.append(f'the 128 KiB window read did not fail ({threads} threads, to {end}, out={into is not None}; '
+                               f'{"returned the data" if np.array_equal(back, zdata[:, :, :end[2]]) else "other values"})')
+                except Exception as e:
+                    if into is not None and 'Decompression error' not in str(e):
+                        good = False
+                        why.append(f'not a decompression error: {e}')
+            try:
+                back = cppzarr.read_zarr(wide, start_coords=[0, 0, 0], end_coords=end, num_threads=threads)
+                if not np.array_equal(back, zdata[:, :, :end[2]]):
+                    good = False
+                    why.append(f'the 256 KiB window read wrong ({threads} threads, to {end})')
+            except Exception as e:
+                good = False
+                why.append(f'the 256 KiB window read failed ({threads} threads, to {end}): {e}')
+    print(f"a zstd chunk whose matches reach beyond its frame's window is reported (zstd 1.6.0)  {'OK' if good else 'FAIL'}"
+          + ('' if good else f" ({'; '.join(why)})"))
+    ok = ok and good
+
     # The format of an existing array is kept: writes default to it, a crop write
     # cannot change it, and a v2 write over a v3 array is refused. shards needs Zarr
     # v3 and a multiple of the inner chunk shape. A v2 array converted to v3 reads the

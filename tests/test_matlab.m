@@ -678,6 +678,62 @@ function test_matlab(mexDir)
         checkHugePageHints(tmp);
     end
 
+    % zstd 1.6.0 (CVE-2026-124851): a chunk of the zstd codec itself (not blosc) decoded a part at a
+    % time, whose frame declares a window smaller than its matches reach, is reported. Older versions
+    % decoded such a frame from bytes the decoder still held from earlier in it, and a frame made for that
+    % could copy bytes of earlier chunks, or never written, into the read's output with no error. The chunk
+    % (16 MiB of random values repeating every 192 KiB, so that its matches reach 192 KiB back) is rewritten
+    % without its content size, with a window of 128 KiB: once the decoder's buffer has turned round (it is
+    % the size the biggest frame decoded before on its thread needed: hence 16 MiB) its matches reach beyond
+    % the window; and three chunks: fewer chunks than a quarter of the threads are decoded whole, each in one
+    % call, which reads only what that call wrote. With a window of 256 KiB, which holds its matches, it
+    % reads right.
+    zs = [256 256 384];
+    zp = 98304;
+    zd = zeros(zs, 'uint16');
+    zd(1:zp) = randi([0 65535], [1 zp]);
+    zd(zp + 1:end) = zd(mod(0:numel(zd) - zp - 1, zp) + 1);
+    for w = [17 18]
+        fw = fullfile(tmp, sprintf('zstd_window_%d.zarr', w));
+        parallelWriteZarr(fw, zd, 'cname', 'zstd', 'chunks', [256 256 128]);
+        mt = fileread(fullfile(fw, '.zarray'));
+        mt = regexprep(mt, '"compressor"\s*:\s*\{[^}]*\}', '"compressor":{"id":"zstd","level":3}');
+        fid = fopen(fullfile(fw, '.zarray'), 'w'); fwrite(fid, mt); fclose(fid);
+        parallelWriteZarr(fw, zd, 'bbox', [1 1 1 zs]);
+        for ci = 0:2
+            cf = fullfile(fw, '0', '0', num2str(ci));
+            fid = fopen(cf, 'r'); fr = fread(fid, Inf, 'uint8=>uint8')'; fclose(fid);
+            assert(isequal(fr(1:4), uint8([40 181 47 253])), 'the zstd-codec chunk is not a zstd frame');
+            d = double(fr(5));
+            segOnly = bitand(d, 32) > 0;
+            did = [0 1 2 4];
+            did = did(bitand(d, 3) + 1);
+            if bitshift(d, -6) == 0
+                fcs = double(segOnly);
+            else
+                fcs = 2 ^ bitshift(d, -6);
+            end
+            at = 6 + ~segOnly;
+            fid = fopen(cf, 'w');
+            fwrite(fid, [fr(1:4) uint8([bitand(d, 7) (w - 10) * 8]) fr(at:at + did - 1) fr(at + did + fcs:end)], 'uint8');
+            fclose(fid);
+        end
+        for bb = {[1 1 1 zs], [1 1 1 256 256 296]}
+            if w == 18
+                assert(isequal(parallelReadZarr(fw, 'bbox', bb{1}), zd(:, :, 1:bb{1}(6))), 'a zstd chunk with a window of 256 KiB read wrong');
+            else
+                failed = false;
+                try
+                    parallelReadZarr(fw, 'bbox', bb{1});
+                catch e
+                    failed = contains(e.message, 'Decompression error');
+                end
+                assert(failed, 'a zstd chunk whose matches reach beyond its frame''s window was not reported (bbox %s)', mat2str(bb{1}));
+            end
+        end
+    end
+    fprintf('PASS  a zstd chunk whose matches reach beyond its frame''s window is reported (zstd 1.6.0)\n');
+
     % Test arrays written by zarr-python 3 and TensorStore (tests/test_arrays): Zarr v3
     % arrays, and v2 arrays with codecs and fill values cpp-zarr does not write itself.
     % Full and region reads match what zarr-python reads, arrays cpp-zarr cannot read

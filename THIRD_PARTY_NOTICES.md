@@ -16,16 +16,23 @@ Where they end up:
 - Source: https://github.com/Blosc/c-blosc/archive/refs/tags/v1.21.6.tar.gz
 - In: libcppZarr, all platforms.
 - License: BSD-3-Clause.
-- Built in with it, from its `internal-complibs/`: LZ4 1.9.4 (BSD-2-Clause), Zstandard 1.5.6 (BSD-3-Clause, of its BSD-3-Clause OR GPL-2.0-only) and zlib 1.3.1 (Zlib); and its BloscLZ (derived from FastLZ, MIT) and bitshuffle (MIT) code. Snappy is not built; `STDINT.txt` is for MSVC builds, which cpp-zarr does not make.
-- Files: `licenses/c-blosc-1.21.6/LICENSE.txt`; `licenses/c-blosc-1.21.6/LICENSES/` (`LZ4.txt`, `ZLIB.txt`, `FASTLZ.txt`, `BITSHUFFLE.txt`, and the folder's other files: it is kept whole); `licenses/zstd-1.5.6/LICENSE`, from https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz (c-blosc's `LICENSES/` has no Zstandard file).
+- Built in with it, from its `internal-complibs/`: LZ4 1.9.4 (BSD-2-Clause) and zlib 1.3.1 (Zlib); and its BloscLZ (derived from FastLZ, MIT) and bitshuffle (MIT) code. Its bundled Zstandard (1.5.6) is not built: it is built against Zstandard 1.6.0 (below). Snappy is not built; `STDINT.txt` is for MSVC builds, which cpp-zarr does not make.
+- Files: `licenses/c-blosc-1.21.6/LICENSE.txt`; `licenses/c-blosc-1.21.6/LICENSES/` (`LZ4.txt`, `ZLIB.txt`, `FASTLZ.txt`, `BITSHUFFLE.txt`, and the folder's other files: it is kept whole).
 
 ## c-blosc2 2.23.1
 
 - Source: https://github.com/Blosc/c-blosc2/archive/refs/tags/v2.23.1.tar.gz
 - In: libcppZarr, all platforms.
 - License: BSD-3-Clause.
-- Built in with it: from its `internal-complibs/`, LZ4 1.10.0 (BSD-2-Clause), Zstandard 1.5.7 (BSD-3-Clause, of its BSD-3-Clause OR GPL-2.0-only) and zlib-ng 2.0.7 (Zlib); its BloscLZ (FastLZ, MIT) and bitshuffle (MIT) code; and its plugins, the Blosc team's (BSD-3-Clause) but for two works they carry: the zfp 0.5.5 codec (BSD-3-Clause) and, in the ndlz codec, xxHash 0.8.2 (BSD-2-Clause).
-- Files: `licenses/c-blosc2-2.23.1/LICENSE.txt`; `licenses/c-blosc2-2.23.1/LICENSES/` (`LZ4.txt`, `ZSTD.txt`, `ZLIB.txt` (zlib-ng's), `FASTLZ.txt`, `BITSHUFFLE.txt`; kept whole); `licenses/zfp-0.5.5/LICENSE`, from https://github.com/LLNL/zfp/releases/download/0.5.5/zfp-0.5.5.tar.gz, and `licenses/xxHash-0.8.2/LICENSE`, from https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.2.tar.gz (c-blosc2 carries their sources, with their copyright lines, but not these files).
+- Built in with it: from its `internal-complibs/`, LZ4 1.10.0 (BSD-2-Clause) and zlib-ng 2.0.7 (Zlib) (its bundled Zstandard, 1.5.7, is not built: it is built against Zstandard 1.6.0, below); its BloscLZ (FastLZ, MIT) and bitshuffle (MIT) code; and its plugins, the Blosc team's (BSD-3-Clause) but for two works they carry: the zfp 0.5.5 codec (BSD-3-Clause) and, in the ndlz codec, xxHash 0.8.2 (BSD-2-Clause).
+- Files: `licenses/c-blosc2-2.23.1/LICENSE.txt`; `licenses/c-blosc2-2.23.1/LICENSES/` (`LZ4.txt`, `ZSTD.txt`, `ZLIB.txt` (zlib-ng's), `FASTLZ.txt`, `BITSHUFFLE.txt`; kept whole, `ZSTD.txt` with it); `licenses/zfp-0.5.5/LICENSE`, from https://github.com/LLNL/zfp/releases/download/0.5.5/zfp-0.5.5.tar.gz, and `licenses/xxHash-0.8.2/LICENSE`, from https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.2.tar.gz (c-blosc2 carries their sources, with their copyright lines, but not these files).
+
+## Zstandard 1.6.0
+
+- Source: https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
+- In: libcppZarr, all platforms (one copy, which cpp-zarr, c-blosc and c-blosc2 all use; no legacy decoders, no multithreading).
+- License: BSD-3-Clause (of its BSD-3-Clause OR GPL-2.0-only).
+- File: `licenses/zstd-1.6.0/LICENSE`.
 
 ## zlib 1.3.1
 

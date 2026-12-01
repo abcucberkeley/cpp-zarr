@@ -140,6 +140,19 @@ jobs:
           fi
           PYTHONPATH=python python python/tests/test_python.py
 
+      # The library holds one zstd, of version 1.6.0, with no legacy decoders, and the module none. On Linux
+      # the library exports none of it and refers to none; on macOS and Windows it exports zstd's symbols as
+      # 1.8.0 did (see the script)
+      - name: One zstd 1.6.0 in the library, none in the module
+        run: |
+          EXT=$(python -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
+          case "$RUNNER_OS" in
+            Windows) set -- --allow-exports --print-exports install/bin/libcppZarr.dll ;;
+            macOS)   set -- --allow-exports --print-exports install/lib/libcppZarr.dylib ;;
+            *)       set -- install/lib/libcppZarr.so ;;
+          esac
+          python .github/scripts/check_zstd.py "$@" "python/cppzarr/cppzarr$EXT"
+
   matlab:
     name: MATLAB (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -230,6 +243,21 @@ jobs:
       # The mex files run no OpenMP loops of their own (see the script)
       - name: No OpenMP in the mex files
         run: bash .github/scripts/check_mex_openmp.sh mex/*.mex*
+
+      # The library holds one zstd, of version 1.6.0, and the mex files and the DLLs next to them none (see
+      # the cpp-python job's step). (Windows: the mex folder holds the library's copy, and setup-python's
+      # Python runs the script with MSYS2's nm.)
+      - name: One zstd 1.6.0 in the library, none in the mex files
+        shell: bash
+        env:
+          MSYS2_NM: ${{ runner.os == 'Windows' && format('{0}\ucrt64\bin\nm.exe', steps.msys2.outputs.msys2-location) || '' }}
+        run: |
+          case "$RUNNER_OS" in
+            Windows) set -- --allow-exports --nm "$MSYS2_NM" mex ;;
+            macOS)   set -- --allow-exports install/lib/libcppZarr.dylib mex ;;
+            *)       set -- install/lib/libcppZarr.so mex ;;
+          esac
+          python .github/scripts/check_zstd.py "$@"
 
       # The Windows mex files, with the DLLs they load (build_mex copies them next to the mex files),
       # for testing them in other projects' workflows

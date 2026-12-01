@@ -32,6 +32,10 @@
 #include "zarr.h"
 #include "zlib.h"
 #include "zstd.h"
+// (1.6.0 fixes CVE-2026-124851, which the reader's streaming decode of the zstd codec reached)
+#if ZSTD_VERSION_NUMBER < 10600
+#error "cpp-zarr is built with zstd 1.6.0 or later (CVE-2026-124851)"
+#endif
 
 // Open a chunk or shard file for writing, making its folder first if it is missing
 // (an array whose metadata another program wrote may not have its folders yet)

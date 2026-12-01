@@ -18,6 +18,10 @@
 #include "pathutil.h"
 #include "zlib.h"
 #include "zstd.h"
+// (1.6.0 fixes CVE-2026-124851, which the reader's streaming decode of the zstd codec reached)
+#if ZSTD_VERSION_NUMBER < 10600
+#error "cpp-zarr is built with zstd 1.6.0 or later (CVE-2026-124851)"
+#endif
 #include <cerrno>
 #ifndef _WIN32
 #include <fcntl.h>
