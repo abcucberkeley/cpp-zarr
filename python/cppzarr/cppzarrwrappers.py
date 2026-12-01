@@ -1066,9 +1066,11 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
 def release_buffers():
     # Free the buffers reads and writes keep between calls: those of chunks over 1 MB are kept
     # for later calls up to CPPZARR_KEEP_MB MB in all (by default 1024, or an eighth of the
-    # memory the process may use if that is less), and the C library keeps memory freed by the
-    # calls' threads for their later use. For a long-lived process that is done reading and
-    # writing for a while; the next call makes new buffers.
+    # memory the process may use if that is less), on Linux the memory of freed arrays of 4 MiB
+    # up to 32 MiB that reads made is kept for later ones of their size (its pages within the
+    # same cap), and the C library keeps memory freed by the calls' threads for their later use.
+    # For a long-lived process that is done reading and writing for a while; the next call makes
+    # new buffers.
     pybind11_release_buffers()
 
 

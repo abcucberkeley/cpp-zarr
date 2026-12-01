@@ -62,6 +62,20 @@ void* parallelReadZarrWriteWrapper(zarr Zarr, const bool &crop,
                               std::vector<uint64_t> endCoords,
                               const bool cOrder);
 
+// Same as above, for a caller that gives the array back to the library instead of freeing it: with owned
+// not NULL, an array of 4 MiB up to 32 MiB may be made in a mapping of the library's own (Linux; see
+// OutputMaps in parallelreadzarr.cpp), or be one whose freeing the library wants to see. *owned is then not
+// NULL, and the array is given back with freeReadOutput(*owned) and must not be freed with free; with
+// *owned NULL it is malloc's, freed with free, as above.
+void* parallelReadZarrWriteWrapper(zarr Zarr, const bool &crop,
+                              std::vector<uint64_t> startCoords,
+                              std::vector<uint64_t> endCoords,
+                              const bool cOrder,
+                              void** owned);
+// Gives back an array that parallelReadZarrWriteWrapper made with *owned not NULL (owned: that value). From
+// any thread; it does not throw; the array's memory must not be used after it.
+void freeReadOutput(void* owned);
+
 // Decode one stored chunk into dst (exactly dstLen bytes): check and drop the
 // crc32c checksum after it when chunkChecksum, then decompress with compressor
 // ("none", "blosc", "gzip" for gzip or zlib streams, or "zstd"). Returns 0, or 1
@@ -79,9 +93,11 @@ void* readZarrParallelHelper(const char* folderName,
 // readers find it; false elsewhere)
 bool readsFromNetwork(const std::string &folder);
 
-// Frees the buffers the readers keep between calls (see releaseBuffers in parallelwritezarr.h)
+// Frees the buffers the readers keep between calls, and unmaps the mappings kept for later
+// outputs (see parallelReadZarrWriteWrapper; releaseBuffers in parallelwritezarr.h)
 void releaseReadBuffers();
 // Frees the read-ahead's buffers for chunks over 1 MB that the readers keep between calls,
-// to make room for a writer's (see keepBuffers in helperfunctions.h)
+// and gives back the pages kept in mappings for later outputs, to make room for a writer's
+// (see keepBuffers in helperfunctions.h)
 void freeKeptReadBuffers();
 #endif

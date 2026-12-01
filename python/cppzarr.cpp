@@ -42,10 +42,23 @@ static pybind11::dtype numpyDtype(const DtypeInfo &t, const std::string &dtype) 
     throw std::runtime_error("Unsupported data type: " + dtype);
 }
 
-// A NumPy array over data (malloc'd: freed with the array), in F order (the first
-// axis contiguous) or C order (the last)
-static pybind11::array createArray(void* data, const std::vector<uint64_t> &dims, const bool cOrder,
+// A NumPy array over data, in F order (the first axis contiguous) or C order (the last): data is
+// malloc'd, and freed with the array, or, with owned, given back to the library with the array (one of
+// the library's own mappings, or malloc'd memory whose freeing the library wants to see: see
+// parallelReadZarrWriteWrapper)
+static pybind11::array createArray(void* data, void* owned, const std::vector<uint64_t> &dims, const bool cOrder,
                                    const pybind11::dtype &dt) {
+    // (the memory is the capsule's from here on: freed with it if the array cannot be made)
+    pybind11::capsule owner;
+    try {
+        owner = owned ? pybind11::capsule(owned, [](void* ptr) { freeReadOutput(ptr); })
+                      : pybind11::capsule(data, [](void* ptr) { free(ptr); });
+    }
+    catch (...) {
+        if (owned) freeReadOutput(owned);
+        else free(data);
+        throw;
+    }
     const size_t n = dims.size();
     std::vector<ssize_t> shape(n), strides(n);
     ssize_t stride = dt.itemsize();
@@ -55,7 +68,7 @@ static pybind11::array createArray(void* data, const std::vector<uint64_t> &dims
         strides[d] = stride;
         stride *= static_cast<ssize_t>(dims[d]);
     }
-    return pybind11::array(dt, shape, strides, data, pybind11::capsule(data, [](void* ptr) { free(ptr); }));
+    return pybind11::array(dt, shape, strides, data, owner);
 }
 
 // A call's threads (numThreads; 0 for the thread's default: OMP_NUM_THREADS, or every
@@ -260,15 +273,18 @@ static pybind11::array readOpened(zarr &Zarr, const std::vector<uint64_t> &start
         return a;
     }
 
+    // (owned: an output of 4 MiB up to 32 MiB that the array gives back to the library, Linux: see
+    // createArray)
     void* data = nullptr;
+    void* owned = nullptr;
     {
         pybind11::gil_scoped_release release;
         if (measure) t0 = threadClocks();
-        data = parallelReadZarrWriteWrapper(Zarr, crop, start, end, cOrder);
+        data = parallelReadZarrWriteWrapper(Zarr, crop, start, end, cOrder, &owned);
         measured();
     }
     if (!data) throw std::runtime_error("Failed to read the zarr file (unsupported dtype or read error)");
-    return createArray(data, dims, cOrder, dt);
+    return createArray(data, owned, dims, cOrder, dt);
 }
 
 pybind11::array pybind11_read_zarr(const std::string &fileName, const std::vector<uint64_t> &startCoords = std::vector<uint64_t>{0, 0, 0},

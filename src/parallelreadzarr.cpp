@@ -27,6 +27,7 @@
 #ifdef __linux__
 #include <dirent.h>
 #include <mutex>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -657,6 +658,595 @@ ScratchPool<ReadScratch> readScratchPool;
 // (ends a child's thread for parallel regions with the library: see ForkSafety)
 ForkSafetyOwner forkSafetyOwner;
 
+#ifdef __linux__
+// Outputs of 4 MiB up to 32 MiB that the library makes for a caller that gives them back to it (Python's
+// arrays: see parallelReadZarrWriteWrapper's owned and freeReadOutput) are mappings of the library's own,
+// not memory of the C library's malloc. Made with calloc on the threads of a batch (one output a read,
+// 16 MiB each), they came from each thread's malloc arena, which hands freed memory out again, cleared by
+// calloc, where it does not give it back to the system. Once the read pool had read chunk files in the
+// process, batches of 64 such outputs of a sharded array took 1.04-1.13 times as long as 1.7.3's on 24-
+// and 48-core nodes: most of the outputs' memory stayed with the arenas (a batch's outputs were freed in
+// about 1 ms instead of 5-10), about a third of its pages lay on another NUMA node than the thread that
+// wrote them next (a tenth with 1.7.3; one node, where the readers changed nodes during the batches of
+// chunk files), and all of it was cleared before the read wrote it, where a new page is cleared by the
+// system as the read first touches it (that this costs too is inferred: on that node, batches into new
+// pages took 0.24 s less CPU time than into kept pages of the readers' node with 6 readers a socket, and
+// 0.09 s less with 12, where they were the slower ones). From mappings of the library's own, given back to
+// the system with the array, the same batches took 0.92-0.96 times as long as 1.7.3's on 24-core nodes
+// (0.99-1.03 after batches of every kind) and 0.95-0.98 on 48-core nodes; and batches of 128 MiB outputs
+// after them (malloc's either way), which took 1.05-1.14 times as long with the arenas' memory kept (on
+// three 48-core nodes; on two of them those outputs were then freed in 9-19 ms instead of 1.5), 0.97-1.03
+// times.
+// A mapping holds one output, in whole huge pages (so that an output's huge pages are its own, and what is
+// done to its pages touches no other memory), and is not filled before the read, which sets every element
+// (those of missing chunks to the fill value: fillMissing; but in a mapping known to be all zero, with a
+// zero fill value, missing chunks are left as they are, as in calloc's memory, whose pages the read of a
+// sparse array then never touches: with them filled, batches of 16 MiB outputs of arrays with most chunks
+// missing took 1.03-1.34 times as long as 1.7.3's, and 0.73-1.06 times left). Given back, a mapping is
+// kept for the next output of its size, with or without its pages (CPPZARR_OUTPUTS):
+// - without them ("drop"): they go back to the system at once (MADV_DONTNEED), and the next output in the
+//   mapping starts as new zero pages of the NUMA node of the thread that first writes them, with no mmap
+//   or munmap call once the process has mappings of that size (with a mapping made and unmapped for every
+//   output, batches of 64 one-thread reads with 48 threads took 1.02-1.11 times as long as 1.7.3's; from
+//   mappings kept for the next output, 0.95-0.98 times).
+// - with them ("keep"): counted among the buffers kept between calls and kept while those stay within
+//   their cap (CPPZARR_KEEP_MB; release_buffers() frees them), and given back to the system lazily
+//   (MADV_FREE: the system takes them when it or the job's memory limit needs the memory; for 64 outputs
+//   of 16 MiB in 4 KB pages that took 13-22 ms, about as long as the C library's frees of them took;
+//   CPPZARR_OUTPUT_KEEP=hard: not given back at all, 0.05 ms). A thread takes one that a thread of its own
+//   NUMA node took last (in a read of one thread, the one that filled it), and writes memory of its node
+//   again with no page faults; one of another node is taken only when there is no other, its pages given
+//   back first.
+// - by the size of its pages ("auto", the default): without them where they are huge pages, with them
+//   where they are 4 KB pages (the system gives no huge pages, to this process or at all, or had none
+//   free when the output was written). Giving back 4 KB pages takes long (67-80 ms for 64 outputs of 16
+//   MiB, on the thread that frees them, against 2-3 ms in huge pages), and so does getting them again:
+//   without huge pages, such batches and their freeing took 1.01-1.20 times as long as 1.7.3's with the
+//   pages given back, and 0.63-0.90 times with them kept (12 and 24 threads, 24-core nodes). In huge pages
+//   it is the other way round: batches into new pages took 0.93-0.97 times as long as 1.7.3's, into kept
+//   ones 0.98-1.05 times in the same jobs (and batches of bigger outputs after them were slower with
+//   memory kept: see above). A mapping's pages are taken for 4 KB pages when a read of one thread into it,
+//   taken without pages, faulted in half of them or more one by one (the thread's page faults; a read of
+//   more threads shares its faults with their other memory), or when giving them back took 13 us a MiB or
+//   more (about 2.5 for huge pages and 65 for 4 KB pages, as measured). On a node short of free 2 MB
+//   blocks the page faults found 4 KB pages in 30-39 of a batch's 64 mappings at their first use, and the
+//   time in 2 of 192 more. One kept for that is unmapped at its 16th such use, so that a mapping the
+//   system could give huge pages again is not kept for good; on such a node that use and the next, in a
+//   new mapping whose pages are given back lazily for the first time, each took a slow free (42-54 ms for
+//   a batch instead of about 20).
+// - "malloc": no mappings: outputs as before, from malloc.
+// Outputs of 32 MiB or more stay malloc's (which maps and unmaps each): in mappings of the library's own,
+// which start on a huge page, whole reads of 128 MiB arrays of 64^3 chunks took 1.08-1.12 times as long as
+// 1.7.3's with 12 and 24 threads on 24-core nodes (not without huge pages, and not on 48-core nodes; why
+// is not established), and 0.96-1.00 times from malloc. And the first outputs of a size stay malloc's
+// until one of them has been freed (CPPZARR_OUTPUT_MALLOC_FIRST=0: not): glibc's malloc raises its
+// thresholds for mapping and for trimming memory to the size of the largest mapped block freed and twice
+// that, as it did for every output of every release so far. With no output passing through malloc they
+// stayed low, and batches of 512 outputs of 512 KB of a sharded array after bigger ones took 1.03-1.06
+// times as long as before (as long as before with the thresholds set where a freed 16 MiB output leaves
+// them, by a tunable, on one node); with the first outputs malloc's, 0.95-1.03 times.
+// The address space of the mappings. A mapping not in use costs no memory once its pages are given back,
+// but it stays mapped, and only the library can use it again, where memory that malloc keeps goes to any
+// later allocation. So:
+// - Where address space the process does not use counts against it, there are no mappings, and outputs
+//   are malloc's as before (outputsSpaceCounted: an address-space limit, RLIMIT_AS, or strict overcommit
+//   accounting, vm.overcommit_memory 2, where a writable private mapping is charged in full when it is
+//   mapped and giving its pages back does not take the charge off). No bound above zero would do there:
+//   the library does not see another allocator fail, a mapping in use takes a huge page more than its
+//   output (6 MiB for one of 4 MiB), and with a mapping made and unmapped for every output the batches
+//   took about as long as with malloc's (see "drop" above). With 19.5 GiB of idle mappings left after
+//   3,000 outputs of 4 MiB and 600 of 16 MiB were freed, an allocation of 6 GiB failed under a limit
+//   8 GiB above what the process had started with, where it succeeded with malloc's outputs. A limit set
+//   later is seen at the next read of such an output and at the next output given back, which unmap
+//   what is idle. CPPZARR_OUTPUTS said ("auto", "drop", "keep") asks for mappings there too.
+// - Elsewhere the mappings not in use are held to 8 GiB of address space, each counted whole, with its
+//   extra huge page (mostIdleBytes): the batches measured leave at most 128 mappings of 16 MiB (2,304
+//   MiB) and 512 of 4 MiB (3,072 MiB), so that 8 GiB holds both sizes at once and a third, with no mmap
+//   or munmap call inside the batches; past it the oldest are unmapped. (There are never more idle than
+//   the process had in use at once.)
+// - When no memory can be mapped for an output, the idle mappings are unmapped and it is tried once more
+//   (for a mapping, and then for malloc's memory).
+// And a mapping is taken as all zero after its pages were given back only where MADV_DONTNEED is seen to
+// do that (dropsToZero, tried once on two pages: an emulator may accept the call and do nothing). Where
+// it does not, a mapping is never kept without its pages (it is unmapped instead), so that only a new one
+// is taken as zero. (CPPZARR_OUTPUT_DONTNEED=0 has the library take it so, for tests.)
+// The kept pages share the cap of the buffers kept between calls with the read pool's (see ReadScratch),
+// first come, first kept, each mapping counted whole whether its read touched all of it or not: 64
+// outputs of 16 MiB are the whole default cap. Left so: a share set aside for either taxes the other
+// where it runs alone (with a quarter of the cap set aside, 16 of 64 outputs given back and faulted in
+// again every batch), and kept outputs are what made such batches, with their freeing, take 0.81-0.98
+// times as long as with malloc's in 4 KB pages; and in 4 KB pages, 4-thread reads of chunk files of
+// 256^3 after such batches had filled the cap took 0.97 times as long as with malloc's outputs (and as
+// long as before the batches), with the outputs holding the cap.
+// (CPPZARR_OUTPUTS, read once: "auto", unset or any other value; "drop"; "keep", or "lazy"; "malloc", or "0")
+enum { outputsMalloc = 0, outputsDrop = 1, outputsKeep = 2, outputsAuto = 3 };
+int outputsMode(){
+    static const int mode = [](){
+        const char* e = std::getenv("CPPZARR_OUTPUTS");
+        if(!e || !*e) return (int)outputsAuto;
+        if(!std::strcmp(e, "malloc") || !std::strcmp(e, "0")) return (int)outputsMalloc;
+        if(!std::strcmp(e, "drop")) return (int)outputsDrop;
+        if(!std::strcmp(e, "keep") || !std::strcmp(e, "lazy")) return (int)outputsKeep;
+        return (int)outputsAuto;
+    }();
+    return mode;
+}
+// (whether CPPZARR_OUTPUTS itself asks for mappings: said, not left unset)
+bool outputsAsked(){
+    static const bool asked = [](){
+        const char* e = std::getenv("CPPZARR_OUTPUTS");
+        return e && (!std::strcmp(e, "auto") || !std::strcmp(e, "drop") || !std::strcmp(e, "keep") || !std::strcmp(e, "lazy"));
+    }();
+    return asked;
+}
+// Whether address space the process maps but does not use counts against it (see above): strict
+// overcommit accounting, read once, or an address-space limit, asked every time (a process may set one
+// late; one call)
+bool outputsSpaceCounted(){
+    static const bool strict = [](){
+        int mode = 0;
+        if(FILE* f = std::fopen("/proc/sys/vm/overcommit_memory", "r")){
+            if(std::fscanf(f, "%d", &mode) != 1) mode = 0;
+            std::fclose(f);
+        }
+        return mode == 2;
+    }();
+    if(strict) return true;
+    struct rlimit r;
+    return getrlimit(RLIMIT_AS, &r) == 0 && r.rlim_cur != RLIM_INFINITY;
+}
+// (CPPZARR_OUTPUT_KEEP=hard: pages kept are not given back lazily)
+bool outputsKeepHard(){
+    static const bool hard = [](){
+        const char* e = std::getenv("CPPZARR_OUTPUT_KEEP");
+        return e && !std::strcmp(e, "hard");
+    }();
+    return hard;
+}
+// (CPPZARR_OUTPUT_MIN_MB: the least size of an output that gets a mapping, 4 MiB unless set to a number; at
+// least 2, and at most 64, which is none: outputs of 32 MiB or more get no mapping)
+uint64_t outputsLeast(){
+    static const uint64_t least = [](){
+        double mb = 4.0;
+        const char* e = std::getenv("CPPZARR_OUTPUT_MIN_MB");
+        if(e && *e){
+            char* end = nullptr;
+            const double v = std::strtod(e, &end);
+            // (not a number, or NaN: as unset)
+            if(end != e && v == v) mb = v;
+        }
+        mb = std::min(std::max(mb, 2.0), 64.0);
+        return (uint64_t)(mb*(1 << 20));
+    }();
+    return least;
+}
+const uint64_t outputBig = uint64_t(32) << 20;
+// Whether the first outputs of a size are malloc's until one has been freed (see above; glibc only), and
+// the size of the largest such output freed so far
+bool outputsMallocFirst(){
+#ifdef __GLIBC__
+    static const bool first = [](){
+        const char* e = std::getenv("CPPZARR_OUTPUT_MALLOC_FIRST");
+        return !(e && *e) || std::atoi(e) != 0;
+    }();
+    return first;
+#else
+    return false;
+#endif
+}
+std::atomic<uint64_t> mallocShown{0};
+// CPPZARR_OUTPUT_HUGE (-1: unset): 1 takes huge pages as possible for the mappings whatever the system
+// says (the page faults then tell, see judge), 0 as not, and has the mappings made without them
+// (MADV_NOHUGEPAGE): for tests, and to try outputs in 4 KB pages where the system has huge ones
+int outputsHugeSetting(){
+    static const int setting = [](){
+        const char* e = std::getenv("CPPZARR_OUTPUT_HUGE");
+        return e && *e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    return setting;
+}
+// Whether the system gives transparent huge pages to memory that does not ask for them, and to this
+// process (enabled "always", and not turned off for the process: PR_GET_THP_DISABLE, 42): the library's
+// mappings do not ask (adviseHugePages asks for outputs of 32 MiB or more, which are malloc's)
+bool outputsHugePossible(){
+    static const bool possible = [](){
+        if(outputsHugeSetting() >= 0) return outputsHugeSetting() == 1;
+        char mode[128] = {0};
+        FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
+        if(!f) return false;
+        const bool got = std::fgets(mode, sizeof(mode), f) != nullptr;
+        std::fclose(f);
+        if(!got || !std::strstr(mode, "[always]")) return false;
+        return prctl(42 /* PR_GET_THP_DISABLE */, 0, 0, 0, 0) == 0;
+    }();
+    return possible;
+}
+// Whether a mapping's page size is also told from its reads' page faults and the time giving its pages
+// back takes (see judge and give; CPPZARR_OUTPUT_JUDGE=0: only from what the system says it gives)
+bool outputsJudged(){
+    static const bool judged = [](){
+        const char* e = std::getenv("CPPZARR_OUTPUT_JUDGE");
+        return !(e && *e) || std::atoi(e) != 0;
+    }();
+    return judged;
+}
+// The minor page faults so far of the calling thread (-1: not known)
+long outputFaults(){
+    struct rusage ru;
+    return getrusage(RUSAGE_THREAD, &ru) == 0 ? (long)ru.ru_minflt : -1;
+}
+class OutputMaps {
+public:
+    // A mapping (base, total bytes) and the part of it an output is made in (data, n bytes: whole huge
+    // pages); the NUMA node of the thread that took it last (-1: not known); while it is not in use,
+    // whether it may still hold the pages of its last use; as take gives it out, whether every byte of it
+    // is zero (new, or without the pages of its last use); whether its pages are taken for 4 KB pages
+    // (see judge), and how often it was kept for that since it was mapped. Or (mallocd) an output made with
+    // malloc or calloc: base is its memory and n its size (see outputsMallocFirst).
+    struct Map {
+        void* base;
+        uint64_t total;
+        void* data;
+        uint64_t n;
+        int node;
+        bool pages;
+        bool zero;
+        bool small;
+        bool mallocd;
+        uint8_t keeps;
+    };
+private:
+    std::mutex m;
+    // (those not in use, the last given back last; the address space of them all, each one's whole mapping,
+    // and the bytes of those with pages, which are counted among the kept buffers as kept)
+    std::deque<Map> idle;
+    uint64_t idleBytes, lazyBytes, kept;
+    const uint64_t align, page;
+    // (whether a mapping reads as zeros once its pages were given back: see dropsToZero)
+    const bool zeroes;
+    // The most mappings kept, and address space of them (see "The address space of the mappings" above):
+    // the oldest are unmapped
+    enum { mostIdle = 2048 };
+    static uint64_t mostIdleBytes(){ return uint64_t(8) << 30; }
+    // A mapping kept for its 4 KB pages where the system can give huge pages is unmapped at this many such
+    // keeps (see place)
+    enum { mostKeeps = 16 };
+    // Mappings to unmap once the lock is let go, in room of its own (no memory is asked for where an
+    // output is given back): a mapping kept pushes out few; more than there is room for are unmapped at once
+    struct Gone {
+        enum { most = 16 };
+        Map maps[most];
+        int n;
+        Gone() : n(0) {}
+        void add(const Map &o){
+            if(n < (int)most) maps[n++] = o;
+            else munmap(o.base, o.total);
+        }
+        void unmap(){
+            for(int i = 0; i < n; i++) munmap(maps[i].base, maps[i].total);
+            n = 0;
+        }
+    };
+    // The size of a transparent huge page (2 MiB where the system does not say, or says more than 32 MiB)
+    static uint64_t hugeSize(){
+        unsigned long long huge = 0;
+        if(FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "r")){
+            if(std::fscanf(f, "%llu", &huge) != 1) huge = 0;
+            std::fclose(f);
+        }
+        const unsigned long long page = (unsigned long long)std::max(4096L, sysconf(_SC_PAGESIZE));
+        return huge >= page && huge <= outputBig && !(huge & (huge-1)) ? (uint64_t)huge : uint64_t(2) << 20;
+    }
+    // Whether MADV_DONTNEED gives the pages of a private mapping back, so that it reads as zeros after:
+    // tried once, on two pages written first. What a mapping taken without its pages is known to hold
+    // rests on it, and an emulator may accept the call and do nothing. (CPPZARR_OUTPUT_DONTNEED=0: taken
+    // as not, for tests.)
+    static bool dropsToZero(){
+        const char* e = std::getenv("CPPZARR_OUTPUT_DONTNEED");
+        if(e && !std::strcmp(e, "0")) return false;
+        const size_t len = 2*(size_t)std::max(4096L, sysconf(_SC_PAGESIZE));
+        void* const p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if(p == MAP_FAILED) return false;
+        volatile unsigned char* const b = static_cast<unsigned char*>(p);
+        b[0] = 0xA5;
+        b[len-1] = 0x5A;
+        const bool zero = madvise(p, len, MADV_DONTNEED) == 0 && b[0] == 0 && b[len-1] == 0;
+        munmap(p, len);
+        return zero;
+    }
+    // The NUMA node the calling thread runs on now (-1: not known)
+    static int node(){
+#ifdef SYS_getcpu
+        unsigned cpu = 0, nd = 0;
+        if(syscall(SYS_getcpu, &cpu, &nd, nullptr) == 0) return (int)nd;
+#endif
+        return -1;
+    }
+    // e's pages given back to the system now, so that it reads as zeros (true); where that cannot be
+    // done, or is not known to do that (false), the caller unmaps e
+    bool dropPages(const Map &e) const { return zeroes && madvise(e.data, e.n, MADV_DONTNEED) == 0; }
+    // The pages kept counted among the buffers kept between calls as want bytes, if all kept buffers then
+    // stay within their cap (true; see keepBuffers); if not, they stay counted as they were, or, where
+    // those no longer fit either (other buffers were kept meanwhile), are given back
+    bool count(const uint64_t want){
+        if(keepBuffers(kept, want, true)) return true;
+        if(!keepBuffers(kept, lazyBytes, true)) dropKeptLocked();
+        return false;
+    }
+    void dropKeptLocked(){
+        for(size_t i = 0; i < idle.size();){
+            Map &e = idle[i];
+            if(!e.pages){
+                i++;
+                continue;
+            }
+            if(!dropPages(e)){
+                munmap(e.base, e.total);
+                idleBytes -= e.total;
+                idle.erase(idle.begin()+(std::ptrdiff_t)i);
+                continue;
+            }
+            e.pages = false;
+            i++;
+        }
+        lazyBytes = 0;
+        unkeepBuffers(kept, true);
+    }
+    // Room among the pages kept for those of e: the pages of mappings of another size, or filled on
+    // another node, are given back, the oldest first, until e's fit (true), so that mappings no thread
+    // takes any more do not hold the room of those in use
+    bool roomLocked(const Map &e){
+        for(size_t i = 0; i < idle.size();){
+            Map &o = idle[i];
+            if(!o.pages || (o.n == e.n && (o.node == e.node || o.node < 0 || e.node < 0))){
+                i++;
+                continue;
+            }
+            lazyBytes -= o.n;
+            if(!dropPages(o)){
+                munmap(o.base, o.total);
+                idleBytes -= o.total;
+                idle.erase(idle.begin()+(std::ptrdiff_t)i);
+            }
+            else{
+                o.pages = false;
+                i++;
+            }
+            if(count(lazyBytes+e.n)) return true;
+        }
+        return false;
+    }
+    // e, not in use, put among the idle ones (false: there was no memory to note it, and nothing is
+    // changed: the caller unmaps it); the oldest past the most kept go into gone, to unmap without the lock
+    bool keepLocked(const Map &e, Gone &gone){
+        try{
+            idle.push_back(e);
+        }
+        catch(...){
+            return false;
+        }
+        idleBytes += e.total;
+        bool fewer = false;
+        while(idle.size() > (size_t)mostIdle || idleBytes > mostIdleBytes()){
+            const Map o = idle.front();
+            idle.pop_front();
+            idleBytes -= o.total;
+            if(o.pages){
+                lazyBytes -= o.n;
+                fewer = true;
+            }
+            gone.add(o);
+        }
+        if(fewer) count(lazyBytes);
+        return true;
+    }
+    // A mapping given back, kept among the idle ones (true) or to be unmapped by the caller (false). If
+    // this throws (taking the lock), e is not among them.
+    bool place(Map &e, Gone &gone){
+        // (where address space counts against the process, none stays idle: see outputsSpaceCounted)
+        if(!outputsAsked() && outputsSpaceCounted()){
+            clear();
+            return false;
+        }
+        const int mode = outputsMode();
+        bool keep = (mode == outputsKeep || (mode == outputsAuto && e.small)) && e.n <= keptBufferCap();
+        // (kept for its 4 KB pages: unmapped now and then, so that the system may give its successor huge
+        // pages; a mapping whose pages were given back keeps its page tables, and gets 4 KB pages again)
+        if(keep && mode == outputsAuto && outputsHugePossible() && ++e.keeps >= mostKeeps) return false;
+        if(keep && !outputsKeepHard()) keep = madvise(e.data, e.n, MADV_FREE) == 0;
+        if(keep){
+            std::lock_guard<std::mutex> g(m);
+            if(count(lazyBytes+e.n) || roomLocked(e)){
+                e.pages = true;
+                lazyBytes += e.n;
+                if(keepLocked(e, gone)) return true;
+                lazyBytes -= e.n;
+                count(lazyBytes);
+                return false;
+            }
+        }
+        // (without its pages; a kernel without MADV_FREE, before 4.5, has refused it above. Timed where its
+        // pages are taken for huge pages: 13 us a MiB or more, and 200 us at least, is what 4 KB pages take)
+        const bool timed = outputsHugePossible() && outputsJudged() && !e.small;
+        const uint64_t t0 = timed ? nowNs() : 0;
+        if(!dropPages(e)) return false;
+        const uint64_t took = timed ? nowNs()-t0 : 0;
+        if(took >= 200000 && took*80 >= e.n) e.small = true;
+        e.pages = false;
+        std::lock_guard<std::mutex> g(m);
+        return keepLocked(e, gone);
+    }
+public:
+    OutputMaps() : idleBytes(0), lazyBytes(0), kept(0), align(hugeSize()),
+                   page((uint64_t)std::max(4096L, sysconf(_SC_PAGESIZE))), zeroes(dropsToZero()) { ForkSafety::get().guardAcrossFork(m); }
+    OutputMaps(const OutputMaps&) = delete;
+    OutputMaps& operator=(const OutputMaps&) = delete;
+    // A mapping for an output of bytes bytes (see above), or nullptr where none can be made. Its memory is
+    // as its last use left it, or (zero) all zero.
+    Map* take(const uint64_t bytes){
+        const uint64_t n = (bytes+align-1)/align*align;
+        const int here = node();
+        Map got = Map();
+        // (3: its pages are of this thread's node; 2: it has none; 1: its pages are of another node; 0: a
+        // new one)
+        int rank = 0;
+        {
+            std::lock_guard<std::mutex> g(m);
+            std::ptrdiff_t best = -1;
+            for(std::ptrdiff_t i = (std::ptrdiff_t)idle.size()-1; i >= 0; i--){
+                const Map &e = idle[(size_t)i];
+                if(e.n != n) continue;
+                const int r = !e.pages ? 2 : here < 0 || e.node < 0 || e.node == here ? 3 : 1;
+                if(r > rank){
+                    rank = r;
+                    best = i;
+                    // (none is better; where no pages are kept, none than one without)
+                    if(r == 3 || (r == 2 && lazyBytes == 0)) break;
+                }
+            }
+            if(best >= 0){
+                got = idle[(size_t)best];
+                idle.erase(idle.begin()+best);
+                idleBytes -= got.total;
+                if(got.pages){
+                    lazyBytes -= n;
+                    count(lazyBytes);
+                }
+            }
+        }
+        if(rank == 1 && !dropPages(got)){
+            munmap(got.base, got.total);
+            rank = 0;
+        }
+        if(rank == 0){
+            // (a huge page more than the output's, so that data starts on one; where there is no address
+            // space for it, once more with the idle mappings unmapped)
+            const uint64_t total = n+align;
+            void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if(p == MAP_FAILED && clear() > 0) p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if(p == MAP_FAILED) return nullptr;
+            got.base = p;
+            got.total = total;
+            got.data = reinterpret_cast<void*>(((uintptr_t)p+align-1) & ~(uintptr_t)(align-1));
+            got.n = n;
+            got.small = !outputsHugePossible();
+            got.keeps = 0;
+#ifdef MADV_NOHUGEPAGE
+            if(outputsHugeSetting() == 0) madvise(got.data, n, MADV_NOHUGEPAGE);
+#endif
+        }
+        got.node = here;
+        got.pages = false;
+        got.mallocd = false;
+        // (a new one is all zero, and so is one without the pages of its last use, where giving them back is
+        // known to leave zeros; one kept with its pages, of this thread's node, holds what its last use left)
+        got.zero = rank == 0 || (rank != 3 && zeroes);
+        Map* const h = new (std::nothrow) Map(got);
+        if(!h) munmap(got.base, got.total);
+        return h;
+    }
+    // An output made with malloc or calloc (p, bytes bytes), given back as a mapping is (nullptr: free it
+    // with free)
+    Map* ofMalloc(void* const p, const uint64_t bytes){
+        Map* const h = new (std::nothrow) Map();
+        if(!h) return nullptr;
+        h->base = h->data = p;
+        h->n = bytes;
+        h->node = -1;
+        h->mallocd = true;
+        return h;
+    }
+    // Whether map's pages are 4 KB pages, from the reading thread's minor page faults before and after
+    // the read of one thread that has just filled it with an output of bytes bytes (-1: not known): a
+    // mapping taken without pages had every page the read wrote faulted in by it, so that half of the
+    // output's 4 KB pages or more faulted in one by one means few huge pages or none (a read that leaves
+    // missing chunks as they are faults in fewer, and gives back as few); in one taken with its pages, as
+    // many faults mean that the system had taken them meanwhile, and gave 4 KB pages again; fewer tell
+    // nothing new. Where the system gives this process no huge pages it stays so. (See also place, which
+    // goes by the time it takes to give the pages back.) An output of 4 MiB in 4 KB pages faults 1024
+    // times, one of 16 MiB in huge pages 8 times. (Against the output's bytes, not the mapping's whole
+    // huge pages: with those, an output of 4.5 MiB, in a mapping of 6, was never taken for 4 KB pages,
+    // and given back and faulted in again every time.)
+    void judge(Map* const map, const long before, const long after, const uint64_t bytes) const {
+        if(!outputsHugePossible() || !outputsJudged() || before < 0 || after < before) return;
+        // (512 faults aside: the read's own buffers, which a thread's first reads fault in too)
+        const uint64_t faults = (uint64_t)(after-before);
+        const bool many = faults > 512 && (faults-512)*page*2 >= bytes;
+        if(map->zero) map->small = many;
+        else if(many) map->small = true;
+    }
+    // A mapping given back (see above). It does not throw (arrays are freed where nothing can catch it):
+    // a mapping that cannot be kept is unmapped.
+    void give(Map* const h) noexcept {
+        Map e = *h;
+        delete h;
+        if(e.mallocd){
+            // (malloc's: freed, and malloc has now been shown its size)
+            free(e.base);
+            uint64_t shown = mallocShown.load(std::memory_order_relaxed);
+            while(e.n > shown && !mallocShown.compare_exchange_weak(shown, e.n, std::memory_order_relaxed)){}
+            return;
+        }
+        Gone gone;
+        bool placed = false;
+        try{
+            placed = place(e, gone);
+        }
+        catch(...){
+            placed = false;
+        }
+        if(!placed) munmap(e.base, e.total);
+        gone.unmap();
+    }
+    // The pages kept given back to the system (the mappings stay)
+    void dropKept(){
+        std::lock_guard<std::mutex> g(m);
+        dropKeptLocked();
+    }
+    // The mappings not in use unmapped (as many as there are when it is called), a few at a time without
+    // the lock; how many. It asks for no memory.
+    size_t clear(){
+        size_t left = 0, all = 0;
+        {
+            std::lock_guard<std::mutex> g(m);
+            left = idle.size();
+        }
+        while(left > 0){
+            Gone gone;
+            {
+                std::lock_guard<std::mutex> g(m);
+                bool fewer = false;
+                while(left > 0 && !idle.empty() && gone.n < (int)Gone::most){
+                    const Map o = idle.front();
+                    idle.pop_front();
+                    idleBytes -= o.total;
+                    if(o.pages){
+                        lazyBytes -= o.n;
+                        fewer = true;
+                    }
+                    gone.add(o);
+                    left--;
+                }
+                if(idle.empty()) left = 0;
+                if(fewer) count(lazyBytes);
+            }
+            all += (size_t)gone.n;
+            gone.unmap();
+        }
+        return all;
+    }
+    // Whether address space the process does not use counts against it now (see outputsSpaceCounted):
+    // then the mappings not in use are unmapped, and the caller makes none
+    bool spaceCounted(){
+        if(!outputsSpaceCounted()) return false;
+        clear();
+        return true;
+    }
+};
+// (made with the library and never destroyed: arrays may be given back until the process ends)
+OutputMaps* const outputMaps = new OutputMaps();
+#endif
+
 // Chunks of this many bytes or more are decoded in pieces or a part at a time (a test
 // build sets it lower, to take those ways with small arrays)
 #ifndef CPPZARR_BIG_CHUNK
@@ -674,9 +1264,19 @@ bool readsFromNetwork(const std::string &folder){
 #endif
 }
 
-void releaseReadBuffers(){ readScratchPool.clear(); }
+void releaseReadBuffers(){
+    readScratchPool.clear();
+#ifdef __linux__
+    outputMaps->clear();
+#endif
+}
 void freeKeptReadBuffers(){
-    if(keptReadBufferBytes() > 0) readScratchPool.forEach([](ReadScratch &s){ s.dropBigRuns(); });
+    if(keptReadBufferBytes() > 0){
+        readScratchPool.forEach([](ReadScratch &s){ s.dropBigRuns(); });
+#ifdef __linux__
+        outputMaps->dropKept();
+#endif
+    }
 }
 
 // zarrArr should be initialized to all zeros if you have empty chunks
@@ -2872,7 +3472,23 @@ void* parallelReadZarrWriteWrapper(zarr Zarr, const bool &crop,
                               std::vector<uint64_t> startCoords,
                               std::vector<uint64_t> endCoords,
                               const bool cOrder){
-   
+    return parallelReadZarrWriteWrapper(Zarr, crop, startCoords, endCoords, cOrder, nullptr);
+}
+
+void freeReadOutput(void* owned){
+#ifdef __linux__
+    if(owned) outputMaps->give(static_cast<OutputMaps::Map*>(owned));
+#else
+    (void)owned;
+#endif
+}
+
+void* parallelReadZarrWriteWrapper(zarr Zarr, const bool &crop,
+                              std::vector<uint64_t> startCoords,
+                              std::vector<uint64_t> endCoords,
+                              const bool cOrder,
+                              void** owned){
+    if(owned) *owned = nullptr;
     const uint64_t nDims = Zarr.get_ndims();
     if(!crop){
         startCoords.assign(nDims, 0);
@@ -2899,23 +3515,77 @@ void* parallelReadZarrWriteWrapper(zarr Zarr, const bool &crop,
     // The output starts as the fill value, which is what missing chunks read as
     uint8_t fillElem[16];
     fillValueElement(Zarr.get_fill_value(), dtype, fillElem);
+    #ifdef __linux__
+    // An output of 4 MiB up to 32 MiB, for a caller that gives it back to the library, in a mapping of the
+    // library's own (see OutputMaps): not filled first, as it may hold what its last use left there; the
+    // read sets every element, those of missing chunks to the fill value (but where the mapping is all zero
+    // and so is the fill value: there missing chunks are left as they are, as in memory from calloc, whose
+    // pages a sparse array's read then never touches). The first of a size are made as below, with malloc
+    // or calloc, until one has been freed (ofMalloc: see outputsMallocFirst); and all of them where address
+    // space the process does not use counts against it, unless CPPZARR_OUTPUTS asks for mappings (see
+    // outputsSpaceCounted).
+    const uint64_t outBytes = readSize*bytes;
+    bool showMalloc = false;
+    if(owned && outBytes >= outputsLeast() && outBytes < outputBig && outputsMode() != outputsMalloc &&
+       (outputsAsked() || !outputMaps->spaceCounted())){
+        if(outputsMallocFirst() && outBytes > mallocShown.load(std::memory_order_relaxed)) showMalloc = true;
+        else if(OutputMaps::Map* const map = outputMaps->take(outBytes)){
+            const bool zeroFill = std::all_of(fillElem, fillElem+bytes, [](uint8_t b){ return b == 0; });
+            const void* const fillMissing = map->zero && zeroFill ? nullptr : static_cast<const void*>(fillElem);
+            // (the page faults of the read, where this thread reads alone: see judge. Not on the thread of a
+            // child that forked, whose read runs on another, see ForkSafety, so that this one faults in
+            // nothing: counted there, they took every mapping for huge pages, and its 4 KB pages were given
+            // back and faulted in again at every read. There the time it takes to give them back tells, see
+            // place.)
+            const long faults = omp_get_max_threads() > 1 || ForkSafety::get().needRegionThread() ? -1 : outputFaults();
+            uint8_t mapErr = 1;
+            try{
+                mapErr = parallelReadZarr(Zarr, map->data, startCoords, endCoords, readShape, bytes*8, true, false, cOrder, fillMissing);
+            }
+            catch(...){
+                // (the mapping goes back to the library, as after a read that fails)
+                outputMaps->give(map);
+                throw;
+            }
+            if(faults >= 0) outputMaps->judge(map, faults, outputFaults(), outBytes);
+            if(mapErr){
+                outputMaps->give(map);
+                return NULL;
+            }
+            *owned = map;
+            return map->data;
+        }
+    }
+    #endif
     // (in huge pages where the system has them: see adviseHugePages)
-    void* zarrArr = nullptr;
-    if(std::any_of(fillElem, fillElem+bytes, [](uint8_t b){ return b != 0; })){
-        zarrArr = malloc(readSize*bytes);
-        adviseHugePages(zarrArr, readSize*bytes);
-        if(zarrArr) fillElements(bytes, zarrArr, readSize, fillElem);
-    }
-    else{
-        zarrArr = calloc(readSize,bytes);
-        adviseHugePages(zarrArr, readSize*bytes);
-    }
+    const auto newOutput = [&]() -> void* {
+        void* p = nullptr;
+        if(std::any_of(fillElem, fillElem+bytes, [](uint8_t b){ return b != 0; })){
+            p = malloc(readSize*bytes);
+            adviseHugePages(p, readSize*bytes);
+            if(p) fillElements(bytes, p, readSize, fillElem);
+        }
+        else{
+            p = calloc(readSize,bytes);
+            adviseHugePages(p, readSize*bytes);
+        }
+        return p;
+    };
+    void* zarrArr = newOutput();
+    #ifdef __linux__
+    // (no memory for it: once more with the library's idle mappings unmapped, where it has any)
+    if(!zarrArr && outputMaps->clear() > 0) zarrArr = newOutput();
+    #endif
     if(!zarrArr) return NULL;
     uint8_t err = parallelReadZarr(Zarr, zarrArr,startCoords,endCoords,readShape,bytes*8,true,false,cOrder);
     if(err){
         free(zarrArr);
         return NULL;
     }
+    #ifdef __linux__
+    // (given back through the library, which then knows that malloc has freed one of its size)
+    if(showMalloc) *owned = outputMaps->ofMalloc(zarrArr, outBytes);
+    #endif
     return zarrArr;
 }
 

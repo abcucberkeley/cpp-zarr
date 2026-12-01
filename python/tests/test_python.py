@@ -16,6 +16,7 @@ bundles its native library. Exits non-zero on any failure.
 """
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -683,6 +684,68 @@ def main():
     print(f"reading into arrays, and num_threads  {'OK' if good else 'FAIL'}")
     ok = ok and good
 
+    # Outputs of 4 MiB or more that the library makes (on Linux, up to 32 MiB, in mappings of its own, which it
+    # may keep for later outputs of their size with what the last one held: see CPPZARR_OUTPUTS below): the region's
+    # values, and the fill value (7, and 0) where chunks, or inner chunks of a shard, are missing, whatever
+    # the memory held (every array is overwritten before it is freed), in both orders, by read_zarr and
+    # read_zarr_batch, as read into out=; writable; a read that fails after its output was made raises, and
+    # the reads after it are right
+    good = True
+    for zf, shards in ((2, None), (3, None), (3, [1, 512, 512])):
+        for fill in (7, 0):
+            p = os.path.join(tmp, f"big_out_{zf}_{1 if shards else 0}_{fill}.zarr")
+            d = values_like(rng, np.zeros((3, 1100, 1024), np.uint16))
+            # (chunks of zeros are left out when written; and every fourth file is removed: chunks, shards)
+            d[:, 256:512, 256:768] = 0
+            d[1, 768:1024, :] = 0
+            cppzarr.write_zarr(p, d, chunks=[1, 128, 128] if shards else [1, 256, 256], zarr_format=zf, shards=shards)
+            meta_file = os.path.join(p, 'zarr.json' if zf == 3 else '.zarray')
+            meta = load_json(meta_file)
+            meta['fill_value'] = fill
+            with open(meta_file, 'w') as f:
+                json.dump(meta, f)
+            files = sorted(os.path.join(r, f) for r, _, fs in os.walk(p) for f in fs if f not in ('zarr.json', '.zarray'))
+            for f in files[::4]:
+                os.remove(f)
+            # (what the array reads as: put together from reads of regions under 4 MiB, whose outputs are made
+            # as before)
+            ref = np.empty(d.shape, np.uint16)
+            for t in range(3):
+                for y in (0, 550):
+                    ref[t, y:y + 550] = cppzarr.read_zarr(p, [t, y, 0], [t + 1, y + 550, 1024], num_threads=1)[0]
+            good = good and (fill == 0 or bool(np.any(ref == 7))) and not same(ref, d)
+            for order in 'CF':
+                for s, e in [([0, 0, 0], [3, 1100, 1024]), ([1, 3, 5], [3, 1100, 1024])]:
+                    exp = np.array(ref[tuple(slice(a, b) for a, b in zip(s, e))], order=order)
+                    o = np.empty(exp.shape, dtype=np.uint16, order=order)
+                    o[...] = 123
+                    good = good and same(cppzarr.read_zarr(p, s, e, order=order, out=o), exp)
+                    for _ in range(3):
+                        a = cppzarr.read_zarr(p, s, e, order=order, num_threads=4)
+                        good = good and a.nbytes >= (4 << 20) and same(a, exp) and a.flags.writeable
+                        good = good and (a.flags.c_contiguous if order == 'C' else a.flags.f_contiguous)
+                        a[...] = 0xABCD
+                        del a
+                    bs = cppzarr.read_zarr_batch([(p, s, e)] * 6, order=order, num_threads=3)
+                    good = good and all(same(b, exp) for b in bs)
+                    for b in bs:
+                        b[...] = 0xABCD
+                    del bs, b
+    pb = os.path.join(tmp, "big_out_bad.zarr")
+    cppzarr.write_zarr(pb, values_like(rng, np.zeros((3, 1100, 1024), np.uint16)), chunks=[1, 256, 256])
+    files = sorted(os.path.join(r, f) for r, _, fs in os.walk(pb) for f in fs if f != '.zarray')
+    with open(files[1], 'wb') as f:
+        f.write(b'not a chunk' * 100)
+    for _ in range(2):
+        try:
+            cppzarr.read_zarr(pb, num_threads=2)
+            good = False
+        except Exception:
+            pass
+    good = good and same(cppzarr.read_zarr(p, order='C'), ref)
+    print(f"outputs of 4 MiB or more  {'OK' if good else 'FAIL'}")
+    ok = ok and good
+
     # Reading into views of any layout of positive strides (out not contiguous): every other row of a bigger
     # array, a permutation of the axes, each channel of (t, z, y, x, c) data into a plane of its own (from chunks
     # that keep the channels apart, Zarr v3's transpose codec, and from chunks of one channel), missing chunks
@@ -1205,6 +1268,381 @@ def main():
               f"CPPZARR_MADVISE_HUGEPAGE=1  "
               f"{'OK' if good else 'FAIL'}{'' if good else f' ({seen})'}")
         ok = ok and good
+
+        # On Linux, the outputs of 4 MiB up to 32 MiB that a read makes are mappings of the library's own, which
+        # start on a huge page and are kept for the next output of their size (the next read's output is where
+        # the last one freed was, also after a batch's outputs were freed on another thread): but the first of
+        # a size, which are malloc's until one has been freed (not with CPPZARR_OUTPUT_MALLOC_FIRST=0), and
+        # those of 32 MiB or more, which are malloc's always. A mapping is kept without its pages
+        # (CPPZARR_OUTPUTS=drop), or with them (keep), counted among the buffers kept between calls (where those
+        # have room and the kernel has MADV_FREE, 4.5; also with CPPZARR_OUTPUT_KEEP=hard, which does not give
+        # them back lazily); by default without them where they are huge pages and with them where they are
+        # 4 KB pages: always where the system gives this process no huge pages (as when they are turned off
+        # for the process, or with CPPZARR_OUTPUT_HUGE=0), and where a read of one thread into the mapping
+        # faulted its pages in one by one (CPPZARR_OUTPUT_HUGE=1 has the library go by that alone, here in a
+        # process without huge pages); with malloc, outputs are malloc's, as before. release_buffers() frees
+        # those kept. Where giving a mapping's pages back is not known to leave it reading as zeros (as under an
+        # emulator that takes MADV_DONTNEED and does nothing; here CPPZARR_OUTPUT_DONTNEED=0), a mapping is never
+        # kept without its pages: it is unmapped, and the next output gets a new one.
+        # The values read are those read into out=, whatever the mapping held, with missing chunks and a fill
+        # value of 7 and of 0 (each setting in a process of its own, as the library reads it once)
+        om = os.path.join(tmp, "output_maps.zarr")
+        ov = rng.integers(1, 60000, size=(8, 1024, 1024), dtype=np.uint16)
+        cppzarr.write_zarr(om, ov, chunks=(1, 512, 512), cname='zstd')
+        oq7 = os.path.join(tmp, "output_maps_missing7.zarr")
+        oq0 = os.path.join(tmp, "output_maps_missing0.zarr")
+        ov[2:5, 512:, :] = 0
+        cppzarr.write_zarr(oq7, ov, chunks=(1, 512, 512), cname='zstd')
+        cppzarr.write_zarr(oq0, ov, chunks=(1, 512, 512), cname='zstd')
+        want0 = hashlib.sha256(ov.tobytes()).hexdigest()
+        meta = load_json(os.path.join(oq7, '.zarray'))
+        meta['fill_value'] = 7
+        with open(os.path.join(oq7, '.zarray'), 'w') as f:
+            json.dump(meta, f)
+        ov[2:5, 512:, :] = 7
+        want7 = hashlib.sha256(ov.tobytes()).hexdigest()
+        ob = os.path.join(tmp, "output_maps_big.zarr")
+        cppzarr.write_zarr(ob, rng.integers(1, 60000, size=(20, 1024, 1024), dtype=np.uint16), chunks=(1, 512, 512), cname='zstd')
+        code = """
+import hashlib, sys, threading
+if sys.argv[6] == 'nothp':
+    # (no transparent huge pages for this process: PR_SET_THP_DISABLE, before the library looks)
+    import ctypes
+    ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)
+import numpy as np, cppzarr
+from cppzarr.cppzarr import pybind11_kept_bytes
+p, q7, q0, big, huge = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+def pages(a):
+    # the size of the mapping that holds a's middle, and its AnonHugePages (bytes)
+    addr, inside, size = a.ctypes.data + a.nbytes // 2, False, 0
+    for line in open('/proc/self/smaps'):
+        f = line.split()
+        if f and '-' in f[0] and ':' not in f[0]:
+            lo, hi = (int(x, 16) for x in f[0].split('-'))
+            inside, size = lo <= addr < hi, hi - lo
+        elif inside and f[0] == 'AnonHugePages:':
+            return size, int(f[1]) << 10
+    return 0, 0
+start = pybind11_kept_bytes()[0]
+ref7 = cppzarr.read_zarr(q7, out=np.full((8, 1024, 1024), 123, np.uint16))
+ref0 = cppzarr.read_zarr(q0, out=np.full((8, 1024, 1024), 123, np.uint16))
+# (reads of one thread: the library then tells a mapping's page size from the thread's page faults)
+first = cppzarr.read_zarr(p, num_threads=1)
+first_aligned = first.ctypes.data % huge == 0
+del first
+a = cppzarr.read_zarr(p, num_threads=1)
+addr, aligned = a.ctypes.data, a.ctypes.data % huge == 0
+size, in_huge = pages(a)
+a[...] = 0xABCD
+del a
+kept1 = pybind11_kept_bytes()[0] - start
+right, reused = True, True
+for q, ref in ((q7, ref7), (q0, ref0), (q7, ref7)):
+    b = cppzarr.read_zarr(q, num_threads=1)
+    reused = reused and b.ctypes.data == addr
+    right = right and bool(np.array_equal(b, ref))
+    b[...] = 0xABCD
+    del b
+batch = cppzarr.read_zarr_batch([(q0, None, None)] * 6, num_threads=3)
+right = right and all(np.array_equal(one, ref0) for one in batch)
+addrs = set(one.ctypes.data for one in batch)
+for i in range(len(batch)):
+    batch[i][...] = 0xABCD
+t = threading.Thread(target=batch.clear)
+t.start()
+t.join()
+batch = cppzarr.read_zarr_batch([(q7, None, None)] * 3 + [(q0, None, None)] * 3, num_threads=3)
+right = right and all(np.array_equal(one, ref) for one, ref in zip(batch, [ref7] * 3 + [ref0] * 3))
+batch_reused = set(one.ctypes.data for one in batch) <= addrs
+del batch
+kept2 = pybind11_kept_bytes()[0] - start
+more = []
+for _ in range(2):
+    c = cppzarr.read_zarr(big, [0, 0, 0], [12, 1024, 1024])
+    more.append(c.ctypes.data % huge == 0)
+    del c
+c = cppzarr.read_zarr(big)
+whole = c.ctypes.data % huge == 0
+del c
+cppzarr.release_buffers()
+kept3 = pybind11_kept_bytes()[0]
+right = right and bool(np.array_equal(cppzarr.read_zarr(q7), ref7))
+print(first_aligned, aligned, reused, batch_reused, more[0], more[1], whole, right, kept1, kept2, kept3, size, in_huge,
+      hashlib.sha256(ref7.tobytes()).hexdigest(), hashlib.sha256(ref0.tobytes()).hexdigest())
+"""
+        try:
+            huge = int(open('/sys/kernel/mm/transparent_hugepage/hpage_pmd_size').read())
+        except (OSError, ValueError):
+            huge = 0
+        if not (os.sysconf('SC_PAGESIZE') <= huge <= 32 << 20 and huge & (huge - 1) == 0):
+            huge = 2 << 20
+        try:
+            always = '[always]' in open('/sys/kernel/mm/transparent_hugepage/enabled').read()
+        except OSError:
+            always = False
+        # (as the library asks: huge pages given to memory that does not ask for them, and not turned off for
+        # this process, which the children take after; where the process cannot be asked about, PR_GET_THP_DISABLE
+        # refused, the library takes it as given none)
+        import ctypes
+        import resource
+        try:
+            gives = always and ctypes.CDLL(None).prctl(42, 0, 0, 0, 0) == 0
+        except (OSError, AttributeError):
+            gives = False
+        # (and whether address space the process does not use counts against it: an address-space limit, or
+        # strict overcommit accounting. There outputs are malloc's unless CPPZARR_OUTPUTS asks for mappings.)
+        try:
+            counted = int(open('/proc/sys/vm/overcommit_memory').read()) == 2
+        except (OSError, ValueError):
+            counted = False
+        counted = counted or resource.getrlimit(resource.RLIMIT_AS)[0] != resource.RLIM_INFINITY
+        m = re.match(r'(\d+)\.(\d+)', os.uname().release)
+        release = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        cap = pybind11_kept_bytes()[2]
+        # (a mapping is whole huge pages)
+        one = -(-ov.nbytes // huge) * huge
+        can_keep = release >= (4, 5) and cap >= 8 * one
+        glibc = platform.libc_ver()[0] == 'glibc'
+        good, seen = True, []
+        settings = [('default', {}, ''), ('auto', {'CPPZARR_OUTPUTS': 'auto'}, ''), ('drop', {'CPPZARR_OUTPUTS': 'drop'}, ''),
+                    ('keep', {'CPPZARR_OUTPUTS': 'keep'}, ''),
+                    ('hard', {'CPPZARR_OUTPUTS': 'keep', 'CPPZARR_OUTPUT_KEEP': 'hard'}, ''),
+                    ('malloc', {'CPPZARR_OUTPUTS': 'malloc'}, ''), ('first0', {'CPPZARR_OUTPUT_MALLOC_FIRST': '0'}, ''),
+                    ('nothp', {}, 'nothp'), ('never', {'CPPZARR_OUTPUT_HUGE': '0'}, ''),
+                    ('judge', {'CPPZARR_OUTPUT_HUGE': '1'}, 'nothp'),
+                    ('unzeroed', {'CPPZARR_OUTPUTS': 'drop', 'CPPZARR_OUTPUT_DONTNEED': '0'}, '')]
+        for name, extra, nothp in settings:
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CPPZARR_OUTPUT')}
+            env.update(extra)
+            child = subprocess.run([sys.executable, '-c', code, om, oq7, oq0, ob, str(huge), nothp], env=env, capture_output=True, text=True)
+            seen.append((name, child.stdout.strip() or child.stderr.strip()[-300:]))
+            got = child.stdout.split()
+            # (the values; nothing kept after release_buffers(); outputs of 32 MiB or more are malloc's)
+            fine = len(got) == 15 and got[6] == 'False' and got[7] == 'True' and got[10] == '0' and got[13:] == [want7, want0]
+            if fine and (name == 'malloc' or (counted and 'CPPZARR_OUTPUTS' not in extra)):
+                # (calloc's outputs start 16 bytes into their memory, never on a huge page; whether the next
+                # one of a size is where the last freed one was is malloc's own affair: glibc's heap hands
+                # the same block out again or not, by what the process allocated in between)
+                fine = [got[i] for i in (0, 1, 4, 5)] == ['False'] * 4 and got[8:10] == ['0', '0']
+            elif fine and name == 'unzeroed':
+                # (where giving a mapping's pages back is not known to leave zeros, it is unmapped instead, and
+                # the next output's mapping is a new one, wherever the system puts it: on a huge page, nothing kept)
+                malloc_first = glibc
+                fine = ([got[i] for i in (0, 1, 4, 5)] == [str(not malloc_first), 'True', str(not malloc_first), 'True']
+                        and got[8:10] == ['0', '0'])
+            elif fine:
+                # (malloc's first: the first output of 16 MiB and the first of 24 MiB; then mappings, taken again)
+                malloc_first = glibc and name != 'first0'
+                fine = got[:6] == [str(not malloc_first), 'True', 'True', 'True', str(not malloc_first), 'True']
+                kept1, kept2, size, in_huge = int(got[8]), int(got[9]), int(got[11]), int(got[12])
+                if name == 'drop':
+                    keeps = False
+                elif name in ('keep', 'hard', 'never') or nothp or not gives:
+                    keeps = True
+                elif size == one + huge and in_huge * 4 >= 3 * one:
+                    keeps = False
+                else:
+                    # (4 KB pages where the system has huge ones, as when it had none free; or its mapping
+                    # is joined with others: either)
+                    keeps = None
+                if keeps is False:
+                    fine = fine and kept1 == 0 and kept2 == 0
+                elif keeps and can_keep:
+                    fine = fine and kept1 == one and kept2 == 6 * one
+                else:
+                    fine = fine and kept1 in (0, one) and 0 <= kept2 <= 6 * one
+            good = good and fine
+        print(f"outputs of 4 MiB up to 32 MiB in the library's own mappings, kept for later ones (CPPZARR_OUTPUTS)  "
+              f"{'OK' if good else 'FAIL'}{'' if good else f' ({seen})'}")
+        ok = ok and good
+
+        # ... and of the NUMA node its thread runs on, by default and with CPPZARR_OUTPUTS=keep: a thread that
+        # has read (and freed) outputs on the CPUs of one NUMA node and then runs on those of another gets an
+        # output whose pages are of that other node
+        # (where the machine has two nodes this process may run on, the system tells the pages' nodes, and the
+        # memory of an output made as before, with CPPZARR_OUTPUTS=malloc, is seen to stay on the first node:
+        # malloc keeps freed memory for its thread's next allocation)
+        code = (
+            "import ctypes, os, sys, cppzarr\n"
+            "nodes = {}\n"
+            "for d in os.listdir('/sys/devices/system/node'):\n"
+            "    if d.startswith('node') and d[4:].isdigit():\n"
+            "        cpus = set()\n"
+            "        for part in open('/sys/devices/system/node/' + d + '/cpulist').read().strip().split(','):\n"
+            "            if part:\n"
+            "                a, _, b = part.partition('-')\n"
+            "                cpus.update(range(int(a), int(b or a) + 1))\n"
+            "        cpus &= os.sched_getaffinity(0)\n"
+            "        if cpus:\n"
+            "            nodes[int(d[4:])] = cpus\n"
+            "number = {'x86_64': 279, 'aarch64': 239}.get(os.uname().machine)\n"
+            "if len(nodes) < 2 or number is None:\n"
+            "    print('skip')\n"
+            "    sys.exit(0)\n"
+            "(n0, c0), (n1, c1) = sorted(nodes.items())[:2]\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "def where(a):\n"
+            "    step = 256 << 10\n"
+            "    k = a.nbytes // step - 1\n"
+            "    base = (a.ctypes.data + 4095) & ~4095\n"
+            "    pages = (ctypes.c_void_p * k)(*[base + i * step for i in range(k)])\n"
+            "    status = (ctypes.c_int * k)()\n"
+            "    if libc.syscall(number, 0, ctypes.c_ulong(k), pages, None, status, 0) != 0:\n"
+            "        return 'skip'\n"
+            "    return ','.join(str(x) for x in sorted(set(x for x in status if x >= 0)))\n"
+            "os.sched_setaffinity(0, c0)\n"
+            "for _ in range(3):\n"
+            "    a = cppzarr.read_zarr(sys.argv[1], num_threads=1)\n"
+            "    del a\n"
+            "os.sched_setaffinity(0, c1)\n"
+            "a = cppzarr.read_zarr(sys.argv[1], num_threads=1)\n"
+            "print(n0, n1, where(a))\n")
+        seen = []
+        for setting in ('malloc', 'auto' if counted else None, 'keep'):
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CPPZARR_OUTPUT')}
+            if setting is not None:
+                env['CPPZARR_OUTPUTS'] = setting
+            child = subprocess.run([sys.executable, '-c', code, om], env=env, capture_output=True, text=True)
+            seen.append(child.stdout.split() or [child.stderr.strip()[-300:]])
+        before = seen[0]
+        # (shown only where the output made as before stayed on the first node)
+        shown = len(before) == 3 and before[2] == before[0]
+        good = not shown or all(len(now) == 3 and now[2] == now[1] for now in seen[1:])
+        print(f"outputs on pages of the NUMA node their thread runs on  "
+              f"{'OK' if good else 'FAIL'}{'' if shown and good else f' (not shown here: {seen})' if good else f' ({seen})'}")
+        ok = ok and good
+
+        # ... and where address space the process does not use counts against it (an address-space limit, as
+        # ulimit -v sets, or strict overcommit accounting), outputs are malloc's as before, whose memory a later
+        # allocation can take: a process sets a limit 2 GiB above what it has mapped, reads 256 outputs of 4 MiB
+        # and frees them, and then allocates 768 MiB (mappings, of 6 MiB each and kept mapped, left too little).
+        # With CPPZARR_OUTPUTS said, mappings are made there too, and when there is no address space for another
+        # one, those not in use are unmapped for it: a process leaves 64 mappings of 4 MiB idle, sets a limit 8 MiB
+        # above what it has mapped, and reads an output of 16 MiB.
+        # (Arrays with no chunks, so that no memory is touched. Not where this process has such a limit itself.)
+        s4 = os.path.join(tmp, "output_maps_none4.zarr")
+        s16 = os.path.join(tmp, "output_maps_none16.zarr")
+        cppzarr.create_zarr(s4, (2, 1024, 1024), np.uint16, chunks=(2, 1024, 1024))
+        cppzarr.create_zarr(s16, (8, 1024, 1024), np.uint16, chunks=(8, 1024, 1024))
+        code = """
+import resource, sys
+import numpy as np, cppzarr
+s4, s16, huge, how = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+def mapped():
+    for line in open('/proc/self/status'):
+        if line.startswith('VmSize:'):
+            return int(line.split()[1]) << 10
+def limit(more):
+    resource.setrlimit(resource.RLIMIT_AS, (mapped() + more, resource.getrlimit(resource.RLIMIT_AS)[1]))
+if how == 'limit':
+    a = cppzarr.read_zarr(s4, num_threads=1)
+    del a
+    limit(2 << 30)
+    hold = [cppzarr.read_zarr(s4, num_threads=1) for _ in range(256)]
+    aligned = sum(h.ctypes.data % huge == 0 for h in hold)
+    zeros = all(not h.any() for h in hold[::32])
+    del hold
+    try:
+        big = np.empty(768 << 20, np.uint8)
+        got = True
+    except MemoryError:
+        got = False
+    print(aligned, zeros, got)
+else:
+    a = cppzarr.read_zarr(s16, num_threads=1)
+    del a
+    hold = [cppzarr.read_zarr(s4, num_threads=1) for _ in range(64)]
+    aligned = sum(h.ctypes.data % huge == 0 for h in hold)
+    del hold
+    limit(8 << 20)
+    b = cppzarr.read_zarr(s16, num_threads=1)
+    print(aligned, b.ctypes.data % huge == 0, not b.any())
+"""
+        good, seen = True, []
+        if not counted:
+            for how, extra in (('limit', {}), ('retry', {'CPPZARR_OUTPUTS': 'drop'})):
+                env = {k: v for k, v in os.environ.items() if not k.startswith('CPPZARR_OUTPUT')}
+                env.update(extra)
+                child = subprocess.run([sys.executable, '-c', code, s4, s16, str(huge), how], env=env, capture_output=True, text=True)
+                seen.append((how, child.stdout.strip() or child.stderr.strip()[-300:]))
+                got = child.stdout.split()
+                if how == 'limit':
+                    # (a malloc'd output starts 16 bytes into its block: on a huge page by chance, if ever)
+                    good = good and len(got) == 3 and got[0].isdigit() and int(got[0]) <= 2 and got[1:] == ['True', 'True']
+                else:
+                    good = good and got == ['64', 'True', 'True']
+        print(f"outputs malloc'd under an address-space limit, and idle mappings unmapped when there is no room for one  "
+              f"{'OK' if good else 'FAIL'}{' (not shown here: this process has a limit)' if counted else '' if good else f' ({seen})'}")
+        ok = ok and good
+
+        # ... and the judgment of a mapping's page size, in processes without huge pages where the library is told
+        # to go by what it sees (CPPZARR_OUTPUT_HUGE=1), by the bytes kept after each of five reads was freed:
+        # - an output of 4.5 MiB, in a mapping of 6, is kept with its pages as one of 16 MiB is: its page faults
+        #   are held against its own bytes;
+        # - in a child made by fork(), the reads of the thread that forked run on another thread of the child's,
+        #   so that its own page faults tell nothing: the mapping is kept once giving its pages back was seen to
+        #   take long, as after reads of two threads, which are judged that way too, in a process that did not
+        #   fork (where those do not show it here, it is not asked of the child).
+        o45 = os.path.join(tmp, "output_maps_45.zarr")
+        v45 = rng.integers(1, 60000, size=(9, 512, 512), dtype=np.uint16)
+        cppzarr.write_zarr(o45, v45, chunks=(1, 512, 512), cname='zstd')
+        code = """
+import ctypes, json, os, sys
+ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)
+import cppzarr
+from cppzarr.cppzarr import pybind11_kept_bytes
+p, how = sys.argv[1], sys.argv[2]
+def kept(threads):
+    seen = []
+    for _ in range(5):
+        a = cppzarr.read_zarr(p, num_threads=threads)
+        del a
+        seen.append(pybind11_kept_bytes()[0])
+    return seen
+if how == 'forked':
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            os.write(w, json.dumps(kept(1)).encode())
+        finally:
+            os._exit(0)
+    os.close(w)
+    data = b''
+    while True:
+        part = os.read(r, 65536)
+        if not part:
+            break
+        data += part
+    os.waitpid(pid, 0)
+    print(data.decode())
+else:
+    print(json.dumps(kept(int(how))))
+"""
+        runs, seen = {}, []
+        for name, path, how in (('one thread', om, '1'), ('4.5 MiB', o45, '1'), ('two threads', om, '2'), ('forked', om, 'forked')):
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CPPZARR_OUTPUT')}
+            env.update({'CPPZARR_OUTPUTS': 'auto', 'CPPZARR_OUTPUT_HUGE': '1'})
+            child = subprocess.run([sys.executable, '-c', code, path, how], env=env, capture_output=True, text=True)
+            seen.append((name, child.stdout.strip() or child.stderr.strip()[-300:]))
+            try:
+                runs[name] = json.loads(child.stdout)
+            except ValueError:
+                runs[name] = None
+        good = all(isinstance(v, list) and len(v) == 5 for v in runs.values())
+        told = False
+        if good and can_keep:
+            n45 = -(-v45.nbytes // huge) * huge
+            good = runs['one thread'][-1] == one and runs['4.5 MiB'][-2:] == [n45, n45]
+            # (whether the time it takes to give 4 KB pages back tells here)
+            told = runs['two threads'][-1] == one
+            good = good and (not told or runs['forked'][-1] == one)
+        print(f"a mapping's page size judged for a 4.5 MiB output, and in a child made by fork()  "
+              f"{'OK' if good else 'FAIL'}{'' if good and told else f' (the child not shown here: {seen})' if good else f' ({seen})'}")
+        ok = ok and good
+        for q in (om, oq7, oq0, ob, s4, s16, o45):
+            shutil.rmtree(q, ignore_errors=True)
 
     # Data converted to an array's type in a child made by fork() after this process converted data with
     # several threads (as PyTorch's DataLoader workers and multiprocessing pools fork): GCC's OpenMP keeps

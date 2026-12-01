@@ -170,6 +170,26 @@ cppzarr.read_zarr('tzyxc.zarr', [0] * 5, [2, 128, 1024, 1024, 2], out=np.moveaxi
 # 2 MB blocks. CPPZARR_MADVISE_HUGEPAGE=1 asks everywhere and 0 nowhere (set before the first read).
 # Arrays given as out= are left as they are.
 
+# On Linux, new arrays of 4 MiB up to 32 MiB that reads make (CPPZARR_OUTPUT_MIN_MB, 4, sets the
+# least) are memory cpp-zarr maps itself, given back to it when the array is freed and kept for the
+# next array of its size, rather than memory of the C library's malloc, which hands memory freed by
+# earlier calls out again: cleared before the read, and on the NUMA node of whichever thread wrote it
+# first, which made batches of such reads slower. Where these arrays are in huge pages, the pages go
+# back to the system as the array is freed, and the next array gets new ones, of the node of the
+# thread that reads into them. Where they are in 4 KB pages (the system gives the process huge pages
+# only when asked, as Ubuntu's default "madvise" does, or had none free), which take long to give
+# back and to get again, the pages are kept for the next array, within CPPZARR_KEEP_MB with the
+# buffers below: they count in the process's memory until the system takes them back, when it or the
+# job runs short of memory, or release_buffers() frees them. CPPZARR_OUTPUTS=drop always gives the
+# pages back, keep keeps them whatever their size (within the same cap; with CPPZARR_OUTPUT_KEEP=hard
+# the system does not take them back either), malloc makes these arrays with malloc as before, and
+# auto (the default) decides by the size of the pages (set before the first read). The mappings kept
+# hold at most 8 GiB of address space (no memory once their pages are given back) until
+# release_buffers(). Where address space the process does not use counts against it, under an
+# address-space limit (ulimit -v, RLIMIT_AS) or strict overcommit accounting (vm.overcommit_memory 2),
+# none are made and these arrays are malloc's as before, unless CPPZARR_OUTPUTS is set to auto, drop
+# or keep.
+
 # Reads and writes release the GIL, so several Python threads can read at once: give each
 # a share of the CPUs with num_threads. The same goes for several processes reading at once
 # (a multiprocessing pool, a data loader's workers): give each process a share with
@@ -311,7 +331,8 @@ cppzarr.write_zarr('filename.zarr', im[100:200,100:200,100:200], start_coords=[0
 # written or read a few chunks at a time does not allocate them again every call. On Linux the
 # system may take them back while they are idle, when it or the job runs short of memory. With
 # fewer chunks of 4 MB or more than threads, every thread helps put the chunks together. A
-# long-lived process that is done reading and writing for a while can free them:
+# long-lived process that is done reading and writing for a while can free them, and the memory
+# kept for the new arrays reads make (see "Threads, reading into an array" above):
 cppzarr.release_buffers()
 ````
 
