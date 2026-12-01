@@ -1280,10 +1280,15 @@ def main():
         # 4 KB pages: always where the system gives this process no huge pages (as when they are turned off
         # for the process, or with CPPZARR_OUTPUT_HUGE=0), and where a read of one thread into the mapping
         # faulted its pages in one by one (CPPZARR_OUTPUT_HUGE=1 has the library go by that alone, here in a
-        # process without huge pages); with malloc, outputs are malloc's, as before. release_buffers() frees
-        # those kept. Where giving a mapping's pages back is not known to leave it reading as zeros (as under an
-        # emulator that takes MADV_DONTNEED and does nothing; here CPPZARR_OUTPUT_DONTNEED=0), a mapping is never
-        # kept without its pages: it is unmapped, and the next output gets a new one.
+        # process without huge pages; CPPZARR_OUTPUT_JUDGE=0 has it go by what the system says alone, and then
+        # the bytes kept are known whatever pages the system gave); with malloc, outputs are malloc's, as before.
+        # By default, which outputs the system gives huge pages may change from read to read: on a node short of
+        # free 2 MB blocks, on one NUMA node or on all, a read on the CPUs of such a node gets 4 KB pages, and
+        # its mapping is kept with them, so that there any number of a batch's mappings may be kept, each whole.
+        # release_buffers() frees those kept. Where giving a mapping's pages back is not known to leave it
+        # reading as zeros (as under an emulator that takes MADV_DONTNEED and does nothing; here
+        # CPPZARR_OUTPUT_DONTNEED=0), a mapping is never kept without its pages: it is unmapped, and the next
+        # output gets a new one.
         # The values read are those read into out=, whatever the mapping held, with missing chunks and a fill
         # value of 7 and of 0 (each setting in a process of its own, as the library reads it once)
         om = os.path.join(tmp, "output_maps.zarr")
@@ -1409,6 +1414,7 @@ print(first_aligned, aligned, reused, batch_reused, more[0], more[1], whole, rig
                     ('hard', {'CPPZARR_OUTPUTS': 'keep', 'CPPZARR_OUTPUT_KEEP': 'hard'}, ''),
                     ('malloc', {'CPPZARR_OUTPUTS': 'malloc'}, ''), ('first0', {'CPPZARR_OUTPUT_MALLOC_FIRST': '0'}, ''),
                     ('nothp', {}, 'nothp'), ('never', {'CPPZARR_OUTPUT_HUGE': '0'}, ''),
+                    ('system', {'CPPZARR_OUTPUT_JUDGE': '0'}, ''),
                     ('judge', {'CPPZARR_OUTPUT_HUGE': '1'}, 'nothp'),
                     ('unzeroed', {'CPPZARR_OUTPUTS': 'drop', 'CPPZARR_OUTPUT_DONTNEED': '0'}, '')]
         for name, extra, nothp in settings:
@@ -1439,14 +1445,21 @@ print(first_aligned, aligned, reused, batch_reused, more[0], more[1], whole, rig
                     keeps = False
                 elif name in ('keep', 'hard', 'never') or nothp or not gives:
                     keeps = True
-                elif size == one + huge and in_huge * 4 >= 3 * one:
+                elif name == 'system':
+                    # (huge pages, as the system says, whatever pages it gave: none kept)
                     keeps = False
+                elif size == one + huge and in_huge * 4 >= 3 * one:
+                    # (the single read's mapping in huge pages: given back; the batches' reads, on other CPUs,
+                    # may have found 4 KB pages)
+                    keeps = 'first'
                 else:
                     # (4 KB pages where the system has huge ones, as when it had none free; or its mapping
                     # is joined with others: either)
                     keeps = None
                 if keeps is False:
                     fine = fine and kept1 == 0 and kept2 == 0
+                elif keeps == 'first':
+                    fine = fine and kept1 == 0 and 0 <= kept2 <= 6 * one
                 elif keeps and can_keep:
                     fine = fine and kept1 == one and kept2 == 6 * one
                 else:
@@ -1459,11 +1472,34 @@ print(first_aligned, aligned, reused, batch_reused, more[0], more[1], whole, rig
         # ... and of the NUMA node its thread runs on, by default and with CPPZARR_OUTPUTS=keep: a thread that
         # has read (and freed) outputs on the CPUs of one NUMA node and then runs on those of another gets an
         # output whose pages are of that other node
-        # (where the machine has two nodes this process may run on, the system tells the pages' nodes, and the
-        # memory of an output made as before, with CPPZARR_OUTPUTS=malloc, is seen to stay on the first node:
-        # malloc keeps freed memory for its thread's next allocation)
+        # (where the machine has two nodes this process may run on and take memory of, the system tells the
+        # pages' nodes, the second node has memory free to spare, and the memory of an output made as before,
+        # with CPPZARR_OUTPUTS=malloc, is seen to stay on the first node: malloc keeps freed memory for its
+        # thread's next allocation. A node whose free memory is at its low watermark gives none: its threads'
+        # pages then come from the other node, whatever made the output, as on a shared node whose memory one
+        # node's page cache fills)
         code = (
             "import ctypes, os, sys, cppzarr\n"
+            "mems = set()\n"
+            "for line in open('/proc/self/status'):\n"
+            "    if line.startswith('Mems_allowed_list:'):\n"
+            "        for part in line.split()[1].split(','):\n"
+            "            a, _, b = part.partition('-')\n"
+            "            mems.update(range(int(a), int(b or a) + 1))\n"
+            "def spare(n):\n"
+            "    # (node n's free memory above its zones' high watermarks, bytes; None: not known)\n"
+            "    try:\n"
+            "        free = int([l for l in open('/sys/devices/system/node/node%d/meminfo' % n) if 'MemFree:' in l][0].split()[3]) << 10\n"
+            "        high, inside = 0, False\n"
+            "        for l in open('/proc/zoneinfo'):\n"
+            "            f = l.split()\n"
+            "            if f and f[0] == 'Node':\n"
+            "                inside = int(f[1].rstrip(',')) == n\n"
+            "            elif inside and len(f) == 2 and f[0] == 'high':\n"
+            "                high += int(f[1]) * os.sysconf('SC_PAGESIZE')\n"
+            "        return free - high\n"
+            "    except (OSError, ValueError, IndexError):\n"
+            "        return None\n"
             "nodes = {}\n"
             "for d in os.listdir('/sys/devices/system/node'):\n"
             "    if d.startswith('node') and d[4:].isdigit():\n"
@@ -1473,7 +1509,7 @@ print(first_aligned, aligned, reused, batch_reused, more[0], more[1], whole, rig
             "                a, _, b = part.partition('-')\n"
             "                cpus.update(range(int(a), int(b or a) + 1))\n"
             "        cpus &= os.sched_getaffinity(0)\n"
-            "        if cpus:\n"
+            "        if cpus and (not mems or int(d[4:]) in mems):\n"
             "            nodes[int(d[4:])] = cpus\n"
             "number = {'x86_64': 279, 'aarch64': 239}.get(os.uname().machine)\n"
             "if len(nodes) < 2 or number is None:\n"
@@ -1495,6 +1531,10 @@ print(first_aligned, aligned, reused, batch_reused, more[0], more[1], whole, rig
             "    a = cppzarr.read_zarr(sys.argv[1], num_threads=1)\n"
             "    del a\n"
             "os.sched_setaffinity(0, c1)\n"
+            "free = spare(n1)\n"
+            "if free is not None and free < 1 << 30:\n"
+            "    print('skip', 'node', n1, 'spares', free >> 20, 'MiB')\n"
+            "    sys.exit(0)\n"
             "a = cppzarr.read_zarr(sys.argv[1], num_threads=1)\n"
             "print(n0, n1, where(a))\n")
         seen = []
@@ -1505,8 +1545,9 @@ print(first_aligned, aligned, reused, batch_reused, more[0], more[1], whole, rig
             child = subprocess.run([sys.executable, '-c', code, om], env=env, capture_output=True, text=True)
             seen.append(child.stdout.split() or [child.stderr.strip()[-300:]])
         before = seen[0]
-        # (shown only where the output made as before stayed on the first node)
-        shown = len(before) == 3 and before[2] == before[0]
+        # (shown only where the output made as before stayed on the first node, and no child found the second
+        # node short of free memory)
+        shown = len(before) == 3 and before[2] == before[0] and not any(now[:1] == ['skip'] for now in seen)
         good = not shown or all(len(now) == 3 and now[2] == now[1] for now in seen[1:])
         print(f"outputs on pages of the NUMA node their thread runs on  "
               f"{'OK' if good else 'FAIL'}{'' if shown and good else f' (not shown here: {seen})' if good else f' ({seen})'}")
