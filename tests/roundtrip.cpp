@@ -892,6 +892,63 @@ int main(int argc, char** argv){
                             ok ? "" : (" (child's status " + std::to_string(status) + ")").c_str());
                 if (!ok) failures++;
             }
+            // A child made by fork() reads and writes, on the thread that forked, with the threads set for
+            // that thread (omp_set_num_threads, as the bindings' num_threads does), not with the process's
+            // default: the library runs that thread's parallel regions of more than one thread on a thread
+            // of the child's there (GCC's OpenMP keeps the forking thread's team, whose threads the child
+            // does not have), and that thread takes the caller's setting on. Counted as the child's threads
+            // after a read and after a write: the forking thread, the child's thread for regions, and the
+            // other threads of that thread's team, so 3 and 4 for 2 and 3 threads (two settings, so that
+            // neither is the process's default in both). This thread reads with 4 threads first, so that it
+            // has a team at the fork (the case that hung). Shards only: their reads start no thread of the
+            // read pool.
+            if (sharded){
+                try { make(path, sharded); }
+                catch (const std::string& e) { std::fprintf(stderr, "    %s\n", e.c_str()); }
+                {
+                    std::vector<uint16_t> got;
+                    std::string why;
+                    readAll(path, 4, got, why);
+                }
+                auto threadsNow = []{
+                    int k = 0;
+                    std::error_code ec;
+                    for (std::filesystem::directory_iterator it("/proc/self/task", ec), end; !ec && it != end; it.increment(ec)) k++;
+                    return k;
+                };
+                for (int threads : {2, 3}){
+                    total++;
+                    std::fflush(stdout);
+                    const pid_t pid = fork();
+                    if (pid == 0){
+                        int code = 9;
+                        try {
+                            alarm(120);
+                            const int atStart = threadsNow();
+                            omp_set_num_threads(threads);
+                            zarr Zr(path);
+                            Zr.set_chunkInfo(zeros, shape);
+                            std::vector<uint16_t> got(n, 0);
+                            const uint8_t rc = parallelReadZarr(Zr, got.data(), zeros, shape, shape, 16, true, false, false, &fill);
+                            const int afterRead = threadsNow();
+                            zarr Zw(path);
+                            Zw.set_chunkInfo(zeros, shape);
+                            const uint8_t wc = parallelWriteZarr(Zw, got.data(), zeros, shape, shape, 16, false, false, false);
+                            const int afterWrite = threadsNow();
+                            code = rc != 0 || got != A ? 1 : wc != 0 ? 2 : atStart != 1 ? 5 : afterRead != threads+1 ? 3 : afterWrite != threads+1 ? 4 : 0;
+                            if (code) std::fprintf(stderr, "    child (%d threads set): read rc %d, write rc %d; %d threads at its start, %d after the read, %d after the write (1, %d and %d expected)\n",
+                                                   threads, (int)rc, (int)wc, atStart, afterRead, afterWrite, threads+1, threads+1);
+                        } catch (...) { code = 7; }
+                        std::fflush(stderr);
+                        _exit(code);
+                    }
+                    int status = 0;
+                    const bool ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                    std::printf("%s  a forked child reads and writes %ss with the %d threads set for its thread%s\n", ok ? "PASS" : "FAIL", kind,
+                                threads, ok ? "" : (" (child's status " + std::to_string(status) + ")").c_str());
+                    if (!ok) failures++;
+                }
+            }
 #endif
             std::error_code ec; std::filesystem::remove_all(path, ec);
         }

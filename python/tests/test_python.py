@@ -1579,8 +1579,9 @@ else:
         # to go by what it sees (CPPZARR_OUTPUT_HUGE=1), by the bytes kept after each of five reads was freed:
         # - an output of 4.5 MiB, in a mapping of 6, is kept with its pages as one of 16 MiB is: its page faults
         #   are held against its own bytes;
-        # - in a child made by fork(), the reads of the thread that forked run on another thread of the child's,
-        #   so that its own page faults tell nothing: the mapping is kept once giving its pages back was seen to
+        # - in a child made by fork(), where the reads of the thread that forked run on another thread of the
+        #   child's (CPPZARR_FORK_DIRECT=0 here: by default calls of one thread stay on the forking thread), so
+        #   that its own page faults tell nothing: the mapping is kept once giving its pages back was seen to
         #   take long, as after reads of two threads, which are judged that way too, in a process that did not
         #   fork (where those do not show it here, it is not asked of the child).
         o45 = os.path.join(tmp, "output_maps_45.zarr")
@@ -1624,6 +1625,8 @@ else:
         for name, path, how in (('one thread', om, '1'), ('4.5 MiB', o45, '1'), ('two threads', om, '2'), ('forked', om, 'forked')):
             env = {k: v for k, v in os.environ.items() if not k.startswith('CPPZARR_OUTPUT')}
             env.update({'CPPZARR_OUTPUTS': 'auto', 'CPPZARR_OUTPUT_HUGE': '1'})
+            if how == 'forked':
+                env['CPPZARR_FORK_DIRECT'] = '0'
             child = subprocess.run([sys.executable, '-c', code, path, how], env=env, capture_output=True, text=True)
             seen.append((name, child.stdout.strip() or child.stderr.strip()[-300:]))
             try:
@@ -1677,6 +1680,89 @@ else:
         print(f"data converted in a child made by fork() after converting with several threads  {'OK' if good else 'FAIL'}"
               + ('' if good else f" (child's status {status})"))
         ok = ok and good
+
+    # ... and such a child reads and writes with the threads num_threads gives it, or the process's default
+    # (here OMP_NUM_THREADS=3), as a process that did not fork does: the child's thread for the forking thread's
+    # parallel regions takes on what that thread's own regions would run with, and calls of one thread stay on
+    # the forking thread. (It ran with the process's default whatever num_threads said: every worker of a data
+    # loader or a multiprocessing pool on every CPU.) Counted (Linux) as the child's threads after a read and
+    # after a write on the thread that forked: that thread, the child's thread for regions, and the other
+    # threads of that thread's team, so 1, 5 and 4 for num_threads 1, 4 and unset; and with
+    # CPPZARR_FORK_DIRECT=0, where calls of one thread take the child's thread too, 2, 5 and 4. The parent
+    # reads with 4 threads before each fork, so that its thread has a team then (the case that hung). The
+    # read is of a shard, whose reads start no thread of the read pool.
+    if sys.platform.startswith('linux'):
+        ft = os.path.join(tmp, "fork_threads.zarr")
+        cppzarr.write_zarr(ft, rng.integers(1, 60000, size=(32, 128, 128), dtype=np.uint16), chunks=[16, 64, 64],
+                           zarr_format=3, shards=[32, 128, 128])
+        code = """
+import json, os, signal, sys, warnings
+import numpy as np, cppzarr
+p, w = sys.argv[1], sys.argv[2]
+def threads():
+    return len(os.listdir('/proc/self/task'))
+a = cppzarr.read_zarr(p, num_threads=4)
+res = {}
+for n in (1, 4, None):
+    kw = {} if n is None else {'num_threads': n}
+    r, wr = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        out = 'no result'
+        try:
+            signal.alarm(120)
+            start = threads()
+            b = cppzarr.read_zarr(p, **kw)
+            after_read = threads()
+            cppzarr.write_zarr(w + str(n) + '.zarr', b, chunks=[16, 64, 64], **kw)
+            after_write = threads()
+            c = cppzarr.read_zarr(w + str(n) + '.zarr', **kw)
+            out = [start, after_read, after_write, bool(np.array_equal(a, b) and np.array_equal(a, c))]
+        except BaseException as e:
+            out = repr(e)[:120]
+        os.write(wr, json.dumps(out).encode())
+        os._exit(0)
+    os.close(wr)
+    data = b''
+    while True:
+        part = os.read(r, 65536)
+        if not part:
+            break
+        data += part
+    os.close(r)
+    os.waitpid(pid, 0)
+    res[str(n)] = json.loads(data) if data else 'no answer (the child hung or died)'
+print(json.dumps(res))
+"""
+        def forked_threads(extra):
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CPPZARR_FORK') and k not in ('OMP_DYNAMIC', 'OMP_THREAD_LIMIT')}
+            env['OMP_NUM_THREADS'] = '3'
+            env.update(extra)
+            tag = 'regions_' if extra else ''
+            try:
+                child = subprocess.run([sys.executable, '-c', code, ft, os.path.join(tmp, 'fork_threads_' + tag)], env=env,
+                                       capture_output=True, text=True, timeout=600)
+                return json.loads(child.stdout), child.stdout.strip() or child.stderr.strip()[-300:]
+            except (ValueError, subprocess.TimeoutExpired) as e:
+                return {}, repr(e)[:300]
+        # (a call of one thread stays on the thread that forked, which then starts no thread at all, and does not
+        # hang there after the parent's read with 4 threads, where GCC's OpenMP still keeps that thread's team:
+        # a region of one thread needs none of its threads)
+        got, seen = forked_threads({})
+        good = got == {'1': [1, 1, 1, True], '4': [1, 5, 5, True], 'None': [1, 4, 4, True]}
+        print(f"a forked child reads and writes with the threads num_threads gives it  {'OK' if good else 'FAIL'}"
+              + ('' if good else f" ({seen})"))
+        ok = ok and good
+        got, seen = forked_threads({'CPPZARR_FORK_DIRECT': '0'})
+        good = got == {'1': [1, 2, 2, True], '4': [1, 5, 5, True], 'None': [1, 4, 4, True]}
+        print(f"... and with CPPZARR_FORK_DIRECT=0, calls of one thread on the child's thread for regions  "
+              f"{'OK' if good else 'FAIL'}" + ('' if good else f" ({seen})"))
+        ok = ok and good
+        for q in [ft] + [os.path.join(tmp, f'fork_threads_{t}{n}.zarr') for t in ('', 'regions_') for n in (1, 4, None)]:
+            shutil.rmtree(q, ignore_errors=True)
 
     # A chunk file that is there but cannot be opened (no permission) fails the read with one thread and with
     # several (into an out= array, with the library's error, which names it), where one that is not there reads

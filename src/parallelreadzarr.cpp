@@ -3532,11 +3532,11 @@ void* parallelReadZarrWriteWrapper(zarr Zarr, const bool &crop,
         else if(OutputMaps::Map* const map = outputMaps->take(outBytes)){
             const bool zeroFill = std::all_of(fillElem, fillElem+bytes, [](uint8_t b){ return b == 0; });
             const void* const fillMissing = map->zero && zeroFill ? nullptr : static_cast<const void*>(fillElem);
-            // (the page faults of the read, where this thread reads alone: see judge. Not on the thread of a
-            // child that forked, whose read runs on another, see ForkSafety, so that this one faults in
-            // nothing: counted there, they took every mapping for huge pages, and its 4 KB pages were given
-            // back and faulted in again at every read. There the time it takes to give them back tells, see
-            // place.)
+            // (the page faults of the read, where this thread reads alone: see judge. Not where its read runs
+            // on another thread, as on the thread that forked in a child with CPPZARR_FORK_DIRECT=0, see
+            // ForkSafety, so that this one faults in nothing: counted there, they took every mapping for huge
+            // pages, and its 4 KB pages were given back and faulted in again at every read. There the time it
+            // takes to give them back tells, see place.)
             const long faults = omp_get_max_threads() > 1 || ForkSafety::get().needRegionThread() ? -1 : outputFaults();
             uint8_t mapErr = 1;
             try{

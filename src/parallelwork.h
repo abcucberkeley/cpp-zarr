@@ -7,6 +7,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -15,6 +17,7 @@
 #include <new>
 #include <thread>
 #include <vector>
+#include <omp.h>
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -131,15 +134,68 @@ inline void adviseHugePages(void* p, const uint64_t n){
 //   their first read). So in such a child, the functions that run parallel regions run them on
 //   a thread of the child when called on the thread that forked (onRegionThread): OpenMP makes a
 //   team anew for it. Threads the child makes have teams of their own.
+//   Always for calls whose regions would run with more than one thread (those of one thread stay on
+//   the forking thread: see direct), also where the forking thread never ran a region of more than one
+//   thread: nothing tells whether it has such a team (and the library would know of its own regions
+//   only, not of those of other code that shares the OpenMP runtime, as wheels that bundle the same
+//   one do).
+//   The child's thread takes on, for each call, what the calling thread's own regions would run with
+//   (Caller): OpenMP keeps the number of threads for each thread (omp_set_num_threads, which is how
+//   num_threads and MATLAB's setting reach a call's regions: they have no clause of their own, or
+//   num_threads(omp_get_max_threads())), and a thread the library starts begins with the process's
+//   default, OMP_NUM_THREADS or every CPU. Without it, every read and write of a forked child on its
+//   forking thread ran with that default whatever num_threads said: 24 busy threads for num_threads=1
+//   and 4 on a 24-CPU node (10 whole reads of a 128x512x512 array of 64^3 chunks), where a process that
+//   had not forked, and 1.7.3 in the child, ran 1 and 4; as the workers of a data loader or of a
+//   multiprocessing pool, each on every CPU.
 // - A lock that another thread held at the fork would be held in the child for good: the locks of
 //   the library's pools of buffers are taken around fork() (guardAcrossFork), so that the child
 //   gets the pools whole and unlocked.
 class ForkSafety {
+    // What a parallel region of the calling thread would run with, for the child's thread for regions to
+    // take on (see above):
+    // - the number of threads (nthreads-var, omp_get_max_threads: OMP_NUM_THREADS, omp_set_num_threads,
+    //   num_threads, MATLAB's maxNumCompThreads), held to the thread limit (OMP_THREAD_LIMIT), and one
+    //   inside an active region of the caller's own unless regions may nest (max-active-levels-var): a
+    //   region is not nested on the child's thread, so there the caller's nesting is answered here;
+    // - whether the runtime may use fewer (dyn-var, OMP_DYNAMIC or omp_set_dynamic).
+    // Not taken on, as they are the process's and the same for a thread the library starts: the thread
+    // limit itself, the binding policy and the places (OMP_PROC_BIND, OMP_PLACES: no thread can set them),
+    // the wait policy and the stack size; nor the schedule of schedule(runtime) loops, of which the
+    // library has none. The CPUs the child's thread and its team may run on are those of the forking
+    // thread when the child's first call starts them, as a team of the caller's own would have them from
+    // its first region (a mask the caller sets later is not followed).
+    struct Caller {
+        int threads, dynamic;
+        // (of the calling thread)
+        Caller() : threads(team()), dynamic(omp_get_dynamic()) {}
+        static bool mayNest(){
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 9
+            // (GCC's OpenMP before 5.0: nesting is a setting of its own, off unless asked for)
+            if(!omp_get_nested()) return false;
+#endif
+            return omp_get_active_level() < omp_get_max_active_levels();
+        }
+        // The threads of a parallel region of the calling thread that has no num_threads clause
+        static int team(){
+            int n = omp_get_max_threads();
+            const int limit = omp_get_thread_limit();
+            if(limit > 0 && n > limit) n = limit;
+            if(omp_in_parallel() && !mayNest()) n = 1;
+            return n > 1 ? n : 1;
+        }
+        // (on the thread that takes it on)
+        void take() const {
+            omp_set_dynamic(dynamic);
+            omp_set_num_threads(threads);
+        }
+    };
     // (a thread of a child for the parallel regions of the thread that forked)
     class RegionThread {
         std::mutex m;
         std::condition_variable cv;
         const std::function<void()>* job = nullptr;
+        const Caller* caller = nullptr;
         std::exception_ptr error;
         bool busy = false, stop = false;
         std::thread t;
@@ -151,6 +207,7 @@ class ForkSafety {
                 lk.unlock();
                 std::exception_ptr e;
                 try{
+                    caller->take();
                     (*job)();
                 }
                 catch(...){
@@ -174,9 +231,10 @@ class ForkSafety {
             cv.notify_all();
             if(t.joinable()) t.join();
         }
-        void run(const std::function<void()> &f){
+        void run(const std::function<void()> &f, const Caller &who){
             std::unique_lock<std::mutex> lk(m);
             job = &f;
+            caller = &who;
             busy = true;
             cv.notify_all();
             cv.wait(lk, [&]{ return !busy; });
@@ -233,18 +291,37 @@ public:
             nGuarded.store(i+1, std::memory_order_release);
         }
     }
-    // Whether this thread's parallel regions must run on another (see above)
+    // Whether calls whose regions would run with one thread stay on the thread that forked (unless
+    // CPPZARR_FORK_DIRECT=0): a region of one thread needs none of the threads GCC's OpenMP kept for
+    // that thread. In a child made by fork(), with a GCC 13 build's libgomp and with the one the wheels
+    // bundle alike, a region of 1, 2, 4, 8 or 16 threads ran where the forking thread had run no region,
+    // or one of 1 thread, and after regions of 2, 4 and 8 one of 1 thread ran where those of 2 to 16 hung. On
+    // the child's thread such calls pay the hand-over (two thread switches for each of a call's steps):
+    // 24 forked workers reading 400 single chunks of 512 KB each with one thread took 1.05 times as long
+    // as 1.7.3's there, with 12% more CPU time, and 1.00 times on the thread that forked.
+    static bool direct(){
+        static const bool d = [](){
+            const char* e = std::getenv("CPPZARR_FORK_DIRECT");
+            return !(e && !std::strcmp(e, "0"));
+        }();
+        return d;
+    }
+    // Whether this thread's parallel regions must run on another (see above; not those of a call of one
+    // thread, see direct)
     bool needRegionThread(){
 #ifndef _WIN32
-        return forked.load(std::memory_order_acquire) != 0 && pthread_equal(pthread_self(), forker);
+        if(forked.load(std::memory_order_acquire) == 0 || !pthread_equal(pthread_self(), forker)) return false;
+        return !(direct() && Caller::team() == 1);
 #else
         return false;
 #endif
     }
     // Run f on the child's thread for the parallel regions of the thread that forked (made on first
-    // use), and wait for it; an exception f throws is thrown here
+    // use), with what this thread's regions would run with (see Caller), and wait for it; an exception
+    // f throws is thrown here
     void onRegionThread(const std::function<void()> &f){
 #ifndef _WIN32
+        const Caller caller;
         RegionThread* r = regions.load(std::memory_order_acquire);
         if(!r){
             std::lock_guard<std::mutex> g(regionMutex);
@@ -254,7 +331,7 @@ public:
                 regions.store(r, std::memory_order_release);
             }
         }
-        r->run(f);
+        r->run(f, caller);
 #else
         f();
 #endif
