@@ -1,0 +1,369 @@
+// Windows only: the files the library opens are not inherited by child processes, and a move or remove
+// that another program's open handle is in the way of waits for it.
+//
+// A process that starts a child with CreateProcessW(bInheritHandles = TRUE), as Java's ProcessBuilder and
+// many programs do, gives it a copy of every inheritable handle it holds at that moment, and the child keeps
+// the copies until it ends. Until 1.8.1 the library's files were inheritable: a child started by another
+// thread during a write held a temporary file, or a chunk being read, and the write could not move its
+// temporary file into place ("Cannot move the temporary file into place"), nor remove it.
+//
+//   winHandlesTest <folder>            the test: exit code 0 if every check passes
+//   winHandlesTest --child <marker>    a child of the test: counts the handles it inherited that are files
+//                                      whose path holds <marker>, and exits with the count (at most 250)
+//
+// The test's parts:
+//   names     temporary names are random (a letter a-z, then 4 characters of 0-9 and a-z, about 25.4 bits: of
+//             20000, at most 20 repeat one made before, where some 4.6 are expected by chance) and leave the
+//             caller's rand() alone
+//   children  for some seconds (CPPZARR_WINTEST_SECONDS, default 12), threads write and read small arrays
+//             (v2 chunk files, v3 shards, metadata, sparse writes that remove chunk files) while a thread
+//             starts a child every 20 ms: no child inherited a file of the test's folder, no call failed,
+//             and no temporary file is left
+//   waits     a chunk file, and a .zarray, held open by another handle for 300 ms are replaced once it is
+//             let go; a chunk file held so is removed by a sparse write of zeros; a folder in the way of a
+//             chunk file fails the write at once; a chunk file held for 3 s fails it after about 2 s, with
+//             no temporary file left
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+#include <omp.h>
+#include "zarr.h"
+#include "helperfunctions.h"
+#include "parallelreadzarr.h"
+#include "parallelwritezarr.h"
+
+typedef std::vector<uint64_t> V;
+static int failures = 0, total = 0;
+static void check(const bool ok, const std::string &what){
+    total++;
+    if(!ok) failures++;
+    std::printf("%s  %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    std::fflush(stdout);
+}
+static double nowMs(){
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static std::wstring wide(const std::string &s){
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), NULL, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+// The child: the handles it was given at its start that are files under a path holding the marker (an
+// inherited handle has the value it has in the parent; a process's first handles are small multiples of 4)
+static int childMain(const char* marker){
+    const std::wstring m = wide(marker);
+    int inherited = 0;
+    for(uintptr_t v = 4; v < 0x10000; v += 4){
+        const HANDLE h = (HANDLE)v;
+        if(GetFileType(h) != FILE_TYPE_DISK) continue;
+        wchar_t name[4096];
+        const DWORD n = GetFinalPathNameByHandleW(h, name, 4096, FILE_NAME_NORMALIZED);
+        if(n > 0 && n < 4096 && std::wstring(name, n).find(m) != std::wstring::npos) inherited++;
+    }
+    return std::min(inherited, 250);
+}
+
+// A small array's metadata (v2 chunk files of 16^3, or a v3 array of one 32^3 shard a quarter with inner
+// chunks of 16^3), and writes and reads of all of it
+static const V shape = {32, 32, 32}, zeros = {0, 0, 0};
+static void create(const std::string &path, const int fmt){
+    zarr Z;
+    Z.set_fileName(path);
+    if(fmt == 3) Z.set_zarr_format(3);
+    Z.set_cname("lz4"); Z.set_order("F"); Z.set_dtype("<u2"); Z.set_shape(shape);
+    Z.set_chunks(fmt == 3 ? V{32, 32, 16} : V{16, 16, 16});
+    Z.set_dimension_separator(fmt == 3 ? "/" : ".");
+    if(fmt == 3){ Z.set_shard(true); Z.set_chunk_shape({16, 16, 16}); }
+    Z.write_zarray();
+}
+static std::string write(const std::string &path, const std::vector<uint16_t> &d, const bool crop, const bool sparse){
+    try{
+        zarr Z(path);
+        Z.set_chunkInfo(zeros, shape);
+        if(parallelWriteZarr(Z, (void*)d.data(), zeros, shape, shape, 16, /*useUuid*/true, crop, sparse)) return "write: "+Z.get_errString();
+    }
+    catch(const std::string &e){ return "write: "+e; }
+    catch(const std::exception &e){ return std::string("write: ")+e.what(); }
+    return "";
+}
+static std::string readBack(const std::string &path, const std::vector<uint16_t> &want){
+    try{
+        zarr Z(path);
+        Z.set_chunkInfo(zeros, shape);
+        // (into memory that does not hold the fill value, 0: the chunks that are missing, as after a sparse
+        // write of zeros, get the fill value from the read)
+        std::vector<uint16_t> got(want.size(), 7);
+        const uint16_t fill = 0;
+        if(parallelReadZarr(Z, got.data(), zeros, shape, shape, 16, true, false, false, &fill)) return "read: "+Z.get_errString();
+        if(got != want) return "read: other values than were written";
+    }
+    catch(const std::string &e){ return "read: "+e; }
+    catch(const std::exception &e){ return std::string("read: ")+e.what(); }
+    return "";
+}
+// The files under a folder, by their paths from it with /
+static std::set<std::string> filesUnder(const std::string &folder){
+    std::set<std::string> out;
+    std::error_code ec;
+    for(std::filesystem::recursive_directory_iterator it(std::filesystem::u8path(folder), ec), end; !ec && it != end; it.increment(ec)){
+        if(it->is_regular_file(ec)) out.insert(std::filesystem::relative(it->path(), std::filesystem::u8path(folder), ec).generic_u8string());
+    }
+    return out;
+}
+// Whether a file of one of the test's arrays is the array's own: its metadata, a v2 chunk file (0.0.0 to
+// 1.1.1) or a v3 shard (c/0/0/0, c/0/0/1). Any other is a temporary file left behind (temporary
+// names are a chunk's name with five characters after it: they are not taken for chunks here).
+static bool ownFile(const std::string &name){
+    if(name == ".zarray" || name == "zarr.json") return true;
+    const std::string key = name.rfind("c/", 0) == 0 ? name.substr(2) : name;
+    if(key.size() != 5) return false;
+    for(size_t i = 0; i < 5; i++){
+        if(i%2 == 0 ? (key[i] != '0' && key[i] != '1') : (key[i] != '.' && key[i] != '/')) return false;
+    }
+    return true;
+}
+
+int main(int argc, char** argv){
+    if(argc >= 3 && !strcmp(argv[1], "--child")) return childMain(argv[2]);
+    const std::string base = argc > 1 ? argv[1] : ".";
+    // (the marker: a folder name no other file of the machine has in its path)
+    const std::string marker = "czwinhandles_"+std::to_string(GetCurrentProcessId());
+    const std::string dir = base+"/"+marker;
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::u8path(dir), ec);
+    std::filesystem::create_directories(std::filesystem::u8path(dir), ec);
+    const uint64_t n = 32*32*32;
+
+    // ---- names
+    {
+        // (26*36^4 names: among 20000 drawn at random, 20000^2/(2*26*36^4), about 4.6, repeat one drawn before,
+        // and more than 20 about once in 10 million runs; 1.8.1's repeated by the thousand. The first character is
+        // a letter, so that a name put after a chunk's key never makes another chunk's key.)
+        std::set<std::string> names;
+        bool shaped = true;
+        const int made = 20000;
+        for(int i = 0; i < made; i++){
+            const std::string u = generateUUID();
+            shaped = shaped && u.size() == 5 && u[0] >= 'a' && u[0] <= 'z' &&
+                     u.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz") == std::string::npos;
+            names.insert(u);
+        }
+        const int repeats = made-(int)names.size();
+        std::printf("    %d temporary names: %zu different, %d repeats\n", made, names.size(), repeats);
+        check(repeats <= 20 && shaped, "20000 temporary names: at most 20 repeats, each a letter a-z and 4 characters of 0-9 and a-z ("+
+                                       std::to_string(names.size())+" different, "+std::to_string(repeats)+" repeats)");
+        srand(1234);
+        const int a = rand();
+        srand(1234);
+        generateUUID();
+        const int b = rand();
+        check(a == b, "a temporary name leaves the caller's rand() as it was");
+    }
+
+    // ---- children
+    {
+        const char* env = getenv("CPPZARR_WINTEST_SECONDS");
+        const int seconds = env && atoi(env) > 0 ? atoi(env) : 12;
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        const std::wstring command = L"\""+std::wstring(exe)+L"\" --child "+wide(marker);
+        std::atomic<bool> stop{false};
+        std::atomic<long long> calls{0}, failed{0}, children{0}, notStarted{0}, inherited{0}, withHandles{0};
+        std::mutex m;
+        std::vector<std::string> messages;
+        auto report = [&](const std::string &e){
+            if(e.empty()) return;
+            failed++;
+            std::lock_guard<std::mutex> g(m);
+            if(messages.size() < 8) messages.push_back(e);
+        };
+        const int writers = 4;
+        std::vector<std::thread> threads;
+        for(int w = 0; w < writers; w++){
+            threads.emplace_back([&, w]{
+                omp_set_num_threads(2);
+                const std::string a = dir+"/t"+std::to_string(w)+"/a.zarr", s = dir+"/t"+std::to_string(w)+"/s.zarr";
+                std::vector<uint16_t> d(n), none(n, 0);
+                try{ create(a, 2); create(s, 3); }
+                catch(const std::string &e){ report("create: "+e); return; }
+                for(long long i = 0; !stop; i++){
+                    for(uint64_t k = 0; k < n; k++) d[k] = (uint16_t)(1+(k*7+(uint64_t)i*13+(uint64_t)w)%60000);
+                    // the metadata again (a temporary file moved onto .zarray), the chunk files, and a read of them
+                    try{ create(a, 2); }
+                    catch(const std::string &e){ report("metadata: "+e); }
+                    report(write(a, d, false, false));
+                    report(readBack(a, d));
+                    calls += 3;
+                    if(i%3 == 0){
+                        // a v3 array's metadata and shards, and a crop write (the shards read while they are written)
+                        try{ create(s, 3); }
+                        catch(const std::string &e){ report("metadata (v3): "+e); }
+                        report(write(s, d, false, false));
+                        report(write(s, d, true, false));
+                        report(readBack(s, d));
+                        calls += 4;
+                    }
+                    if(i%5 == 4){
+                        // a sparse write of zeros removes the chunk files
+                        report(write(a, none, true, true));
+                        report(readBack(a, none));
+                        const std::set<std::string> left = filesUnder(a);
+                        if(left.size() != 1) report("sparse write of zeros: "+std::to_string(left.size())+" files left, not the metadata alone");
+                        calls += 2;
+                    }
+                }
+            });
+        }
+        std::thread spawner([&]{
+            std::vector<HANDLE> running;
+            auto reap = [&](const bool wait){
+                for(size_t k = 0; k < running.size(); ){
+                    if(WaitForSingleObject(running[k], wait ? 30000 : 0) != WAIT_OBJECT_0){ k++; continue; }
+                    DWORD code = 0;
+                    if(GetExitCodeProcess(running[k], &code)){ inherited += code; withHandles += code > 0; }
+                    CloseHandle(running[k]);
+                    running[k] = running.back();
+                    running.pop_back();
+                }
+            };
+            while(!stop){
+                std::vector<wchar_t> cmd(command.begin(), command.end());
+                cmd.push_back(L'\0');
+                STARTUPINFOW si;
+                memset(&si, 0, sizeof si);
+                si.cb = sizeof si;
+                PROCESS_INFORMATION pi;
+                if(CreateProcessW(NULL, cmd.data(), NULL, NULL, TRUE /* bInheritHandles */, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)){
+                    CloseHandle(pi.hThread);
+                    running.push_back(pi.hProcess);
+                    children++;
+                }
+                else notStarted++;
+                reap(false);
+                Sleep(20);
+            }
+            reap(true);
+        });
+        Sleep((DWORD)seconds*1000);
+        stop = true;
+        for(auto &t : threads) t.join();
+        spawner.join();
+        long long temporary = 0;
+        std::string example;
+        for(int w = 0; w < writers; w++){
+            for(const char* arr : {"/a.zarr", "/s.zarr"}){
+                for(const std::string &f : filesUnder(dir+"/t"+std::to_string(w)+arr)){
+                    if(ownFile(f)) continue;
+                    temporary++;
+                    example = f;
+                }
+            }
+        }
+        for(const std::string &e : messages) std::fprintf(stderr, "    %s\n", e.c_str());
+        std::printf("    %d s: %lld calls of the library on %d threads, %lld children started (%lld not)\n", seconds, calls.load(), writers,
+                    children.load(), notStarted.load());
+        check(children >= 50 && notStarted == 0, "children were started while the library wrote and read ("+std::to_string(children.load())+")");
+        check(inherited == 0, "no child inherited a file the library had open ("+std::to_string(withHandles.load())+" children did, "+
+                              std::to_string(inherited.load())+" handles)");
+        check(failed == 0, "no write or read failed while children were started ("+std::to_string(failed.load())+" did)");
+        check(temporary == 0, "no temporary file is left ("+std::to_string(temporary)+(temporary ? ", as "+example : "")+")");
+    }
+
+    // ---- waits
+    {
+        const std::string a = dir+"/held.zarr";
+        std::vector<uint16_t> d(n), e(n), none(n, 0);
+        for(uint64_t k = 0; k < n; k++){ d[k] = (uint16_t)(1+k%50000); e[k] = (uint16_t)(2+k%40000); }
+        create(a, 2);
+        std::string err = write(a, d, false, false);
+        // another program's handle on a file: open for reading, shared for reading and writing but not for
+        // delete, as a reader that is not cpp-zarr's may hold it; let go after ms
+        auto hold = [&](const std::string &file, const int ms, std::thread &t) -> bool {
+            const HANDLE h = CreateFileW(wide(file).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                         FILE_ATTRIBUTE_NORMAL, NULL);
+            if(h == INVALID_HANDLE_VALUE) return false;
+            t = std::thread([h, ms]{ Sleep((DWORD)ms); CloseHandle(h); });
+            return true;
+        };
+        {
+            std::thread t;
+            const bool held = hold(a+"/0.0.0", 300, t);
+            const double t0 = nowMs();
+            const std::string w = write(a, e, false, false);
+            const double took = nowMs()-t0;
+            if(held) t.join();
+            check(err.empty() && held && w.empty() && took >= 200 && took < 1500 && readBack(a, e).empty(),
+                  "a chunk file held open by another handle for 300 ms is replaced once it is let go ("+std::to_string((int)took)+" ms) "+w);
+        }
+        {
+            std::thread t;
+            const bool held = hold(a+"/.zarray", 300, t);
+            const double t0 = nowMs();
+            std::string w;
+            try{ create(a, 2); }
+            catch(const std::string &x){ w = x; }
+            const double took = nowMs()-t0;
+            if(held) t.join();
+            check(held && w.empty() && took >= 200 && took < 1500 && readBack(a, e).empty(),
+                  "a .zarray held open by another handle for 300 ms is replaced once it is let go ("+std::to_string((int)took)+" ms) "+w);
+        }
+        {
+            std::thread t;
+            const bool held = hold(a+"/1.1.1", 300, t);
+            const std::string w = write(a, none, true, true);
+            if(held) t.join();
+            const std::set<std::string> left = filesUnder(a);
+            check(held && w.empty() && left.size() == 1 && readBack(a, none).empty(),
+                  "a sparse write of zeros removes a chunk file held open for 300 ms ("+std::to_string(left.size())+" files left) "+w);
+        }
+        {
+            // a folder where a chunk file goes: no wait clears it
+            std::filesystem::create_directories(std::filesystem::u8path(a+"/0.0.0"), ec);
+            const double t0 = nowMs();
+            const std::string w = write(a, d, false, false);
+            const double took = nowMs()-t0;
+            std::filesystem::remove_all(std::filesystem::u8path(a+"/0.0.0"), ec);
+            long long temporary = 0;
+            for(const std::string &f : filesUnder(a)) temporary += !ownFile(f);
+            check(w.find("Cannot move the temporary file into place") != std::string::npos && took < 1000 && temporary == 0,
+                  "a folder in the way of a chunk file fails the write at once, and no temporary file is left ("+std::to_string((int)took)+" ms) "+w);
+        }
+        {
+            // held longer than the library waits
+            err = write(a, d, false, false);
+            std::thread t;
+            const bool held = hold(a+"/0.0.0", 3000, t);
+            const double t0 = nowMs();
+            const std::string w = write(a, e, false, false);
+            const double took = nowMs()-t0;
+            if(held) t.join();
+            long long temporary = 0;
+            for(const std::string &f : filesUnder(a)) temporary += !ownFile(f);
+            check(err.empty() && held && w.find("Cannot move the temporary file into place") != std::string::npos && took >= 1800 && took < 6000 && temporary == 0,
+                  "a chunk file held open for 3 s fails the write after about 2 s, and no temporary file is left ("+std::to_string((int)took)+" ms)");
+        }
+    }
+
+    std::filesystem::remove_all(std::filesystem::u8path(dir), ec);
+    std::printf("\n%d/%d checks passed\n", total-failures, total);
+    return failures ? 1 : 0;
+}

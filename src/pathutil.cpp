@@ -10,8 +10,13 @@
 #endif
 #include <windows.h>
 #include <direct.h>
-#if defined(__GLIBCXX__) && !defined(_GLIBCXX_HAVE__WFOPEN)
-#error "this libstdc++ has no streams opened by wide-character paths, which paths on Windows need"
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
+#include "winretry.h"
+#if defined(__GLIBCXX__)
+#include <ext/stdio_filebuf.h>
 #endif
 
 std::wstring widePath(const std::string &path){
@@ -30,29 +35,123 @@ std::wstring widePath(const std::string &path){
     return wide;
 }
 
-void openPath(std::ifstream &f, const std::string &path, std::ios::openmode mode){
+namespace {
+// The file opened as the C runtime's fopen opens it for a stream of this mode (the same access, creation,
+// sharing and text or binary mode: libstdc++ opens a stream by name with _wfopen), but with a handle that
+// child processes do not inherit, from the open itself (_O_NOINHERIT; a handle made inheritable and then
+// changed could be inherited in between). Its descriptor, or -1 with errno set as fopen sets it.
+int openDescriptor(const std::string &path, const std::ios::openmode mode){
+    const std::ios::openmode in = std::ios::in, out = std::ios::out, trunc = std::ios::trunc, app = std::ios::app;
+    const std::ios::openmode how = mode & (in | out | trunc | app);
+    int flags;
+    if(how == in) flags = _O_RDONLY;                                                                // "r"
+    else if(how == out || how == (out | trunc)) flags = _O_WRONLY | _O_CREAT | _O_TRUNC;             // "w"
+    else if(how == app || how == (out | app)) flags = _O_WRONLY | _O_CREAT | _O_APPEND;              // "a"
+    else if(how == (in | out)) flags = _O_RDWR;                                                      // "r+"
+    else if(how == (in | out | trunc)) flags = _O_RDWR | _O_CREAT | _O_TRUNC;                        // "w+"
+    else if(how == (in | app) || how == (in | out | app)) flags = _O_RDWR | _O_CREAT | _O_APPEND;    // "a+"
+    else{
+        errno = EINVAL;
+        return -1;
+    }
+    // (without "b": text or binary as the runtime's default says, as fopen decides it)
+    if(mode & std::ios::binary) flags |= _O_BINARY;
+    flags |= _O_NOINHERIT;
+    const std::wstring wide = widePath(path);
+    int fd = -1;
+    const errno_t e = wide.empty() ? _sopen_s(&fd, path.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE)
+                                   : _wsopen_s(&fd, wide.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE);
+    if(e != 0){
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
+
+// A stream opened on such a file. libstdc++'s stdio_filebuf takes the descriptor (fdopen) and is swapped
+// into the stream's own filebuf, which then is open as if the stream had opened the file by name: is_open,
+// close and the stream's state are the stream's own, and closing or destroying the stream closes the
+// descriptor. Its buffer is the stdio_filebuf's, a new one of the default size (a pubsetbuf on the stream
+// before the open would be dropped); the swap does not exchange the codecvt, which both take from the global
+// locale and which for char converts nothing. The file is opened, so created or truncated, before fdopen
+// makes the stream: should fdopen fail (the C runtime's table of streams full, EMFILE), the file has been
+// touched already, where _wfopen made the stream first. As a stream's open(): failbit if it is open already
+// or the file cannot be opened (errno as the open set it), else its state cleared.
+template <class Stream>
+void openStream(Stream &f, const std::string &path, const std::ios::openmode mode){
+#if defined(__GLIBCXX__)
+    if(f.is_open()){
+        f.setstate(std::ios::failbit);
+        return;
+    }
+    const int fd = openDescriptor(path, mode);
+    if(fd < 0){
+        f.setstate(std::ios::failbit);
+        return;
+    }
+    __gnu_cxx::stdio_filebuf<char> opened(fd, mode);
+    if(!opened.is_open()){
+        const int e = errno;
+        _close(fd);
+        errno = e;
+        f.setstate(std::ios::failbit);
+        return;
+    }
+    f.rdbuf()->swap(opened);
+    f.clear();
+    if((mode & std::ios::ate) && f.rdbuf()->pubseekoff(0, std::ios::end, mode) == std::streampos(std::streamoff(-1))){
+        f.rdbuf()->close();
+        f.setstate(std::ios::failbit);
+    }
+#else
+    // (another C++ library than libstdc++, which no build of cpp-zarr's own uses on Windows: its streams
+    // open the file themselves, with a handle that child processes inherit)
     const std::wstring wide = widePath(path);
     if(wide.empty()) f.open(path, mode);
     else f.open(wide.c_str(), mode);
+#endif
+}
+}
+
+void openPath(std::ifstream &f, const std::string &path, std::ios::openmode mode){
+    openStream(f, path, mode | std::ios::in);
 }
 
 void openPath(std::ofstream &f, const std::string &path, std::ios::openmode mode){
-    const std::wstring wide = widePath(path);
-    if(wide.empty()) f.open(path, mode);
-    else f.open(wide.c_str(), mode);
+    openStream(f, path, mode | std::ios::out);
 }
 
 FILE* fopenPath(const std::string &path, const char* mode){
-    const std::wstring wide = widePath(path);
-    if(wide.empty()) return fopen(path.c_str(), mode);
-    std::wstring wideMode;
-    for(const char* m = mode; *m; m++) wideMode += (wchar_t)(unsigned char)*m;
-    return _wfopen(wide.c_str(), wideMode.c_str());
+    // (through the same open: not inherited either; as for streams, the file is opened, so created or
+    // truncated, before _fdopen makes the stream)
+    std::ios::openmode m = mode[0] == 'r' ? std::ios::in : mode[0] == 'w' ? std::ios::out | std::ios::trunc : std::ios::out | std::ios::app;
+    if(mode[0] != 'r' && mode[0] != 'w' && mode[0] != 'a'){
+        errno = EINVAL;
+        return nullptr;
+    }
+    for(const char* c = mode+1; *c; c++){
+        if(*c == '+') m |= std::ios::in | std::ios::out;
+        else if(*c == 'b') m |= std::ios::binary;
+    }
+    const int fd = openDescriptor(path, m);
+    if(fd < 0) return nullptr;
+    FILE* file = _fdopen(fd, mode);
+    if(!file){
+        const int e = errno;
+        _close(fd);
+        errno = e;
+    }
+    return file;
 }
 
 int removePath(const std::string &path){
     const std::wstring wide = widePath(path);
-    return wide.empty() ? remove(path.c_str()) : _wremove(wide.c_str());
+    if(wide.empty()) return remove(path.c_str());
+    // (waiting for a handle that is in the way: see winretry.h)
+    const DWORD e = cppzarrUntilLetGo([&]{ return DeleteFileW(wide.c_str()) != 0; }, wide.c_str());
+    if(e == 0) return 0;
+    errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+    return -1;
 }
 
 int mkdirPath(const std::string &path){

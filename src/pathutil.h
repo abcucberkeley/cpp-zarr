@@ -10,6 +10,11 @@
 // from Python, Java or C++, which pass UTF-8. A path whose bytes are not valid UTF-8 is read in the ANSI code page,
 // as callers that passed such paths before had them read (MATLAB's mxArrayToString, a narrow argv). cpp-tiff reads
 // paths by the same rule. (Not installed: the library's functions take paths as std::string or char*, by this rule.)
+// On Windows the files are also opened so that child processes do not inherit them (a child started by another
+// thread of the program would otherwise hold them open until it ended, and a write could not move its temporary
+// file into place), and removePath and renameReplace (helperfunctions.h) wait up to 2 seconds for another
+// program's handle that is in the way of the file, trying again after pauses that at Windows' default timer
+// tick come to some 16 ms or more each (see winretry.h).
 #ifdef _WIN32
 // The path in UTF-16, by that rule (empty for an empty path)
 std::wstring widePath(const std::string &path);

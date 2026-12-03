@@ -1,6 +1,11 @@
 #ifdef _WIN32
+// (rand_s, which stdlib.h declares only when asked)
+#define _CRT_RAND_S
+#include <stdlib.h>
 #include <stdarg.h> 
 #include <sys/time.h>
+#include <process.h>
+#include <chrono>
 // For std::replace
 #include <algorithm>
 #else
@@ -100,20 +105,33 @@ int asprintf(char *strp[], const char *fmt, ...) {
 
 std::string generateUUID(){
     #ifdef _WIN32
-    // uuid of length 5 for windows
+    // On Windows, 5 characters from the system's random numbers (rand_s: it has no seed, and leaves the caller's
+    // rand() alone): a letter a-z, then 4 of 0-9 and a-z (26*36^4, some 43.7 million names, about 25.4 bits). As
+    // short as 1.8.1's names, for Windows' limit on a path's length, which paths without the \\?\ prefix are held
+    // to. The first is a letter because the name is put right after a chunk's key: a name of digits alone made
+    // another chunk's key (0.0.1 and 23456 make 0.0.123456, and so with / and c/ keys), so that in an array with
+    // that many chunks along its last axis a write of chunk 1 wrote into chunk 123456's file and moved it onto
+    // chunk 1's, and chunk 123456 was lost with no error. (Until 1.8.1: 5 digits from rand(), seeded at every
+    // call from the clock's digits read in base 9, which stops at the first 9: one of at most 32768 names, the
+    // same for every call until the digits read changed, so that two writers of one file at a time could write
+    // the same temporary file.)
+    static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    static std::atomic<unsigned int> calls{0};
     char uuidC[6];
-    char *seedArr = (char*)malloc(1000);
-    struct timeval cSeed;
-    gettimeofday(&cSeed,NULL);
-    int nChars = sprintf(seedArr,"%d%d",cSeed.tv_sec,cSeed.tv_usec);
-    int aSeed = 0;
-    char* ptr;
-    if(nChars > 9)
-        aSeed = strtol(seedArr+nChars-10, &ptr, 9);
-    else aSeed = strtol(seedArr, &ptr, 9);
-    srand(aSeed);
-    sprintf(uuidC,"%.5d",rand() % 99999);
-    free(seedArr);
+    unsigned int v = 0;
+    if(rand_s(&v) != 0){
+        // (no random number from the system: the time, the process, the thread's stack and the call, which
+        // differ between writers)
+        v = (unsigned int)std::chrono::steady_clock::now().time_since_epoch().count()*2654435761u;
+        v ^= (unsigned int)_getpid()*40503u ^ (unsigned int)(reinterpret_cast<uintptr_t>(&v) >> 4) ^ (calls++*0x9E3779B9u);
+    }
+    uuidC[0] = digits[10+v%26];
+    v /= 26;
+    for(int k = 1; k < 5; k++){
+        uuidC[k] = digits[v%36];
+        v /= 36;
+    }
+    uuidC[5] = '\0';
     #else
     uuid_t binuuid;
     uuid_generate_random(binuuid);
@@ -1196,6 +1214,7 @@ void fillOutsideBoxND(const uint64_t bytes, void* buf,
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "winretry.h"
 
 // The library stays loaded until the process ends, and with it the MinGW runtime DLLs it loads (libgomp-1.dll,
 // libgcc_s_seh-1.dll and libwinpthread-1.dll): GCC's emulated thread-local storage (the library's own, which its
@@ -1224,7 +1243,11 @@ bool renameReplace(const std::string &src, const std::string &dst){
     // their wide-character names: see pathutil.h)
     const std::wstring wideSrc = widePath(src), wideDst = widePath(dst);
     if(wideSrc.empty() || wideDst.empty()) return MoveFileExA(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-    return MoveFileExW(wideSrc.c_str(), wideDst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    // (waiting for a handle that is in the way of either file: see winretry.h)
+    const DWORD e = cppzarrUntilLetGo([&]{ return MoveFileExW(wideSrc.c_str(), wideDst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; },
+                                      wideDst.c_str());
+    if(e) SetLastError(e);
+    return e == 0;
 #else
     return rename(src.c_str(), dst.c_str()) == 0;
 #endif
