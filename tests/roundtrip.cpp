@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1891,6 +1892,58 @@ int main(int argc, char** argv){
             std::error_code ec; std::filesystem::remove_all(v3.path, ec);
             return ok;
         });
+
+#ifndef _WIN32
+        // Metadata that cannot be written whole is an error and leaves the array's metadata as it was: in a
+        // child process whose files may not grow past 64 bytes (the temporary file opens, and its write
+        // fails, as on a full disk), write_zarray throws, the .zarray or zarr.json still holds what it
+        // held, and no temporary file is left. (1.8.1 moved the cut-off temporary file onto a .zarray.)
+        check("metadata that cannot be written whole is an error and leaves the metadata as it was", [&](){
+            bool ok = true;
+            for (int fmt : {2, 3}){
+                const std::string p = dir + "/rt_meta_full_v" + std::to_string(fmt) + ".zarr";
+                const std::string file = p + (fmt == 2 ? "/.zarray" : "/zarr.json");
+                std::error_code ec; std::filesystem::remove_all(p, ec);
+                zarr Z;
+                Z.set_fileName(p);
+                if (fmt == 3) Z.set_zarr_format(3);
+                Z.set_shape({30, 20, 7}); Z.set_chunks({16, 8, 4});
+                Z.write_zarray();
+                const std::string before = readJson(file).dump();
+                std::fflush(stdout);
+                std::fflush(stderr);
+                const pid_t pid = fork();
+                if (pid == 0){
+                    int code = 9;
+                    try {
+                        alarm(60);
+                        signal(SIGXFSZ, SIG_IGN);
+                        struct rlimit rl;
+                        getrlimit(RLIMIT_FSIZE, &rl);
+                        rl.rlim_cur = 64;
+                        if (setrlimit(RLIMIT_FSIZE, &rl) != 0) _exit(8);
+                        zarr W(p);
+                        W.set_shape({60, 20, 7});
+                        try { W.write_zarray(); code = 3; }
+                        catch (const std::string& e){ code = e.rfind("cannotOpenZarray:", 0) == 0 ? 0 : 4; }
+                    } catch (...) { code = 7; }
+                    _exit(code);
+                }
+                int status = 0;
+                const bool child = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                size_t files = 0;
+                for (const auto& e : std::filesystem::directory_iterator(p, ec)) files += e.is_regular_file();
+                std::string after;
+                try { after = readJson(file).dump(); } catch (...) { after = "(not JSON)"; }
+                const bool good = child && after == before && files == 1;
+                if (!good) std::fprintf(stderr, "    v%d: child's status %d, %zu files, metadata %s\n", fmt, status, files,
+                                        after == before ? "as before" : "changed");
+                ok = ok && good;
+                std::filesystem::remove_all(p, ec);
+            }
+            return ok;
+        });
+#endif
 
         check("a Zarr v3 array written over a v2 one replaces its .zarray, keeping its attributes", [&](){
             Made v2 = make("over_v2", 2, {10, 7, 5}, {4, 4, 5}, {}, "F", "lz4", ".", "<u2");

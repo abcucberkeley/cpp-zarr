@@ -934,7 +934,9 @@ void zarr::write_jsonValues(){
     o << std::setw(4) << zarray << std::endl;
     o.close();
 
-    if(!renameReplace(fnFull, fileNameFinal)){
+    // (a temporary file that could not be written whole, on a full disk or after an I/O error, is not moved
+    // into place: it would replace the array's metadata with part of it, with no error)
+    if(!o || !renameReplace(fnFull, fileNameFinal)){
         removePath(fnFull);
         throw std::string("cannotOpenZarray:"+fileNameFinal);
     }
