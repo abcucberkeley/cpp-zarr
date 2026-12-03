@@ -153,6 +153,19 @@ jobs:
           esac
           python .github/scripts/check_zstd.py "$@" "python/cppzarr/cppzarr$EXT"
 
+      # The library holds one zlib, zlib-ng 2.0.7 (c-blosc2's), and nothing compiled against another zlib's
+      # zlib.h; the module holds none. On Linux and macOS the library exports none of it; on Windows (MinGW
+      # exports every global symbol) exactly the names of the list, the release DLL's (see the script)
+      - name: One zlib (zlib-ng 2.0.7) in the library, none in the module
+        run: |
+          EXT=$(python -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
+          case "$RUNNER_OS" in
+            Windows) set -- --exports-list .github/scripts/zlib_exports_windows.txt --print-exports install/bin/libcppZarr.dll ;;
+            macOS)   set -- install/lib/libcppZarr.dylib ;;
+            *)       set -- install/lib/libcppZarr.so ;;
+          esac
+          python .github/scripts/check_zlib.py "$@" "python/cppzarr/cppzarr$EXT"
+
   matlab:
     name: MATLAB (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -258,6 +271,20 @@ jobs:
             *)       set -- install/lib/libcppZarr.so mex ;;
           esac
           python .github/scripts/check_zstd.py "$@"
+
+      # One zlib, zlib-ng 2.0.7, in the library, and none in the mex files and the DLLs next to them (see the
+      # cpp-python job's step)
+      - name: One zlib (zlib-ng 2.0.7) in the library, none in the mex files
+        shell: bash
+        env:
+          MSYS2_NM: ${{ runner.os == 'Windows' && format('{0}\ucrt64\bin\nm.exe', steps.msys2.outputs.msys2-location) || '' }}
+        run: |
+          case "$RUNNER_OS" in
+            Windows) set -- --exports-list .github/scripts/zlib_exports_windows.txt --nm "$MSYS2_NM" mex ;;
+            macOS)   set -- install/lib/libcppZarr.dylib mex ;;
+            *)       set -- install/lib/libcppZarr.so mex ;;
+          esac
+          python .github/scripts/check_zlib.py "$@"
 
       # The Windows mex files, with the DLLs they load (build_mex copies them next to the mex files),
       # for testing them in other projects' workflows

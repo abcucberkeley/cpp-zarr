@@ -16,15 +16,15 @@ Where they end up:
 - Source: https://github.com/Blosc/c-blosc/archive/refs/tags/v1.21.6.tar.gz
 - In: libcppZarr, all platforms.
 - License: BSD-3-Clause.
-- Built in with it, from its `internal-complibs/`: LZ4 1.9.4 (BSD-2-Clause) and zlib 1.3.1 (Zlib); and its BloscLZ (derived from FastLZ, MIT) and bitshuffle (MIT) code. Its bundled Zstandard (1.5.6) is not built: it is built against Zstandard 1.6.0 (below). Snappy is not built; `STDINT.txt` is for MSVC builds, which cpp-zarr does not make.
-- Files: `licenses/c-blosc-1.21.6/LICENSE.txt`; `licenses/c-blosc-1.21.6/LICENSES/` (`LZ4.txt`, `ZLIB.txt`, `FASTLZ.txt`, `BITSHUFFLE.txt`, and the folder's other files: it is kept whole).
+- What of it is in the library: its own code, `blosc.c` (the blosc 1 format and its threads) and its shuffle and bitshuffle code (bitshuffle: MIT); and in the Windows library its emulation of POSIX threads, `blosc/win32/pthread.c` (MIT, Copyright (C) 2009 Andrzej K. Haczewski), which is compiled into `blosc.c`. The compressors it calls are not its own copies: c-blosc2's library is linked first, so its BloscLZ, LZ4 and zlib calls go to c-blosc2's BloscLZ, LZ4 1.10.0 and zlib-ng, and its Zstandard calls to Zstandard 1.6.0 (below). Its bundled LZ4 1.9.4 and its own BloscLZ are compiled but not linked; its bundled zlib 1.3.1 and Zstandard 1.5.6 are not built; Snappy is not built; `STDINT.txt` is for MSVC builds, which cpp-zarr does not make.
+- Files: `licenses/c-blosc-1.21.6/LICENSE.txt`; `licenses/c-blosc-1.21.6/LICENSES/` (`BITSHUFFLE.txt`, and the folder's other files, for code that is not in the library: it is kept whole); `licenses/c-blosc-1.21.6/win32-pthread.c-header.txt`, the license terms of the Windows thread code: the first 28 lines of its `blosc/win32/pthread.c`, unchanged.
 
 ## c-blosc2 2.23.1
 
 - Source: https://github.com/Blosc/c-blosc2/archive/refs/tags/v2.23.1.tar.gz
 - In: libcppZarr, all platforms.
 - License: BSD-3-Clause.
-- Built in with it: from its `internal-complibs/`, LZ4 1.10.0 (BSD-2-Clause) and zlib-ng 2.0.7 (Zlib) (its bundled Zstandard, 1.5.7, is not built: it is built against Zstandard 1.6.0, below); its BloscLZ (FastLZ, MIT) and bitshuffle (MIT) code; and its plugins, the Blosc team's (BSD-3-Clause) but for two works they carry: the zfp 0.5.5 codec (BSD-3-Clause) and, in the ndlz codec, xxHash 0.8.2 (BSD-2-Clause).
+- Built in with it: from its `internal-complibs/`, LZ4 1.10.0 (BSD-2-Clause) and zlib-ng 2.0.7 (below) (its bundled Zstandard, 1.5.7, is not built: it is built against Zstandard 1.6.0, below); its BloscLZ (FastLZ, MIT) and bitshuffle (MIT) code; its plugins, the Blosc team's (BSD-3-Clause) but for two works they carry: the zfp 0.5.5 codec (BSD-3-Clause) and, in the ndlz codec, xxHash 0.8.2 (BSD-2-Clause); and in the Windows library its emulation of POSIX threads, `blosc/win32/threading.c` (MIT, Copyright (C) 2009 Andrzej K. Haczewski: the same terms as c-blosc's, in `licenses/c-blosc-1.21.6/win32-pthread.c-header.txt`).
 - Files: `licenses/c-blosc2-2.23.1/LICENSE.txt`; `licenses/c-blosc2-2.23.1/LICENSES/` (`LZ4.txt`, `ZSTD.txt`, `ZLIB.txt` (zlib-ng's), `FASTLZ.txt`, `BITSHUFFLE.txt`; kept whole, `ZSTD.txt` with it); `licenses/zfp-0.5.5/LICENSE`, from https://github.com/LLNL/zfp/releases/download/0.5.5/zfp-0.5.5.tar.gz, and `licenses/xxHash-0.8.2/LICENSE`, from https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.2.tar.gz (c-blosc2 carries their sources, with their copyright lines, but not these files).
 
 ## Zstandard 1.6.0
@@ -32,14 +32,15 @@ Where they end up:
 - Source: https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
 - In: libcppZarr, all platforms (one copy, which cpp-zarr, c-blosc and c-blosc2 all use; no legacy decoders, no multithreading).
 - License: BSD-3-Clause (of its BSD-3-Clause OR GPL-2.0-only).
-- File: `licenses/zstd-1.6.0/LICENSE`.
+- Built in with it: divsufsort (libdivsufsort-lite, Copyright (c) 2003-2008 Yuta Mori, MIT), in its dictionary builder.
+- Files: `licenses/zstd-1.6.0/LICENSE`; `licenses/zstd-1.6.0/divsufsort.c-header.txt`, divsufsort's license terms: the first 25 lines of zstd 1.6.0's `lib/dictBuilder/divsufsort.c`, unchanged.
 
-## zlib 1.3.1
+## zlib-ng 2.0.7
 
-- Source: https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
-- In: libcppZarr, all platforms.
+- Source: c-blosc2 2.23.1's `internal-complibs/zlib-ng-2.0.7/` (zlib-ng, https://github.com/zlib-ng/zlib-ng, as c-blosc2 bundles it).
+- In: libcppZarr, all platforms: the library's one zlib, built to stand in for zlib under zlib's function names, which cpp-zarr's gzip and zlib codecs, c-blosc and c-blosc2 all call. No other zlib is built or linked.
 - License: Zlib.
-- File: `licenses/zlib-1.3.1/LICENSE`.
+- File: `licenses/zlib-ng-2.0.7/LICENSE.md`.
 
 ## nlohmann/json 3.12.0
 

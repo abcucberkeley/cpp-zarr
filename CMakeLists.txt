@@ -50,7 +50,7 @@ include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=." CPPZARR_HAS_FILE_PREFIX_MAP)
 if(CPPZARR_HAS_FILE_PREFIX_MAP)
     set(CPPZARR_PREFIX_MAPS "${CMAKE_SOURCE_DIR}=." "${CMAKE_BINARY_DIR}=.")
-    foreach(dep CBLOSC CBLOSC2 NLOHMANN_JSON ZLIB ZSTD)
+    foreach(dep CBLOSC CBLOSC2 NLOHMANN_JSON ZSTD)
         if(FETCHCONTENT_SOURCE_DIR_${dep})
             get_filename_component(depDir "${FETCHCONTENT_SOURCE_DIR_${dep}}" ABSOLUTE)
             string(TOLOWER ${dep} depName)
@@ -64,7 +64,7 @@ endif()
 
 # OpenMP is required for C++ only. (Requiring it for C too would break toolchains
 # whose C compiler lacks OpenMP -- e.g. Apple Clang on macOS -- and the C sources
-# we compile below, zlib, do not use OpenMP.)
+# we compile below, zstd's, do not use OpenMP.)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
 if (UNIX)
@@ -121,6 +121,14 @@ set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 # codec itself).
 set(DEACTIVATE_ZSTD OFF CACHE BOOL "" FORCE)
 set(PREFER_EXTERNAL_ZSTD ON CACHE BOOL "" FORCE)
+# zlib: one copy for the whole library too, zlib-ng 2.0.7 built to stand in for zlib (ZLIB_COMPAT: zlib's
+# function names and zlib.h), which c-blosc2 bundles and compiles into its own library. c-blosc2 builds it
+# (PREFER_EXTERNAL_ZLIB off: it then looks for no other); c-blosc takes it as an external zlib in place of
+# its bundled zlib 1.3.1 (PREFER_EXTERNAL_ZLIB on for it alone, its search answered in advance: see below);
+# and the reader and writer call it (the gzip and zlib codecs themselves). It is the zlib that 1.8.1's
+# libraries linked: c-blosc's zlib 1.3.1, and a zlib 1.3.1 this file built then, were compiled but
+# none of either was linked, c-blosc2's library coming first in the link.
+set(DEACTIVATE_ZLIB OFF CACHE BOOL "" FORCE)
 # nlohmann/json: don't build its test suite
 set(JSON_BuildTests OFF CACHE INTERNAL "")
 # c-blosc still declares cmake_minimum_required(VERSION 2.8.12), which CMake 4
@@ -130,7 +138,7 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
 # Each dependency has two mirrors after its GitHub URL, tried in order when a download fails (GitHub's
 # servers at times answer with an error, HTTP 618 among them). Every mirror serves the same file, byte for
-# byte, as the GitHub URL before it: GitHub's archive of the tag (/archive/), or zlib's release tarball,
+# byte, as the GitHub URL before it: GitHub's archive of the tag (/archive/), or zstd's release tarball,
 # as URL_HASH checks. A mirror must match that hash: a project's release tarball, or a mirror's repacked
 # one, is another file than GitHub's archive of its tag.
 FetchContent_Declare(cblosc
@@ -148,11 +156,6 @@ FetchContent_Declare(nlohmann_json
              https://distfiles.gentoo.org/distfiles/14/nlohmann_json-3.12.0.tar.gz
              https://distfiles.macports.org/nlohmann-json/json-3.12.0.tar.gz
     URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187)
-FetchContent_Declare(zlib
-    URL      https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
-             https://zlib.net/fossils/zlib-1.3.1.tar.gz
-             https://distfiles.gentoo.org/distfiles/c7/zlib-1.3.1.tar.gz
-    URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23)
 # (zstd's release tarball; GitHub serves the repository as meta/zstd, facebook/zstd redirecting there)
 FetchContent_Declare(zstd
     URL      https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
@@ -182,7 +185,8 @@ string(REPLACE ";" "." CPPZARR_ZSTD_VERSION "${CPPZARR_ZSTD_VERSION}")
 if(NOT CPPZARR_ZSTD_VERSION VERSION_EQUAL 1.6.0)
     message(FATAL_ERROR "cpp-zarr is built with zstd 1.6.0; ${CPPZARR_ZSTD_DIR} holds ${CPPZARR_ZSTD_VERSION}")
 endif()
-# (C enabled here, after the OpenMP check, as for zlib below)
+# (C enabled here, after the OpenMP check, so the project stays C++ and OpenMP is never required for the
+# C compiler)
 enable_language(C)
 file(GLOB CPPZARR_ZSTD_SRCS
     "${CPPZARR_ZSTD_DIR}/common/*.c" "${CPPZARR_ZSTD_DIR}/compress/*.c"
@@ -211,7 +215,39 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/zstd_package/zstdConfig.cmake"
     "# cpp-zarr's zstd is its target zstdstaticCPPZARR (see cpp-zarr's CMakeLists.txt): nothing to define here\n")
 set(ZSTD_DIR "${CMAKE_CURRENT_BINARY_DIR}/zstd_package" CACHE PATH "The zstd package c-blosc2 finds: this build's" FORCE)
 
-FetchContent_MakeAvailable(cblosc cblosc2 nlohmann_json)
+# What c-blosc's search for zlib finds (CMake's FindZLIB, which takes ZLIB_INCLUDE_DIR and ZLIB_LIBRARY as
+# found when they are set, and searches nothing): the folder zlib-ng's zlib.h and zconf.h are copied to
+# below, once c-blosc2 has made its zconf.h, and as the library a target of this build that gives that
+# folder and links nothing: c-blosc's library is a static one, and zlib-ng's code comes into libcppZarr with
+# c-blosc2's library, which the link names before c-blosc's (checked below). c-blosc then compiles none of
+# its bundled zlib 1.3.1 and calls the same functions as before. (ZLIB_LIBRARY is a STRING, as ZSTD_LIBRARY
+# is.) The option is one cache entry that both projects read, so it is set before each: on for c-blosc, off
+# for c-blosc2, which with it on would look for a zlib-ng or zlib on the machine.
+set(CPPZARR_ZLIB_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/zlib_include")
+add_library(zlibngCPPZARR INTERFACE)
+target_include_directories(zlibngCPPZARR INTERFACE "${CPPZARR_ZLIB_INCLUDE_DIR}")
+set(ZLIB_INCLUDE_DIR "${CPPZARR_ZLIB_INCLUDE_DIR}" CACHE PATH "zlib's headers for c-blosc: zlib-ng's, copied from c-blosc2" FORCE)
+set(ZLIB_LIBRARY zlibngCPPZARR CACHE STRING "zlib's library for c-blosc: this build's target for c-blosc2's zlib-ng" FORCE)
+set(PREFER_EXTERNAL_ZLIB ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(cblosc)
+set(PREFER_EXTERNAL_ZLIB OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(cblosc2 nlohmann_json)
+
+# zlib-ng's zlib.h and the zconf.h its configuration made, for c-blosc and for cpp-zarr's own sources: the
+# two headers alone, so that no other header of zlib-ng's source folder is on their include paths
+set(CPPZARR_ZLIBNG_DIR "internal-complibs/zlib-ng-2.0.7")
+foreach(header "${cblosc2_SOURCE_DIR}/${CPPZARR_ZLIBNG_DIR}/zlib.h" "${cblosc2_BINARY_DIR}/${CPPZARR_ZLIBNG_DIR}/zconf.h")
+    if(NOT EXISTS "${header}")
+        message(FATAL_ERROR "cpp-zarr's zlib is c-blosc2's bundled zlib-ng 2.0.7, but there is no ${header}")
+    endif()
+    get_filename_component(headerName "${header}" NAME)
+    configure_file("${header}" "${CPPZARR_ZLIB_INCLUDE_DIR}/${headerName}" COPYONLY)
+endforeach()
+file(STRINGS "${CPPZARR_ZLIB_INCLUDE_DIR}/zlib.h" CPPZARR_ZLIBNG_VERSION REGEX "^#define ZLIBNG_VERSION +\"[^\"]+\"")
+string(REGEX REPLACE "^#define ZLIBNG_VERSION +\"([^\"]+)\".*$" "\\1" CPPZARR_ZLIBNG_VERSION "${CPPZARR_ZLIBNG_VERSION}")
+if(NOT CPPZARR_ZLIBNG_VERSION STREQUAL "2.0.7")
+    message(FATAL_ERROR "cpp-zarr is built with zlib-ng 2.0.7; ${cblosc2_SOURCE_DIR}/${CPPZARR_ZLIBNG_DIR} holds \"${CPPZARR_ZLIBNG_VERSION}\"")
+endif()
 
 # Both blosc libraries use this build's zstd: each falls back to its bundled copy, with no error, when its
 # search for an external one finds nothing
@@ -225,6 +261,25 @@ foreach(lib blosc_static blosc2_static)
     endif()
 endforeach()
 message(STATUS "zstd ${CPPZARR_ZSTD_VERSION} (zstdstaticCPPZARR) for c-blosc, c-blosc2 and cpp-zarr")
+
+# And one zlib: c-blosc2 compiles its bundled zlib-ng and links no other zlib, and c-blosc compiles and
+# includes none of its bundled zlib and takes this build's target (each takes another, with no error, when
+# its options or searches come out otherwise: c-blosc its bundled zlib 1.3.1 or a zlib of the machine,
+# c-blosc2 a zlib-ng or zlib of the machine)
+get_target_property(libSources blosc2_static SOURCES)
+get_target_property(libLinks blosc2_static LINK_LIBRARIES)
+if(NOT "${libSources}" MATCHES "${CPPZARR_ZLIBNG_DIR}/deflate\\.c" OR ";${libLinks};" MATCHES ";(ZLIB::ZLIB|zlib-ng::zlib|zlib|zlibstatic|z|z-ng|[^;]*libz[^;]*)(;|$)")
+    message(FATAL_ERROR "blosc2_static does not compile its bundled zlib-ng ${CPPZARR_ZLIBNG_VERSION} alone: it links ${libLinks}")
+endif()
+get_target_property(libSources blosc_static SOURCES)
+get_target_property(libIncludes blosc_static INCLUDE_DIRECTORIES)
+get_target_property(libLinks blosc_static LINK_LIBRARIES)
+if("${libSources};${libIncludes}" MATCHES "internal-complibs/zlib" OR NOT ";${libLinks};" MATCHES ";zlibngCPPZARR;"
+   OR NOT "${CPPZARR_ZLIB_INCLUDE_DIR}" IN_LIST libIncludes)
+    message(FATAL_ERROR "blosc_static does not take c-blosc2's zlib-ng ${CPPZARR_ZLIBNG_VERSION} (zlibngCPPZARR, ${CPPZARR_ZLIB_INCLUDE_DIR}): "
+                        "it links ${libLinks}, or compiles or includes its bundled zlib")
+endif()
+message(STATUS "zlib-ng ${CPPZARR_ZLIBNG_VERSION} (c-blosc2's, in blosc2_static) for c-blosc, c-blosc2 and cpp-zarr")
 
 # c-blosc compiles its own pthreads into blosc.c for every Windows build (win32/pthread.c), under
 # pthread_create's and pthread_cond_*'s own names. Linked into the library together with MinGW's C++
@@ -241,30 +296,6 @@ if(WIN32)
         pthread_cond_signal=blosc_win32_pthread_cond_signal
         pthread_cond_broadcast=blosc_win32_pthread_cond_broadcast)
 endif()
-
-# c-blosc/c-blosc2 build their own bundled zlib/zlib-ng as CMake targets named
-# "zlib"/"zlibstatic", so stock zlib cannot be allowed to create those same
-# targets. Populate zlib's sources only and compile them into a uniquely-named
-# static library (zlib ships no prebuilt zconf.h, so generate it from zconf.h.in).
-FetchContent_GetProperties(zlib)
-if(NOT zlib_POPULATED)
-    FetchContent_Populate(zlib)
-endif()
-set(ZLIB_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/zlib_gen")
-configure_file(${zlib_SOURCE_DIR}/zconf.h.in ${ZLIB_GEN_DIR}/zconf.h COPYONLY)
-# cpp-zarr only uses zlib's in-memory inflate/deflate streaming API, so we omit
-# the gzFile file-API sources (gz*.c). They call POSIX lseek/read/write/close
-# and, when zlib is built outside its own configure step (which defines
-# Z_HAVE_UNISTD_H), they don't pull in <unistd.h> -- which Apple Clang rejects
-# as implicit declarations (hard error), breaking the macOS build.
-set(ZLIB_SRCS
-    adler32.c compress.c crc32.c deflate.c
-    infback.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c)
-list(TRANSFORM ZLIB_SRCS PREPEND "${zlib_SOURCE_DIR}/")
-# (C is enabled above, for zstd's sources, after the OpenMP check, so the project
-# stays C++ and OpenMP is never required for the C compiler.)
-add_library(zlibstaticCPPZARR STATIC ${ZLIB_SRCS})
-target_include_directories(zlibstaticCPPZARR PUBLIC ${zlib_SOURCE_DIR} ${ZLIB_GEN_DIR})
 
 # ---- cpp-zarr shared library ----------------------------------------------
 
@@ -283,7 +314,7 @@ if(UNIX)
 endif()
 
 # blosc/blosc2 propagate their include dirs through their targets, but stay explicit.
-# (zstd.h comes with zstdstaticCPPZARR.)
+# (zstd.h comes with zstdstaticCPPZARR, and zlib.h, zlib-ng's, with zlibngCPPZARR.)
 target_include_directories(cppZarr_shared PRIVATE
     ${cblosc_SOURCE_DIR}/blosc
     ${cblosc2_SOURCE_DIR}/include
@@ -291,16 +322,24 @@ target_include_directories(cppZarr_shared PRIVATE
 
 # Link against the fetched static libraries by target name.
 target_link_libraries(cppZarr_shared PRIVATE
-    #"-Wl,--allow-multiple-definition"   # enable if standalone zlib & blosc's bundled zlib clash at link
+    # (c-blosc2's library before c-blosc's: it holds the zlib-ng that c-blosc's code and cpp-zarr's own
+    # call, and the linker takes from the first library that has a function)
     blosc2_static
     blosc_static
     zstdstaticCPPZARR
-    zlibstaticCPPZARR
+    zlibngCPPZARR
     nlohmann_json::nlohmann_json
     -static-libstdc++
     OpenMP::OpenMP_CXX
     ${CMAKE_DL_LIBS}
 )
+
+get_target_property(libLinks cppZarr_shared LINK_LIBRARIES)
+list(FIND libLinks blosc2_static cppzarrBlosc2At)
+list(FIND libLinks blosc_static cppzarrBloscAt)
+if(cppzarrBlosc2At LESS 0 OR cppzarrBloscAt LESS cppzarrBlosc2At)
+    message(FATAL_ERROR "libcppZarr must link blosc2_static before blosc_static (zlib-ng is in the first): ${libLinks}")
+endif()
 
 if(MINGW)
     target_link_options(cppZarr_shared PRIVATE -Wl,--allow-multiple-definition)

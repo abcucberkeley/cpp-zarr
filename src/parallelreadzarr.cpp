@@ -17,6 +17,10 @@
 #include "parallelwork.h"
 #include "pathutil.h"
 #include "zlib.h"
+// (cpp-zarr's zlib is zlib-ng built to stand in for zlib, the one copy the library links: see CMakeLists.txt)
+#ifndef ZLIBNG_VERSION
+#error "cpp-zarr is built against zlib-ng's zlib.h (c-blosc2's bundled zlib-ng), not another zlib's"
+#endif
 #include "zstd.h"
 // (1.6.0 fixes CVE-2026-124851, which the reader's streaming decode of the zstd codec reached)
 #if ZSTD_VERSION_NUMBER < 10600

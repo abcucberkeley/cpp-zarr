@@ -350,7 +350,7 @@ cppzarr.convert_to_v3('filename.zarr')
 The C++ library can be compiled using the CMakeLists.txt file
 
 ### Prerequisites
-1. c-blosc, c-blosc2, zstd, nlohmann/json, and zlib are fetched automatically at configure time via CMake FetchContent (each from GitHub, with two mirrors), so an internet connection is required for the first configure. On Linux/Mac, libuuid is built from the tarball in the dependencies folder.
+1. c-blosc, c-blosc2, zstd and nlohmann/json are fetched automatically at configure time via CMake FetchContent (each from GitHub, with two mirrors), so an internet connection is required for the first configure. zlib is the zlib-ng that c-blosc2 bundles. On Linux/Mac, libuuid is built from the tarball in the dependencies folder.
 2. Currently the only officially supported compiler is gcc on Linux and Mac and MinGW on Windows but others may work
 
 ### Download and Install
