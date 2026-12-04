@@ -2050,6 +2050,67 @@ int main(int argc, char** argv){
             return ok;
         });
 
+        // A v2 array's .zarray that cannot be removed once a v3 zarr.json is written beside it is an error
+        // (cannotOpenZarray:), and is left as it was, with the zarr.json just written removed again: through
+        // 1.8.2 it stayed with no error beside the zarr.json, and as the file read first the array went on being
+        // opened as the v2 array it was. Here a folder that is not empty is in the .zarray's place, which no
+        // remove takes away (for root either), and which counts as there, as anything at that path does. (On
+        // Windows also tests/winhandles.cpp: a read-only .zarray, and one held open by a handle that shares
+        // nothing.)
+        check("a .zarray that cannot be removed when a v3 zarr.json replaces it is an error, and is left as it was", [&](){
+            const std::string p = dir + "/rt_zarray_kept.zarr";
+            std::error_code ec; std::filesystem::remove_all(p, ec);
+            std::filesystem::create_directories(p + "/.zarray/kept", ec);
+            zarr Z;
+            Z.set_fileName(p);
+            Z.set_zarr_format(3);
+            Z.set_shape({30, 20, 7}); Z.set_chunks({16, 8, 4});
+            std::string err;
+            try { Z.write_zarray(); }
+            catch (const std::string& e){ err = e; }
+            const bool left = std::filesystem::exists(p + "/zarr.json", ec);
+            const bool ok = err.rfind("cannotOpenZarray:", 0) == 0 && err.find(".zarray") != std::string::npos &&
+                            std::filesystem::is_directory(p + "/.zarray/kept") && !left;
+            if (!ok) std::fprintf(stderr, "    write_zarray: %s%s\n", err.empty() ? "returned no error" : err.c_str(),
+                                  left ? "; a zarr.json is left beside the .zarray" : "");
+            std::filesystem::remove_all(p, ec);
+            return ok;
+        });
+
+#ifndef _WIN32
+        // A v3 array written over a v2 one beside a zarr.json that cannot be opened (mode 000; not for root, whom
+        // modes do not stop): its attributes are taken from the .zattrs, which is then removed with the .zarray, as
+        // when there is no zarr.json, and none is left behind beside the new zarr.json
+        if (geteuid() != 0) check("a v3 array written over a v2 one beside a zarr.json that cannot be opened takes and removes its .zattrs", [&](){
+            Made v2 = make("over_v2_locked", 2, {10, 7, 5}, {4, 4, 5}, {}, "F", "lz4", ".", "<u2");
+            std::ofstream(v2.path + "/.zattrs") << R"({"a": [1, 2]})";
+            { std::ofstream(v2.path + "/zarr.json") << "{}"; }
+            std::filesystem::permissions(v2.path + "/zarr.json", std::filesystem::perms::none);
+            const bool locked = !std::ifstream(v2.path + "/zarr.json").is_open();
+            std::string err;
+            bool ok = true;
+            if (locked){
+                try{
+                    zarr Z;
+                    Z.set_fileName(v2.path);
+                    Z.set_zarr_format(3);
+                    Z.set_shape({10, 7, 5}); Z.set_chunks({4, 4, 5});
+                    Z.write_zarray();
+                }
+                catch (const std::string& e){ err = e; }
+                ok = err.empty() && !std::filesystem::exists(v2.path + "/.zattrs") && !std::filesystem::exists(v2.path + "/.zarray") &&
+                     readJson(v2.path + "/zarr.json").at("attributes") == json({{"a", {1, 2}}});
+                if (!ok) std::fprintf(stderr, "    %s; .zattrs %s\n", err.empty() ? "no error" : err.c_str(),
+                                      std::filesystem::exists(v2.path + "/.zattrs") ? "left" : "removed");
+            }
+            else std::printf("    (this storage lets a file of mode 000 be opened: left out)\n");
+            std::error_code ec;
+            std::filesystem::permissions(v2.path + "/zarr.json", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+            std::filesystem::remove_all(v2.path, ec);
+            return ok;
+        });
+#endif
+
         check("new v2 arrays put chunk files in nested folders ('/') by default, made as chunks are written; '.' arrays keep '.'", [&](){
             const std::string p = dir + "/rt_v2_default_sep.zarr";
             std::error_code ec; std::filesystem::remove_all(p, ec);

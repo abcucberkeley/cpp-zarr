@@ -25,6 +25,10 @@
 //             no temporary file left
 //   zeros     a sparse write of zeros whose chunk file cannot be removed fails, and leaves the file as it
 //             was: a read-only file at once, a file held open for 3 s after about 2 s
+//   metadata  a v2 array's .zarray that is read-only when a v3 zarr.json replaces it (write_zarray of a v3
+//             array, convert_to_v3) fails it with cannotOpenZarray: at once, and one held open for 3 s by a
+//             handle that shares nothing fails write_zarray after about 2 s; each .zarray is left as it was,
+//             and no zarr.json is left beside it
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -398,6 +402,63 @@ int main(int argc, char** argv){
             const bool same = !before.empty() && bytesOf(a+"/0.0.0") == before;
             check(err.empty() && held && w.find("Cannot remove the chunk file") != std::string::npos && took >= 1800 && took < 6000 && same,
                   "a sparse write of zeros over a chunk file held open for 3 s fails after about 2 s, and the file is left as it was ("+std::to_string((int)took)+" ms) "+w);
+        }
+        // A v2 array's .zarray that cannot be removed once a v3 zarr.json is written beside it (here a
+        // read-only one, which a remove does not wait for) is an error, and is left as it was: through 1.8.2
+        // it stayed with no error, and as the file read first the array went on being opened as the v2 array
+        // it was. For write_zarray of a v3 array over the v2 one, and for convert_to_v3.
+        for(const bool convert : {false, true}){
+            const std::string m = dir+(convert ? "/kept_convert.zarr" : "/kept_v3.zarr");
+            create(m, 2);
+            const std::wstring f = wide(m+"/.zarray");
+            const DWORD attributes = GetFileAttributesW(f.c_str());
+            const bool readOnly = attributes != INVALID_FILE_ATTRIBUTES && SetFileAttributesW(f.c_str(), attributes | FILE_ATTRIBUTE_READONLY);
+            const std::string before = bytesOf(m+"/.zarray");
+            std::string w;
+            const double t0 = nowMs();
+            try{
+                if(convert){
+                    zarr Z(m);
+                    Z.convert_to_v3();
+                }
+                else create(m, 3);
+            }
+            catch(const std::string &x){ w = x; }
+            const double took = nowMs()-t0;
+            const bool same = !before.empty() && bytesOf(m+"/.zarray") == before;
+            const bool noJson = !std::filesystem::exists(std::filesystem::u8path(m+"/zarr.json"), ec);
+            if(readOnly) SetFileAttributesW(f.c_str(), attributes);
+            check(readOnly && w.rfind("cannotOpenZarray:", 0) == 0 && w.find(".zarray") != std::string::npos && took < 1000 && same && noJson,
+                  std::string(convert ? "convert_to_v3" : "write_zarray of a v3 array")+" over a read-only .zarray fails at once, the .zarray is left as it was"+
+                  " and no zarr.json is left ("+std::to_string((int)took)+" ms) "+(w.empty() ? std::string("no error") : w)+(noJson ? "" : " (zarr.json left)"));
+        }
+        // A .zarray held open for 3 s by a handle that shares nothing (not even reading: so it cannot be
+        // opened to see whether it is there) fails write_zarray of a v3 array after the remove's wait
+        {
+            const std::string m = dir+"/kept_held.zarr";
+            create(m, 2);
+            const std::string before = bytesOf(m+"/.zarray");
+            // (an open that shares nothing fails while any other handle is open on the file, as a scanner's or
+            // indexer's may be for a moment after the file was written: tried again for up to about 1 s)
+            HANDLE h = INVALID_HANDLE_VALUE;
+            for(int tries = 0; tries < 64; tries++){
+                h = CreateFileW(wide(m+"/.zarray").c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if(h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+                Sleep(10);
+            }
+            std::thread t;
+            if(h != INVALID_HANDLE_VALUE) t = std::thread([h]{ Sleep(3000); CloseHandle(h); });
+            std::string w;
+            const double t0 = nowMs();
+            try{ create(m, 3); }
+            catch(const std::string &x){ w = x; }
+            const double took = nowMs()-t0;
+            if(t.joinable()) t.join();
+            const bool same = !before.empty() && bytesOf(m+"/.zarray") == before;
+            const bool noJson = !std::filesystem::exists(std::filesystem::u8path(m+"/zarr.json"), ec);
+            check(h != INVALID_HANDLE_VALUE && w.rfind("cannotOpenZarray:", 0) == 0 && took >= 1800 && took < 6000 && same && noJson,
+                  "write_zarray of a v3 array over a .zarray held open for 3 s by a handle that shares nothing fails after about 2 s, the .zarray is left as it was"
+                  " and no zarr.json is left ("+std::to_string((int)took)+" ms) "+(w.empty() ? std::string("no error") : w)+(noJson ? "" : " (zarr.json left)"));
         }
     }
 

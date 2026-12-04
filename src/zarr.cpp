@@ -546,9 +546,18 @@ static bool isJsonObjectFile(const std::string &path){
 }
 
 // Once a v2 array's folder has its zarr.json: remove its .zarray, and its .zattrs
-// when its attributes were moved into the zarr.json
-static void removeV2Metadata(const std::string &folder, const bool movedZattrs){
-    removePath(folder+"/.zarray");
+// when its attributes were moved into the zarr.json. A .zarray that cannot be removed
+// (on Windows a read-only file, or one another program holds open for longer than the
+// remove waits; a folder in its place) is an error: left beside the zarr.json it is the
+// one that is read, and the array would go on being opened as the v2 array it was, with
+// no error. The zarr.json just written is then removed again when the folder had none
+// before (as far as it can be), so that the array is left the v2 array it was.
+static void removeV2Metadata(const std::string &folder, const bool movedZattrs, const bool hadZarrJson){
+    const std::string zarray(folder+"/.zarray");
+    if(!removeToGone(zarray)){
+        if(!hadZarrJson) removePath(folder+"/zarr.json");
+        throw std::string("cannotOpenZarray:"+zarray);
+    }
     if(movedZattrs) removePath(folder+"/.zattrs");
 }
 
@@ -559,11 +568,16 @@ void zarr::write_zarray(){
     if(zarr_format == 3){
         normalizeDims();
         // (v3Metadata takes a .zattrs's attributes when there is no zarr.json)
-        const bool hadZarray = fileExists(fileName+"/.zarray");
+        // (whether a .zarray is there by its path, not by opening it: one that may not be read, or that
+        // another program holds open without sharing it, is there too)
+        const bool hadZarray = pathIsThere(fileName+"/.zarray");
+        const bool hadZarrJson = pathIsThere(fileName+"/zarr.json");
+        // (the attributes are moved from a .zattrs, and it removed, by the rule v3Metadata takes them by: when
+        // no zarr.json opens)
         const bool movedZattrs = !fileExists(fileName+"/zarr.json") && isJsonObjectFile(fileName+"/.zattrs");
         const json meta = v3Metadata(false);
         writeJsonFile(fileName, "zarr.json", meta);
-        if(hadZarray) removeV2Metadata(fileName, movedZattrs);
+        if(hadZarray) removeV2Metadata(fileName, movedZattrs, hadZarrJson);
         zarray = meta;
         return;
     }
@@ -599,9 +613,10 @@ void zarr::convert_to_v3(){
         throw std::string("v3Unsupported:"+fileName+" is not a Zarr v2 array");
     }
     const bool movedZattrs = isJsonObjectFile(fileName+"/.zattrs");
+    const bool hadZarrJson = pathIsThere(fileName+"/zarr.json");
     const json meta = v3Metadata(true);
     writeJsonFile(fileName, "zarr.json", meta);
-    removeV2Metadata(fileName, movedZattrs);
+    removeV2Metadata(fileName, movedZattrs, hadZarrJson);
     zarray = meta;
     zarr_format = 3;
 }
