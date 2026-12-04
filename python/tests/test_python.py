@@ -154,7 +154,9 @@ def cycle_garbage():
                 held[id(r)] -= 1
                 if not held[id(r)]:
                     free.append(r)
-    # (and the cycles found freed, which the next call would find again)
+    # (and the cycles found freed, which the next call would find again: the loops' last objects let go too,
+    # as a cycle one of them is in would outlive this collection)
+    o = r = None
     del found
     gc.collect()
     return kept, collected
