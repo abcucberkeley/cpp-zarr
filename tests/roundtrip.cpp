@@ -1945,6 +1945,96 @@ int main(int argc, char** argv){
         });
 #endif
 
+        // An all-zero chunk of a sparse write is stored as no file, and the file its chunk has is removed. A
+        // file that cannot be removed is an error (through 1.8.2 the write returned with none, and the array
+        // went on reading as its old elements where zeros had been written). Two such files: a folder that is
+        // not empty in the chunk file's place, which no platform's remove takes away, and which fails a write
+        // of other elements too (its file cannot be moved into place); and, where a folder's permissions
+        // decide it (not on Windows, and not for root, whom they do not stop), a chunk file in a folder that
+        // may not be written to. The writes are of whole chunks, so that nothing of a chunk is read first: the
+        // remove is the one call that fails. A chunk that has no file is no error, as before.
+        check("an all-zero chunk whose file cannot be removed is an error, and the file is left as it was", [&](){
+            bool ok = true;
+            const V shape = {32, 16, 16}, chunks = {16, 16, 16}, zeros = {0, 0, 0};
+            const std::vector<uint16_t> none(32*16*16, 0);
+            auto writeAll = [&](const std::string& p, const void* d, bool uuid, bool sparse, std::string& err){
+                zarr W(p);
+                W.set_chunkInfo(zeros, shape);
+                const bool failed = parallelWriteZarr(W, const_cast<void*>(d), zeros, shape, shape, 16, uuid, false, sparse) != 0;
+                err = failed ? W.get_errString() : std::string();
+                return !failed;
+            };
+            auto readAll = [&](const std::string& p){
+                zarr R(p);
+                uint16_t* d = (uint16_t*)parallelReadZarrWriteWrapper(R, false, zeros, shape);
+                std::vector<uint16_t> got(d ? d : none.data(), (d ? d : none.data()) + none.size());
+                if (!d) got.assign(none.size(), 0xFFFF);
+                free(d);
+                return got;
+            };
+            for (int fmt : {2, 3}){
+                std::string err;
+                std::error_code ec;
+                // (v2 with '.' keys: the chunk files 0.0.0 and 1.0.0 in the array's folder; v3 with '/': c/0/0/0 and c/1/0/0)
+                Made a = make(std::string("zero_in_the_way_v") + std::to_string(fmt), fmt, shape, chunks, {}, "F", "lz4", fmt == 2 ? "." : "/", "<u2");
+                auto files = chunkFiles(a.path);
+                bool good = files.size() == 2;
+                if (good){
+                    // a folder that is not empty where the first chunk's file goes
+                    const std::string first = files[0].first;
+                    std::filesystem::remove(first, ec);
+                    std::filesystem::create_directories(first + "/kept", ec);
+                    good = !writeAll(a.path, none.data(), true, true, err) && err.find("Cannot remove the chunk file") != std::string::npos &&
+                           std::filesystem::is_directory(first + "/kept");
+                    if (!good) std::fprintf(stderr, "    v%d, a folder in the way: the write of zeros %s\n", fmt,
+                                            err.empty() ? "returned no error" : err.c_str());
+                    // (a write of other elements fails there too, with or without a temporary file)
+                    for (bool uuid : {true, false}){
+                        const bool failed = !writeAll(a.path, a.data.data(), uuid, false, err);
+                        if (!failed) std::fprintf(stderr, "    v%d, a folder in the way: a write of other elements (temporary file %d) returned no error\n", fmt, (int)uuid);
+                        good = good && failed;
+                    }
+                    // with the folder gone the zeros are written: no chunk file is left, and none is no error
+                    std::filesystem::remove_all(first, ec);
+                    err.clear();
+                    good = good && writeAll(a.path, none.data(), true, true, err) && chunkFiles(a.path).empty() &&
+                           writeAll(a.path, none.data(), true, true, err) && readAll(a.path) == none;
+                    if (!err.empty()) std::fprintf(stderr, "    v%d, the folder gone: %s\n", fmt, err.c_str());
+                }
+                ok = ok && good;
+                std::filesystem::remove_all(a.path, ec);
+#ifndef _WIN32
+                if (geteuid() != 0){
+                    // the chunk files in a folder that may not be written to ('.' keys: both in the array's folder)
+                    Made b = make(std::string("zero_kept_v") + std::to_string(fmt), fmt, shape, chunks, {}, "F", "lz4", ".", "<u2");
+                    files = chunkFiles(b.path);
+                    const auto perms = std::filesystem::status(b.path).permissions();
+                    std::filesystem::permissions(b.path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+                    // (where permissions are not kept, as on some network storage, there is nothing to check)
+                    const bool kept = !std::ofstream(b.path + "/probe").is_open();
+                    if (kept){
+                        good = files.size() == 2 && !writeAll(b.path, none.data(), true, true, err) &&
+                               err.find("Cannot remove the chunk file") != std::string::npos;
+                        if (!good) std::fprintf(stderr, "    v%d, a folder that may not be written to: the write of zeros %s\n", fmt,
+                                                err.empty() ? "returned no error" : err.c_str());
+                    }
+                    std::filesystem::permissions(b.path, perms);
+                    std::filesystem::remove(b.path + "/probe", ec);
+                    if (kept){
+                        // the files are as they were, and the array reads as it did
+                        const bool same = chunkFiles(b.path) == files && readsBack(b);
+                        if (!same) std::fprintf(stderr, "    v%d, a folder that may not be written to: the chunk files changed\n", fmt);
+                        good = good && same && writeAll(b.path, none.data(), true, true, err) && chunkFiles(b.path).empty();
+                    }
+                    else std::printf("    (v%d: this storage does not keep a folder's permissions: that part is left out)\n", fmt);
+                    ok = ok && good;
+                    std::filesystem::remove_all(b.path, ec);
+                }
+#endif
+            }
+            return ok;
+        });
+
         check("a Zarr v3 array written over a v2 one replaces its .zarray, keeping its attributes", [&](){
             Made v2 = make("over_v2", 2, {10, 7, 5}, {4, 4, 5}, {}, "F", "lz4", ".", "<u2");
             std::ofstream(v2.path + "/.zattrs") << R"({"a": [1, 2]})";

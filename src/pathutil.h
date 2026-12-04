@@ -1,8 +1,12 @@
 #ifndef CPPZARR_PATHUTIL_H
 #define CPPZARR_PATHUTIL_H
+#include <cerrno>
 #include <cstdio>
 #include <fstream>
 #include <string>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 // Opening files by their path, inside the library. Paths are UTF-8 on every platform. On Windows they are opened
 // with Windows' wide-character functions, so that names in any script open: its narrow functions read a path's
@@ -35,6 +39,34 @@ int mkdirPath(const std::string &path);
 bool missingOnOpen(const std::string &path, int e);
 // What an open that failed with errno e (0: none set) ran into, for an error message
 std::string openFailure(int e);
+
+// (Inline, in an unnamed namespace: the library's own, not among its exports)
+namespace {
+// Whether something is at path, as a read would find it: not when it, or a folder on its path, is not there
+// (stat's ENOENT, ENOTDIR; on Windows the path's attributes, by missingOnOpen's rule). Unlike opening it, this
+// does not depend on whether the file may be read or another program holds it open without sharing it.
+inline bool pathIsThere(const std::string &path){
+#ifdef _WIN32
+    return !missingOnOpen(path, 0);
+#else
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 || (errno != ENOENT && errno != ENOTDIR);
+#endif
+}
+
+// Removes the file at path, which is to be gone from now on (a chunk's file that is now stored as no file, a
+// .zarray that a zarr.json replaced). True when nothing is there afterwards: removed, or not there (ENOENT,
+// ENOTDIR: one call), or gone at a second look after a failed remove (another writer may have removed it
+// meanwhile). False, with errno as the remove left it, when it is still there.
+inline bool removeToGone(const std::string &path){
+    if(removePath(path) == 0) return true;
+    const int e = errno;
+    if(e == ENOENT || e == ENOTDIR) return true;
+    const bool there = pathIsThere(path);
+    errno = e;
+    return !there;
+}
+}
 #ifndef _WIN32
 // open(2), asked again while a signal interrupts it (EINTR), as the reads' pread loops do: -1 with
 // errno set, as open's

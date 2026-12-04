@@ -23,6 +23,8 @@
 //             let go; a chunk file held so is removed by a sparse write of zeros; a folder in the way of a
 //             chunk file fails the write at once; a chunk file held for 3 s fails it after about 2 s, with
 //             no temporary file left
+//   zeros     a sparse write of zeros whose chunk file cannot be removed fails, and leaves the file as it
+//             was: a read-only file at once, a file held open for 3 s after about 2 s
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -38,6 +40,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <string>
@@ -360,6 +364,40 @@ int main(int argc, char** argv){
             for(const std::string &f : filesUnder(a)) temporary += !ownFile(f);
             check(err.empty() && held && w.find("Cannot move the temporary file into place") != std::string::npos && took >= 1800 && took < 6000 && temporary == 0,
                   "a chunk file held open for 3 s fails the write after about 2 s, and no temporary file is left ("+std::to_string((int)took)+" ms)");
+        }
+        // A sparse write of zeros removes the chunk files of its all-zero chunks. One that cannot be removed
+        // fails the write (through 1.8.2 it returned with no error, and the array went on reading as the old
+        // elements): a read-only file at once, a file held open for longer than the remove waits after the wait
+        auto bytesOf = [&](const std::string &file){
+            std::ifstream in(std::filesystem::u8path(file), std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        };
+        {
+            err = write(a, d, false, false);
+            const std::wstring f = wide(a+"/0.0.0");
+            const DWORD attributes = GetFileAttributesW(f.c_str());
+            const bool readOnly = attributes != INVALID_FILE_ATTRIBUTES && SetFileAttributesW(f.c_str(), attributes | FILE_ATTRIBUTE_READONLY);
+            const std::string before = bytesOf(a+"/0.0.0");
+            const double t0 = nowMs();
+            const std::string w = write(a, none, false, true);
+            const double took = nowMs()-t0;
+            const bool same = !before.empty() && bytesOf(a+"/0.0.0") == before;
+            if(readOnly) SetFileAttributesW(f.c_str(), attributes);
+            check(err.empty() && readOnly && w.find("Cannot remove the chunk file") != std::string::npos && took < 1000 && same,
+                  "a sparse write of zeros over a read-only chunk file fails at once, and the file is left as it was ("+std::to_string((int)took)+" ms) "+w);
+        }
+        {
+            err = write(a, d, false, false);
+            const std::string before = bytesOf(a+"/0.0.0");
+            std::thread t;
+            const bool held = hold(a+"/0.0.0", 3000, t);
+            const double t0 = nowMs();
+            const std::string w = write(a, none, false, true);
+            const double took = nowMs()-t0;
+            if(held) t.join();
+            const bool same = !before.empty() && bytesOf(a+"/0.0.0") == before;
+            check(err.empty() && held && w.find("Cannot remove the chunk file") != std::string::npos && took >= 1800 && took < 6000 && same,
+                  "a sparse write of zeros over a chunk file held open for 3 s fails after about 2 s, and the file is left as it was ("+std::to_string((int)took)+" ms) "+w);
         }
     }
 

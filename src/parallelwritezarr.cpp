@@ -1169,9 +1169,17 @@ static uint8_t writeZarr(zarr &Zarr, void* zarrArr,
                     else if(!prepare(f, nullptr, 0, c)) break;
                     const std::string &name = Zarr.get_chunkNames(f);
                     const std::string fileName(Zarr.get_fileName()+"/"+Zarr.get_subfoldersString(cAV)+"/"+Zarr.chunkKey(name));
-                    // An all-zero chunk is not written, and any earlier copy of it removed
+                    // An all-zero chunk is not written, and any earlier copy of it removed. A copy that cannot
+                    // be removed (on Windows a file that is read-only, or held open by another program for
+                    // longer than the remove waits; a folder that may not be written to; a folder in its
+                    // place) is an error, as a chunk that cannot be written is: left there with no error, it
+                    // went on reading as its old elements where zeros had been written.
                     if(c.zero){
-                        removePath(fileName);
+                        if(!removeToGone(fileName)){
+                            const int e = errno;
+                            reportError("Cannot remove the chunk file "+fileName+" ("+openFailure(e)+"): its chunk is all zeros now, which is stored as no file\n");
+                            break;
+                        }
                         continue;
                     }
                     const std::string tmpName = useUuid ? fileName+uuid : fileName;
