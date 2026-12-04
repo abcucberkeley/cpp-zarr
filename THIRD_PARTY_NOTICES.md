@@ -59,7 +59,7 @@ Where they end up:
 
 ## pybind11
 
-- Source: https://pypi.org/project/pybind11/ (a build takes the newest that `pybind11>=2.10.0` allows; the file is pybind11 3.1.0's, the version the 1.8.0, 1.8.1 and 1.8.2 wheels are built with).
+- Source: https://pypi.org/project/pybind11/ (a build takes the newest that `pybind11>=2.10.0` allows; the file is pybind11 3.1.0's, the version the 1.8.0, 1.8.1, 1.8.2 and 1.8.3 wheels are built with).
 - In: the module (its headers are compiled in), every wheel.
 - License: BSD-3-Clause.
 - File: `licenses/pybind11/LICENSE`.
