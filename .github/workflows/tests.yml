@@ -153,18 +153,61 @@ jobs:
           esac
           python .github/scripts/check_zstd.py "$@" "python/cppzarr/cppzarr$EXT"
 
-      # The library holds one zlib, zlib-ng 2.0.7 (c-blosc2's), and nothing compiled against another zlib's
-      # zlib.h; the module holds none. On Linux and macOS the library exports none of it; on Windows (MinGW
-      # exports every global symbol) exactly the names of the list, the release DLL's (see the script)
+      # The library holds one zlib, zlib-ng 2.0.7 (c-blosc2's sources), and nothing compiled against another
+      # zlib's zlib.h; the module holds none and imports none. The library exports none of it, on Windows
+      # either (its zlib-ng is an archive that the DLL's link keeps out of its exports; see the script)
       - name: One zlib (zlib-ng 2.0.7) in the library, none in the module
         run: |
           EXT=$(python -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
           case "$RUNNER_OS" in
-            Windows) set -- --exports-list .github/scripts/zlib_exports_windows.txt --print-exports install/bin/libcppZarr.dll ;;
-            macOS)   set -- install/lib/libcppZarr.dylib ;;
-            *)       set -- install/lib/libcppZarr.so ;;
+            Windows) LIB=install/bin/libcppZarr.dll ;;
+            macOS)   LIB=install/lib/libcppZarr.dylib ;;
+            *)       LIB=install/lib/libcppZarr.so ;;
           esac
-          python .github/scripts/check_zlib.py "$@" "python/cppzarr/cppzarr$EXT"
+          python .github/scripts/check_zlib.py "$LIB" "python/cppzarr/cppzarr$EXT"
+
+  # cpp-zarr built inside a project that has a zlib of its own (stock zlib 1.4, with its targets, cache
+  # entries and find_package answers): configuring stops if cpp-zarr makes a target under a name of zlib's,
+  # touches a cache entry named after zlib or asks find_package for a zlib; the tests check that zlib-ng is
+  # in its own archive, that libcppZarr holds that one zlib and exports none, and that a program linked with
+  # both calls the project's zlib (see tests/parent_project/CMakeLists.txt)
+  parent-project:
+    name: Inside a project with its own zlib (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux,   os: ubuntu-24.04, shell: bash,        generator: Unix Makefiles }
+          - { name: macOS,   os: macos-15,     shell: bash,        generator: Unix Makefiles }
+          - { name: Windows, os: windows-2025, shell: 'msys2 {0}', generator: Ninja }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up MinGW (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          pacboy: gcc:p libgomp:p cmake:p ninja:p python:p
+
+      - name: Set up GCC 13 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew list gcc@13 > /dev/null 2>&1 || brew install gcc@13
+          echo "CC=$(brew --prefix gcc@13)/bin/gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=$(brew --prefix gcc@13)/bin/g++-13" >> "$GITHUB_ENV"
+
+      - name: Configure, build and test
+        run: |
+          cmake -S tests/parent_project -B build-parent -G "${{ matrix.generator }}" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-parent --parallel 4
+          ctest --test-dir build-parent --output-on-failure
 
   matlab:
     name: MATLAB (${{ matrix.name }})
@@ -280,7 +323,7 @@ jobs:
           MSYS2_NM: ${{ runner.os == 'Windows' && format('{0}\ucrt64\bin\nm.exe', steps.msys2.outputs.msys2-location) || '' }}
         run: |
           case "$RUNNER_OS" in
-            Windows) set -- --exports-list .github/scripts/zlib_exports_windows.txt --nm "$MSYS2_NM" mex ;;
+            Windows) set -- --nm "$MSYS2_NM" mex ;;
             macOS)   set -- install/lib/libcppZarr.dylib mex ;;
             *)       set -- install/lib/libcppZarr.so mex ;;
           esac

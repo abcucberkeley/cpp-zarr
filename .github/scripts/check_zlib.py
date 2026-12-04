@@ -10,10 +10,10 @@ For every binary given (files, folders, wheels, zip and tar archives), checks th
   (ZLIB_VERSION, which deflateInit2 and inflateInit2 pass on and c-blosc reports) is there as zlib-ng's
   (default 1.2.11.zlib-ng), and no version string with a forbidden prefix (default "1.3.", stock zlib
   1.3.x) is;
-- no binary exports a zlib symbol, needs one from another library, or names a zlib library to load. Where
-  a library exports every global symbol it holds (a MinGW DLL), --allow-exports lets its zlib exports
-  pass, and --exports-list <file> asks that they be exactly the names in the file (one a line; lines
-  starting with # are comments);
+- no binary exports a zlib symbol, needs one from another library (an undefined symbol, or on Windows a
+  name it imports from a DLL), or names a zlib library to load. (--allow-exports lets zlib exports pass:
+  through 1.8.2 the Windows DLL, whose linker exports every global symbol of a DLL that marks none,
+  exported zlib-ng's 110; since 1.8.3 its zlib-ng is an archive of its own that is kept out of them);
 - no file or folder is named after another zlib (a stale license folder, a bundled libz).
 
 A copy is counted two ways. By its symbols: each of a few zlib functions must be defined exactly once in
@@ -24,7 +24,8 @@ zlib-ng's own (" zlib-ng <version> forked from zlib") once. A holder without a s
 --allow-stripped is given; other binaries without one are checked by zlib's text, exports and needs.
 
 Needs Python 3.8 or later and an nm that reads the binaries: llvm-nm reads ELF, Mach-O and PE; GNU nm
-reads ELF and PE; Apple's nm reads Mach-O. (--nm names one.) Exports of PE files are read here, with no tool.
+reads ELF and PE; Apple's nm reads Mach-O. (--nm names one.) Exports and imports of PE files are read here,
+with no tool.
 
 usage: check_zlib.py [options] <file, folder or archive>...
 exit code: 0 all checks passed, 1 a check failed, 2 usage or tool error
@@ -143,6 +144,52 @@ def pe_exports(data):
     return out
 
 
+def pe_imports(data):
+    # the names imported from other DLLs (the import directory and the delay-load one; by name, not ordinal)
+    pe = struct.unpack_from('<I', data, 0x3c)[0]
+    nsect, optsize = struct.unpack_from('<H', data, pe + 6)[0], struct.unpack_from('<H', data, pe + 20)[0]
+    opt = pe + 24
+    plus = struct.unpack_from('<H', data, opt)[0] == 0x20b
+    dirs = opt + (112 if plus else 96)
+    sects = [struct.unpack_from('<IIII', data, opt + optsize + 40 * i + 8) for i in range(nsect)]
+
+    def off(r):
+        for vsize, vaddr, rawsize, raw in sects:
+            if vaddr <= r < vaddr + max(vsize, rawsize):
+                return raw + r - vaddr
+        raise ValueError('address outside the sections')
+
+    def thunks(rva):
+        size, fmt, ordinal = (8, '<Q', 1 << 63) if plus else (4, '<I', 1 << 31)
+        names, o = [], off(rva)
+        while True:
+            v = struct.unpack_from(fmt, data, o)[0]
+            if not v:
+                return names
+            if not v & ordinal:
+                s = off(v & 0x7fffffff) + 2
+                names.append(data[s:data.index(b'\0', s)].decode('latin-1'))
+            o += size
+    out = []
+    rva = struct.unpack_from('<I', data, dirs + 8)[0]
+    o = off(rva) if rva else None
+    while o is not None:
+        lookup, _, _, name, address = struct.unpack_from('<IIIII', data, o)
+        if not (lookup or name or address):
+            break
+        out += thunks(lookup or address)
+        o += 20
+    rva = struct.unpack_from('<I', data, dirs + 8 * 13)[0]
+    o = off(rva) if rva else None
+    while o is not None:
+        _, name, _, address, lookup = struct.unpack_from('<IIIII', data, o)
+        if not (name or address or lookup):
+            break
+        out += thunks(lookup)
+        o += 32
+    return out
+
+
 def texts(pattern, data):
     return [m.group(1).decode() for m in pattern.finditer(data)]
 
@@ -197,7 +244,7 @@ def check(path, shown, a, nm):
         bad.append('version string ' + ' '.join(stale) + " (code compiled against another zlib's zlib.h, or that zlib itself)")
     # what it offers to and asks of other binaries
     if fmt == 'PE':
-        exported, needed = pe_exports(data), (syms[1] if syms else [])
+        exported, needed = pe_exports(data), (syms[1] if syms else []) + pe_imports(data)
     else:
         e = symbols(nm, ['-g'] if macho else ['-D'], path, macho)
         exported, needed = (e[0], e[1]) if e else ([], [])
@@ -206,15 +253,10 @@ def check(path, shown, a, nm):
     notes.append(f'{len(exported)} exports, {len(exp)} of zlib')
     if a.print_exports and exp:
         notes.append('zlib exports: ' + ' '.join(sorted(exp)))
-    if a.exports_list is not None and holder:
-        more, fewer = sorted(set(exp) - a.exports_list), sorted(a.exports_list - set(exp))
-        if more or fewer:
-            bad.append(f'its zlib exports are not those of the list: {len(more)} more ({", ".join(more[:4])}), '
-                       f'{len(fewer)} fewer ({", ".join(fewer[:4])})')
-    elif exp and not a.allow_exports:
+    if exp and not a.allow_exports:
         bad.append(f'exports {len(exp)} zlib symbols ({", ".join(exp[:3])}...)')
     if need:
-        bad.append(f'refers to {len(need)} zlib symbols it does not define, for another binary to give ({", ".join(need[:4])})')
+        bad.append(f'refers to {len(need)} zlib symbols it does not define or imports them, for another binary to give ({", ".join(need[:4])})')
     named = sorted({m.group(1).decode() for m in LIBRARY_NAME.finditer(data)})
     if named:
         bad.append('names a zlib library to load: ' + ' '.join(named))
@@ -276,20 +318,12 @@ def main():
     p.add_argument('--header-version', default='1.2.11.zlib-ng', help="ZLIB_VERSION of that zlib-ng's zlib.h (default 1.2.11.zlib-ng)")
     p.add_argument('--forbid-version', action='append', help='prefix of version strings and names that may not be there (default 1.3.)')
     p.add_argument('--holder', default=r'libcppZarr', help='regular expression of the base names that hold zlib')
-    p.add_argument('--allow-exports', action='store_true', help='exported zlib symbols do not fail')
-    p.add_argument('--exports-list', help="a file of the zlib symbols the holder must export, no more and no fewer")
+    p.add_argument('--allow-exports', action='store_true', help='exported zlib symbols do not fail (the Windows DLLs through 1.8.2)')
     p.add_argument('--allow-stripped', action='store_true', help='a binary without symbols does not fail')
     p.add_argument('--print-exports', action='store_true', help='print the zlib symbols each binary exports')
     p.add_argument('--nm', help='the nm to use (default llvm-nm if there, else nm)')
     a = p.parse_args()
     a.forbid_version = a.forbid_version or ['1.3.']
-    if a.exports_list is not None:
-        try:
-            with open(a.exports_list) as f:
-                a.exports_list = {line.strip() for line in f if line.strip() and not line.startswith('#')}
-        except OSError as e:
-            print(f'cannot read {a.exports_list}: {e}')
-            sys.exit(2)
     a.holders = 0
     a.named = set()
     nm = a.nm or shutil.which('llvm-nm') or shutil.which('nm')
@@ -307,8 +341,7 @@ def main():
         print(f'FAIL no binary named like {a.holder} among them: nothing held zlib')
         results.append(False)
     failed = results.count(False)
-    what = f'one zlib-ng {a.version} in each of {a.holders} libraries (its exports those of the list)' if a.exports_list is not None else \
-        f'one zlib-ng {a.version} in each of {a.holders} libraries (its exports allowed)' if a.allow_exports else \
+    what = f'one zlib-ng {a.version} in each of {a.holders} libraries (its exports allowed)' if a.allow_exports else \
         f'one private zlib-ng {a.version} in each of {a.holders} libraries'
     print(f'{len(results)} checks, {failed} failed: ' + ('FAIL' if failed else f'{what}, none elsewhere'))
     sys.exit(1 if failed else 0)

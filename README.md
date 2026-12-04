@@ -350,8 +350,9 @@ cppzarr.convert_to_v3('filename.zarr')
 The C++ library can be compiled using the CMakeLists.txt file
 
 ### Prerequisites
-1. c-blosc, c-blosc2, zstd and nlohmann/json are fetched automatically at configure time via CMake FetchContent (each from GitHub, with two mirrors), so an internet connection is required for the first configure. zlib is the zlib-ng that c-blosc2 bundles. On Linux/Mac, libuuid is built from the tarball in the dependencies folder.
+1. c-blosc, c-blosc2, zstd and nlohmann/json are fetched automatically at configure time via CMake FetchContent (each from GitHub, with two mirrors), so an internet connection is required for the first configure. zlib is the zlib-ng that c-blosc2 bundles, built as a static library of cpp-zarr's own (`zlibngstaticCPPZARR`). On Linux/Mac, libuuid is built from the tarball in the dependencies folder.
 2. Currently the only officially supported compiler is gcc on Linux and Mac and MinGW on Windows but others may work
+3. In a project that builds cpp-zarr inside its own build (`add_subdirectory`, FetchContent) and has a zlib of its own: cpp-zarr makes no target named `zlib` or `zlibstatic`, makes no CMake cache entry named after zlib (it neither reads nor changes `ZLIB_INCLUDE_DIR`, `ZLIB_LIBRARY` or `PREFER_EXTERNAL_ZLIB`) and calls no `find_package` for a zlib. `tests/parent_project` is such a project, built and tested in CI.
 
 ### Download and Install
 ````
