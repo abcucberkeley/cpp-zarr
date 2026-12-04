@@ -32,6 +32,21 @@ std::wstring widePath(const std::string &path){
     if(n <= 0) return std::wstring();
     std::wstring wide((size_t)n, L'\0');
     if(MultiByteToWideChar(codePage, flags, path.data(), (int)path.size(), &wide[0], n) != n) return std::wstring();
+    // An extended-length path (\\?\C:\..., \\?\UNC\server\share\...) is given to the file system as it is,
+    // with no change of separators: there '/' is no separator but a character of a name, so that the library's
+    // own joins (folder + "/.zarray", + "/" + a chunk's key, with '/' between its parts) named files that are not
+    // there. Such a path has its '/' turned into '\' and repeated separators made one, after its prefix (which is
+    // also taken written with '/', as the library's folder making writes it). Every other path is as it was.
+    auto separator = [](const wchar_t c){ return c == L'\\' || c == L'/'; };
+    if(wide.size() >= 4 && separator(wide[0]) && separator(wide[1]) && wide[2] == L'?' && separator(wide[3])){
+        std::wstring extended(L"\\\\?\\");
+        extended.reserve(wide.size());
+        for(size_t i = 4; i < wide.size(); i++){
+            if(!separator(wide[i])) extended.push_back(wide[i]);
+            else if(extended.back() != L'\\') extended.push_back(L'\\');
+        }
+        return extended;
+    }
     return wide;
 }
 
