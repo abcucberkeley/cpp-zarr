@@ -166,13 +166,16 @@ jobs:
           esac
           python .github/scripts/check_zlib.py "$LIB" "python/cppzarr/cppzarr$EXT"
 
-  # cpp-zarr built inside a project that has a zlib of its own (stock zlib 1.4, with its targets, cache
-  # entries and find_package answers): configuring stops if cpp-zarr makes a target under a name of zlib's,
-  # touches a cache entry named after zlib or asks find_package for a zlib; the tests check that zlib-ng is
-  # in its own archive, that libcppZarr holds that one zlib and exports none, and that a program linked with
-  # both calls the project's zlib (see tests/parent_project/CMakeLists.txt)
+  # cpp-zarr built inside a project that has a zlib and a zstd of its own (stock zlib 1.4 and zstd 1.5.7,
+  # with their targets, cache entries and find_package answers) and options of its own named BUILD_SHARED,
+  # BUILD_TESTS and the like: configuring stops if cpp-zarr makes a target under a name of zlib's or zstd's,
+  # touches a cache entry named after zlib or zstd or one of those options, or asks find_package for a zlib
+  # or a zstd; the tests check that zlib-ng and zstd are in archives of cpp-zarr's own, that libcppZarr holds
+  # that one zlib (and exports none) and that one zstd, and that a program linked with all of them calls the
+  # project's zlib and zstd. Once with the project's libraries added before cpp-zarr, once after it (see
+  # tests/parent_project/CMakeLists.txt)
   parent-project:
-    name: Inside a project with its own zlib (${{ matrix.name }})
+    name: Inside a project with its own zlib and zstd (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -208,6 +211,11 @@ jobs:
           cmake -S tests/parent_project -B build-parent -G "${{ matrix.generator }}" -DCMAKE_BUILD_TYPE=Release
           cmake --build build-parent --parallel 4
           ctest --test-dir build-parent --output-on-failure
+
+      # (the configure alone: what the other order builds is checked above. One build folder after the other,
+      # as cpp-zarr's CMake unpacks libuuid inside the source tree)
+      - name: Configure with cpp-zarr added first
+        run: cmake -S tests/parent_project -B build-parent-first -G "${{ matrix.generator }}" -DCMAKE_BUILD_TYPE=Release -DPARENT_CPPZARR_FIRST=ON
 
   matlab:
     name: MATLAB (${{ matrix.name }})

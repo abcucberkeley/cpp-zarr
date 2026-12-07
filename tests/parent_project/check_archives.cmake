@@ -1,6 +1,10 @@
 # For tests/parent_project: zlib-ng's code is in cpp-zarr's own archive, once, and in none of the others it
-# links; the project's own zlib archive is another zlib (stock zlib has zcalloc, zlib-ng does not).
-#   cmake -DNM=<nm> -DZLIBNG=<archive> "-DOTHERS=<archive>|<archive>..." -DPARENT=<archive> -P check_archives.cmake
+# links; the project's own zlib archive is another zlib (stock zlib has zcalloc, zlib-ng does not). And the
+# same of zstd: its code is in cpp-zarr's own zstd archive, once, and in none of the others; that archive is
+# zstd 1.6.0 (which has ZSTD_isDeterministicBuild and no ZSTD_copyCCtx), and the project's own is an earlier
+# zstd (the other way round).
+#   cmake -DNM=<nm> -DZLIBNG=<archive> "-DOTHERS=<archive>|<archive>..." -DPARENT=<archive>
+#         -DZSTD=<archive> "-DZSTD_OTHERS=<archive>|<archive>..." -DPARENT_ZSTD=<archive> -P check_archives.cmake
 function(defined archive out)
     execute_process(COMMAND "${NM}" -g "${archive}" OUTPUT_VARIABLE text RESULT_VARIABLE result ERROR_VARIABLE errors)
     if(result)
@@ -56,7 +60,41 @@ if(NOT stock EQUAL 1 OR NOT ng EQUAL 0)
     message("FAIL ${PARENT}: not the project's stock zlib (zcalloc defined ${stock} times, zlibng_version ${ng})")
     set(failed TRUE)
 endif()
+defined("${ZSTD}" names)
+foreach(name ZSTD_versionNumber ZSTD_versionString ZSTD_createCCtx ZSTD_compressCCtx ZSTD_createDCtx ZSTD_decompressDCtx
+        ZSTD_isDeterministicBuild)
+    count("${names}" ${name} n)
+    if(NOT n EQUAL 1)
+        message("FAIL ${ZSTD}: ${name} defined ${n} times (once in zstd 1.6.0)")
+        set(failed TRUE)
+    endif()
+endforeach()
+count("${names}" ZSTD_copyCCtx n)
+if(NOT n EQUAL 0)
+    message("FAIL ${ZSTD}: ZSTD_copyCCtx is defined (zstd before 1.6.0 has it, 1.6.0 does not)")
+    set(failed TRUE)
+endif()
+string(REPLACE "|" ";" ZSTD_OTHERS "${ZSTD_OTHERS}")
+foreach(archive IN LISTS ZSTD_OTHERS)
+    defined("${archive}" names)
+    foreach(name ZSTD_versionNumber ZSTD_versionString ZSTD_createCCtx ZSTD_compressCCtx ZSTD_createDCtx ZSTD_decompressDCtx)
+        count("${names}" ${name} n)
+        if(NOT n EQUAL 0)
+            message("FAIL ${archive}: ${name} is defined (zstd's code is in cpp-zarr's zstd archive alone)")
+            set(failed TRUE)
+        endif()
+    endforeach()
+endforeach()
+defined("${PARENT_ZSTD}" names)
+count("${names}" ZSTD_copyCCtx earlier)
+count("${names}" ZSTD_isDeterministicBuild later)
+count("${names}" ZSTD_versionNumber own)
+if(NOT own EQUAL 1 OR NOT earlier EQUAL 1 OR NOT later EQUAL 0)
+    message("FAIL ${PARENT_ZSTD}: not the project's zstd 1.5.7 (ZSTD_versionNumber defined ${own} times, ZSTD_copyCCtx "
+            "${earlier}, ZSTD_isDeterministicBuild ${later})")
+    set(failed TRUE)
+endif()
 if(failed)
     message(FATAL_ERROR "check_archives: failed")
 endif()
-message("check_archives: zlib-ng in ${ZLIBNG} alone; the project's zlib is its own")
+message("check_archives: zlib-ng in ${ZLIBNG} alone, zstd in ${ZSTD} alone; the project's zlib and zstd are its own")

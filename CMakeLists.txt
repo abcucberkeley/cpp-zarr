@@ -50,7 +50,7 @@ include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=." CPPZARR_HAS_FILE_PREFIX_MAP)
 if(CPPZARR_HAS_FILE_PREFIX_MAP)
     set(CPPZARR_PREFIX_MAPS "${CMAKE_SOURCE_DIR}=." "${CMAKE_BINARY_DIR}=.")
-    foreach(dep CBLOSC CBLOSC2 NLOHMANN_JSON ZSTD)
+    foreach(dep CBLOSC CBLOSC2 NLOHMANN_JSON CPPZARR_ZSTD)
         if(FETCHCONTENT_SOURCE_DIR_${dep})
             get_filename_component(depDir "${FETCHCONTENT_SOURCE_DIR_${dep}}" ABSOLUTE)
             string(TOLOWER ${dep} depName)
@@ -107,20 +107,15 @@ endif()
 
 # ---- Fetched dependencies -------------------------------------------------
 
-# Options consumed by c-blosc / c-blosc2 (must be set before they configure).
-set(BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(BUILD_STATIC ON CACHE BOOL "" FORCE)
-set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
-set(BUILD_FUZZERS OFF CACHE BOOL "" FORCE)
-set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+# What c-blosc and c-blosc2 are built as (static libraries alone: no shared one, no tests, benchmarks, fuzzers
+# or examples) and which zstd, zlib and LZ4 they take is told to them where they are added, by variables of
+# the function that adds them (cppzarr_add_blosc, below), and not through the cache: BUILD_SHARED,
+# BUILD_STATIC, BUILD_TESTS, BUILD_BENCHMARKS, BUILD_FUZZERS and BUILD_EXAMPLES, and the entries a search for
+# zstd reads (ZSTD_INCLUDE_DIR, ZSTD_LIBRARY, ZSTD_DIR), are names that a project which builds cpp-zarr inside
+# its own build has for itself, and through 1.8.3 cpp-zarr overwrote them in the cache.
 # zstd: one copy for the whole library, built here from zstd's own release (zstdstaticCPPZARR, below), and
-# neither of the copies c-blosc and c-blosc2 bundle (1.5.6 and 1.5.7). Both take it as an external zstd:
-# PREFER_EXTERNAL_ZSTD makes them look for one, and what their searches would find is given below, so that
-# they search nothing and can find no other zstd on the machine. The reader and writer call it too (the zstd
-# codec itself).
-set(DEACTIVATE_ZSTD OFF CACHE BOOL "" FORCE)
-set(PREFER_EXTERNAL_ZSTD ON CACHE BOOL "" FORCE)
+# neither of the copies c-blosc and c-blosc2 bundle (1.5.6 and 1.5.7). Both are told that a zstd was found,
+# this one, and search for none. The reader and writer call it too (the zstd codec itself).
 # zlib: one copy for the whole library too, zlib-ng 2.0.7 built to stand in for zlib (ZLIB_COMPAT: zlib's
 # function names and zlib.h), compiled here from the sources c-blosc2 bundles, as a static library of this
 # build (zlibngstaticCPPZARR, below). c-blosc and c-blosc2 take it in place of their bundled copies (zlib
@@ -155,8 +150,14 @@ FetchContent_Declare(nlohmann_json
              https://distfiles.gentoo.org/distfiles/14/nlohmann_json-3.12.0.tar.gz
              https://distfiles.macports.org/nlohmann-json/json-3.12.0.tar.gz
     URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187)
-# (zstd's release tarball; GitHub serves the repository as meta/zstd, facebook/zstd redirecting there)
-FetchContent_Declare(zstd
+# (zstd's release tarball; GitHub serves the repository as meta/zstd, facebook/zstd redirecting there. Under
+# a name of cpp-zarr's own: FetchContent keeps one download per name for a whole build, the first one declared,
+# and it adds a download's CMake project only where it is first made available. Under the name zstd, which
+# cpp-zarr took through 1.8.3, a project with a zstd of its own under that name gave cpp-zarr its zstd, of
+# whatever version (the configure stopped unless it was 1.6.0), when it came first; and when cpp-zarr came
+# first, that project's zstd was this tarball, with zstd's own CMake project never added, so that its zstd
+# targets were not there.)
+FetchContent_Declare(cppzarr_zstd
     URL      https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
              https://distfiles.gentoo.org/distfiles/45/zstd-1.6.0.tar.gz
              https://sources.buildroot.net/zstd/zstd-1.6.0.tar.gz
@@ -173,11 +174,11 @@ FetchContent_Declare(zstd
 # every global symbol, as MinGW's linker does for a DLL whose code marks none for export. Its tracing hooks are
 # off (ZSTD_TRACE=0): where there are weak symbols (ELF) they are references that another binary of the
 # process could define.
-FetchContent_GetProperties(zstd)
-if(NOT zstd_POPULATED)
-    FetchContent_Populate(zstd)
+FetchContent_GetProperties(cppzarr_zstd)
+if(NOT cppzarr_zstd_POPULATED)
+    FetchContent_Populate(cppzarr_zstd)
 endif()
-set(CPPZARR_ZSTD_DIR "${zstd_SOURCE_DIR}/lib")
+set(CPPZARR_ZSTD_DIR "${cppzarr_zstd_SOURCE_DIR}/lib")
 file(STRINGS "${CPPZARR_ZSTD_DIR}/zstd.h" CPPZARR_ZSTD_VERSION REGEX "^#define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) +[0-9]+")
 string(REGEX REPLACE "[^0-9;]+" "" CPPZARR_ZSTD_VERSION "${CPPZARR_ZSTD_VERSION}")
 string(REPLACE ";" "." CPPZARR_ZSTD_VERSION "${CPPZARR_ZSTD_VERSION}")
@@ -202,25 +203,23 @@ target_include_directories(zstdstaticCPPZARR PUBLIC "${CPPZARR_ZSTD_DIR}")
 set_target_properties(zstdstaticCPPZARR PROPERTIES C_VISIBILITY_PRESET hidden C_STANDARD 99 C_EXTENSIONS ON)
 target_compile_definitions(zstdstaticCPPZARR PRIVATE ZSTD_TRACE=0)
 
-# What c-blosc's and c-blosc2's searches for zstd find: their find modules (cmake/FindZstd.cmake,
-# cmake/FindZSTD.cmake) take ZSTD_INCLUDE_DIR and ZSTD_LIBRARY as found when they are set, and c-blosc2,
-# which first asks for a zstd CMake package (find_package(ZSTD CONFIG NAMES zstd)), is given one of this
-# build's that defines nothing, in ZSTD_DIR: without it, it would take a zstd package installed on the
-# machine. Each then links ZSTD_LIBRARY, this build's target, and compiles none of its bundled zstd.
-# (ZSTD_LIBRARY is a STRING: an untyped cache entry given to find_library can be turned into a path.)
-set(ZSTD_INCLUDE_DIR "${CPPZARR_ZSTD_DIR}" CACHE PATH "zstd's headers for c-blosc and c-blosc2: this build's" FORCE)
-set(ZSTD_LIBRARY zstdstaticCPPZARR CACHE STRING "zstd's library for c-blosc and c-blosc2: this build's target" FORCE)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/zstd_package/zstdConfig.cmake"
-    "# cpp-zarr's zstd is its target zstdstaticCPPZARR (see cpp-zarr's CMakeLists.txt): nothing to define here\n")
-set(ZSTD_DIR "${CMAKE_CURRENT_BINARY_DIR}/zstd_package" CACHE PATH "The zstd package c-blosc2 finds: this build's" FORCE)
-
-# c-blosc and c-blosc2 are added from a function, so that what answers their questions about zlib is that
-# function's variables alone. A project that builds cpp-zarr inside its own build may have a zlib of its
-# own, with targets named zlib and zlibstatic, and ZLIB_INCLUDE_DIR, ZLIB_LIBRARY and PREFER_EXTERNAL_ZLIB
-# in the cache for its other dependencies. So cpp-zarr makes, reads and changes no cache entry for zlib,
-# makes no target under a name of zlib's, and calls no find_package for a zlib (which such a project
-# could answer with its own: through the cache, a FetchContent redirection or a dependency provider). In
-# the function:
+# c-blosc and c-blosc2 are added from a function, so that what answers their questions about how to build
+# and about zstd, zlib and LZ4 is that function's variables alone. A project that builds cpp-zarr inside its
+# own build may have a zlib and a zstd of its own, with targets named zlib and zlibstatic, libzstd_static or
+# zstd::libzstd, and ZLIB_INCLUDE_DIR, ZLIB_LIBRARY, PREFER_EXTERNAL_ZLIB, ZSTD_INCLUDE_DIR, ZSTD_LIBRARY and
+# ZSTD_DIR in the cache for its other dependencies, and options of its own named BUILD_SHARED, BUILD_TESTS
+# and the like. So cpp-zarr makes, reads and changes no cache entry for zlib or zstd and none of the six
+# BUILD_ options, makes no target under a name of zlib's or zstd's, and calls no find_package for a zlib or a
+# zstd (which such a project could answer with its own: through the cache, a FetchContent redirection or a
+# dependency provider). In the function:
+# - The six BUILD_ options are variables: static libraries alone. (They hide cache entries of those names,
+#   whatever their values, from the two projects, and neither project's option() makes one.)
+# - PREFER_EXTERNAL_ZSTD is off for both projects, so that neither calls find_package for a zstd (c-blosc's
+#   find module and c-blosc2's search for a zstd package, which a zstd package on the machine or of such a
+#   project answered), and DEACTIVATE_ZSTD is off. Both are told that a zstd was found (ZSTD_FOUND), which
+#   their blosc/CMakeLists.txt then take from ZSTD_INCLUDE_DIR and ZSTD_LIBRARY, compiling none of their
+#   bundled zstd. (c-blosc2 links a target zstd::libzstd instead where there is one, as after such a project's
+#   find_package(zstd): cpp-zarr's own is put in its place, below.)
 # - PREFER_EXTERNAL_ZLIB is off for both projects, so that neither calls find_package for a zlib, and
 #   DEACTIVATE_ZLIB is off. (They are variables here, which hide cache entries of those names from the two
 #   projects. c-blosc asks for CMake 2.8.12's policies, under which its option() would drop such a variable
@@ -246,6 +245,17 @@ function(cppzarr_add_blosc)
     # project's variables of those names would reach their libraries' links and include paths)
     set(LIBS "")
     set(BLOSC_INCLUDE_DIRS "")
+    set(BUILD_SHARED OFF)
+    set(BUILD_STATIC ON)
+    set(BUILD_TESTS OFF)
+    set(BUILD_BENCHMARKS OFF)
+    set(BUILD_FUZZERS OFF)
+    set(BUILD_EXAMPLES OFF)
+    set(DEACTIVATE_ZSTD OFF)
+    set(PREFER_EXTERNAL_ZSTD OFF)
+    set(ZSTD_FOUND TRUE)
+    set(ZSTD_INCLUDE_DIR "${CPPZARR_ZSTD_DIR}")
+    set(ZSTD_LIBRARY zstdstaticCPPZARR)
     set(DEACTIVATE_ZLIB OFF)
     set(PREFER_EXTERNAL_ZLIB OFF)
     set(PREFER_EXTERNAL_LZ4 OFF)
@@ -353,16 +363,55 @@ target_compile_definitions(blosc2_static PRIVATE ZLIB_COMPAT)
 foreach(lib blosc_static blosc2_static)
     target_include_directories(${lib} BEFORE PRIVATE "${CPPZARR_ZLIB_INCLUDE_DIR}")
 endforeach()
+# (the first folder of a target's own include path, in the order it is compiled with, that holds the header)
+function(cppzarr_first_folder_with header target out)
+    get_target_property(includes ${target} INCLUDE_DIRECTORIES)
+    set(first "")
+    foreach(folder IN LISTS includes)
+        if(first STREQUAL "" AND EXISTS "${folder}/${header}")
+            set(first "${folder}")
+        endif()
+    endforeach()
+    set(${out} "${first}" PARENT_SCOPE)
+endfunction()
 
-# Both blosc libraries use this build's zstd: each falls back to its bundled copy, with no error, when its
-# search for an external one finds nothing
+# Both blosc libraries use this build's zstd, and no other. c-blosc2 links a target named zstd::libzstd in
+# place of the library it is given wherever such a target is there (blosc/CMakeLists.txt: a zstd package that
+# a project building cpp-zarr inside its own found, or made, before): this build's target is put back in its
+# place, in what blosc2_static links and in what it passes on to what links it. And zstd's folder comes first
+# on each library's include path, as zlib's does, ahead of the folders such a project's directory gives every
+# target under it (a zstd.h there would be compiled against with no error; of headers that folder holds
+# zstd.h, zdict.h and zstd_errors.h alone).
+foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+    get_target_property(cppzarrBlosc2Links blosc2_static ${property})
+    if(cppzarrBlosc2Links)
+        # (whole entries, between the list's separators)
+        set(cppzarrBlosc2Links ";${cppzarrBlosc2Links};")
+        string(REPLACE ";zstd::libzstd;" ";zstdstaticCPPZARR;" cppzarrBlosc2Links "${cppzarrBlosc2Links}")
+        string(REPLACE ";$<LINK_ONLY:zstd::libzstd>;" ";$<LINK_ONLY:zstdstaticCPPZARR>;" cppzarrBlosc2Links "${cppzarrBlosc2Links}")
+        string(LENGTH "${cppzarrBlosc2Links}" cppzarrBlosc2Length)
+        math(EXPR cppzarrBlosc2Length "${cppzarrBlosc2Length} - 2")
+        string(SUBSTRING "${cppzarrBlosc2Links}" 1 ${cppzarrBlosc2Length} cppzarrBlosc2Links)
+        set_property(TARGET blosc2_static PROPERTY ${property} "${cppzarrBlosc2Links}")
+    endif()
+endforeach()
+foreach(lib blosc_static blosc2_static)
+    target_include_directories(${lib} BEFORE PRIVATE "${CPPZARR_ZSTD_DIR}")
+endforeach()
+# Each compiles and includes none of its bundled zstd (which it falls back to, with no error, when it is not
+# told that one was found), links zstdstaticCPPZARR and no other zstd, and takes zstd.h from this build's zstd
+# first
 foreach(lib blosc_static blosc2_static)
     get_target_property(libSources ${lib} SOURCES)
     get_target_property(libIncludes ${lib} INCLUDE_DIRECTORIES)
     get_target_property(libLinks ${lib} LINK_LIBRARIES)
-    if("${libSources};${libIncludes}" MATCHES "internal-complibs/zstd" OR NOT ";${libLinks};" MATCHES ";zstdstaticCPPZARR;")
-        message(FATAL_ERROR "${lib} does not take cpp-zarr's zstd ${CPPZARR_ZSTD_VERSION} (zstdstaticCPPZARR): "
-                            "it links ${libLinks}, or compiles or includes its bundled zstd")
+    cppzarr_first_folder_with(zstd.h ${lib} libZstdH)
+    if("${libSources};${libIncludes}" MATCHES "internal-complibs/zstd" OR NOT ";${libLinks};" MATCHES ";zstdstaticCPPZARR;"
+       OR ";${libLinks};" MATCHES ";(zstd::[^;]*|zstd|-lzstd|[^;]*libzstd[^;]*)(;|$)"
+       OR NOT "${libZstdH}" STREQUAL "${CPPZARR_ZSTD_DIR}")
+        message(FATAL_ERROR "${lib} does not take cpp-zarr's zstd ${CPPZARR_ZSTD_VERSION} alone (zstdstaticCPPZARR, "
+                            "${CPPZARR_ZSTD_DIR}): it links ${libLinks}, takes zstd.h from \"${libZstdH}\", "
+                            "or compiles or includes its bundled zstd")
     endif()
 endforeach()
 message(STATUS "zstd ${CPPZARR_ZSTD_VERSION} (zstdstaticCPPZARR) for c-blosc, c-blosc2 and cpp-zarr")
@@ -374,22 +423,11 @@ message(STATUS "zstd ${CPPZARR_ZSTD_VERSION} (zstdstaticCPPZARR) for c-blosc, c-
 # with no error). Neither project was configured to search for a zlib or to leave zlib out, and c-blosc2's
 # config.h says zlib-ng. Each takes another zlib, or its bundled one, with no error when its options and
 # variables come out otherwise.
-# (the first folder of a target's own include path, in the order it is compiled with, that holds a zlib.h)
-function(cppzarr_first_zlib_h target out)
-    get_target_property(includes ${target} INCLUDE_DIRECTORIES)
-    set(first "")
-    foreach(folder IN LISTS includes)
-        if(first STREQUAL "" AND EXISTS "${folder}/zlib.h")
-            set(first "${folder}")
-        endif()
-    endforeach()
-    set(${out} "${first}" PARENT_SCOPE)
-endfunction()
 foreach(lib blosc_static blosc2_static)
     get_target_property(libSources ${lib} SOURCES)
     get_target_property(libIncludes ${lib} INCLUDE_DIRECTORIES)
     get_target_property(libLinks ${lib} LINK_LIBRARIES)
-    cppzarr_first_zlib_h(${lib} libZlibH)
+    cppzarr_first_folder_with(zlib.h ${lib} libZlibH)
     if("${libSources};${libIncludes}" MATCHES "internal-complibs/zlib" OR NOT ";${libLinks};" MATCHES ";zlibngstaticCPPZARR;"
        OR ";${libLinks};" MATCHES ";(ZLIB::[^;]*|zlib-ng::[^;]*|zlib|zlibstatic|z|z-ng|-lz|-lz-ng|[^;]*libz[^;]*)(;|$)"
        OR NOT "${libZlibH}" STREQUAL "${CPPZARR_ZLIB_INCLUDE_DIR}")
@@ -420,6 +458,33 @@ foreach(project cblosc cblosc2)
         message(FATAL_ERROR "${project} was configured with PREFER_EXTERNAL_ZLIB \"${searches}\", DEACTIVATE_ZLIB "
                             "\"${without}\" and PREFER_EXTERNAL_LZ4 \"${searchesLz4}\", not off: it may have searched "
                             "for a zlib or an LZ4, or is built without zlib")
+    endif()
+    # (and the same of zstd, and of what is built: each project's directory saw this build's values of the
+    # options, not a cache entry's of a project that builds cpp-zarr inside its own)
+    get_directory_property(searchesZstd DIRECTORY "${${project}_SOURCE_DIR}" DEFINITION PREFER_EXTERNAL_ZSTD)
+    get_directory_property(withoutZstd DIRECTORY "${${project}_SOURCE_DIR}" DEFINITION DEACTIVATE_ZSTD)
+    if(searchesZstd OR withoutZstd)
+        message(FATAL_ERROR "${project} was configured with PREFER_EXTERNAL_ZSTD \"${searchesZstd}\" and DEACTIVATE_ZSTD "
+                            "\"${withoutZstd}\", not off: it may have searched for a zstd, or is built without zstd")
+    endif()
+    get_directory_property(buildsStatic DIRECTORY "${${project}_SOURCE_DIR}" DEFINITION BUILD_STATIC)
+    set(buildsMore "")
+    foreach(option BUILD_SHARED BUILD_TESTS BUILD_BENCHMARKS BUILD_FUZZERS BUILD_EXAMPLES)
+        get_directory_property(value DIRECTORY "${${project}_SOURCE_DIR}" DEFINITION ${option})
+        if(value)
+            list(APPEND buildsMore "${option}=${value}")
+        endif()
+    endforeach()
+    if(NOT buildsStatic OR buildsMore)
+        message(FATAL_ERROR "${project} was configured with BUILD_STATIC \"${buildsStatic}\" and ${buildsMore}: cpp-zarr "
+                            "builds its static library alone")
+    endif()
+endforeach()
+# (c-blosc and c-blosc2 are built with zstd: their config.h files say so)
+foreach(project cblosc cblosc2)
+    file(STRINGS "${${project}_BINARY_DIR}/blosc/config.h" cppzarrBloscZstd REGEX "^#define HAVE_ZSTD ")
+    if(NOT cppzarrBloscZstd)
+        message(FATAL_ERROR "${project} is not configured with zstd: ${${project}_BINARY_DIR}/blosc/config.h does not define HAVE_ZSTD")
     endif()
 endforeach()
 file(STRINGS "${cblosc2_BINARY_DIR}/blosc/config.h" cppzarrBlosc2Zlib REGEX "^#define HAVE_ZLIB(_NG)? ")
@@ -492,9 +557,16 @@ target_include_directories(cppZarr_shared PRIVATE
 # (and zlib-ng's zlib.h first, ahead of a parent directory's folders, as for the blosc libraries: the reader and
 # writer refuse to compile against another)
 target_include_directories(cppZarr_shared BEFORE PRIVATE "${CPPZARR_ZLIB_INCLUDE_DIR}")
-cppzarr_first_zlib_h(cppZarr_shared cppzarrZlibH)
+cppzarr_first_folder_with(zlib.h cppZarr_shared cppzarrZlibH)
 if(NOT "${cppzarrZlibH}" STREQUAL "${CPPZARR_ZLIB_INCLUDE_DIR}")
     message(FATAL_ERROR "libcppZarr does not take zlib.h from cpp-zarr's zlib-ng (${CPPZARR_ZLIB_INCLUDE_DIR}) first, but from \"${cppzarrZlibH}\"")
+endif()
+# (and zstd.h, this build's zstd's: the reader and writer refuse to compile against one before 1.6.0, and
+# against a later one would be compiled with no error)
+target_include_directories(cppZarr_shared BEFORE PRIVATE "${CPPZARR_ZSTD_DIR}")
+cppzarr_first_folder_with(zstd.h cppZarr_shared cppzarrZstdH)
+if(NOT "${cppzarrZstdH}" STREQUAL "${CPPZARR_ZSTD_DIR}")
+    message(FATAL_ERROR "libcppZarr does not take zstd.h from cpp-zarr's zstd (${CPPZARR_ZSTD_DIR}) first, but from \"${cppzarrZstdH}\"")
 endif()
 
 # Link against the fetched static libraries by target name.
@@ -623,8 +695,8 @@ install(DIRECTORY ${nlohmann_json_SOURCE_DIR}/include/nlohmann
 
 # ---- Round-trip smoke tests (write random data, read it back, verify) ------
 # Enable with -DCPPZARR_BUILD_TESTS=ON, then run `ctest` in the build dir.
-# (BUILD_TESTS is forced OFF above for the bundled blosc deps, so this uses a
-# project-specific option name to avoid clashing with it.)
+# (Under a name of cpp-zarr's own: BUILD_TESTS is c-blosc's and c-blosc2's option, and many
+# other projects'.)
 option(CPPZARR_BUILD_TESTS "Build and register the round-trip smoke tests" OFF)
 if(CPPZARR_BUILD_TESTS)
     enable_testing()
