@@ -814,6 +814,141 @@ int main(int argc, char** argv){
                 if (!ok) failures++;
             }
 #ifdef __linux__
+            // A chunk file that opens and has a size but cannot be read: the read fails with an error that
+            // names it. (Here a link to a file of sysfs whose size is a page and whose read fails: the loopback
+            // interface's phys_port_id or speed. A folder in a chunk file's place on storage that gives a
+            // folder a small size is another such file, and so is a file whose read the storage fails.)
+            // Through 1.8.3 the reader's own read of a chunk file was not checked: what its buffer held
+            // before, the stored bytes of the chunk the thread read last, went to the decoder, and where the
+            // size covered them the chunk read as that other chunk, with no error. So: an array of four
+            // chunks along x, each of its own elements and of fewer stored bytes than a page, read by one
+            // thread.
+            if (!sharded){
+                const char* unreadable = nullptr;
+                for (const char* f : {"/sys/class/net/lo/phys_port_id", "/sys/class/net/lo/speed"}){
+                    const int fd = ::open(f, O_RDONLY);
+                    if (fd < 0) continue;
+                    struct stat st;
+                    char one;
+                    const bool fits = fstat(fd, &st) == 0 && st.st_size == 4096 && ::read(fd, &one, 1) < 0;
+                    close(fd);
+                    if (fits){ unreadable = f; break; }
+                }
+                // (and a link to it can be made in the test's folder)
+                if (unreadable){
+                    const std::string probe = dir + std::string("/rt_unreadable_link");
+                    std::error_code lec;
+                    std::filesystem::remove(probe, lec);
+                    std::filesystem::create_symlink(unreadable, probe, lec);
+                    if (lec) unreadable = nullptr;
+                    std::filesystem::remove(probe, lec);
+                }
+                if (!unreadable)
+                    std::printf("    (no file of sysfs here that has a size and cannot be read, or no link to one can be made in the test's folder: "
+                                "the check of such a chunk file is left out)\n");
+                else {
+                    total++;
+                    const V sshape = {64, 16, 16};
+                    const uint64_t sn = sshape[0]*sshape[1]*sshape[2];
+                    const std::string spath = dir + std::string("/rt_unreadable.zarr");
+                    bool ok = false;
+                    std::string note;
+                    try {
+                        std::error_code ec; std::filesystem::remove_all(spath, ec);
+                        std::vector<uint16_t> S(sn);
+                        for (uint64_t i = 0; i < sn; i++) S[i] = (uint16_t)(1000*(1 + (i % 64)/16) + (i/64) % 97);
+                        zarr Zw;
+                        Zw.set_fileName(spath);
+                        Zw.set_order("F"); Zw.set_cname("lz4"); Zw.set_dtype("<u2"); Zw.set_fill_value("7");
+                        Zw.set_shape(sshape);
+                        Zw.set_dimension_separator("."); Zw.set_chunks({16, 16, 16});
+                        Zw.write_zarray();
+                        Zw.set_chunkInfo(zeros, sshape);
+                        if (parallelWriteZarr(Zw, S.data(), zeros, sshape, sshape, 16, false, false, false))
+                            throw std::string("write: ") + Zw.get_errString();
+                        std::vector<uint16_t> got;
+                        std::string why;
+                        auto readS = [&]{
+                            omp_set_num_threads(1);
+                            zarr Zr(spath);
+                            Zr.set_chunkInfo(zeros, sshape);
+                            got.assign(sn, 0);
+                            const uint8_t rc = parallelReadZarr(Zr, got.data(), zeros, sshape, sshape, 16, true, false, false, &fill);
+                            why = Zr.get_errString();
+                            omp_set_num_threads(threadsWere);
+                            return rc;
+                        };
+                        bool small = true;
+                        for (int c = 0; c < 4; c++) small = std::filesystem::file_size(spath + "/" + std::to_string(c) + ".0.0") < 4096 && small;
+                        ok = small && readS() == 0 && got == S;
+                        if (!ok) note = small ? "the array did not read as written" : "its chunk files are not smaller than a page";
+                        for (int c = 0; c < 4 && ok; c++){
+                            const std::string key = std::to_string(c) + ".0.0", f = spath + "/" + key;
+                            std::filesystem::rename(f, f + ".kept");
+                            std::filesystem::create_symlink(unreadable, f);
+                            const uint8_t rc = readS();
+                            ok = rc != 0 && why.find("rt_unreadable.zarr") != std::string::npos && why.find(key) != std::string::npos;
+                            if (!ok) note = "chunk " + key + ": " + (rc ? why : std::string("read with no error, ") +
+                                                                         (got == S ? "as written" : "and other elements than were written"));
+                            std::filesystem::remove(f);
+                            std::filesystem::rename(f + ".kept", f);
+                        }
+                        if (ok){
+                            ok = readS() == 0 && got == S;
+                            if (!ok) note = "the array did not read as written afterwards";
+                        }
+                        std::filesystem::remove_all(spath, ec);
+                    }
+                    catch (const std::string& e) { ok = false; note = e; }
+                    catch (const std::exception& e) { ok = false; note = e.what(); }
+                    std::printf("%s  a chunk file that has a size and cannot be read fails the read with an error that names it%s%s\n",
+                                ok ? "PASS" : "FAIL", ok ? "" : ": ", note.c_str());
+                    if (!ok) failures++;
+                }
+            }
+#endif
+            // A folder in its place, which Linux and macOS open for reading (Windows refuses): a read fails with
+            // an error that names the file, and the reads after it read right. Through 1.8.3 a read of a chunk
+            // file's folder failed with "Read error: std::bad_alloc" where the folder has no size to read
+            // (tmpfs, NFS) or a huge one (ext4), and left the buffer of the thread that read it with room and
+            // no memory: the next read that got that buffer wrote a chunk file's bytes through a null
+            // pointer. So the array is read first (the threads then have their buffers), and after the
+            // folder is gone again with as many threads as before, so that every buffer is used again.
+            // (the array written again: the failed crop write may have written some of its other chunks)
+            try { make(path, sharded); }
+            catch (const std::string& e) { std::fprintf(stderr, "    %s\n", e.c_str()); }
+            {
+                std::vector<uint16_t> got;
+                std::string why;
+                bool before = true;
+                for (int threads : {4, 1}) before = readAll(path, threads, got, why) == 0 && got == A && before;
+                std::error_code ec;
+                std::filesystem::rename(file, file + ".kept", ec);
+                std::filesystem::create_directories(file + "/in", ec);
+                for (int threads : {1, 4}){
+                    total++;
+                    // (twice: the second read of a thread is the one that found the first one's leftovers)
+                    bool ok = before && !ec;
+                    for (int again = 0; again < 2; again++){
+                        const uint8_t rc = readAll(path, threads, got, why);
+                        const bool named = rc != 0 && why.find(std::filesystem::path(path).filename().string()) != std::string::npos &&
+                                           why.find(sharded ? "c/1/0/0" : "1.0.0") != std::string::npos;
+                        if (!named) std::fprintf(stderr, "    a folder in the %s's place: rc %d, %s\n", kind, (int)rc, rc ? why.c_str() : "read with no error");
+                        ok = ok && named;
+                    }
+                    std::printf("%s  a folder in a %s's place fails the read with an error that names it (%d thread%s)\n", ok ? "PASS" : "FAIL", kind,
+                                threads, threads > 1 ? "s" : "");
+                    if (!ok) failures++;
+                }
+                std::filesystem::remove_all(file, ec);
+                std::filesystem::rename(file + ".kept", file, ec);
+                total++;
+                bool ok = !ec;
+                for (int threads : {4, 1, 4}) ok = readAll(path, threads, got, why) == 0 && got == A && ok;
+                std::printf("%s  and with the folder gone the %ss read as before\n", ok ? "PASS" : "FAIL", kind);
+                if (!ok) failures++;
+            }
+#ifdef __linux__
             // too many open files, in a child process (the limit lowered to the lowest free descriptor, then
             // with 3 and 64 to spare): an error, or with descriptors to spare the right data; never fill values
             // (the array written again: the failed crop write may have written some of its other chunks)

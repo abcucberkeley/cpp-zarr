@@ -567,10 +567,14 @@ struct ReadScratch {
     // Room for at least n bytes; when it has to grow it takes least at once (as much as
     // any chunk of the array can need): a buffer that grows from call to call is mapped
     // and unmapped again each time, which stalls every thread of the process
+    // (While a buffer is made anew there is none, and no room: should the new one not be had (no memory),
+    // the room the old one had must not be taken for a buffer by the thread's next read, which gets this
+    // ReadScratch again: that read wrote a chunk's stored bytes through a null pointer.)
     uint8_t* storedBuffer(const uint64_t n, const uint64_t least){
         if(storedCap < n){
             const uint64_t cap = std::max(n, least);
             stored.reset();
+            storedCap = 0;
             stored.reset(new uint8_t[cap]);
             storedCap = cap;
         }
@@ -579,6 +583,7 @@ struct ReadScratch {
     uint8_t* decodedBuffer(const uint64_t n){
         if(decodedCap < n){
             decoded.reset();
+            decodedCap = 0;
             decoded.reset(new uint8_t[n]);
             decodedCap = n;
         }
@@ -587,6 +592,7 @@ struct ReadScratch {
     uint8_t* partBuffer(const uint64_t n){
         if(partCap < n){
             part.reset();
+            partCap = 0;
             part.reset(new uint8_t[n]);
             partCap = n;
         }
@@ -1824,9 +1830,40 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
             }
             file.seekg(0, std::ios::end);
             fileLen = (int64_t)file.tellg();
-            data = alloc((uint64_t)fileLen);
-            file.seekg(0, std::ios::beg);
-            file.read(reinterpret_cast<char*>(data), fileLen);
+            // A file whose size cannot be told, whose bytes there is no memory for, or that cannot be read
+            // to its end is an error that names it. (A folder in the chunk file's place is such a file: Linux
+            // and macOS open one for reading, where Windows refuses. It has no size (-1 here, on tmpfs and
+            // NFS), a huge one, or a small one of which nothing can be read. The first two ended the read
+            // with "Read error: std::bad_alloc" and left the thread's buffer as storedBuffer tells; after
+            // the last the bytes the buffer held before, another chunk's, went to the decoder.)
+            bool got = fileLen >= 0, memory = true;
+            if(got){
+                try{
+                    data = alloc((uint64_t)fileLen);
+                }
+                // (all it throws is new's std::bad_alloc; caught as anything, as a catch by that type makes
+                // the Windows DLL export the type's information, two names more)
+                catch(...){
+                    got = memory = false;
+                }
+            }
+            if(got){
+                file.seekg(0, std::ios::beg);
+                file.read(reinterpret_cast<char*>(data), fileLen);
+                got = !file.fail();
+            }
+            if(!got){
+            #ifndef _WIN32
+                struct stat st;
+                const bool folder = stat(fileName.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+            #else
+                const bool folder = false;
+            #endif
+                if(folder) fail("The chunk file "+fileName+" could not be opened ("+openFailure(EISDIR)+")\n");
+                else if(!memory) fail("The chunk file "+fileName+" could not be read (no memory for its "+std::to_string(fileLen)+" bytes)\n");
+                else fail("The chunk file "+fileName+" could not be read (it may be damaged, or not match the array's metadata)\n");
+                return -2;
+            }
         }
         else{
             fileName = Zarr.get_fileName()+"/"+subfolderName+"/"+Zarr.chunkKey(Zarr.chunkNameToShardName(name));

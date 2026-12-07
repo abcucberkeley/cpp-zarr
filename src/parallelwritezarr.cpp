@@ -148,13 +148,17 @@ struct WriteScratch {
     void buffers(const uint64_t n, const uint64_t nc){
         used = true;
         if(n <= (1 << 20)) dropBig();
+        // (no buffer and no room while one is made anew: should it not be had, the next write of the thread,
+        // which gets these buffers again, must not take the old one's room for a buffer)
         if(uncCap < n){
             unc.reset();
+            uncCap = 0;
             unc.reset(new uint8_t[n]);
             uncCap = n;
         }
         if(compCap < nc){
             comp.reset();
+            compCap = 0;
             comp.reset(new uint8_t[nc]);
             compCap = nc;
         }
