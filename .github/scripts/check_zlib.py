@@ -8,20 +8,28 @@ For every binary given (files, folders, wheels, zip and tar archives), checks th
   runtimes) holds none;
 - nothing in the holder was compiled against another zlib's zlib.h: the version a zlib.h gives its users
   (ZLIB_VERSION, which deflateInit2 and inflateInit2 pass on and c-blosc reports) is there as zlib-ng's
-  (default 1.2.11.zlib-ng), and no version string with a forbidden prefix (default "1.3.", stock zlib
-  1.3.x) is;
+  (default 1.2.11.zlib-ng), and no version string of a forbidden version is, in any binary (default 1.2, 1.3
+  and 1.4: stock zlib 1.2.x, 1.3, 1.3.x and 1.4. A version is forbidden with everything under it: 1.4 is
+  "1.4" and "1.4.1", and not "1.40". Version strings are two to four numbers: stock zlib's are "1.3", "1.4",
+  "1.3.1" and "1.2.3.4"; two numbers alone only right after the end of another string);
 - no binary exports a zlib symbol, needs one from another library (an undefined symbol, or on Windows a
   name it imports from a DLL), or names a zlib library to load. (--allow-exports lets zlib exports pass:
   through 1.8.2 the Windows DLL, whose linker exports every global symbol of a DLL that marks none,
   exported zlib-ng's 110; since 1.8.3 its zlib-ng is an archive of its own that is kept out of them);
 - no file or folder is named after another zlib (a stale license folder, a bundled libz).
 
-A copy is counted two ways. By its symbols: each of a few zlib functions must be defined exactly once in
+A copy is counted three ways. By its symbols: each of a few zlib functions must be defined exactly once in
 the holder (twice means two copies linked in) and nowhere else, a few names only zlib-ng has must be
-defined once, and a few only stock zlib has must not be defined. And by its text: the copyright strings
+defined once, and a few only stock zlib has must not be defined. By its text: the copyright strings
 that deflate and inflate each keep (" deflate <version> Copyright ...") must be there once each, and
-zlib-ng's own (" zlib-ng <version> forked from zlib") once. A holder without a symbol table fails unless
---allow-stripped is given; other binaries without one are checked by zlib's text, exports and needs.
+zlib-ng's own (" zlib-ng <version> forked from zlib") once. And by its tables: the base distances and base
+lengths that inflate decodes with (inftrees.c, the same numbers in every zlib and zlib-ng) must be there
+once each in the holder and not at all elsewhere, and deflate's extra distance bits (trees.c) not at all
+elsewhere. The tables are what is left to see of a zlib in a binary without a symbol table whose link
+dropped the data nothing refers to (-Wl,--gc-sections, -dead_strip), the copyright strings among it: such
+a binary showed no symbol and no text, and passed. A holder without a symbol table fails unless
+--allow-stripped is given (its copies are then counted by text and tables); other binaries without one are
+checked by zlib's text, tables, version strings, exports and needs.
 
 Needs Python 3.8 or later and an nm that reads the binaries: llvm-nm reads ELF, Mach-O and PE; GNU nm
 reads ELF and PE; Apple's nm reads Mach-O. (--nm names one.) Exports and imports of PE files are read here,
@@ -76,8 +84,21 @@ STOCK_ONLY = ['zcalloc', 'zcfree', '_tr_init', 'inflate_fast', 'inflate_table']
 DEFLATE = re.compile(rb' deflate ([0-9][0-9A-Za-z.\-]*) Copyright [0-9]{4}-[0-9]{4} Jean-loup Gailly and Mark Adler ')
 INFLATE = re.compile(rb' inflate ([0-9][0-9A-Za-z.\-]*) Copyright [0-9]{4}-[0-9]{4} Mark Adler ')
 ZLIB_NG = re.compile(rb' zlib-ng ([0-9][0-9A-Za-z.\-]*) forked from zlib')
-# version strings: three numbers, and what a zlib.h gives as ZLIB_VERSION when it is zlib-ng's
-VERSION_STRING = re.compile(rb'(?<![\x20-\x7e])(\d{1,3}\.\d{1,3}\.\d{1,3})\x00')
+# inflate's base distances and base lengths (inftrees.c: dbase and lbase, 16-bit numbers) and deflate's extra
+# distance bits (trees.c: extra_dbits, ints), as every zlib and zlib-ng keeps them in its data (little-endian,
+# as every platform cpp-zarr is built for). zlib-ng 2.0.7 holds the last one more than once (a table of a
+# header that several of its sources include), so in the holder only inflate's are counted.
+INFLATE_DISTANCES = struct.pack('<30H', 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+                                1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577)
+INFLATE_LENGTHS = struct.pack('<29H', 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+                              131, 163, 195, 227, 258)
+DEFLATE_DISTANCE_BITS = struct.pack('<30i', 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+                                    12, 12, 13, 13)
+# version strings: two to four numbers (stock zlib's are "1.3", "1.4", "1.3.1", "1.2.3.4"), and what a zlib.h
+# gives as ZLIB_VERSION when it is zlib-ng's. Two numbers alone are four bytes, which code and tables hold by
+# chance ("5.22" and a zero byte, in the middle of an instruction): they count as a version string only right
+# after the end of another string, where a compiler puts a string constant.
+VERSION_STRING = re.compile(rb'(?<![\x20-\x7e])(\d{1,3}(?:\.\d{1,3}){2,3})\x00|(?<=\x00)(\d{1,3}\.\d{1,3})\x00')
 HEADER_VERSION = re.compile(rb'(?<![\x20-\x7e])(\d{1,3}\.\d{1,3}\.\d{1,3}\.zlib-ng)\x00')
 LIBRARY_NAME = re.compile(rb'(?<![0-9A-Za-z_])(libz(-ng)?\.so|libz(-ng)?[.0-9]*\.dylib|zlib1?\.dll|zlib-ng2?\.dll|libz(-ng)?\.dll)', re.I)
 
@@ -194,6 +215,11 @@ def texts(pattern, data):
     return [m.group(1).decode() for m in pattern.finditer(data)]
 
 
+def forbidden(version, versions):
+    # the version itself and everything under it: 1.4 is 1.4 and 1.4.1, and not 1.40
+    return any(version == v or version.startswith(v + '.') for v in versions)
+
+
 def check(path, shown, a, nm):
     with open(path, 'rb') as f:
         data = f.read()
@@ -205,8 +231,9 @@ def check(path, shown, a, nm):
     macho = fmt == 'Mach-O'
     syms = symbols(nm, [], path, macho)
     deflates, inflates, ngs = texts(DEFLATE, data), texts(INFLATE, data), texts(ZLIB_NG, data)
-    versions = sorted({m.group(1).decode() for m in VERSION_STRING.finditer(data)})
+    versions = sorted({(m.group(1) or m.group(2)).decode() for m in VERSION_STRING.finditer(data)})
     headers = sorted({m.group(1).decode() for m in HEADER_VERSION.finditer(data)})
+    distances, lengths, bits = data.count(INFLATE_DISTANCES), data.count(INFLATE_LENGTHS), data.count(DEFLATE_DISTANCE_BITS)
     if syms is None:
         # (a library that should hold none is still checked by zlib's text, its exports and its needs)
         notes.append('no symbol table')
@@ -231,15 +258,22 @@ def check(path, shown, a, nm):
     if holder:
         if len(deflates) != 1 or len(inflates) != 1:
             bad.append(f"not exactly one zlib by its text: deflate's {deflates or 'none'}, inflate's {inflates or 'none'}")
+        if distances != 1 or lengths != 1 or not bits:
+            bad.append(f"not exactly one zlib by its tables: inflate's base distances {distances} times, its base lengths "
+                       f"{lengths} times, deflate's extra distance bits {bits} times")
         if ngs != [a.version]:
             bad.append(f'not one zlib-ng {a.version} by its text (zlib-ng texts: {" ".join(ngs) or "none"})')
         if a.version not in versions:
             bad.append(f'no version string {a.version} (version strings: {" ".join(versions) or "none"})')
         if headers != [a.header_version]:
             bad.append(f'the zlib.h version compiled in is not {a.header_version} alone ({" ".join(headers) or "none"})')
-    elif deflates or inflates or ngs:
-        bad.append("holds zlib's text but should hold no zlib")
-    stale = [v for v in versions if any(v.startswith(p) for p in a.forbid_version)]
+    else:
+        if deflates or inflates or ngs:
+            bad.append("holds zlib's text but should hold no zlib")
+        if distances or lengths or bits:
+            bad.append(f"holds a zlib's tables (inflate's base distances {distances} times, its base lengths {lengths} times, "
+                       f"deflate's extra distance bits {bits} times) but should hold no zlib")
+    stale = [v for v in versions if forbidden(v, a.forbid_version)]
     if stale:
         bad.append('version string ' + ' '.join(stale) + " (code compiled against another zlib's zlib.h, or that zlib itself)")
     # what it offers to and asks of other binaries
@@ -273,7 +307,7 @@ def walk(path, shown, a, nm, results, tmp):
     # (license files may name zlib; a folder or file of another zlib, or a bundled libz, may not be there)
     parts = re.split(r'[/\\:]', shown)
     for i, part in enumerate(parts):
-        stale = any(re.search(r'zlib[-_ ]?' + re.escape(v), part, re.I) for v in a.forbid_version)
+        stale = any(re.search(r'zlib[-_ ]?' + re.escape(v) + r'(?![0-9])', part, re.I) for v in a.forbid_version)
         if (stale or re.match(r'(libz(-ng)?[.0-9]*\.(so|dylib)|libz(-ng)?\.so[.0-9]*|(lib)?z(lib1?)?(-ng2?)?\.dll)$', part, re.I)) \
                 and '/'.join(parts[:i + 1]) not in a.named:
             a.named.add('/'.join(parts[:i + 1]))
@@ -316,14 +350,16 @@ def main():
     p.add_argument('paths', nargs='+')
     p.add_argument('--version', default='2.0.7', help='the one zlib-ng version (default 2.0.7)')
     p.add_argument('--header-version', default='1.2.11.zlib-ng', help="ZLIB_VERSION of that zlib-ng's zlib.h (default 1.2.11.zlib-ng)")
-    p.add_argument('--forbid-version', action='append', help='prefix of version strings and names that may not be there (default 1.3.)')
+    p.add_argument('--forbid-version', action='append',
+                   help='a version that may not be there, as a version string or in a name, with every version under it '
+                        '(default 1.2, 1.3 and 1.4; a dot at its end is left out)')
     p.add_argument('--holder', default=r'libcppZarr', help='regular expression of the base names that hold zlib')
     p.add_argument('--allow-exports', action='store_true', help='exported zlib symbols do not fail (the Windows DLLs through 1.8.2)')
     p.add_argument('--allow-stripped', action='store_true', help='a binary without symbols does not fail')
     p.add_argument('--print-exports', action='store_true', help='print the zlib symbols each binary exports')
     p.add_argument('--nm', help='the nm to use (default llvm-nm if there, else nm)')
     a = p.parse_args()
-    a.forbid_version = a.forbid_version or ['1.3.']
+    a.forbid_version = [v.rstrip('.') for v in a.forbid_version or ['1.2', '1.3', '1.4']]
     a.holders = 0
     a.named = set()
     nm = a.nm or shutil.which('llvm-nm') or shutil.which('nm')

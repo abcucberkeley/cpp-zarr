@@ -42,6 +42,8 @@
 # (.github/scripts/check_zlib.py), and one zstd, 1.6.0 (check_zstd.py), and that a program linked with the
 # project's zlib and zstd and with libcppZarr calls zlib 1.4 and zstd 1.5.7 itself while cpp-zarr writes and
 # reads gzip, blosc zlib, blosc zstd and zstd arrays.
+# And the zlib check is checked itself: it must find the project's own zlib in the project's program, which
+# holds it, and in a copy of that program without a symbol table (check_sees_zlib.cmake).
 cmake_minimum_required(VERSION 3.18)
 if(NOT CMAKE_VERSION VERSION_LESS 3.24)
     list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/provider.cmake")
@@ -322,4 +324,10 @@ if(Python3_FOUND)
     endif()
     add_test(NAME one_zstd COMMAND "${Python3_EXECUTABLE}" "${cppzarr_SOURCE_DIR}/.github/scripts/check_zstd.py"
         --nm "${CMAKE_NM}" ${parentZstdExports} "$<TARGET_FILE:cppZarr_shared>")
+    # (and the zlib check itself: it finds the project's zlib 1.4 in the project's own program, and in a copy
+    # of it without a symbol table)
+    add_test(NAME check_sees_zlib COMMAND "${CMAKE_COMMAND}" "-DPYTHON=${Python3_EXECUTABLE}"
+        "-DCHECK=${cppzarr_SOURCE_DIR}/.github/scripts/check_zlib.py" "-DNM=${CMAKE_NM}" "-DSTRIP=${CMAKE_STRIP}"
+        "-DPROGRAM=$<TARGET_FILE:parentProgram>" "-DLIBRARY=$<TARGET_FILE:cppZarr_shared>"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/check_sees_zlib" -P "${CMAKE_CURRENT_SOURCE_DIR}/check_sees_zlib.cmake")
 endif()

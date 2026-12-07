@@ -14,6 +14,7 @@ installed) reading what cpp-zarr wrote with them. Run automatically by cibuildwh
 against the freshly built+installed wheel, so it also verifies the wheel imports and
 bundles its native library. Exits non-zero on any failure.
 """
+import atexit
 import json
 import os
 import platform
@@ -174,7 +175,20 @@ def main():
     # add lz4, gzip, and a C-order case (which exercises the read transpose).
     combos = [("zstd", "F"), ("lz4", "F"), ("zstd", "C"), ("gzip", "F")]
 
-    tmp = tempfile.mkdtemp()
+    # Everything the suite writes goes under one temporary folder, which is removed when the suite ends, passed or
+    # failed (it was left behind, with every array of the suite in it). By the process that made it alone: a child
+    # made by fork that ended as the suite does would remove it under its parent (the suite's children leave with
+    # os._exit, which runs no handler). CPPZARR_TEST_KEEP_FILES keeps it, and prints where it is.
+    tmp = tempfile.mkdtemp(prefix='cppzarr_test_')
+
+    def remove_tmp(owner=os.getpid()):
+        if os.getpid() != owner:
+            return
+        if os.environ.get('CPPZARR_TEST_KEEP_FILES'):
+            print(f"the suite's files are kept in {tmp}")
+            return
+        shutil.rmtree(tmp, ignore_errors=True)
+    atexit.register(remove_tmp)
     ok = True
     for dt in dtypes:
         name = np.dtype(dt).name

@@ -174,6 +174,7 @@ jobs:
   # that one zlib (and exports none) and that one zstd, and that a program linked with all of them calls the
   # project's zlib and zstd. Once with the project's libraries added before cpp-zarr, once after it (see
   # tests/parent_project/CMakeLists.txt)
+  # (and that the zlib check itself finds the project's zlib in a program that holds it, stripped too)
   parent-project:
     name: Inside a project with its own zlib and zstd (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
