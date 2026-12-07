@@ -24,7 +24,12 @@
 //             chunk file fails the write at once; a chunk file held for 3 s fails it after about 2 s, with
 //             no temporary file left
 //   zeros     a sparse write of zeros whose chunk file cannot be removed fails, and leaves the file as it
-//             was: a read-only file at once, a file held open for 3 s after about 2 s
+//             was: a read-only file at once ("Permission denied"), a file held open for 3 s after about 2 s
+//             (as a file in use, not "Permission denied")
+//   reasons   a chunk file, and a shard, held open by a handle that shares nothing cannot be read, or
+//             written into in part, and the error says that the file is in use (Windows' C runtime makes
+//             "Permission denied" of it, as of a file that may not be opened at all: a folder in a chunk
+//             file's place still reads so); once the handle is let go they are written and read again
 //   metadata  a v2 array's .zarray that is read-only when a v3 zarr.json replaces it (write_zarray of a v3
 //             array, convert_to_v3) fails it with cannotOpenZarray: at once, and one held open for 3 s by a
 //             handle that shares nothing fails write_zarray after about 2 s; each .zarray is left as it was,
@@ -108,6 +113,19 @@ static std::string write(const std::string &path, const std::vector<uint16_t> &d
         zarr Z(path);
         Z.set_chunkInfo(zeros, shape);
         if(parallelWriteZarr(Z, (void*)d.data(), zeros, shape, shape, 16, /*useUuid*/true, crop, sparse)) return "write: "+Z.get_errString();
+    }
+    catch(const std::string &e){ return "write: "+e; }
+    catch(const std::exception &e){ return std::string("write: ")+e.what(); }
+    return "";
+}
+// A crop write of the first 8 planes of the first axis: the chunks there are written in part, so that their
+// files (or their shard) are read first
+static std::string writePart(const std::string &path, const std::vector<uint16_t> &d){
+    try{
+        const V end = {8, 32, 32};
+        zarr Z(path);
+        Z.set_chunkInfo(zeros, end);
+        if(parallelWriteZarr(Z, (void*)d.data(), zeros, end, end, 16, /*useUuid*/true, /*crop*/true, false)) return "write: "+Z.get_errString();
     }
     catch(const std::string &e){ return "write: "+e; }
     catch(const std::exception &e){ return std::string("write: ")+e.what(); }
@@ -387,8 +405,10 @@ int main(int argc, char** argv){
             const double took = nowMs()-t0;
             const bool same = !before.empty() && bytesOf(a+"/0.0.0") == before;
             if(readOnly) SetFileAttributesW(f.c_str(), attributes);
-            check(err.empty() && readOnly && w.find("Cannot remove the chunk file") != std::string::npos && took < 1000 && same,
-                  "a sparse write of zeros over a read-only chunk file fails at once, and the file is left as it was ("+std::to_string((int)took)+" ms) "+w);
+            // (a file that may not be removed: "Permission denied", and not a file in use)
+            check(err.empty() && readOnly && w.find("Cannot remove the chunk file") != std::string::npos && took < 1000 && same &&
+                  w.find("(Permission denied)") != std::string::npos && w.find("in use") == std::string::npos,
+                  "a sparse write of zeros over a read-only chunk file fails at once (Permission denied), and the file is left as it was ("+std::to_string((int)took)+" ms) "+w);
         }
         {
             err = write(a, d, false, false);
@@ -400,8 +420,78 @@ int main(int argc, char** argv){
             const double took = nowMs()-t0;
             if(held) t.join();
             const bool same = !before.empty() && bytesOf(a+"/0.0.0") == before;
-            check(err.empty() && held && w.find("Cannot remove the chunk file") != std::string::npos && took >= 1800 && took < 6000 && same,
-                  "a sparse write of zeros over a chunk file held open for 3 s fails after about 2 s, and the file is left as it was ("+std::to_string((int)took)+" ms) "+w);
+            // (a file that another handle is in the way of: said so, where through 1.8.3 the reason read
+            // "Permission denied")
+            check(err.empty() && held && w.find("Cannot remove the chunk file") != std::string::npos && took >= 1800 && took < 6000 && same &&
+                  w.find("(in use: ") != std::string::npos && w.find("Permission denied") == std::string::npos,
+                  "a sparse write of zeros over a chunk file held open for 3 s fails after about 2 s as a file in use, and the file is left as it was ("+std::to_string((int)took)+" ms) "+w);
+        }
+        // ---- reasons
+        // A file that another handle holds without sharing it cannot be opened: the error says that it is in
+        // use (Windows reports a sharing violation, of which its C runtime makes EACCES, "Permission denied",
+        // the reason these errors gave through 1.8.3). For a chunk file and a shard, read and written into in
+        // part (a crop write reads what it does not replace). Reads and opens do not wait: they fail at once.
+        {
+            const std::string sh = dir+"/held_shards.zarr";
+            create(sh, 3);
+            err = write(a, d, false, false);
+            const std::string errShards = write(sh, d, false, false);
+            // (a handle that shares nothing; an open that shares nothing fails while any other handle is open
+            // on the file, as a scanner's may be for a moment after the file was written: tried for about 1 s)
+            auto holdAlone = [&](const std::string &file) -> HANDLE {
+                HANDLE h = INVALID_HANDLE_VALUE;
+                for(int tries = 0; tries < 64; tries++){
+                    h = CreateFileW(wide(file).c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if(h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+                    Sleep(10);
+                }
+                return h;
+            };
+            auto inUse = [](const std::string &w, const char* what){
+                return w.find(what) != std::string::npos && w.find("could not be opened (in use: ") != std::string::npos &&
+                       w.find("Permission denied") == std::string::npos;
+            };
+            std::vector<uint16_t> part(8*32*32, 9);
+            {
+                const HANDLE h = holdAlone(a+"/0.0.0");
+                const double t0 = nowMs();
+                const std::string r = readBack(a, d), w = writePart(a, part);
+                const double took = nowMs()-t0;
+                if(h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                check(err.empty() && h != INVALID_HANDLE_VALUE && inUse(r, "The chunk file ") && r.find("0.0.0") != std::string::npos && took < 1000,
+                      "a read of a chunk file that another handle holds alone fails at once as a file in use ("+std::to_string((int)took)+" ms) "+r);
+                check(h != INVALID_HANDLE_VALUE && inUse(w, "The chunk file ") && w.find("0.0.0") != std::string::npos,
+                      "a crop write into a chunk file that another handle holds alone fails as a file in use "+w);
+                // (the crop write may have written other chunks of its region before it failed: written whole
+                // again, and then read. In two statements: the operands of one + may be evaluated in either
+                // order, and GCC calls the right one first, so that the read ran before the write)
+                const std::string rewritten = write(a, d, false, false);
+                const std::string after = rewritten+readBack(a, d);
+                check(after.empty(), "the array is written and read again once the handle is let go "+after);
+            }
+            {
+                const HANDLE h = holdAlone(sh+"/c/0/0/0");
+                const std::string r = readBack(sh, d), w = writePart(sh, part);
+                if(h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                check(errShards.empty() && h != INVALID_HANDLE_VALUE && inUse(r, "The shard "),
+                      "a read of a shard that another handle holds alone fails as a file in use "+r);
+                check(h != INVALID_HANDLE_VALUE && inUse(w, "The shard "),
+                      "a crop write into a shard that another handle holds alone fails as a file in use "+w);
+                const std::string rewritten = write(sh, d, false, false);
+                const std::string after = rewritten+readBack(sh, d);
+                check(after.empty(), "the sharded array is written and read again once the handle is let go "+after);
+            }
+            {
+                // a folder in a chunk file's place may not be opened as a file: not a file in use
+                err = write(a, d, false, false);
+                std::error_code e2;
+                std::filesystem::remove(std::filesystem::u8path(a+"/0.0.0"), e2);
+                std::filesystem::create_directories(std::filesystem::u8path(a+"/0.0.0"), e2);
+                const std::string r = readBack(a, d);
+                std::filesystem::remove_all(std::filesystem::u8path(a+"/0.0.0"), e2);
+                check(err.empty() && r.find("could not be opened (Permission denied)") != std::string::npos && r.find("in use") == std::string::npos,
+                      "a read of a folder in a chunk file's place still fails with Permission denied "+r);
+            }
         }
         // A v2 array's .zarray that cannot be removed once a v3 zarr.json is written beside it (here a
         // read-only one, which a remove does not wait for) is an error, and is left as it was: through 1.8.2

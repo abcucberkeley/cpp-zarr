@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <share.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include "winretry.h"
 #if defined(__GLIBCXX__)
@@ -51,10 +52,20 @@ std::wstring widePath(const std::string &path){
 }
 
 namespace {
+// Whether a Windows error says that another handle on the file is in the way of an open or a remove: the
+// file is open elsewhere, in another program or in this one, in a way that does not share what was asked for
+// (a sharing violation), or a range of it is locked (a lock violation). Windows' C runtime reports both as
+// EACCES, the errno of a file that may not be accessed at all, whose text is "Permission denied": the
+// library's own opens and removes report them as EBUSY, for which openFailure has words of its own.
+bool heldElsewhere(const DWORD e){
+    return e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION;
+}
+
 // The file opened as the C runtime's fopen opens it for a stream of this mode (the same access, creation,
 // sharing and text or binary mode: libstdc++ opens a stream by name with _wfopen), but with a handle that
 // child processes do not inherit, from the open itself (_O_NOINHERIT; a handle made inheritable and then
-// changed could be inherited in between). Its descriptor, or -1 with errno set as fopen sets it.
+// changed could be inherited in between). Its descriptor, or -1 with errno set as fopen sets it, but for a
+// file that another handle is in the way of (EBUSY: see heldElsewhere).
 int openDescriptor(const std::string &path, const std::ios::openmode mode){
     const std::ios::openmode in = std::ios::in, out = std::ios::out, trunc = std::ios::trunc, app = std::ios::app;
     const std::ios::openmode how = mode & (in | out | trunc | app);
@@ -77,7 +88,12 @@ int openDescriptor(const std::string &path, const std::ios::openmode mode){
     const errno_t e = wide.empty() ? _sopen_s(&fd, path.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE)
                                    : _wsopen_s(&fd, wide.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE);
     if(e != 0){
-        errno = e;
+        // (the Windows error of the open that failed: it is the thread's last error still, and the runtime
+        // keeps it beside the errno it made of it, in _doserrno. Both must say that the file is held: one that
+        // an earlier call left behind is then never taken for this open's. Nothing is done for it before the
+        // open, or after one that succeeds.)
+        const DWORD last = GetLastError();
+        errno = e == EACCES && heldElsewhere(last) && heldElsewhere(_doserrno) ? EBUSY : e;
         return -1;
     }
     return fd;
@@ -165,7 +181,8 @@ int removePath(const std::string &path){
     // (waiting for a handle that is in the way: see winretry.h)
     const DWORD e = cppzarrUntilLetGo([&]{ return DeleteFileW(wide.c_str()) != 0; }, wide.c_str());
     if(e == 0) return 0;
-    errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+    // (a file that another handle was in the way of for all of the wait: EBUSY, see heldElsewhere)
+    errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? ENOENT : heldElsewhere(e) ? EBUSY : EACCES;
     return -1;
 }
 
@@ -221,5 +238,10 @@ int openRetrying(const char* path, const int flags, const int mode){
 #endif
 
 std::string openFailure(const int e){
+#ifdef _WIN32
+    // (a file that another handle is in the way of: see heldElsewhere. The C runtime's own text for EBUSY,
+    // "Resource device", says nothing of it.)
+    if(e == EBUSY) return "in use: the file is open in another program, or elsewhere in this one";
+#endif
     return e ? std::generic_category().message(e) : std::string("unknown error");
 }

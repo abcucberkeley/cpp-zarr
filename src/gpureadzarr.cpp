@@ -63,8 +63,10 @@ public:
         if(h != INVALID_HANDLE_VALUE) openErr = 0;
         else{
             const DWORD g = wide.empty() ? ERROR_FILE_NOT_FOUND : GetLastError();
+            // (a file that another handle is in the way of: EBUSY, as the library's other opens report it,
+            // see openFailure in pathutil.h)
             openErr = g == ERROR_FILE_NOT_FOUND || g == ERROR_PATH_NOT_FOUND ? ENOENT : g == ERROR_ACCESS_DENIED ? EACCES :
-                      g == ERROR_TOO_MANY_OPEN_FILES ? EMFILE : EIO;
+                      g == ERROR_TOO_MANY_OPEN_FILES ? EMFILE : g == ERROR_SHARING_VIOLATION || g == ERROR_LOCK_VIOLATION ? EBUSY : EIO;
         }
         return h != INVALID_HANDLE_VALUE;
     #else

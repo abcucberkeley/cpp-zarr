@@ -26,7 +26,9 @@ std::wstring widePath(const std::string &path);
 void openPath(std::ifstream &f, const std::string &path, std::ios::openmode mode = std::ios::in);
 void openPath(std::ofstream &f, const std::string &path, std::ios::openmode mode = std::ios::out);
 FILE* fopenPath(const std::string &path, const char* mode);
-// As remove and mkdir (0, or -1 with errno set)
+// As remove and mkdir (0, or -1 with errno set). On Windows a file that another handle is in the way of, for
+// longer than the remove waits, sets EBUSY (as an open of such a file does: see openFailure), not the EACCES
+// of a file that may not be removed at all (a read-only one, a folder).
 int removePath(const std::string &path);
 int mkdirPath(const std::string &path);
 // Whether a chunk or shard file that could not be opened is missing, so that it reads as the fill
@@ -37,7 +39,12 @@ int mkdirPath(const std::string &path);
 // is not there. Windows' C runtime also reports some network and path-length errors, a network path
 // or share that is not there or a name too long, as ENOENT, so that there those count as missing.)
 bool missingOnOpen(const std::string &path, int e);
-// What an open that failed with errno e (0: none set) ran into, for an error message
+// What an open or a remove that failed with errno e (0: none set) ran into, for an error message: the
+// system's text for e. On Windows the library's opens and removes tell a file that another handle is in the
+// way of (it is open in another program, or elsewhere in this one, without sharing what the open or remove
+// needs, or a range of it is locked: Windows' sharing and lock violations) from one that may not be accessed
+// ("Permission denied"), which Windows' C runtime does not: they set EBUSY for it, and the text says that the
+// file is in use. Nothing else depends on which of the two it is: neither is a missing file.
 std::string openFailure(int e);
 
 // (Inline, in an unnamed namespace: the library's own, not among its exports)
