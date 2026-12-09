@@ -25,8 +25,9 @@
 // is not loaded, and its codecs are decompressed and compressed on the host); CPPZARR_GPU_STRICT (1:
 // a read or write that would decompress or compress on the host for want of nvCOMP fails instead,
 // with the reason); CPPZARR_GPU_TIMEOUT
-// (seconds a read waits for the GPU before it fails, 0 for no limit; by default 30 plus 1 per 50 MB
-// decompressed: nvCOMP can hang on damaged data); CPPZARR_GPU_PROFILE (each read prints where its
+// (seconds a read waits for its own GPU work before it fails, timed from when the work queued on its
+// stream before the call is done; 0 for no limit; by default 30 plus 1 per 50 MB of the read's outputs:
+// nvCOMP can hang on damaged data); CPPZARR_GPU_PROFILE (each read prints where its
 // time went to stderr); CPPZARR_GPU_PART_MB (a read goes to the GPU in up to 4 parts of at least
 // this many MB of stored bytes, 32 by default, so that reading the next part overlaps the GPU's
 // work on the one before); CPPZARR_GPU_READS (the files are read with at least this many threads
@@ -98,6 +99,18 @@ struct GpuRegion {
 // placement for all of their chunks, which a GPU does best in big batches.
 // float16AsFloat32: float16 and bfloat16 arrays are read as float32 (their regions' memory
 // holds float32s), for callers with no 16-bit floats (MATLAB), as its CPU reads do.
+// An error that says "its work may still write into out" (its GPU work did not finish within
+// CPPZARR_GPU_TIMEOUT, "the GPU did not finish this read within ...", or the wait for it ended in a
+// CUDA error, "could not confirm that the GPU finished this read ...") returns while that work may
+// still write into the regions' memory: keep that memory alive and do not reuse it (the read's GPU
+// buffers are set aside until that work has ended). Until it has, a GPU read or write whose work would
+// queue behind it (on the same stream, or where either stream is the legacy default stream and the
+// other synchronizes with it) fails at once with an error that says that earlier GPU work "has not
+// finished"; one on another non-blocking stream runs. After any other error the read's GPU work has
+// finished (but for GPUDirect Storage's own copies, on the library's stream). Waits with no limit that
+// remain: the caller's own work queued on the stream before the call, which the time limit does not
+// count; the allocations of buffers (cuMemFree can wait for the device); and with GPUDirect Storage, a
+// read's copies on the library's stream and the growth of a buffer it keeps part of.
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream,
                     const int threads, std::string &errString, const bool float16AsFloat32 = false);
 

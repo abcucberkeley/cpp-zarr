@@ -8,6 +8,7 @@
 #define CPPZARR_CUDAAPI_H
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <string>
 
 namespace czcuda {
@@ -84,6 +85,7 @@ struct Api {
     CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
     CUresult (*cuStreamSynchronize)(CUstream);
     CUresult (*cuStreamCreate)(CUstream*, unsigned int);
+    CUresult (*cuStreamGetFlags)(CUstream, unsigned int*);   // (null when the driver lacks it)
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
     CUresult (*cuEventCreate)(CUevent*, unsigned int);
     CUresult (*cuEventRecord)(CUevent, CUstream);
@@ -96,6 +98,8 @@ struct Api {
     // reads them before.
     NvcompApi nv;
     int nvcompMajor = 0;
+    // (whether the warning about a CPPZARR_GPU_TIMEOUT that is not a number was given: once a process)
+    mutable std::atomic<bool> timeoutWarned{false};
     // (the driver's CUDA version, cuDriverGetVersion's: 12080 for CUDA 12.8; 0 if it did not say)
     int driverVersion = 0;
     std::string nvcompPath;

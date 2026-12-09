@@ -4,9 +4,12 @@
 #ifndef CPPZARR_GPUCOMMON_H
 #define CPPZARR_GPUCOMMON_H
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -51,7 +54,12 @@ Pool& pool();
 // A GPU read's part's reusable buffers
 struct Slot {
     bool busy = false;
-    bool lost = false;               // (its GPU work never finished: its buffers are never reused)
+    bool lost = false;               // (its GPU work may still run: its buffers are not reused until it has ended)
+    // (a lost slot's work: an event recorded after it on the stream it was queued on, that stream, and whether that
+    // stream synchronizes with the legacy default stream; see lostWorkBlocks)
+    CUevent lostDone = nullptr;
+    CUstream lostStream = nullptr;
+    bool lostBlocking = true;
     uint8_t* host = nullptr;         // pinned staging: stored bytes, chunks decoded on the host, tables
     size_t hostBytes = 0;
     uint8_t* small = nullptr;        // pinned: the decompression checks' results
@@ -175,6 +183,131 @@ static inline bool nvcompRunsOn(const Api* a, const int cc, std::string &why){
     why = std::string("nvCOMP ")+a->nv.version+" (a CUDA "+std::to_string(built)+" build) does not run on this GPU (compute capability "+
           std::to_string(cc/10)+"."+std::to_string(cc%10)+"; it needs 7.5 or newer)"+hint;
     return false;
+}
+
+// The error of a read or write ("read", "write") whose GPU work did not finish within timeout seconds: it starts with
+// "the GPU did not finish this <what> within CPPZARR_GPU_TIMEOUT (<timeout> s); its work may still write into out" (a
+// write: "read the data"), the words cpp-tiff's reads and writes use, so that callers can match them
+static inline std::string timeoutText(const char* what, const double timeout){
+    char t[64];
+    std::snprintf(t, sizeof t, "%g", timeout);
+    const bool read = !std::strcmp(what, "read");
+    return std::string("the GPU did not finish this ")+what+" within CPPZARR_GPU_TIMEOUT ("+t+" s); its work may still "+
+           (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
+           what+"'s GPU buffers are set aside, never to be used again; damaged data can make nvCOMP hang)";
+}
+
+// The error of a read or write whose wait for its GPU work ended in a CUDA error (cudaError) rather than the clock:
+// "could not confirm that the GPU finished this <what> (<error>); its work may still write into out" (a write: "read
+// the data")
+static inline std::string unconfirmedText(const char* what, const std::string &cudaError){
+    const bool read = !std::strcmp(what, "read");
+    return std::string("could not confirm that the GPU finished this ")+what+" ("+cudaError+"); its work may still "+
+           (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
+           what+"'s GPU buffers are set aside, never to be used again)";
+}
+
+// Whether message says that a call's GPU work may still run (timeoutText, unconfirmedText)
+static inline bool saysWorkMayRun(const std::string &message){
+    return message.find("its work may still write into out") != std::string::npos ||
+           message.find("its work may still read the data") != std::string::npos;
+}
+
+// Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit) with timeoutText, and with
+// unconfirmedText if a query of an event fails; with after, the clock starts once after has completed (the caller's
+// work queued before the call: only the call's own work is timed). what: "read" or "write". (Polled, 50 us apart.)
+static inline void waitFor(const Api* a, CUevent ev, const double timeout, const char* what, CUevent after = nullptr){
+    auto t0 = std::chrono::steady_clock::now();
+    bool started = after == nullptr;
+    int polls = 0;
+    for(;;){
+        const CUresult r = a->cuEventQuery(ev);
+        if(r == 0) return;
+        // (a CUDA error, not the clock: whether the work has ended is not known)
+        if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, errorText(a, r)));
+        // (the clock starts once the caller's work before the call is done: only the call's own work is timed)
+        if(!started){
+            const CUresult q = a->cuEventQuery(after);
+            if(q == 0){ started = true; t0 = std::chrono::steady_clock::now(); }
+            else if(q != 600) throw Fail(unconfirmedText(what, errorText(a, q)));
+        }
+        else if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > timeout)
+            throw Fail(timeoutText(what, timeout));
+        // (a short wait spins a little first, as before)
+        if(++polls > 1000) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        else std::this_thread::yield();
+    }
+}
+
+// Whether stream s is the legacy default stream (0, or CU_STREAM_LEGACY), and whether it synchronizes with it: the
+// legacy and the per-thread default streams (CU_STREAM_PER_THREAD) and streams made without CU_STREAM_NON_BLOCKING
+// (or whose flags cannot be read) do
+static inline bool legacyStream(CUstream s){ return (uintptr_t)s <= 1; }
+static inline bool blockingStream(const Api* a, CUstream s){
+    if((uintptr_t)s <= 2) return true;
+    unsigned int f = 0;
+    if(!a->cuStreamGetFlags || a->cuStreamGetFlags(s, &f)) return true;
+    return !(f & 1 /* CU_STREAM_NON_BLOCKING */);
+}
+
+// Sets a read's slot aside whose GPU work, queued on stream s, may still run: an event recorded after that work
+// tells when it has ended (lostWorkBlocks). Under the context's lock.
+static inline void setAsideRead(const Api* a, Slot &sl, CUstream s){
+    sl.lost = true;
+    sl.lostStream = s;
+    sl.lostBlocking = blockingStream(a, s);
+    if(sl.lostDone) return;
+    if(a->cuEventCreate(&sl.lostDone, 0x2 /* CU_EVENT_DISABLE_TIMING */)) sl.lostDone = nullptr;
+    else if(a->cuEventRecord(sl.lostDone, s)){
+        a->cuEventDestroy(sl.lostDone);
+        sl.lostDone = nullptr;
+    }
+}
+
+// The error of a call that lostWorkBlocks stops
+static inline std::string lostWorkText(){
+    return "GPU work of an earlier cpp-zarr read or write on this GPU, set aside after it did not finish within "
+           "CPPZARR_GPU_TIMEOUT or its end could not be confirmed, has not finished, and this call's work would wait "
+           "behind it on its stream (the GPU may be stuck): GPU reads and writes on that stream cannot run until that "
+           "work ends (a call on a stream made with CU_STREAM_NON_BLOCKING can)";
+}
+
+// At the start of a read or write on stream s, before anything is queued: the context's set-aside slots whose work
+// has ended are given back; true when work that is still running would hold this call's work back: on the same
+// stream, or where one of the two streams is the legacy default stream and the other synchronizes with it. (Work
+// queued on a stream after lost work that never ends would wait for it with no limit: the clock of a call starts
+// once the work before it on its stream is done.) Slots without an event (its record failed) stay aside.
+static inline bool lostWorkBlocks(const Api* a, Ctx &c, CUstream s){
+    std::lock_guard<std::mutex> g(c.m);
+    bool blocked = false;
+    for(auto &sl : c.slots){
+        if(!sl->lost || !sl->lostDone) continue;
+        const CUresult q = a->cuEventQuery(sl->lostDone);
+        if(q == 0){
+            a->cuEventDestroy(sl->lostDone);
+            sl->lostDone = nullptr;
+            sl->lost = false;
+            sl->busy = false;
+            continue;
+        }
+        if(sl->lostStream == s || (legacyStream(s) && sl->lostBlocking) || (legacyStream(sl->lostStream) && blockingStream(a, s)))
+            blocked = true;
+    }
+    return blocked;
+}
+
+// The seconds a GPU read or write waits for its own GPU work before it fails: CPPZARR_GPU_TIMEOUT (0: no limit), or
+// dflt when it is not set or not a number of 0 or more (said once in a process on stderr)
+static inline double gpuTimeout(const Api* a, const double dflt){
+    const char* e = std::getenv("CPPZARR_GPU_TIMEOUT");
+    if(!e || !*e) return dflt;
+    char* end = nullptr;
+    const double v = std::strtod(e, &end);
+    if(end == e || *end || !(v >= 0) || v > 1e9){
+        if(!a->timeoutWarned.exchange(true)) std::fprintf(stderr, "cpp-zarr: CPPZARR_GPU_TIMEOUT=\"%s\" is not a number of seconds of 0 (no limit) or more: %.0f s is used\n", e, dflt);
+        return dflt;
+    }
+    return v;
 }
 
 // Whether an environment variable is set to a number other than 0 (CPPZARR_GPU_STRICT=1)

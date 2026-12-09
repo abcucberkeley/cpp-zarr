@@ -883,7 +883,15 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         return e ? std::max(1, std::atoi(e)) : 128;
     }();
     const int readers = std::max(threads, minReaders);
-    bool hung = false;
+    // The time limit of the read's own GPU work (CPPZARR_GPU_TIMEOUT, see gpuTimeout; set once the outputs' bytes are
+    // known), and an event recorded on the stream as the call starts: the clock starts once the work the caller
+    // queued before the call is done. lostWhy: why the read's GPU work may still run when the call returns (a
+    // timeout, or a wait that ended in a CUDA error), which then starts its error.
+    double timeout = 30.0;
+    CUevent callerDone = nullptr;
+    std::string lostWhy;
+    // (whether the read has queued work on the stream: without, an error waits for nothing)
+    bool queued = false;
     // (with CPPZARR_GPU_PROFILE set, each read prints where its time went to stderr)
     static const bool prof = std::getenv("CPPZARR_GPU_PROFILE") != nullptr;
     // (CPPZARR_GPU_STRICT=1: a read whose chunks would be decompressed on the host for want of nvCOMP fails
@@ -903,26 +911,16 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     Plan P;
     ReadStats stats;
     std::deque<Pending> pending;
-    // A part's end: waits for its GPU work, with a time limit (CPPZARR_GPU_TIMEOUT seconds, 0 for
-    // none; by default 30 s and 1 s per 50 MB decoded: nvCOMP never finished on some damaged data,
-    // and a call that waited for it would never return), checks its decompression, frees its slot
+    // A part's end: waits for its GPU work, with a time limit (timeout, from the end of the caller's work before
+    // the call: nvCOMP never finished on some damaged data, and a call that waited for it would never return),
+    // checks its decompression, frees its slot. A part whose work did not finish, or whose wait ended in a CUDA
+    // error, keeps its slot, set aside for good, and the read's error says that its work may still write into out.
     auto finishPart = [&](Pending &q){
-        double limit = 30.0+(double)q.decBytes/50e6;
-        if(const char* e = std::getenv("CPPZARR_GPU_TIMEOUT")) limit = std::atof(e);
-        const auto w0 = std::chrono::steady_clock::now();
-        CUresult r;
-        int polls = 0;
-        while((r = a->cuEventQuery(q.done)) == 600 /* CUDA_ERROR_NOT_READY */){
-            if(limit > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-w0).count() > limit){
-                hung = true;
-                throw Fail("The GPU did not finish decompressing within "+std::to_string((int)limit)+" s: a chunk of the batch "
-                           "may be damaged (nvCOMP can hang on damaged data; the GPU stays busy until this process ends)");
-            }
-            if(++polls > 1000) std::this_thread::sleep_for(std::chrono::microseconds(50));
-            else std::this_thread::yield();
+        try{ waitFor(a, q.done, timeout, "read", callerDone); }
+        catch(const std::exception &e){
+            lostWhy = e.what();
+            throw;
         }
-        if(r) throw Fail("The GPU work failed ("+errorText(a, r)+"): if this is an illegal memory access, a chunk of the "
-                         "batch may be damaged (nvCOMP can fail that way on damaged data)");
         if(q.ev[0]){
             for(int k = 0; k < 3; k++){
                 float g = 0;
@@ -949,15 +947,26 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         q.slot->busy = false;
         q.slot = nullptr;
     };
-    // After an error: the GPU work queued so far ends before its slots are reused (unless it never
-    // finishes: their buffers are then never reused), and the context is popped
+    // After an error: the GPU work queued so far ends before its slots are reused, waited for with the same limit
+    // (never without one); if it does not end in time, or the wait ends in a CUDA error, the slots of the parts in
+    // flight are set aside for good and lostWhy says why. The context is popped.
     auto fail = [&](){
-        if(pushed && !hung) a->cuStreamSynchronize((CUstream)stream);
+        if(pushed && queued && lostWhy.empty()){
+            CUevent end = nullptr;
+            CUresult r = a->cuEventCreate(&end, 0x2 /* CU_EVENT_DISABLE_TIMING */);
+            if(!r) r = a->cuEventRecord(end, (CUstream)stream);
+            if(r) lostWhy = unconfirmedText("read", errorText(a, r));
+            else{
+                try{ waitFor(a, end, timeout, "read", callerDone); }
+                catch(const std::exception &e){ lostWhy = e.what(); }
+            }
+            if(end) a->cuEventDestroy(end);
+        }
         if(cx){
             std::lock_guard<std::mutex> g(cx->m);
             for(auto &q : pending){
                 if(!q.slot) continue;
-                if(hung) q.slot->lost = true;
+                if(!lostWhy.empty()) setAsideRead(a, *q.slot, (CUstream)stream);
                 else q.slot->busy = false;
             }
         }
@@ -983,6 +992,11 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         ck(a, a->cuCtxPushCurrent(ctx), "cuCtxPushCurrent");
         pushed = true;
         cx = &context(a, ctx);
+        // (set-aside work of an earlier call that this call's work would wait behind: see lostWorkBlocks)
+        if(lostWorkBlocks(a, *cx, (CUstream)stream)) throw Fail(lostWorkText());
+        // (before any of the read's work on the stream: see timeout)
+        ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+        ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
         // (the codecs the chunks are planned for: every one until nvCOMP has been asked for, then the
         // ones it has)
         std::vector<bool> gpuCodec(NCodecs, true);
@@ -1053,6 +1067,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             for(auto v : r.rshape) elems *= v;
             bool same = true;
             for(uint64_t j = 1; j < r.outTs; j++) same = same && r.fill[j] == r.fill[0];
+            queued = true;
             if(same){
                 ck(a, a->cuMemsetD8Async((CUdeviceptr)rout[i], r.fill[0], elems*r.outTs, s), "cuMemsetD8Async");
             }
@@ -1099,6 +1114,16 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             if(!cx->copyStream) ck(a, a->cuStreamCreate(&cx->copyStream, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
         }
         stats.gds = cf ? (cf->nvfs ? 2 : 1) : 0;
+        // (the time limit: by default 30 s and 1 s per 50 MB of the read's outputs)
+        {
+            uint64_t outAll = 0;
+            for(const auto &r : P.regions){
+                uint64_t n = r.outTs;
+                for(auto v : r.rshape) n *= v;
+                outAll += n;
+            }
+            timeout = gpuTimeout(a, 30.0+(double)outAll/50e6);
+        }
         double partMB = 32, partMaxMB = 256;
         if(const char* e = std::getenv("CPPZARR_GPU_PART_MB")) partMB = std::atof(e);
         if(const char* e = std::getenv("CPPZARR_GPU_PART_MAX_MB")) partMaxMB = std::atof(e);
@@ -1442,6 +1467,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     throw Fail("Not enough GPU memory for this read ("+std::to_string(need >> 20)+" MiB more needed, "+
                                std::to_string(freeB >> 20)+" MiB free): read fewer regions at a time");
             }
+            queued = true;
             growComp(a, cf, slot, total, cf ? stored : 0, s);
             growDevice(a, slot.dec, slot.decBytes, std::max<uint64_t>(decTotal, 16));
             uint64_t nmax = 1;
@@ -1453,6 +1479,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             const CUdeviceptr comp = slot.comp, dec = slot.dec, work = slot.work;
             const CUdeviceptr checks = work+perCodec*NCodecs;
             if(prof) for(CUevent &e : q.ev) ck(a, a->cuEventCreate(&e, 0), "cuEventCreate");
+            queued = true;
             if(prof) a->cuEventRecord(q.ev[0], s);
             const uint64_t onGpu = cf ? stored : 0;
             if(total > onGpu) ck(a, a->cuMemcpyHtoDAsync(comp+onGpu, slot.host+onGpu, total-onGpu, s), "cuMemcpyHtoDAsync");
@@ -1566,13 +1593,18 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     catch(const std::exception &e){
         errString = e.what();
         fail();
+        if(!lostWhy.empty() && !saysWorkMayRun(errString)) errString = lostWhy+": "+errString;
+        if(callerDone) a->cuEventDestroy(callerDone);
         return 1;
     }
     catch(const std::string &e){
         errString = e;
         fail();
+        if(!lostWhy.empty() && !saysWorkMayRun(errString)) errString = lostWhy+": "+errString;
+        if(callerDone) a->cuEventDestroy(callerDone);
         return 1;
     }
+    if(callerDone) a->cuEventDestroy(callerDone);
     if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }
     return 0;
 }

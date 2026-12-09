@@ -56,6 +56,10 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # or a CUDA stream handle; by default the default stream), done when this returns.
     # gpu=True reads into a new CuPy array on the current CUDA device instead of a NumPy array
     # (needs CuPy; CuPy has no bfloat16: read bfloat16 arrays into a PyTorch tensor with out=).
+    # A GPU read's error that says "its work may still write into out" (its GPU work did not finish
+    # within CPPZARR_GPU_TIMEOUT, or the wait for it ended in a CUDA error) returns while that work may
+    # still write into out: out (or the array made for gpu=True) is then kept for the life of the
+    # process, and must not be reused.
     file_name = _path(file_name)
     if order not in (None, 'F', 'C'):
         raise Exception(f"order must be 'F', 'C' or None, not {order!r}")
@@ -348,8 +352,21 @@ def _read_gpu(requests, order, num_threads, stream):
         o = order or ('C' if c else 'F')
         groups.setdefault(o, []).append((file_name, [int(v) for v in (start if start is not None else [0, 0, 0])],
                                          [int(v) for v in (end if end is not None else [0, 0, 0])], ptr, typestr, list(shape)))
-    for o, reqs in groups.items():
-        pybind11_read_zarr_gpu(reqs, o, _threads(num_threads), _stream_handle(stream))
+    try:
+        for o, reqs in groups.items():
+            pybind11_read_zarr_gpu(reqs, o, _threads(num_threads), _stream_handle(stream))
+    except RuntimeError as e:
+        # (the read's GPU work may still write into the outs: kept for the life of the process, so that no pool hands
+        # their memory on, the arrays made for gpu=True included)
+        if _WORK_MAY_RUN[0] in str(e):
+            _kept_after_lost_work.extend(out for _, _, _, out in requests)
+        raise
+
+
+# The phrases of an error after which a GPU read's or write's work may still run (a timeout, or a CUDA error while
+# waiting for it), and the memory that work may still use, kept for the life of the process
+_WORK_MAY_RUN = ('its work may still write into out', 'its work may still read the data')
+_kept_after_lost_work = []
 
 
 # The threads that run batches of reads, one pool per number of threads each read uses:
@@ -1105,7 +1122,10 @@ def gpu_release_buffers():
     # keep for the next call: the buffers of the parts a call has in flight, GB of GPU memory after
     # big reads and writes. The next GPU read or write makes new ones; buffers of reads and writes
     # running in other threads are left to them. (After a reset of the GPU's context, as
-    # cupy.cuda.runtime.deviceReset() resets it, the next call makes new ones by itself.)
+    # cupy.cuda.runtime.deviceReset() resets it, the next call makes new ones by itself.) The buffers of a
+    # call whose GPU work may still run (an error that says "its work may still write into out" or "read
+    # the data") are not freed until that work has ended, and the outputs and data such a call used are
+    # kept for the life of the process.
     pybind11_gpu_release_buffers()
 
 

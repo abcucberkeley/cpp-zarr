@@ -287,7 +287,15 @@ The values are the same as `read_zarr`'s, missing chunks the fill value. nvCOMP 
 the CPU's decoders do: the reader checks each zstd stream's structure first (one that fails is
 decoded on the CPU, which reports damage), but damage inside a stream's entropy-coded data can
 make nvCOMP fail with a GPU error or never finish (the call then returns an error after
-CPPZARR_GPU_TIMEOUT seconds, 30 plus 1 per 50 MB by default). Arrays with checksums (Zarr v3's
+CPPZARR_GPU_TIMEOUT seconds of its own GPU work, timed from when the work queued on its stream before the
+call is done: 30 plus 1 per 50 MB of its outputs by default). An error that says "its work may still write
+into out" returns while the read's GPU work may still write into the outputs: they must be kept alive and
+not reused (the Python wrapper keeps the arrays it was given or made for the life of the process). Until
+that work has ended, a GPU read or write whose work would queue behind it (on the same stream, or where
+either stream is the legacy default stream, as MATLAB's and Python's default stream are) fails at once
+saying that earlier GPU work "has not finished"; one on another non-blocking stream runs. The time limit
+does not count the caller's own work queued on the stream before the call; buffer allocations, and with
+GPUDirect Storage (nvidia-fs, or CPPZARR_GDS=1) the library's own copies, can still wait without a limit. Arrays with checksums (Zarr v3's
 crc32c codec) are checked on the CPU before anything goes to the GPU. For GPU reads, num_threads
 sets the threads that prepare the chunks; the files are read with at least 128 threads at once
 (CPPZARR_GPU_READS), since reading mostly waits on the storage.

@@ -9,7 +9,9 @@
 // the host's decoders and must still match. At its end the test says which nvCOMP the reads used, and fails if
 // that is not what CPPZARR_TEST_NVCOMP_VERSION expects ("none", or the start of a version such as 6.1), so
 // that a run meant to test nvCOMP cannot pass without it. Usage: gpuTest <scratch folder>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +19,7 @@
 #include <string>
 #include <vector>
 #include "gpu/cudaapi.h"
+#include "gpu/gpucommon.h"
 #include "gpureadzarr.h"
 #include "helperfunctions.h"
 #include "parallelreadzarr.h"
@@ -28,6 +31,16 @@ using namespace czcuda;
 
 static const Api* A = nullptr;
 static int total = 0, failures = 0;
+
+// (an environment variable set, or removed with an empty value)
+static void setEnv(const char* name, const char* value){
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    if(*value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
 
 static void ck(CUresult r, const char* what){
     if(r){ fprintf(stderr, "%s: %s\n", what, errorText(A, r).c_str()); exit(2); }
@@ -479,6 +492,172 @@ int main(int argc, char** argv){
     }
     printf("%d of %d regions of test arrays from other writers read the same on the GPU\n", (total-before)-(failures-failedBefore), total-before);
 #endif
+    // CPPZARR_GPU_TIMEOUT times the read's own GPU work only: a read on a stream where a kernel spins for 4 s
+    // first, with a limit of 1 s, reads the array; a read with a limit of 1 us fails saying that its work may still
+    // write into out (its buffers set aside), and the next read is right
+    {
+        const int before = total, failedBefore = failures;
+        static const char* spinPtx =
+            ".version 7.0\n.target sm_70\n.address_size 64\n"
+            ".visible .entry cz_test_spin(.param .u64 ns){\n"
+            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n"
+            " ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        CUmodule mod = nullptr;
+        CUfunction spin = nullptr;
+        CUstream st = nullptr;
+        ck(A->cuModuleLoadDataEx(&mod, spinPtx, 0, nullptr, nullptr), "cuModuleLoadDataEx (spin)");
+        ck(A->cuModuleGetFunction(&spin, mod, "cz_test_spin"), "cuModuleGetFunction (spin)");
+        ck(A->cuStreamCreate(&st, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+        // (a zstd array of 64 MiB: uint16 256 x 256 x 512, 64^3 chunks, smooth with noise in the low bits)
+        const std::vector<uint64_t> shape = {256, 256, 512}, zero = {0, 0, 0};
+        const uint64_t elems = 256*256*512, bytes = elems*2;
+        std::vector<uint16_t> data(elems);
+        for(uint64_t i = 0; i < elems; i++) data[i] = (uint16_t)((i/7) % 3000+((i*2654435761u) >> 28));
+        const std::string path = dir+"/gpu_timeout.zarr";
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        try{
+            zarr Zw(path, {64, 64, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+            Zw.write_zarray();
+            Zw.set_chunkInfo(zero, shape);
+            if(parallelWriteZarr(Zw, data.data(), zero, shape, shape, 16, false, false, false)) throw std::string("write: ")+Zw.get_errString();
+        }
+        catch(const std::string &e){ printf("FAIL  the timeout test's array: %s\n", e.c_str()); failures++; }
+        auto readInto = [&](CUdeviceptr d, CUstream onStream, std::string &err){
+            zarr Z(path);
+            Z.set_chunkInfo(zero, shape);
+            std::vector<GpuRegion> regions{{&Z, zero, shape, (void*)(uintptr_t)d}};
+            return gpuReadZarr(regions, false, onStream, 4, err);
+        };
+        auto right = [&](CUdeviceptr d, CUstream onStream){
+            std::vector<uint16_t> back(elems);
+            ck(A->cuMemcpyDtoHAsync(back.data(), d, bytes, onStream), "cuMemcpyDtoHAsync");
+            ck(A->cuStreamSynchronize(onStream), "cuStreamSynchronize");
+            return back == data;
+        };
+        const char* old = std::getenv("CPPZARR_GPU_TIMEOUT");
+        const std::string saved = old ? old : "";
+        CUdeviceptr d = 0, kept = 0;
+        ck(A->cuMemAlloc(&d, bytes), "cuMemAlloc");
+        // (after a kernel that spins 4 s on the stream: the clock starts once it is done)
+        setEnv("CPPZARR_GPU_TIMEOUT", "1");
+        {
+            total++;
+            ck(A->cuMemsetD8Async(d, 0xab, bytes, st), "cuMemsetD8Async");
+            unsigned long long ns = 4000000000ull;
+            void* args[] = {&ns};
+            ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, st, args, nullptr), "cuLaunchKernel (spin)");
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint8_t r = readInto(d, st, err);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+            const bool ok = !r && right(d, st);
+            if(!ok){ printf("FAIL  read after a 4 s kernel on its stream, timeout 1 s: %s\n", r ? err.c_str() : "different data"); failures++; }
+            else printf("ok    read after a 4 s kernel on its stream, timeout 1 s: %.2f s, the data\n", sec);
+        }
+        // (a limit of 1 us: the read's own work takes longer)
+        setEnv("CPPZARR_GPU_TIMEOUT", "0.000001");
+        {
+            total++;
+            ck(A->cuMemAlloc(&kept, bytes), "cuMemAlloc");
+            std::string err;
+            const uint8_t r = readInto(kept, st, err);
+            const bool said = r && saysWorkMayRun(err) && err.find("the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (1e-06 s); "
+                                                                   "its work may still write into out") == 0;
+            if(!said){ printf("FAIL  read with a timeout of 1 us: %s\n", r ? err.c_str() : "it did not fail"); failures++; }
+            else printf("ok    read with a timeout of 1 us: %s\n", err.substr(0, 120).c_str());
+            // (kept until its work is done: only then is it freed)
+            ck(A->cuStreamSynchronize(st), "cuStreamSynchronize");
+            A->cuMemFree(kept);
+        }
+        // (the next read, with the default limit, is right)
+        setEnv("CPPZARR_GPU_TIMEOUT", saved.c_str());
+        {
+            total++;
+            std::string err;
+            ck(A->cuMemsetD8Async(d, 0xab, bytes, st), "cuMemsetD8Async");
+            const uint8_t r = readInto(d, st, err);
+            if(r || !right(d, st)){ printf("FAIL  the read after the timeout: %s\n", r ? err.c_str() : "different data"); failures++; }
+        }
+        // Work set aside after a timeout that is still running holds back no call for ever: a kernel that holds
+        // every SM for 10 s (2 blocks of 1024 threads a multiprocessor) keeps the reads' kernels from starting;
+        // a read on stream A with a limit of 1 s times out, and the next read on A fails at once (its work would wait
+        // behind the first's), while a read on another non-blocking stream B runs on its own clock (and times out
+        // too, the GPU being full); the same on the legacy default stream; once the kernel has ended, a read on A
+        // works and the context has no slot set aside
+        {
+            int sms = 1;
+            CUdevice dv = 0;
+            ck(A->cuCtxGetDevice(&dv), "cuCtxGetDevice");
+            A->cuDeviceGetAttribute(&sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dv);
+            CUstream hog = nullptr, sa = nullptr, sb = nullptr;
+            ck(A->cuStreamCreate(&hog, 1), "cuStreamCreate");
+            ck(A->cuStreamCreate(&sa, 1), "cuStreamCreate");
+            ck(A->cuStreamCreate(&sb, 1), "cuStreamCreate");
+            auto hogFor = [&](double seconds){
+                unsigned long long ns = (unsigned long long)(seconds*1e9);
+                void* args[] = {&ns};
+                ck(A->cuLaunchKernel(spin, 2*(unsigned)sms, 1, 1, 1024, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel (hog)");
+            };
+            auto timed = [&](CUdeviceptr into, CUstream on, std::string &err, double &sec){
+                const auto t0 = std::chrono::steady_clock::now();
+                const uint8_t r = readInto(into, on, err);
+                sec = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+                return r;
+            };
+            std::vector<CUdeviceptr> keptOuts;
+            auto newOut = [&](){ CUdeviceptr p = 0; ck(A->cuMemAlloc(&p, bytes), "cuMemAlloc"); keptOuts.push_back(p); return p; };
+            setEnv("CPPZARR_GPU_TIMEOUT", "1");
+            for(const bool legacy : {false, true}){
+                const CUstream first = legacy ? nullptr : sa;
+                const std::string on = legacy ? "the legacy default stream" : "stream A";
+                hogFor(10);
+                std::string err;
+                double sec = 0;
+                total++;
+                uint8_t r = timed(newOut(), first, err, sec);
+                if(!r || !saysWorkMayRun(err)){ printf("FAIL  read on %s behind a full GPU, timeout 1 s: %s\n", on.c_str(), r ? err.c_str() : "it worked"); failures++; }
+                else printf("ok    read on %s behind a full GPU, timeout 1 s: timed out after %.2f s\n", on.c_str(), sec);
+                total++;
+                r = timed(newOut(), first, err, sec);
+                if(!r || err.find("has not finished") == std::string::npos || saysWorkMayRun(err) || sec > 0.5){
+                    printf("FAIL  the next read on %s: %.2f s, %s\n", on.c_str(), sec, r ? err.c_str() : "it worked"); failures++;
+                }
+                else printf("ok    the next read on %s fails at once (%.3f s): %s\n", on.c_str(), sec, err.substr(0, 110).c_str());
+                if(!legacy){
+                    total++;
+                    r = timed(newOut(), sb, err, sec);
+                    if(r && err.find("has not finished") != std::string::npos){ printf("FAIL  a read on stream B was held back: %s\n", err.c_str()); failures++; }
+                    else printf("ok    a read on stream B runs on its own clock: %s after %.2f s\n", r ? "timed out" : "worked", sec);
+                }
+                for(CUstream st2 : {hog, sa, sb, (CUstream)nullptr}) ck(A->cuStreamSynchronize(st2), "cuStreamSynchronize");
+            }
+            setEnv("CPPZARR_GPU_TIMEOUT", saved.c_str());
+            // (the kernel ended: a read on A works, and gives every slot back)
+            {
+                total++;
+                std::string err;
+                ck(A->cuMemsetD8Async(d, 0xab, bytes, sa), "cuMemsetD8Async");
+                const uint8_t r = readInto(d, sa, err);
+                CUcontext cur = nullptr;
+                ck(A->cuCtxGetCurrent(&cur), "cuCtxGetCurrent");
+                int lost = 0;
+                {
+                    Ctx &cx = context(A, cur);
+                    std::lock_guard<std::mutex> g(cx.m);
+                    for(auto &sl : cx.slots) lost += sl->lost;
+                }
+                if(r || !right(d, sa) || lost){ printf("FAIL  the read after the kernel ended: %s, %d slots still aside\n", r ? err.c_str() : "", lost); failures++; }
+                else printf("ok    the read after the kernel ended works, and no slot is set aside\n");
+            }
+            for(CUdeviceptr p : keptOuts) A->cuMemFree(p);
+        }
+        A->cuMemFree(d);
+        fs::remove_all(path, ec);
+        printf("%d of %d timeout checks passed\n", (total-before)-(failures-failedBefore), total-before);
+    }
+
     // The nvCOMP the reads above used (loaded by the first of them that needed it), and what the run expected
     {
         total++;
