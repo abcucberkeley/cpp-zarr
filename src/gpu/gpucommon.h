@@ -99,6 +99,10 @@ struct Ctx {
     int cc = 0;                      // (its device's compute capability, major * 10 + minor)
     CUstream copyStream = nullptr;   // (GDS reads: the stored bytes' copies to the host, on their own)
     std::mutex m;
+    // (its slots set aside, counted in Api's lostSlots too; changed under m alone, and read without it by every call's
+    // check, which so never waits for the lock of a context with none: such as one whose frees, which hold m, wait for
+    // its GPU work, see freeOrKeep; a context inside its frees has none, as setting a slot aside needs m)
+    std::atomic<int> lostCount{0};
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::unique_ptr<WriteSlot>> writeSlots;
     // (buffers calls outgrew while a slot was set aside somewhere, GPU and pinned host memory: freed once none is; see
@@ -315,11 +319,12 @@ static inline CUstream slotStream(const Api* a, S &sl, CUevent after){
 // Sets a slot aside whose GPU work, on its own stream, may still run (under its context's lock): no call takes it, and
 // every GPU read and write fails at once until that work has ended (lostWorkPendingLocked), however long it runs
 template <typename S>
-static inline void setAside(const Api* a, const Ctx &c, S &sl){
+static inline void setAside(const Api* a, Ctx &c, S &sl){
     // (a slot of a context found reset meanwhile: its work went with the reset, and the slot is never used again)
     if(c.stale) sl.dead = true;
     else if(!sl.lost){
         sl.lost = true;
+        c.lostCount++;
         a->lostSlots++;
     }
     sl.busy = false;
@@ -331,7 +336,7 @@ static inline void setAside(const Api* a, const Ctx &c, S &sl){
 // counted, so that it holds up no free in other contexts, and never used again (every call in a context with a sticky
 // error fails anyway). Under its context's lock.
 template <typename S>
-static inline bool stillLost(const Api* a, S &sl){
+static inline bool stillLost(const Api* a, Ctx &c, S &sl){
     if(!sl.lost) return false;
     if(sl.stream){
         const CUresult r = a->cuStreamQuery(sl.stream);
@@ -342,6 +347,7 @@ static inline bool stillLost(const Api* a, S &sl){
         if(r) sl.dead = true;
     }
     sl.lost = false;
+    c.lostCount--;
     a->lostSlots--;
     return false;
 }
@@ -353,8 +359,8 @@ static inline bool stillLost(const Api* a, S &sl){
 // work may never end.
 static inline bool lostWorkPendingLocked(const Api* a, Ctx &c){
     bool pending = false;
-    for(auto &sl : c.slots) if(stillLost(a, *sl)) pending = true;
-    for(auto &sl : c.writeSlots) if(stillLost(a, *sl)) pending = true;
+    for(auto &sl : c.slots) if(stillLost(a, c, *sl)) pending = true;
+    for(auto &sl : c.writeSlots) if(stillLost(a, c, *sl)) pending = true;
     return pending;
 }
 
@@ -409,7 +415,12 @@ struct CallInFlight {
 // on one, while calls on other GPUs go on (ctxMutex is let go before the frees, which wait for c's work alone). (A
 // free still waits for any other GPU work in c, the caller's own on other streams included.) more(arg, host): called
 // under c's lock when the frees are made now, to let go more pinned buffers (into host), such as the slots' buffers a
-// read keeps only below a cap.
+// read keeps only below a cap. c's lock is only tried under ctxMutex, never waited for: it is held by another call's
+// frees in c, which wait for the GPU's work, and every call takes ctxMutex in context() first, so that waiting for it
+// there would make every GPU read and write of the process, on any GPU, wait for those frees. When it is held, ctxMutex
+// is let go and nothing is freed: the call's own buffers are put in c's, for a later call that ends alone, its lock
+// then waited for without ctxMutex (only this call waits, as it would for a slot). A call that took no slot outgrew
+// no buffer and does not come here.
 static inline void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
                               void (*more)(void*, std::vector<uint64_t>&) = nullptr, void* arg = nullptr){
     // (ctxMutex taken by hand and let go before the frees; c's lock held to the end)
@@ -420,7 +431,18 @@ static inline void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
     } ctxHeld{a->ctxMutex, false};
     a->ctxMutex.lock();
     ctxHeld.held = true;
-    std::lock_guard<std::mutex> gc(c.m);
+    std::unique_lock<std::mutex> gc(c.m, std::try_to_lock);
+    if(!gc.owns_lock()){
+        ctxHeld.held = false;
+        a->ctxMutex.unlock();
+        if(dev.empty() && host.empty()) return;
+        gc.lock();
+        for(const uint64_t &d : dev) c.laterDev.push_back(d);
+        for(const uint64_t &h : host) c.laterHost.push_back(h);
+        dev.clear();
+        host.clear();
+        return;
+    }
     if(a->lostSlots.load() > 0 || a->callsInFlight.load() > 1){
         for(const uint64_t &d : dev) c.laterDev.push_back(d);
         for(const uint64_t &h : host) c.laterHost.push_back(h);

@@ -2377,7 +2377,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     } activeReads(numWorkers);
     static const uint64_t readAheadBytes = [](){
         const char* e = std::getenv("CPPZARR_READ_AHEAD_MB");
-        return (uint64_t)std::max(0.0, (e && *e ? std::atof(e) : 4.0)*(1 << 20));
+        return envBytes(e && *e ? std::atof(e) : 4.0, 1 << 20);
     }();
     if(!Zarr.get_shard() && numWorkers <= 8 && nItems >= 8*(int64_t)numWorkers && readAheadBytes > 0 && fewReadThreads() && !fdsShort()){
         static const int asked = [](){
@@ -2395,7 +2395,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         const uint64_t aheadBytes = std::max<uint64_t>(4096, readAheadBytes);
         static const uint64_t piece = [](){
             const char* e = std::getenv("CPPZARR_READ_PIECE_MB");
-            return (uint64_t)std::max(4096.0, (e && *e ? std::atof(e) : 1.0)*(1 << 20));
+            return std::max<uint64_t>(4096, envBytes(e && *e ? std::atof(e) : 1.0, 1 << 20));
         }();
         // The buffer of each file of a run the pool reads is made on the reading thread (see start), as
         // big as a chunk file of the array can be (as storedRoom), so that the pool's threads only

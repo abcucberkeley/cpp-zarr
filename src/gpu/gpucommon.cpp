@@ -104,8 +104,8 @@ static void markStale(const Api* a, Ctx &x){
     const Cufile* cf = nullptr;
     std::lock_guard<std::mutex> g(x.m);
     x.stale = true;
-    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; a->lostSlots--; }
-    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; a->lostSlots--; }
+    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; a->lostSlots--; }
+    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; a->lostSlots--; }
     x.laterDev.clear();
     x.laterHost.clear();
     for(auto &s : x.slots){
@@ -117,12 +117,16 @@ static void markStale(const Api* a, Ctx &x){
 }
 
 // (under ctxMutex) Whether a slot set aside in any context still has GPU work that may run (lostWorkPendingLocked,
-// each context current for its queries); contexts found reset are marked stale. Nothing to ask while none is aside.
+// each context current for its queries); contexts found reset are marked stale. Nothing to ask while none is aside;
+// a context with none set aside (its lostCount, read without its lock) is passed over without taking its lock: the
+// lock of a context whose frees wait for its GPU work is held through them (freeOrKeep), and such a context has none
+// set aside, while a slot set aside in another context, after those frees began, would have made every call wait here
+// for that lock, holding ctxMutex, rather than fail at once.
 static bool lostWorkAnywhere(const Api* a){
     if(a->lostSlots.load() <= 0) return false;
     bool pending = false;
     for(auto &x : ctxs){
-        if(x->stale) continue;
+        if(x->stale || x->lostCount.load() <= 0) continue;
         if(!stillValid(a, *x)){
             markStale(a, *x);
             continue;

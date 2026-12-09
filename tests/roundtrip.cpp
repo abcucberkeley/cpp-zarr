@@ -2299,10 +2299,18 @@ int main(int argc, char** argv){
 
         check("the buffers kept between calls: writes keep those of chunks over 1 MB, up to CPPZARR_KEEP_MB with the reads' (by default 1 GiB or an eighth of the memory the process may use), and releaseBuffers frees them and the readers', reads and writes after it giving the same data; the process's share of its node's CPUs is more than 0 and at most 1", [&](){
             const char* e = std::getenv("CPPZARR_KEEP_MB");
-            const uint64_t want = e && *e ? (uint64_t)(std::max(0.0, std::atof(e))*(1 << 20))
+            const uint64_t want = e && *e ? envBytes(std::atof(e), 1 << 20)
                                           : std::min<uint64_t>(uint64_t(1024) << 20, processMemoryBudget()/8);
             const double share = processCpuShare();
             bool ok = keptBufferCap() == want && processMemoryBudget() > (uint64_t(64) << 20) && share > 0 && share <= 1;
+            // (sizes in environment variables: "inf" and 1e20 MB capped at 1e18 bytes, not converted out of range;
+            // a negative number, NaN and atof's 0 for "abc" give 0)
+            const uint64_t cap = (uint64_t)1e18;
+            const bool sizes = envBytes(std::atof("inf"), 1 << 20) == cap && envBytes(1e20, 1 << 20) == cap && envBytes(1e20, 1e6) == cap &&
+                               envBytes(std::atof("nan"), 1 << 20) == 0 && envBytes(-3, 1 << 20) == 0 && envBytes(std::atof("abc"), 1 << 20) == 0 &&
+                               envBytes(2, 1 << 20) == (uint64_t(2) << 20) && envBytes(0.5, 1e6) == 500000;
+            if (!sizes) std::fprintf(stderr, "    envBytes: sizes from the environment not as expected\n");
+            ok = ok && sizes;
             std::printf("    (reads and writes keep up to %.0f MB; the process may use %.0f MB and %.3f of its node's CPUs)\n",
                         keptBufferCap()/1048576.0, processMemoryBudget()/1048576.0, share);
             if (!ok) std::fprintf(stderr, "    cap %llu (wanted %llu), budget %llu, CPU share %g\n", (unsigned long long)keptBufferCap(),

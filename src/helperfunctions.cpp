@@ -1410,7 +1410,7 @@ uint64_t keptReadBufferBytes(){ return keptReads.load(); }
 uint64_t keptBufferCap(){
     static const uint64_t cap = [](){
         const char* e = std::getenv("CPPZARR_KEEP_MB");
-        if(e && *e) return (uint64_t)(std::max(0.0, std::atof(e))*(1 << 20));
+        if(e && *e) return envBytes(std::atof(e), 1 << 20);
         return std::min<uint64_t>(uint64_t(1024) << 20, processMemoryBudget()/8);
     }();
     return cap;

@@ -902,6 +902,9 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     std::string lostWhy;
     // (whether the read has queued work on its slots' streams: without, an error waits for nothing)
     bool queued = false;
+    // (whether the read took a slot: a read that took none outgrew no buffer, and frees nothing at its end, see
+    // freeOrKeep)
+    bool tookSlot = false;
     // (what each slot's stream waits for before the read's work on it: callerDone, or once the fills are queued an
     // event after them, fillsDone, so that no part places chunks before the fills; see the fills)
     CUevent after = nullptr, fillsDone = nullptr;
@@ -984,7 +987,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             if(q.done) a->cuEventDestroy(q.done);
         }
         pending.clear();
-        if(cx) freeOrKeep(a, *cx, laterDev, laterHost);
+        if(cx && tookSlot) freeOrKeep(a, *cx, laterDev, laterHost);
         if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }
     };
     try{
@@ -1085,6 +1088,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             pending.emplace_back();
             Pending &q = pending.back();
             q.slot = &takeSlot(*cx);
+            tookSlot = true;
             queued = true;
             slotStream(a, *q.slot, after);
         };
@@ -1174,8 +1178,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         uint64_t stagedAll = 0;
         if(hostRoute) for(const Chunk &c : P.chunks) stagedAll += staged(c);
         else stagedAll = stats.stored;
-        const uint64_t partBytes = std::max<uint64_t>({1, (uint64_t)(partMB*1e6),
-                                                       std::min<uint64_t>((stagedAll+3)/4, (uint64_t)(partMaxMB*1e6))});
+        const uint64_t partBytes = std::max<uint64_t>({1, envBytes(partMB, 1e6),
+                                                       std::min<uint64_t>((stagedAll+3)/4, envBytes(partMaxMB, 1e6))});
         std::vector<std::pair<size_t, size_t>> parts;
         {
             size_t c0 = 0;
@@ -1589,8 +1593,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         // more, under the context's lock), which takes those of every idle slot of the context: while other calls are
         // under way it stays in its slot for the next read, which a buffer taken and kept for later would leave to make
         // a new one, each read.
-        if(hostRoute || (nvAsked && !nvHave)) freeOrKeep(a, *cx, laterDev, laterHost, trimSlots, cx);
-        else freeOrKeep(a, *cx, laterDev, laterHost);
+        if(tookSlot) freeOrKeep(a, *cx, laterDev, laterHost, hostRoute || (nvAsked && !nvHave) ? trimSlots : nullptr, cx);
         if(prof){
             uint64_t outBytes = 0;
             for(const auto &r : P.regions){

@@ -9,12 +9,14 @@
 // the host's decoders and must still match. At its end the test says which nvCOMP the reads used, and fails if
 // that is not what CPPZARR_TEST_NVCOMP_VERSION expects ("none", or the start of a version such as 6.1), so
 // that a run meant to test nvCOMP cannot pass without it. Usage: gpuTest <scratch folder>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -692,6 +694,86 @@ int main(int argc, char** argv){
             if(!ok){ printf("FAIL  a set-aside slot whose stream query fails: counted %d, pending %d, dead %d, lost %d, now %d, taken again %d\n",
                             counted, (int)pending, (int)sl.dead, (int)sl.lost, fake.lostSlots.load(), (int)taken); failures++; }
             else printf("ok    a set-aside slot whose stream query fails is dead, not counted, and not taken again; one of a reset context is not counted\n");
+        }
+        // A context's lock held by another call's frees at its end (freeOrKeep holds it through cuMemFree and
+        // cuMemFreeHost, which wait for the GPU's work; here a thread that holds it, standing in for them) holds up no
+        // call's start on any GPU: with a slot set aside elsewhere (here counted by hand: the frees' context has none,
+        // as setting one aside needs its lock), the check of set-aside work passes over contexts with none, where it
+        // waited for each one's lock holding the contexts' lock (every call's context() then waited for those frees);
+        // and an end-of-call free in that context only tries its lock: with nothing of its own to free it returns at
+        // once, and with a buffer of its own it lets the contexts' lock go before waiting for that context's lock, so
+        // that a call's start meanwhile does not wait. (Through 78127cc each of these waited until the lock was let go.)
+        {
+            CUcontext cur = nullptr;
+            ck(A->cuCtxGetCurrent(&cur), "cuCtxGetCurrent");
+            Ctx &cx = context(A, cur);
+            // (each check with the lock held anew by a thread of its own, let go when the check is done, or after 4 s)
+            std::atomic<int> state{0};   // (1: the lock held; 2: let it go)
+            std::thread holder;
+            auto hold = [&](){
+                state = 0;
+                holder = std::thread([&](){
+                    std::lock_guard<std::mutex> g(cx.m);
+                    state = 1;
+                    const auto h0 = std::chrono::steady_clock::now();
+                    while(state.load() != 2 && std::chrono::steady_clock::now()-h0 < std::chrono::seconds(4))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                });
+                while(state.load() != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            };
+            auto letGo = [&](){ state = 2; holder.join(); };
+            auto since = [](std::chrono::steady_clock::time_point t0){ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
+            // (a slot set aside in another context)
+            total++;
+            hold();
+            A->lostSlots++;
+            auto t0 = std::chrono::steady_clock::now();
+            std::string err;
+            try{ context(A, cur); }
+            catch(const std::exception &e){ err = e.what(); }
+            double sec = since(t0);
+            A->lostSlots--;
+            letGo();
+            if(sec > 0.1 || !err.empty()){ printf("FAIL  a call's start with a slot set aside elsewhere, while a context's frees hold its lock: %.3f s %s\n", sec, err.c_str()); failures++; }
+            else printf("ok    a call's start with a slot set aside elsewhere does not wait for a context whose frees hold its lock (%.4f s)\n", sec);
+            // (an end-of-call free with nothing of its own)
+            total++;
+            hold();
+            std::vector<uint64_t> dev, host;
+            t0 = std::chrono::steady_clock::now();
+            freeOrKeep(A, cx, dev, host);
+            sec = since(t0);
+            letGo();
+            if(sec > 0.1){ printf("FAIL  an end-of-call free with nothing to free, while the context's frees hold its lock: %.3f s\n", sec); failures++; }
+            else printf("ok    an end-of-call free with nothing to free returns at once while the context's frees hold its lock (%.4f s)\n", sec);
+            // (an end-of-call free with a buffer of its own: it waits for the context's lock, the contexts' lock let go,
+            // and keeps the buffer in the context for a later free; a call's start meanwhile does not wait)
+            total++;
+            hold();
+            CUdeviceptr own = 0;
+            ck(A->cuMemAlloc(&own, 1 << 20), "cuMemAlloc");
+            std::vector<uint64_t> dev2{(uint64_t)own}, host2;
+            std::atomic<bool> freed{false};
+            std::thread ender([&](){ freeOrKeep(A, cx, dev2, host2); freed = true; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            t0 = std::chrono::steady_clock::now();
+            err.clear();
+            try{ context(A, cur); }
+            catch(const std::exception &e){ err = e.what(); }
+            sec = since(t0);
+            const bool waiting = !freed.load();
+            letGo();
+            ender.join();
+            bool keptIt = false;
+            {
+                std::lock_guard<std::mutex> g(cx.m);
+                for(const uint64_t p : cx.laterDev) keptIt = keptIt || p == (uint64_t)own;
+            }
+            if(sec > 0.1 || !err.empty() || !waiting || !keptIt || !dev2.empty()){
+                printf("FAIL  a call's start while an end-of-call free waits for the context's lock: %.3f s %s; it waited %d, kept the buffer %d\n",
+                       sec, err.c_str(), (int)waiting, (int)keptIt); failures++;
+            }
+            else printf("ok    a call's start while an end-of-call free waits for the context's lock does not wait (%.4f s); the buffer is kept for later\n", sec);
         }
         // Work set aside after a timeout that may still run: while it does, every GPU read and write fails at once,
         // touching no GPU memory (a free waits for the GPU's work, and the work may never end), on any stream, and

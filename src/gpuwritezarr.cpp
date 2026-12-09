@@ -472,6 +472,9 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     // (whether the write has queued work on its slots' streams: without, an error waits for nothing; allDone: all of
     // it waited for already, as at the end of a write that worked)
     bool queued = false, allDone = false;
+    // (whether the write took its slots: a write that took none outgrew no buffer, and frees nothing at its end, see
+    // freeOrKeep)
+    bool tookSlots = false;
     // The stream of slot i, which the write's work in that slot goes on (never on the caller's stream): the first time,
     // it waits for the caller's work before the call (callerDone)
     auto streamOf = [&](const size_t i){
@@ -514,7 +517,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             }
         }
         slots.clear();
-        if(cx) freeOrKeep(a, *cx, laterDev, laterHost);
+        if(cx && tookSlots) freeOrKeep(a, *cx, laterDev, laterHost);
         if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
         if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }
         pushed = false;
@@ -533,6 +536,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
         slots.push_back(&takeWriteSlot(*cx));
         slots.push_back(&takeWriteSlot(*cx));
+        tookSlots = true;
 
         // ---- the chunks: the (inner) chunk shape, its storage order, the fill value
         const bool sharded = Zarr.get_shard();
@@ -786,7 +790,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         if(const char* e = std::getenv("CPPZARR_GPU_WRITE_PART_MB")) partMaxMB = std::max(1.0, std::atof(e));
         uint64_t nTouched = 0;
         for(const uint8_t t : touched) nTouched += t == 1;
-        const uint64_t maxBytes = std::max<uint64_t>(1, (uint64_t)(partMaxMB*1e6));
+        const uint64_t maxBytes = std::max<uint64_t>(1, envBytes(partMaxMB, 1e6));
         const uint64_t nParts = std::max<uint64_t>(1, (nTouched*L.U+maxBytes-1)/maxBytes);
         const uint64_t partBytes = std::max<uint64_t>(1, (nTouched*L.U+nParts-1)/nParts);
         const bool wholeShards = sharded && crop;

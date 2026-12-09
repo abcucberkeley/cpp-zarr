@@ -19,6 +19,15 @@ int vasprintf(char **strp, const char *fmt, va_list ap);
 int asprintf(char *strp[], const char *fmt, ...);
 #endif
 
+// A size given in an environment variable as a number of units (MB: 1 << 20 or 1e6 bytes) in bytes: 0 for a number
+// of 0 or less and for NaN (atof's 0 for one that is not a number), and at most 1e18 bytes, so that "inf" or 1e20
+// converts to an integer (a double above the largest uint64_t has none: undefined behaviour)
+static inline uint64_t envBytes(const double units, const double unitBytes){
+    const double b = units*unitBytes;
+    if(!(b > 0)) return 0;
+    return b < 1e18 ? (uint64_t)b : (uint64_t)1e18;
+}
+
 std::string generateUUID();
 
 void mkdirRecursive(const char *dir);
