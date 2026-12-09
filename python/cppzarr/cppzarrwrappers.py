@@ -298,8 +298,11 @@ def gpu_nvcomp_version():
     """The nvCOMP that reads into GPU memory and writes from it use: (version, '') with its version
     as 'major.minor.patch' (from nvcompGetProperties, e.g. '6.1.0'), or (None, why) when there is
     none, with why saying which: no usable NVIDIA driver, nvCOMP not found, a version other than 5 or
-    6, functions missing, turned off (CPPZARR_NVCOMP=0), or a child made by fork() after the parent
-    used CUDA. It finds and loads nvCOMP as a GPU read that needs it would (the gpu extra's
+    6, functions missing, turned off (CPPZARR_NVCOMP=0), a child made by fork() after the parent
+    used CUDA, or a build for CUDA 13 that does not run on CUDA's device 0 (compute capability below
+    7.5) or under the driver: "nvCOMP 6.1.0 (a CUDA 13 build) does not run on this GPU ..." (device 0
+    under CUDA_VISIBLE_DEVICES, not necessarily CuPy's or PyTorch's current device; reads and writes
+    check the device their memory is on). It finds and loads nvCOMP as a GPU read that needs it would (the gpu extra's
     nvidia-libnvcomp-cu12 package, or CPPZARR_NVCOMP_LIBRARY), and starts CUDA (see gpu_available());
     the load is tried once, so the answer stays the same for the process. With None, the chunks nvCOMP
     would decompress or compress (blosc's zstd, lz4, zlib and snappy streams, the zstd and gzip codecs)

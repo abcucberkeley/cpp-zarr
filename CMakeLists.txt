@@ -726,7 +726,9 @@ if(CPPZARR_BUILD_TESTS)
     # process): a candidate of a version cpp-zarr refuses, or without the functions it calls (a library that calls
     # itself nvCOMP 4.2.0, 7.0.0 or 6.1.0 and has nothing else, tests/fakenvcomp.cpp), is closed and the next one
     # tried; nvCOMP is loaded by the first read or write that needs it, and not before; without it the first read of
-    # its codecs says so once, and with CPPZARR_GPU_STRICT fails instead; in a child made by fork() after the parent
+    # its codecs says so once, and with CPPZARR_GPU_STRICT fails instead; an nvCOMP that does not run on the GPU (a
+    # CUDA 13 build on a Volta one) is not used there (device, with the nvCOMP CPPZARR_NVCOMP_LIBRARY gives); in a
+    # child made by fork() after the parent
     # started CUDA the GPU functions say why they cannot run. Skipped without a GPU, but the last (forkfailed).
     if(UNIX AND NOT APPLE)
         add_library(fakeNvcomp SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fakenvcomp.cpp)
@@ -736,7 +738,7 @@ if(CPPZARR_BUILD_TESTS)
         find_package(Threads REQUIRED)
         target_link_libraries(nvcompLoadTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX Threads::Threads)
         add_dependencies(nvcompLoadTest fakeNvcomp)
-        foreach(m refused refused7 nofunctions fallback off lazy note strict strictwith race racewith forkchild forkfailed)
+        foreach(m refused refused7 nofunctions fallback off lazy note strict strictwith race racewith device forkchild forkfailed)
             add_test(NAME nvcomp_${m} COMMAND nvcompLoadTest ${m} $<TARGET_FILE:fakeNvcomp> ${CMAKE_CURRENT_BINARY_DIR})
         endforeach()
     endif()

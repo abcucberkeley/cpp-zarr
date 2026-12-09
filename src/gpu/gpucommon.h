@@ -155,6 +155,28 @@ static inline std::string nvcompCannotRunHint(const int status, const char* verb
                        "\"cpp-zarr[gpu]\"), or set CPPZARR_NVCOMP_LIBRARY to one, or CPPZARR_NVCOMP=0 to ")+verb+" on the CPU";
 }
 
+// Whether the loaded nvCOMP runs on a GPU of compute capability cc (major * 10 + minor; 0 when not known) under this
+// driver: a build of it for CUDA 13 or later (nvcompGetProperties' CUDA version) needs 7.5 (Turing) or newer, the
+// oldest CUDA 13 supports (it failed on a Volta GPU, TITAN V or V100, with status 1000 at its first call), and a
+// driver for that CUDA version or a later one (cuDriverGetVersion); why says so when not. (Where it does not run,
+// GPU reads and writes on that GPU do without nvCOMP.) (A later CUDA version that drops Turing too would pass this
+// check and fail at its first call, as an error: its floor is not known yet.)
+static inline bool nvcompRunsOn(const Api* a, const int cc, std::string &why){
+    if(a->nv.cudaVersion < 13000) return true;
+    const int built = (int)(a->nv.cudaVersion/1000);
+    const char* const hint = ": install the CUDA 12 build (pip install \"cpp-zarr[gpu]\", or set CPPZARR_NVCOMP_LIBRARY to a CUDA 12 build)";
+    if(a->driverVersion > 0 && a->driverVersion/1000 < built){
+        why = std::string("nvCOMP ")+a->nv.version+" (a CUDA "+std::to_string(built)+" build) needs an NVIDIA driver for CUDA "+
+              std::to_string(built)+" or newer, and this one is for CUDA "+std::to_string(a->driverVersion/1000)+"."+
+              std::to_string(a->driverVersion%1000/10)+hint;
+        return false;
+    }
+    if(cc <= 0 || cc >= 75) return true;
+    why = std::string("nvCOMP ")+a->nv.version+" (a CUDA "+std::to_string(built)+" build) does not run on this GPU (compute capability "+
+          std::to_string(cc/10)+"."+std::to_string(cc%10)+"; it needs 7.5 or newer)"+hint;
+    return false;
+}
+
 // Whether an environment variable is set to a number other than 0 (CPPZARR_GPU_STRICT=1)
 static inline bool envOn(const char* name){
     const char* e = std::getenv(name);

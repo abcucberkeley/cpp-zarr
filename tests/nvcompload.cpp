@@ -25,6 +25,10 @@
 //   race, racewith: the first reads of zstd chunks of the process, from 8 threads at once, without nvCOMP
 //       (race: every one reads the CPU reader's values, and the note is said once) and with it (racewith: every
 //       one reads them, nvCOMP is loaded, and nothing is said).
+//   device: with the nvCOMP given (CPPZARR_NVCOMP_LIBRARY), on this GPU: where it does not run (a build for
+//       CUDA 13 on a GPU older than compute capability 7.5), gpuZarrNvcompVersion says so, a read of zstd chunks
+//       fails in strict mode with that reason, and without it reads the CPU reader's values with one note,
+//       and a write holds the CPU writer's bytes; elsewhere nvCOMP is used, with no note.
 //   forkchild: in a child made by fork() after the parent started CUDA, gpuReadAvailable and gpuZarrNvcompVersion
 //       say that CUDA cannot be used there, and gpuReleaseBuffers does nothing.
 //   forkfailed: with CUDA hidden (CUDA_VISIBLE_DEVICES empty), a child made by fork() gives the parent's
@@ -253,7 +257,7 @@ int main(int argc, char** argv){
     unsetenv("CPPZARR_GPU_STRICT");
     unsetenv("CPPZARR_GPU_WRITE_HOST");
     if(!gpuReadAvailable(why)){ printf("nvCOMP load test %s skipped: %s\n", mode.c_str(), why.c_str()); return 0; }
-    if((mode == "fallback" || mode == "lazy" || mode == "strictwith" || mode == "racewith") && real.empty()){
+    if((mode == "fallback" || mode == "lazy" || mode == "strictwith" || mode == "racewith" || mode == "device") && real.empty()){
         printf("nvCOMP load test %s skipped: CPPZARR_NVCOMP_LIBRARY is not set\n", mode.c_str());
         return 0;
     }
@@ -420,6 +424,33 @@ int main(int argc, char** argv){
         writes("zstd", false, "strict, with nvCOMP: a write of a zstd array");
         check(gpuZarrNvcompVersion(version, why) && nvcompMapped(), "nvCOMP "+version+why+" is in use");
         check(captured.notes() == 0, "nothing said on stderr");
+    }
+    else if(mode == "device"){
+        const bool nv = gpuZarrNvcompVersion(version, why);
+        CUdevice dev = 0;
+        int major = 0, minor = 0;
+        A->cuDeviceGet(&dev, 0);
+        A->cuDeviceGetAttribute(&major, 75, dev);
+        A->cuDeviceGetAttribute(&minor, 76, dev);
+        const bool runs = A->nv.cudaVersion < 13000 || major*10+minor >= 75;
+        printf("nvCOMP %s, built with CUDA %u, on a GPU of compute capability %d.%d: %s\n", A->nv.version, A->nv.cudaVersion, major, minor,
+               runs ? "runs" : "does not run");
+        check(nv == runs && (runs ? why.empty() : why.find("does not run on this GPU") != std::string::npos &&
+                                                  why.find("CUDA 13") != std::string::npos), "gpuZarrNvcompVersion: "+version+why);
+        setenv("CPPZARR_GPU_STRICT", "1", 1);
+        err.clear();
+        const int r = gpuRead(path("zstd", "r"), err);
+        if(runs) check(r == 0, "strict: a read of zstd chunks works "+err);
+        else check(r == 1 && err.find("CPPZARR_GPU_STRICT") != std::string::npos && err.find("does not run on this GPU") != std::string::npos,
+                   "strict: a read of zstd chunks fails, naming why: "+err);
+        unsetenv("CPPZARR_GPU_STRICT");
+        check(captured.notes() == 0, "nothing said on stderr so far");
+        err.clear();
+        check(!gpuRead(path("zstd", "r"), err) && !gpuRead(path("lz4", "r"), err), "reads of zstd and lz4 chunks "+err);
+        writes("zstd", !runs, runs ? "a write of a zstd array" : "a write of a zstd array holds the CPU writer's bytes");
+        const std::string said = captured.text();
+        check(runs ? captured.notes() == 0 : captured.notes() == 1 && said.find("does not run on this GPU") != std::string::npos,
+              runs ? "no note" : "the note once, naming why: "+said);
     }
     else if(mode == "race" || mode == "racewith"){
         const int n = 8;

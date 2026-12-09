@@ -838,6 +838,11 @@ bool gpuZarrNvcompVersion(std::string &version, std::string &why, const bool loa
     if(!gpuReadAvailable(why)) return false;
     const Api* a = api(&why);
     if(!a || !a->nvcomp(&why)) return false;
+    // (and that it runs on device 0, the GPU gpuReadAvailable checked)
+    CUdevice dev = 0;
+    int major = 0, minor = 0;
+    if(!a->cuDeviceGet(&dev, 0) && !a->cuDeviceGetAttribute(&major, 75, dev) && !a->cuDeviceGetAttribute(&minor, 76, dev) &&
+       !nvcompRunsOn(a, major*10+minor, why)) return false;
     version = a->nv.version;
     return true;
 }
@@ -1107,7 +1112,10 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         bool nvCodecs = false;
         for(const Region &r : P.regions)
             nvCodecs = nvCodecs || r.compressor == "zstd" || r.compressor == "gzip" || (r.compressor == "blosc" && r.z->get_cname() != "blosclz");
-        if(nvCodecs) hostRoute = !a->nvcomp(nullptr);
+        if(nvCodecs){
+            std::string w;
+            hostRoute = !a->nvcomp(nullptr) || !nvcompRunsOn(a, cx->cc, w);
+        }
         auto staged = [&](const Chunk &c){
             return c.bytes+(hostRoute && P.regions[c.region].compressor != "none" ? P.regions[c.region].chunkBytes : 0);
         };
@@ -1273,7 +1281,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     for(const Stream &st : cs[i]) if(st.codec >= 0){ first = &P.chunks[c0+i]; break; }
                 if(first){
                     nvAsked = true;
-                    nvHave = a->nvcomp(&nvWhy);
+                    // (and that it runs on this GPU: a CUDA 13 build does not on a Volta one)
+                    nvHave = a->nvcomp(&nvWhy) && nvcompRunsOn(a, cx->cc, nvWhy);
                     bool every = true;
                     for(int k = 0; k < NCodecs; k++){
                         gpuCodec[k] = nvHave && a->nv.decompressAsync[k] != nullptr;

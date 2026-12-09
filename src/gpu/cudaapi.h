@@ -49,8 +49,10 @@ struct NvcompApi {
     int (*compAlignments[NCodecs])(NvcompOpts, NvcompAlignments*);
     // (each decompressor's alignments, which nvCOMP gives without a context: {1, 1, 1} for a codec it lacks)
     NvcompAlignments decAlign[NCodecs];
-    // (its version as nvcompGetProperties gives it, "major.minor.patch")
+    // (its version as nvcompGetProperties gives it, "major.minor.patch", and the version of the CUDA it was
+    // built with, as major * 1000 + minor * 10: 12090 for CUDA 12.9)
     char version[16];
+    uint32_t cudaVersion;
 };
 
 struct Api {
@@ -94,6 +96,8 @@ struct Api {
     // reads them before.
     NvcompApi nv;
     int nvcompMajor = 0;
+    // (the driver's CUDA version, cuDriverGetVersion's: 12080 for CUDA 12.8; 0 if it did not say)
+    int driverVersion = 0;
     std::string nvcompPath;
     // Whether nvCOMP (version 5 or 6) is loaded into this table, loading it the first time it is asked
     // for: when a GPU read has streams nvCOMP would decompress, or a GPU write chunks it would compress

@@ -268,7 +268,8 @@ ok, why = cppzarr.gpu_available()
 # The nvCOMP they use, e.g. ('6.1.0', ''), or (None, why)
 version, why = cppzarr.gpu_nvcomp_version()
 ````
-Without nvCOMP (not installed, or a version other than 5 or 6) the chunks it would decompress are
+Without nvCOMP (not installed, a version other than 5 or 6, or a build for CUDA 13 on a GPU older than
+compute capability 7.5 or under a driver for CUDA 12) the chunks it would decompress are
 decompressed on the CPU too and copied to the GPU, and GPU writes compress on the CPU: the values and
 the arrays are the same, often much more slowly. The first read or write of a process that does so
 says it once on stderr ("cpp-zarr: nvCOMP is not available (why), ..."), CPPZARR_GPU_PROFILE=1 shows it

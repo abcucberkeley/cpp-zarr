@@ -51,12 +51,16 @@ bool gpuReadAvailable(std::string &why);
 // nvcompGetProperties) in version, after loading it as a read with streams for it would (and the
 // driver: see gpuReadAvailable), or false with why (no usable driver, nvCOMP not found, a version
 // other than 5 or 6, functions missing, turned off with CPPZARR_NVCOMP=0, a child made by fork()
-// after the parent used CUDA). The load is tried once: the answer stays the same for the process.
-// With load false, nothing is loaded, and the answer is what the process's GPU reads and writes have
-// found so far: false with why once one of them has decompressed or compressed on the CPU for want of
-// nvCOMP (the reason the stderr line gave), true with the version when nvCOMP is loaded and that has
-// not happened, false with why empty otherwise (for callers such as the MATLAB GPU functions, which
-// warn after a call that went to the CPU).
+// after the parent used CUDA, or a build for CUDA 13 that does not run on device 0 or under this
+// driver: "nvCOMP 6.1.0 (a CUDA 13 build) does not run on this GPU (compute capability 7.0; it needs
+// 7.5 or newer): ..."). Device 0 is CUDA's device 0 under CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER,
+// not necessarily the current device of CuPy, PyTorch or MATLAB: reads and writes check the device
+// their memory is on. The load is tried once: the answer stays the same for the process.
+// With load false, nothing is loaded and no device is checked, and the answer is what the process's
+// GPU reads and writes have found so far: false with why once one of them has decompressed or
+// compressed on the CPU for want of nvCOMP (the reason the stderr line gave), true with the version
+// when nvCOMP is loaded and that has not happened, false with why empty otherwise (for callers such as
+// the MATLAB GPU functions, which warn after a call that went to the CPU).
 bool gpuZarrNvcompVersion(std::string &version, std::string &why, bool load = true);
 
 // Where to load nvCOMP from (a libnvcomp file), before it is first loaded (by a GPU read or write

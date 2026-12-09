@@ -154,6 +154,7 @@ bool loadDriver(Api &a, std::string &why){
         return false;
     }
     const CUresult r = a.cuInit(0);
+    if(!r && a.cuDriverGetVersion(&a.driverVersion)) a.driverVersion = 0;
     if(r){
         // (CUDA_ERROR_NOT_INITIALIZED and CUDA_ERROR_DEINITIALIZED in a child made by fork(): the parent had
         // started CUDA, with this library or another)
@@ -192,6 +193,7 @@ bool useNvcomp(NvcompApi &t, void* lib, const std::string &path, int &major, std
     major = (int)(props.version/1000);
     const std::string version = std::to_string(major)+"."+std::to_string((int)(props.version/100 % 10))+"."+std::to_string((int)(props.version % 100));
     std::strncpy(t.version, version.c_str(), sizeof(t.version)-1);
+    t.cudaVersion = props.cudartVersion;
     if(major != 5 && major != 6){
         why = "the nvCOMP found ("+path+") is version "+version+", and cpp-zarr needs nvCOMP 5 or 6";
         return false;

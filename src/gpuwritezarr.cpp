@@ -527,7 +527,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             // does not compress, which the first read or write of the process to do so says once on
             // stderr; with CPPZARR_GPU_STRICT=1 the write fails instead
             std::string nvWhy;
-            if(!a->nvcomp(&nvWhy)){
+            // (and that it runs on this GPU: a CUDA 13 build does not on a Volta one)
+            if(!a->nvcomp(&nvWhy) || !nvcompRunsOn(a, cx->cc, nvWhy)){
                 if(envOn("CPPZARR_GPU_STRICT"))
                     throw Fail("CPPZARR_GPU_STRICT is set, and the chunks of "+Zarr.get_fileName()+" would be compressed on the CPU: "
                                "nvCOMP is not available ("+nvWhy+")");
