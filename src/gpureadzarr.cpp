@@ -802,7 +802,44 @@ struct ReadStats {
 }  // namespace
 
 bool gpuReadAvailable(std::string &why){
-    return api(&why) != nullptr;
+    const Api* a = api(&why);
+    if(!a) return false;
+    CUdevice dev = 0;
+    if(a->cuDeviceGet(&dev, 0)){
+        why = "no NVIDIA GPU was found";
+        return false;
+    }
+    // (the kernels are PTX for compute capability 7.0, which an older GPU cannot load: true when any device can, as
+    // the caller's data may be on any of them; a read or write on an older one fails with the same reason)
+    int newest = 0;
+    for(int i = 0; i < 64 && !a->cuDeviceGet(&dev, i); i++){
+        int major = 0, minor = 0;
+        if(a->cuDeviceGetAttribute(&major, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, dev) ||
+           a->cuDeviceGetAttribute(&minor, 76 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */, dev)) return true;
+        newest = std::max(newest, major*10+minor);
+        if(newest >= 70) return true;
+    }
+    why = oldGpuText(newest);
+    return false;
+}
+
+bool gpuZarrNvcompVersion(std::string &version, std::string &why, const bool load){
+    version.clear();
+    why.clear();
+    if(!load){
+        // (what the process's reads and writes have found, loading nothing)
+        const Api* a = apiIfLoaded();
+        const int st = a ? a->nvcompStatus(&why) : 0;
+        if(st == 1) version = a->nv.version;
+        else if(st != 2) why.clear();
+        return st == 1;
+    }
+    // (without a GPU the driver can start on, that is the reason: a read would not get to nvCOMP)
+    if(!gpuReadAvailable(why)) return false;
+    const Api* a = api(&why);
+    if(!a || !a->nvcomp(&why)) return false;
+    version = a->nv.version;
+    return true;
 }
 
 void gpuSetNvcompLibrary(const std::string &path){
@@ -844,6 +881,20 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     bool hung = false;
     // (with CPPZARR_GPU_PROFILE set, each read prints where its time went to stderr)
     static const bool prof = std::getenv("CPPZARR_GPU_PROFILE") != nullptr;
+    // (CPPZARR_GPU_STRICT=1: a read whose chunks would be decompressed on the host for want of nvCOMP fails
+    // instead)
+    const bool strict = envOn("CPPZARR_GPU_STRICT");
+    // nvCOMP is loaded when a part first has streams it would decompress (below): asked, whether a part
+    // had; have, whether it is there; why, the reason when not
+    bool nvAsked = false, nvHave = false;
+    std::string nvWhy;
+    // (whether the read's chunks of nvCOMP's codecs are known to be decoded on the host for want of it, before
+    // its parts are made: their parts are then sized by the bytes they stage, and their pinned buffers are not
+    // kept above a cap, see below)
+    bool hostRoute = false;
+    // (the slots the read's parts used, as addresses: see the end of the read. uint64_t, not Slot*: a vector of a new
+    // element type would add the code of its growth to the names the Windows DLL exports)
+    std::vector<uint64_t> usedSlots;
     Plan P;
     ReadStats stats;
     std::deque<Pending> pending;
@@ -927,8 +978,9 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         ck(a, a->cuCtxPushCurrent(ctx), "cuCtxPushCurrent");
         pushed = true;
         cx = &context(a, ctx);
-        std::vector<bool> gpuCodec(NCodecs);
-        for(int k = 0; k < NCodecs; k++) gpuCodec[k] = a->decompressAsync[k] != nullptr;
+        // (the codecs the chunks are planned for: every one until nvCOMP has been asked for, then the
+        // ones it has)
+        std::vector<bool> gpuCodec(NCodecs, true);
 
         // ---- what to read: every region's chunks, from their shards' indexes or as files
         const auto t0 = std::chrono::steady_clock::now();
@@ -1045,14 +1097,31 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         double partMB = 32, partMaxMB = 256;
         if(const char* e = std::getenv("CPPZARR_GPU_PART_MB")) partMB = std::atof(e);
         if(const char* e = std::getenv("CPPZARR_GPU_PART_MAX_MB")) partMaxMB = std::atof(e);
+        // Without nvCOMP the chunks of its codecs are decoded on the host into the part's pinned staging, after
+        // its stored bytes, and uploaded: those parts are sized by the bytes they stage, stored and decoded, so
+        // that a part's pinned and GPU buffers stay within CPPZARR_GPU_PART_MAX_MB however well the data
+        // compresses (by stored bytes alone, a part of 256 MB of constant data staged GBs). Known before the
+        // parts are made when a region's codec is one nvCOMP decompresses (blosc but blosclz, the zstd and gzip
+        // codecs): nvCOMP is then asked for here, which loads it (with nvCOMP, the parts are those of the
+        // stored bytes, as before; the note and CPPZARR_GPU_STRICT wait for a part with streams for it, below)
+        bool nvCodecs = false;
+        for(const Region &r : P.regions)
+            nvCodecs = nvCodecs || r.compressor == "zstd" || r.compressor == "gzip" || (r.compressor == "blosc" && r.z->get_cname() != "blosclz");
+        if(nvCodecs) hostRoute = !a->nvcomp(nullptr);
+        auto staged = [&](const Chunk &c){
+            return c.bytes+(hostRoute && P.regions[c.region].compressor != "none" ? P.regions[c.region].chunkBytes : 0);
+        };
+        uint64_t stagedAll = 0;
+        if(hostRoute) for(const Chunk &c : P.chunks) stagedAll += staged(c);
+        else stagedAll = stats.stored;
         const uint64_t partBytes = std::max<uint64_t>({1, (uint64_t)(partMB*1e6),
-                                                       std::min<uint64_t>((stats.stored+3)/4, (uint64_t)(partMaxMB*1e6))});
+                                                       std::min<uint64_t>((stagedAll+3)/4, (uint64_t)(partMaxMB*1e6))});
         std::vector<std::pair<size_t, size_t>> parts;
         {
             size_t c0 = 0;
             uint64_t acc = 0;
             for(size_t i = 0; i < P.chunks.size(); i++){
-                acc += P.chunks[i].bytes;
+                acc += staged(P.chunks[i]);
                 if(acc >= partBytes){
                     parts.push_back({c0, i+1});
                     c0 = i+1;
@@ -1071,6 +1140,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             pending.emplace_back();
             Pending &q = pending.back();
             q.slot = &takeSlot(*cx);
+            const uint64_t used = (uint64_t)(uintptr_t)q.slot;
+            if(std::find(usedSlots.begin(), usedSlots.end(), used) == usedSlots.end()) usedSlots.push_back(used);
             Slot &slot = *q.slot;
             const size_t c0 = part.first, nc = part.second-part.first;
             // runs of the part's chunks in each file (gaps up to 64 KiB read too), laid out in the
@@ -1190,6 +1261,43 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 }
             });
             if(!err.empty()) throw Fail(err);
+            // nvCOMP, loaded the first time a part has streams for it (a read of uncompressed chunks,
+            // or of chunks the host decodes anyway, never loads it). Without it (not found, or a
+            // version other than 5 or 6) the chunks with such streams are decoded on the host too,
+            // which the first read or write of the process to do so says once on stderr; with
+            // CPPZARR_GPU_STRICT the read fails instead. (Only for want of nvCOMP: chunks that go to
+            // the host for another reason, damaged ones among them, had no streams planned.)
+            if(!nvAsked){
+                const Chunk* first = nullptr;
+                for(size_t i = 0; i < nc && !first; i++)
+                    for(const Stream &st : cs[i]) if(st.codec >= 0){ first = &P.chunks[c0+i]; break; }
+                if(first){
+                    nvAsked = true;
+                    nvHave = a->nvcomp(&nvWhy);
+                    bool every = true;
+                    for(int k = 0; k < NCodecs; k++){
+                        gpuCodec[k] = nvHave && a->nv.decompressAsync[k] != nullptr;
+                        every = every && gpuCodec[k];
+                    }
+                    if(!nvHave){
+                        if(strict) throw Fail("CPPZARR_GPU_STRICT is set, and chunks of "+P.regions[first->region].z->get_fileName()+
+                                              " would be decompressed on the CPU: nvCOMP is not available ("+nvWhy+")");
+                        a->noteNoNvcomp(nvWhy);
+                    }
+                    // (this part was planned before nvCOMP was asked for: its chunks with streams of a
+                    // codec that is not there after all are decoded on the host; later parts are
+                    // planned with the codecs there are. Nothing to do with every codec there, as with
+                    // nvCOMP 5 and 6)
+                    for(size_t i = 0; i < nc && !every; i++){
+                        bool there = true;
+                        for(const Stream &st : cs[i]) if(st.codec >= 0 && !gpuCodec[st.codec]){ there = false; break; }
+                        if(there) continue;
+                        cb[i].clear();
+                        cs[i].clear();
+                        onHost[i] = 1;
+                    }
+                }
+            }
             // chunks decoded on the host go after the stored bytes
             uint64_t hostAt = stored;
             std::vector<uint64_t> hostPlace(nc, 0);
@@ -1279,7 +1387,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 const uint64_t to = decAt[st.block]+st.outOffset;
                 if(st.codec < 0){ copies.push_back({st.at, to, st.bytes}); continue; }
                 uint64_t at = st.at;
-                const uint64_t need = std::max<uint64_t>(cx->align[st.codec].input, 1);
+                const uint64_t need = std::max<uint64_t>(a->nv.decAlign[st.codec].input, 1);
                 if(at % need){
                     const uint64_t al = std::max<uint64_t>(need, 16);
                     at = (dataEnd+al-1)/al*al;
@@ -1359,16 +1467,15 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 for(auto v : scap[k]) totOut += v;
                 NvcompOpts o{};
                 size_t tb = 0;
-                const int tr = a->tempSize6[k] ? a->tempSize6[k](n, maxOut, o, &tb, totOut, s) : a->tempSize5[k](n, maxOut, o, &tb, totOut);
+                const int tr = a->nv.tempSize6[k] ? a->nv.tempSize6[k](n, maxOut, o, &tb, totOut, s) : a->nv.tempSize5[k](n, maxOut, o, &tb, totOut);
                 if(tr) throw Fail("nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
                 growDevice(a, slot.temp, slot.tempBytes, std::max<size_t>(tb, 16));
-                const int dr = a->decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
+                const int dr = a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
                                                      (const size_t*)(uintptr_t)(comp+where["cap"+kn]), (size_t*)(uintptr_t)got, n,
                                                      (void*)(uintptr_t)slot.temp, slot.tempBytes, (void* const*)(uintptr_t)outp, o,
                                                      (int*)(uintptr_t)st, s);
                 if(dr) throw Fail("nvCOMP could not start decompressing (status "+std::to_string(dr)+", "+a->nvcompPath+")"+
-                                  (dr == 10 ? ": that nvCOMP may not run on this GPU (CUDA 13 builds need a Turing or newer one; "
-                                              "pip install nvidia-libnvcomp-cu12, or set CPPZARR_NVCOMP_LIBRARY)" : ""));
+                                  nvcompCannotRunHint(dr, "decompress"));
                 CUdeviceptr pst = st, pgot = got, pcap = comp+where["cap"+kn], pck = ck_;
                 void* cargs[] = {&pst, &pgot, &pcap, &nn, &pck};
                 ck(a, a->cuLaunchKernel(cx->check, (unsigned)std::min<uint64_t>((n+255)/256, 1024), 1, 1, 256, 1, 1, 0, s, cargs, nullptr), "cuLaunchKernel (check)");
@@ -1412,6 +1519,25 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             finishPart(pending.front());
             pending.pop_front();
         }
+        // Without nvCOMP its codecs' chunks were decoded into the slots' pinned buffers: once the read is done, a
+        // slot's buffer is kept for the next call only when it is at most half of CPPZARR_KEEP_MB's cap
+        // (keptBufferCap: two slots are in flight). (At the end, not after each part: the parts of the read reuse it.)
+        // (the buffers taken from their slots under the context's lock, and freed after it: a free can wait for the
+        // device, and other calls take slots under that lock)
+        if(hostRoute || (nvAsked && !nvHave)){
+            std::vector<uint64_t> freeing;
+            {
+                std::lock_guard<std::mutex> g(cx->m);
+                for(const uint64_t used : usedSlots){
+                    Slot* sl = reinterpret_cast<Slot*>((uintptr_t)used);
+                    if(sl->busy || sl->lost || !sl->host || sl->hostBytes <= keptBufferCap()/2) continue;
+                    freeing.push_back((uint64_t)(uintptr_t)sl->host);
+                    sl->host = nullptr;
+                    sl->hostBytes = 0;
+                }
+            }
+            for(const uint64_t h : freeing) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
+        }
         if(prof){
             uint64_t outBytes = 0;
             for(const auto &r : P.regions){
@@ -1421,10 +1547,11 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             }
             fprintf(stderr, "cppzarr GPU read: %zu regions, %zu chunks (%llu decoded on the host), %llu streams in %zu parts, %.1f MB "
                     "read, %.1f MB out | find %.1f ms, then reading %.1f ms%s and setting up %.1f ms | on the GPU: copy %.1f, decompress "
-                    "%.1f, place %.1f ms | done at %.1f ms\n", P.regions.size(), P.chunks.size(), (unsigned long long)stats.onHost,
+                    "%.1f, place %.1f ms | done at %.1f ms%s\n", P.regions.size(), P.chunks.size(), (unsigned long long)stats.onHost,
                     (unsigned long long)stats.streams, stats.parts, stats.stored/1e6, outBytes/1e6, stats.find, stats.read,
                     stats.gds == 2 ? " (GPUDirect Storage)" : stats.gds == 1 ? " (cuFile, compatibility mode)" : "",
-                    stats.host-stats.read, stats.gpu[0], stats.gpu[1], stats.gpu[2], now());
+                    stats.host-stats.read, stats.gpu[0], stats.gpu[1], stats.gpu[2], now(),
+                    nvAsked && !nvHave ? " | no nvCOMP: its codecs' chunks decoded on the host" : "");
         }
     }
     catch(const std::exception &e){

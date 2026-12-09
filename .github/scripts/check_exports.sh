@@ -43,7 +43,7 @@ runtime=$(printf '%s\n' "$names" | grep -E "$pattern")
 n=$(printf '%s' "$runtime" | grep -c . || true)
 echo "$lib: $(printf '%s\n' "$all" | grep -c .) exports, $n of the C++ runtime or nlohmann/json"
 if [ "$n" -gt 0 ]; then printf '%s\n' "$runtime" | head -10; bad=1; fi
-for api in 'zarr::zarr(' 'zarr::get_shape(' 'parallelReadZarr(' 'parallelWriteZarr(' 'releaseBuffers()'; do
+for api in 'zarr::zarr(' 'zarr::get_shape(' 'parallelReadZarr(' 'parallelWriteZarr(' 'releaseBuffers()' 'gpuZarrNvcompVersion('; do
     printf '%s\n' "$names" | cut -c1-${#api} | grep -qxF -- "$api" || { echo "$lib does not export $api"; bad=1; }
 done
 if [ -n "$mod" ]; then

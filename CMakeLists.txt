@@ -536,7 +536,8 @@ endif()
 
 set(SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
-# (GPU reads and writes: the CUDA driver and nvCOMP are loaded at run time, so they need nothing to build)
+# (GPU reads and writes: the CUDA driver, and nvCOMP when a read or write first needs it, are loaded at run time, so
+# they need nothing to build)
 add_library(cppZarr_shared SHARED ${SRC_DIR}/zarr.cpp ${SRC_DIR}/helperfunctions.cpp ${SRC_DIR}/pathutil.cpp ${SRC_DIR}/parallelreadzarr.cpp ${SRC_DIR}/parallelwritezarr.cpp
             ${SRC_DIR}/gpureadzarr.cpp ${SRC_DIR}/gpuwritezarr.cpp ${SRC_DIR}/gpu/cudaapi.cpp ${SRC_DIR}/gpu/gpucommon.cpp)
 set_target_properties(cppZarr_shared PROPERTIES OUTPUT_NAME cppZarr)
@@ -707,20 +708,38 @@ if(CPPZARR_BUILD_TESTS)
     target_compile_definitions(roundtripTest PRIVATE CPPZARR_TEST_ARRAYS="${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arrays")
     target_link_libraries(roundtripTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX)
     add_test(NAME roundtrip COMMAND roundtripTest ${CMAKE_CURRENT_BINARY_DIR})
-    # GPU reads against the CPU reader (skipped without an NVIDIA GPU, driver and nvCOMP)
+    # GPU reads against the CPU reader (skipped without an NVIDIA GPU and driver; with CPPZARR_NVCOMP=0, without nvCOMP)
     add_executable(gpuTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gputest.cpp)
     set_target_properties(gpuTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(gpuTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
     target_compile_definitions(gpuTest PRIVATE CPPZARR_TEST_ARRAYS="${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arrays")
     target_link_libraries(gpuTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX)
     add_test(NAME gpu COMMAND gpuTest ${CMAKE_CURRENT_BINARY_DIR})
-    # GPU writes against CPU writes (skipped without an NVIDIA GPU, driver and nvCOMP)
+    # GPU writes against CPU writes (skipped without an NVIDIA GPU and driver; with CPPZARR_NVCOMP=0, without nvCOMP)
     add_executable(gpuWriteTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuwritetest.cpp)
     set_target_properties(gpuWriteTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(gpuWriteTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
     target_compile_definitions(gpuWriteTest PRIVATE CPPZARR_TEST_ARRAYS="${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arrays")
     target_link_libraries(gpuWriteTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX)
     add_test(NAME gpuwrite COMMAND gpuWriteTest ${CMAKE_CURRENT_BINARY_DIR})
+    # How GPU reads and writes find nvCOMP, and what they do without it (tests/nvcompload.cpp; Linux, each case a
+    # process): a candidate of a version cpp-zarr refuses, or without the functions it calls (a library that calls
+    # itself nvCOMP 4.2.0, 7.0.0 or 6.1.0 and has nothing else, tests/fakenvcomp.cpp), is closed and the next one
+    # tried; nvCOMP is loaded by the first read or write that needs it, and not before; without it the first read of
+    # its codecs says so once, and with CPPZARR_GPU_STRICT fails instead; in a child made by fork() after the parent
+    # started CUDA the GPU functions say why they cannot run. Skipped without a GPU, but the last (forkfailed).
+    if(UNIX AND NOT APPLE)
+        add_library(fakeNvcomp SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fakenvcomp.cpp)
+        add_executable(nvcompLoadTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/nvcompload.cpp)
+        set_target_properties(nvcompLoadTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_include_directories(nvcompLoadTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
+        find_package(Threads REQUIRED)
+        target_link_libraries(nvcompLoadTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX Threads::Threads)
+        add_dependencies(nvcompLoadTest fakeNvcomp)
+        foreach(m refused refused7 nofunctions fallback off lazy note strict strictwith race racewith forkchild forkfailed)
+            add_test(NAME nvcomp_${m} COMMAND nvcompLoadTest ${m} $<TARGET_FILE:fakeNvcomp> ${CMAKE_CURRENT_BINARY_DIR})
+        endforeach()
+    endif()
     # Windows: the library's files are not inherited by child processes, and moves and removes wait for
     # another program's handle (tests/winhandles.cpp)
     if(WIN32)

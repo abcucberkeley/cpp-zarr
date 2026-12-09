@@ -1,9 +1,12 @@
 // parallelReadZarrGPU(file, 'bbox', [starts ends]): parallelReadZarr's read, into a gpuArray (the
 // Parallel Computing Toolbox's GPU arrays), for data that is needed on the GPU anyway: the chunks'
 // stored bytes are read here and decompressed on the GPU with nvCOMP (gpureadzarr.h). float16 and
-// bfloat16 arrays read as single, as parallelReadZarr reads them. Needs an NVIDIA GPU and nvCOMP
-// (see gpureadzarr.h; setenv('CPPZARR_NVCOMP_LIBRARY', <libnvcomp file>) before the first read
-// tells it where nvCOMP is).
+// bfloat16 arrays read as single, as parallelReadZarr reads them. Needs an NVIDIA GPU, and to
+// decompress on the GPU nvCOMP 5 or 6 (see gpureadzarr.h; setenv('CPPZARR_NVCOMP_LIBRARY', <libnvcomp
+// file>) before the first read tells it where nvCOMP is): without nvCOMP the chunks are decompressed
+// on the CPU and copied to the GPU, which the first such read or write of a MATLAB session says once
+// with the warning zarr:noNvcomp (and on stderr), and with
+// setenv('CPPZARR_GPU_STRICT', '1') such a read is an error instead.
 #include <cstring>
 #include "mex.h"
 #include "gpu/mxGPUArray.h"
@@ -11,6 +14,7 @@
 #include "../src/helperfunctions.h"
 #include "../src/zarr.h"
 #include "zarrmexhelpers.h"
+#include "zarrmexgpu.h"
 
 void mexFunction(int nlhs, mxArray *plhs[],
         int nrhs, const mxArray *prhs[])
@@ -131,4 +135,6 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
     plhs[0] = mxGPUCreateMxArrayOnGPU(out);
     mxGPUDestroyGPUArray(out);
+    // (once a session, a warning when chunks were decompressed on the CPU for want of nvCOMP)
+    mexWarnNoNvcompOnce();
 }

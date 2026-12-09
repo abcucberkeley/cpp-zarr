@@ -37,7 +37,7 @@ pip install cpp-zarr
 ````
 
 #### With GPU reads and writes
-Reading straight into GPU memory and writing from it need Linux, an NVIDIA GPU (Volta or newer) and its driver. The gpu extra also installs nvCOMP, which decompresses and compresses on the GPU and which cppzarr finds by itself (see "Read straight into GPU memory" and "Write from GPU memory" below).
+Reading straight into GPU memory and writing from it need Linux, an NVIDIA GPU (Volta or newer) and its driver. The gpu extra also installs nvCOMP (version 5 or 6), which decompresses and compresses on the GPU and which cppzarr finds by itself; without it GPU reads and writes still work, decompressing and compressing on the CPU, which can be much slower (see "Read straight into GPU memory" and "Write from GPU memory" below).
 ````
 pip install "cpp-zarr[gpu]"
 
@@ -236,8 +236,9 @@ cppzarr.read_zarr_batch([r + (batch[i],) for i, r in enumerate(regions)], num_th
 #### Read straight into GPU memory
 GPU reads are supported on Linux for now: Windows builds include them, but they have not been
 tested on a Windows GPU yet, and macOS has no NVIDIA GPUs (`gpu_available()` says why a machine
-cannot read). `pip install "cpp-zarr[gpu]"` also installs nvCOMP, which cppzarr finds by itself; the
-NVIDIA driver has to be installed already.
+cannot read). `pip install "cpp-zarr[gpu]"` also installs nvCOMP (the CUDA 12 build of version 5 or 6),
+which cppzarr finds by itself and loads when a read first has chunks for it; the NVIDIA driver has to be
+installed already.
 ````
 import cupy
 import torch
@@ -261,9 +262,24 @@ batch = torch.empty((8, 128, 128, 128), dtype=torch.uint16, device='cuda')
 regions = [('filename.zarr', [0, 0, 128*i], [128, 128, 128*(i+1)]) for i in range(8)]
 cppzarr.read_zarr_batch([r + (batch[i],) for i, r in enumerate(regions)], stream=torch.cuda.current_stream())
 
-# Whether GPU reads can run here, and if not, why
+# Whether GPU reads and writes can run here (a GPU of compute capability 7.0, Volta, or newer and a driver that works:
+# nvCOMP is not needed), and if not, why
 ok, why = cppzarr.gpu_available()
+# The nvCOMP they use, e.g. ('6.1.0', ''), or (None, why)
+version, why = cppzarr.gpu_nvcomp_version()
 ````
+Without nvCOMP (not installed, or a version other than 5 or 6) the chunks it would decompress are
+decompressed on the CPU too and copied to the GPU, and GPU writes compress on the CPU: the values and
+the arrays are the same, often much more slowly. The first read or write of a process that does so
+says it once on stderr ("cpp-zarr: nvCOMP is not available (why), ..."), CPPZARR_GPU_PROFILE=1 shows it
+for each read, and CPPZARR_GPU_STRICT=1 makes such reads and writes fail instead, with the reason.
+CPPZARR_NVCOMP=0 keeps nvCOMP from being loaded. Such a read decodes the chunks into pinned host memory
+before it copies them to the GPU: it works in parts of about CPPZARR_GPU_PART_MAX_MB (256) MB of stored
+and decoded bytes (a part ends once it holds that much, so it holds up to one chunk more), and after the
+read keeps a part's pinned memory for the next one only when it is at most half of CPPZARR_KEEP_MB (by
+default 1024 MB, or an eighth of the memory the process may use; `gpu_release_buffers()` frees what is
+kept); such a write copies the whole region to host memory first.
+
 The GPU decompresses blosc's zstd, lz4 and zlib streams (byte shuffle or none) and Zarr's zstd and
 gzip codecs; other chunks (blosclz, bitshuffle, ...) are decompressed on the CPU in the same call.
 The values are the same as `read_zarr`'s, missing chunks the fill value. nvCOMP checks less than
@@ -299,7 +315,8 @@ The GPU compresses blosc's zstd and lz4 streams (byte shuffle or none) and Zarr'
 nvCOMP's one level of each whatever clevel says (blosc's block size still follows clevel, or a Zarr
 v3 array's blocksize): the chunks decode to the same values as the CPU writer's, with other bytes.
 Arrays of other compressors (blosclz, zlib, gzip, bitshuffle) are written from a copy of the data in
-host memory. Several writes from as many threads at once overlap: the files of one are written while
+host memory, and without nvCOMP every compressed array is, with the bytes `write_zarr` writes from host
+memory. Several writes from as many threads at once overlap: the files of one are written while
 the GPU compresses another's. CPPZARR_GPU_WRITE_PART_MB (256) sets the most of a write the GPU works
 on at once (a bigger write goes in parts, the files of one written while the GPU works on the next).
 
@@ -367,9 +384,10 @@ make install
 
 ### Reading into GPU memory
 gpureadzarr.h reads regions of arrays straight into GPU memory, decompressing on the GPU (see the
-Python section; Linux only for now). Building needs nothing more: the library loads the NVIDIA driver and nvCOMP (5 or
-newer; set CPPZARR_NVCOMP_LIBRARY to its libnvcomp file, or put it on the library path) when it
-first reads on a GPU.
+Python section; Linux only for now). Building needs nothing more: the library loads the NVIDIA driver when it
+first reads on a GPU, and nvCOMP (5 or 6; set CPPZARR_NVCOMP_LIBRARY to its libnvcomp file, or put it on the
+library path) when a read first has chunks for it. Without nvCOMP those chunks are decompressed on the CPU
+(gpuZarrNvcompVersion tells which nvCOMP is in use, gpuReadAvailable whether the GPU can be used).
 ````
 #include "gpureadzarr.h"
 zarr z("filename.zarr");
@@ -473,16 +491,20 @@ clear mex
 
 #### parallelReadZarrGPU - Read a Zarr image into a gpuArray
 ````
-% As parallelReadZarr, decompressing on the GPU (Linux; needs the Parallel Computing Toolbox, an
-% NVIDIA GPU and nvCOMP: setenv('CPPZARR_NVCOMP_LIBRARY', 'path/to/libnvcomp.so.6') before the first
-% read, or put it next to libcppZarr.so)
+% As parallelReadZarr, decompressing on the GPU (Linux; needs the Parallel Computing Toolbox and an
+% NVIDIA GPU, and to decompress on the GPU nvCOMP 5 or 6: setenv('CPPZARR_NVCOMP_LIBRARY',
+% 'path/to/libnvcomp.so.6') before the first read, or put it next to libcppZarr.so. Without nvCOMP the
+% chunks are decompressed on the CPU and copied to the GPU, which the first such read or write of a
+% MATLAB session says once with the warning zarr:noNvcomp (and on stderr);
+% setenv('CPPZARR_GPU_STRICT', '1') makes such reads and writes an error instead)
 im = parallelReadZarrGPU('path/to/file.zarr', 'bbox', [1 1 1 100 100 50]);
 ````
 
 #### parallelWriteZarrGPU - Write a gpuArray out as a Zarr image
 ````
 % As parallelWriteZarr, with the same options, compressing on the GPU (Linux; needs the Parallel
-% Computing Toolbox, an NVIDIA GPU and nvCOMP, as parallelReadZarrGPU). Data of another class than
+% Computing Toolbox and an NVIDIA GPU, and to compress on the GPU nvCOMP, as parallelReadZarrGPU:
+% without it the data is copied to host memory and written as parallelWriteZarr writes it). Data of another class than
 % the array's data type is converted on the host and written from there: cast it on the GPU first,
 % as uint16(im), to keep the write on the GPU.
 im = gpuArray(uint16(randi(1000, 512, 512, 512)));

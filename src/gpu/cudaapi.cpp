@@ -1,6 +1,11 @@
 #include "cudaapi.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -12,8 +17,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "../pathutil.h"
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -22,9 +29,29 @@ namespace {
 
 void* openLibrary(const std::string &name){
 #ifdef _WIN32
-    return (void*)LoadLibraryA(name.c_str());
+    // (a path in UTF-8, as the library takes every path, so that one with names in any script loads: a
+    // bare file name is searched for as before)
+    return (void*)LoadLibraryW(widePath(name).c_str());
 #else
     return dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+// Why the last openLibrary failed (the loader's text)
+std::string openError(){
+#ifdef _WIN32
+    return "error "+std::to_string((unsigned long long)GetLastError());
+#else
+    const char* e = dlerror();
+    return e ? e : "unknown error";
+#endif
+}
+
+void closeLibrary(void* lib){
+#ifdef _WIN32
+    FreeLibrary((HMODULE)lib);
+#else
+    dlclose(lib);
 #endif
 }
 
@@ -38,10 +65,52 @@ void* symbol(void* lib, const char* name){
 
 std::mutex loadMutex;
 std::string nvcompPathSet;
-bool tried = false;
+std::atomic<bool> tried{false};
+std::atomic<bool> loading{false};    // (api() is loading the driver, under loadMutex)
 Api loaded;
 const Api* result = nullptr;
 std::string failure;
+// nvCOMP: 0 not tried yet, 1 loaded into `loaded`, 2 not found or not usable (nvFailure says why,
+// and is not changed once the state is 2)
+std::atomic<int> nvState{0};
+std::string nvFailure;
+#ifndef _WIN32
+// The process that loaded the driver: in a child made by fork() after that, CUDA cannot be used
+pid_t loadedBy = 0;
+#endif
+
+// Whether this process is a child made by fork(), and whether the parent was loading the driver
+// then: set by a handler registered as the library loads, which also makes loadMutex anew in the
+// child (another thread of the parent may have held it; it is not held across fork() as the pools'
+// locks are, see ForkSafety, since the driver forks from inside cuInit where the device files are
+// missing, to run nvidia-modprobe, while api() holds it). A load that had failed in the parent
+// stays failed, with its reason.
+std::atomic<bool> forkChild{false};
+bool loadCutShort = false;
+#ifndef _WIN32
+struct ForkChildFlag {
+    ForkChildFlag(){
+        pthread_atfork(nullptr, nullptr, [](){
+            forkChild.store(true, std::memory_order_relaxed);
+            // (loading, or between api()'s marking it tried and starting: a load that failed has its reason)
+            if(loading.load() || (tried.load() && !result && failure.empty())) loadCutShort = true;
+            new (&loadMutex) std::mutex();
+        });
+    }
+} forkChildFlag;
+#endif
+
+const char* const forkMessage = "CUDA cannot be used in a child made by fork() after the parent used CUDA (start such processes "
+                                "with the spawn or forkserver method, or fork them before the parent's first use of the GPU)";
+
+// (in a child made by fork() after this process loaded the driver: false)
+bool sameProcess(){
+#ifdef _WIN32
+    return true;
+#else
+    return getpid() == loadedBy;
+#endif
+}
 
 template <typename F>
 bool get(void* lib, F &f, const char* name){
@@ -86,15 +155,94 @@ bool loadDriver(Api &a, std::string &why){
     }
     const CUresult r = a.cuInit(0);
     if(r){
+        // (CUDA_ERROR_NOT_INITIALIZED and CUDA_ERROR_DEINITIALIZED in a child made by fork(): the parent had
+        // started CUDA, with this library or another)
+        if((r == 3 || r == 4) && forkChild.load(std::memory_order_relaxed)){
+            why = forkMessage;
+            return false;
+        }
         const char* s = nullptr;
         a.cuGetErrorString(r, &s);
         why = std::string("the NVIDIA driver could not start (") + (s ? s : "error "+std::to_string(r)) + ")";
+        // (CUDA_ERROR_NOT_INITIALIZED where this library was loaded after the fork, so that its handler did not
+        // see it: most likely the same cause)
+        if(r == 3) why += ": if this process is a child made by fork() after its parent used CUDA, CUDA cannot be used "
+                          "in it (start such processes with the spawn or forkserver method)";
         return false;
     }
     return true;
 }
 
-bool loadNvcomp(Api &a, std::string &why){
+// nvCOMP's properties (nvcompProperties_t: its version as major * 1000 + minor * 100 + patch, then the
+// CUDA runtime's version it was built with, 8 bytes in all: nvCOMP 5.1.0, 5.3.0, 6.0.0 and 6.1.0 write
+// 5100, 5300, 6000 and 6100, and 12090; the room after them is for a version that writes more)
+struct NvcompProperties { uint32_t version; uint32_t cudartVersion; uint8_t more[248]; };
+
+// nvCOMP's functions from lib (opened from path) into t, with its version, if it is one cpp-zarr takes
+bool useNvcomp(NvcompApi &t, void* lib, const std::string &path, int &major, std::string &why){
+    // Versions 5 and 6 only, the ones whose calls cpp-zarr makes (by the version it reports: the
+    // functions' names alone do not tell nvCOMP 4's and 6's compression calls apart, nor a later
+    // version's)
+    int (*getProperties)(NvcompProperties*) = nullptr;
+    NvcompProperties props{};
+    if(!get(lib, getProperties, "nvcompGetProperties") || getProperties(&props) || !props.version){
+        why = "the nvCOMP found ("+path+") does not report its version: cpp-zarr needs nvCOMP 5 or 6";
+        return false;
+    }
+    major = (int)(props.version/1000);
+    const std::string version = std::to_string(major)+"."+std::to_string((int)(props.version/100 % 10))+"."+std::to_string((int)(props.version % 100));
+    std::strncpy(t.version, version.c_str(), sizeof(t.version)-1);
+    if(major != 5 && major != 6){
+        why = "the nvCOMP found ("+path+") is version "+version+", and cpp-zarr needs nvCOMP 5 or 6";
+        return false;
+    }
+    // Decompression: each codec's temporary memory size as the version asks for it (nvCOMP 6:
+    // ...GetTempSize, which takes a stream; nvCOMP 5: ...GetTempSizeAsync), and its alignments
+    for(int c = 0; c < NCodecs; c++){
+        const std::string n = std::string("nvcompBatched")+codecNames[c]+"Decompress";
+        const bool ok = get(lib, t.alignments[c], (n+"GetRequiredAlignments").c_str()) && get(lib, t.decompressAsync[c], (n+"Async").c_str()) &&
+                        (major >= 6 ? get(lib, t.tempSize6[c], (n+"GetTempSize").c_str()) : get(lib, t.tempSize5[c], (n+"GetTempSizeAsync").c_str()));
+        t.decAlign[c] = {1, 1, 1};
+        if(!ok){
+            t.alignments[c] = nullptr;
+            t.decompressAsync[c] = nullptr;
+            t.tempSize6[c] = nullptr;
+            t.tempSize5[c] = nullptr;
+            continue;
+        }
+        NvcompOpts o{};
+        if(t.alignments[c](o, &t.decAlign[c])) t.decAlign[c] = {1, 1, 1};
+    }
+    if(!t.decompressAsync[Zstd]){
+        why = "the nvCOMP found ("+path+", version "+version+") lacks the functions cpp-zarr calls";
+        return false;
+    }
+    // (compression, for GPU writes: each codec's temporary memory size as this nvCOMP version asks
+    // for it)
+    for(int c = 0; c < NCodecs; c++){
+        const std::string n = std::string("nvcompBatched")+codecNames[c]+"Compress";
+        bool ok = get(lib, t.compressAsync[c], (n+"Async").c_str()) && get(lib, t.compMaxOutput[c], (n+"GetMaxOutputChunkSize").c_str()) &&
+                  get(lib, t.compAlignments[c], (n+"GetRequiredAlignments").c_str());
+        if(major >= 6) ok = ok && get(lib, t.compTempSize6[c], (n+"GetTempSize").c_str());
+        else ok = ok && get(lib, t.compTempSize5[c], (n+"GetTempSizeAsync").c_str());
+        if(!ok){
+            t.compressAsync[c] = nullptr;
+            t.compTempSize6[c] = nullptr;
+            t.compTempSize5[c] = nullptr;
+        }
+    }
+    return true;
+}
+
+// The first candidate that opens and is taken: nvCOMP's functions (and its version) into t, with where it was
+// loaded from and its major version; why: why none was
+bool loadNvcomp(NvcompApi &t, std::string &path, int &major, std::string &why){
+    // (CPPZARR_NVCOMP=0: no nvCOMP is loaded, as where none is installed)
+    const char* off = std::getenv("CPPZARR_NVCOMP");
+    if(off && !std::strcmp(off, "0")){
+        why = "nvCOMP is turned off (CPPZARR_NVCOMP=0)";
+        return false;
+    }
     std::vector<std::string> names;
     if(!nvcompPathSet.empty()) names.push_back(nvcompPathSet);
     const char* env = std::getenv("CPPZARR_NVCOMP_LIBRARY");
@@ -104,76 +252,130 @@ bool loadNvcomp(Api &a, std::string &why){
 #else
     for(const char* n : {"libnvcomp.so.6", "libnvcomp.so.5", "libnvcomp.so"}) names.push_back(n);
 #endif
-    void* lib = nullptr;
-    for(const auto &n : names){
-        lib = openLibrary(n);
-        if(lib){
-            a.nvcompPath = n;
-            break;
+    // (each candidate that opens tried in turn: one that is refused is closed, and the next tried; a name given
+    // twice, tried once)
+    std::string refused;
+    for(size_t k = 0; k < names.size(); k++){
+        const std::string &n = names[k];
+        if(std::find(names.begin(), names.begin()+k, n) != names.begin()+k) continue;
+        void* lib = openLibrary(n);
+        if(!lib){
+            // (a file named by a path that is there but does not load: the loader's reason)
+            const std::string err = openError();
+            const bool path = n.find('/') != std::string::npos || n.find('\\') != std::string::npos;
+            FILE* f = path ? std::fopen(n.c_str(), "rb") : nullptr;
+            if(f){
+                std::fclose(f);
+                refused += (refused.empty() ? "" : "; ")+std::string("the nvCOMP at ")+n+" could not be loaded ("+err+")";
+            }
+            continue;
+        }
+        NvcompApi c{};
+        std::string w;
+        if(useNvcomp(c, lib, n, major, w)){
+            t = c;
+            path = n;
+            return true;
+        }
+        closeLibrary(lib);
+        refused += (refused.empty() ? "" : "; ")+w;
+    }
+    major = 0;
+    // (how to get one, whether none was found or those found were refused)
+    const char* const hint = "pip install \"cpp-zarr[gpu]\", or without pip set CPPZARR_NVCOMP_LIBRARY to the libnvcomp file of nvCOMP 5 or 6";
+    why = !refused.empty() ? refused+" ("+hint+")" : std::string("nvCOMP was not found (")+hint+")";
+    return false;
+}
+
+// Api::nvcomp
+bool nvcompOnce(std::string* why){
+    int st = nvState.load(std::memory_order_acquire);
+    if(!st){
+        std::lock_guard<std::mutex> g(loadMutex);
+        st = nvState.load(std::memory_order_relaxed);
+        if(!st){
+            // (into `loaded`, whose driver functions other threads are reading, only once a candidate is
+            // taken, and before the state says so)
+            NvcompApi t{};
+            std::string path;
+            int major = 0;
+            if(loadNvcomp(t, path, major, nvFailure)){
+                loaded.nv = t;
+                loaded.nvcompMajor = major;
+                loaded.nvcompPath = path;
+                st = 1;
+            }
+            else st = 2;
+            nvState.store(st, std::memory_order_release);
         }
     }
-    if(!lib){
-        why = "nvCOMP was not found (pip install nvidia-libnvcomp-cu12, or set CPPZARR_NVCOMP_LIBRARY to its libnvcomp)";
-        return false;
+    if(st != 1 && why) *why = nvFailure;
+    return st == 1;
+}
+
+// Whether a GPU read or write of the process has gone to the CPU for want of nvCOMP, and its reason (written
+// once, before the flag)
+std::atomic<bool> nvNoted{false};
+std::string nvNotedWhy;
+
+// Api::noteNoNvcomp
+void noteOnce(const std::string &why){
+    static std::once_flag once;
+    std::call_once(once, [&](){
+        nvNotedWhy = why;
+        nvNoted.store(true, std::memory_order_release);
+        std::fprintf(stderr, "cpp-zarr: nvCOMP is not available (%s), so GPU reads and writes decompress and compress chunks "
+                 "(blosc's zstd, lz4, zlib and snappy streams, and the zstd and gzip codecs) on the CPU, which can be much "
+                 "slower; CPPZARR_GPU_STRICT=1 makes them fail instead\n", why.c_str());
+    });
+}
+
+// Api::nvcompStatus
+int nvcompStatus(std::string* why){
+    if(nvNoted.load(std::memory_order_acquire)){
+        if(why) *why = nvNotedWhy;
+        return 2;
     }
-    // nvCOMP 5 and later take options in their batched calls (nvCOMP 4 does not: refused)
-    for(int c = 0; c < NCodecs; c++){
-        const std::string n = std::string("nvcompBatched")+codecNames[c]+"Decompress";
-        get(lib, a.alignments[c], (n+"GetRequiredAlignments").c_str());
-        get(lib, a.decompressAsync[c], (n+"Async").c_str());
-        if(!a.alignments[c]) a.decompressAsync[c] = nullptr;
-        if(a.decompressAsync[c] && !get(lib, a.tempSize6[c], (n+"GetTempSize").c_str()) &&
-           !get(lib, a.tempSize5[c], (n+"GetTempSizeAsync").c_str())){
-            a.decompressAsync[c] = nullptr;
-        }
-        if(a.tempSize6[c]) a.nvcompMajor = 6;
-        else if(a.tempSize5[c] && !a.nvcompMajor) a.nvcompMajor = 5;
-    }
-    if(!a.decompressAsync[Zstd]){
-        why = "the nvCOMP found ("+a.nvcompPath+") is older than version 5, which cpp-zarr needs";
-        return false;
-    }
-    // (compression, for GPU writes: each codec's temporary memory size as this nvCOMP version asks
-    // for it, since nvCOMP 4's ...CompressGetTempSize has the name of nvCOMP 6's and other arguments)
-    for(int c = 0; c < NCodecs; c++){
-        const std::string n = std::string("nvcompBatched")+codecNames[c]+"Compress";
-        bool ok = get(lib, a.compressAsync[c], (n+"Async").c_str()) && get(lib, a.compMaxOutput[c], (n+"GetMaxOutputChunkSize").c_str()) &&
-                  get(lib, a.compAlignments[c], (n+"GetRequiredAlignments").c_str());
-        if(a.nvcompMajor >= 6) ok = ok && get(lib, a.compTempSize6[c], (n+"GetTempSize").c_str());
-        else ok = ok && get(lib, a.compTempSize5[c], (n+"GetTempSizeAsync").c_str());
-        if(!ok){
-            a.compressAsync[c] = nullptr;
-            a.compTempSize6[c] = nullptr;
-            a.compTempSize5[c] = nullptr;
-        }
-    }
-    return true;
+    return nvState.load(std::memory_order_acquire) == 1 ? 1 : 0;
 }
 
 }  // namespace
 
 void setNvcompLibrary(const std::string &path){
     std::lock_guard<std::mutex> g(loadMutex);
-    if(!tried) nvcompPathSet = path;
+    if(!nvState.load()) nvcompPathSet = path;
 }
 
 const Api* api(std::string* why){
     std::lock_guard<std::mutex> g(loadMutex);
     if(!tried){
         tried = true;
-        Api a{};
-        if(loadDriver(a, failure) && loadNvcomp(a, failure)){
-            loaded = a;
+        // (straight into `loaded`, which nothing reads unless the load worked)
+        loading = true;
+        const bool ok = loadDriver(loaded, failure);
+        loading = false;
+        if(ok){
+            for(int c = 0; c < NCodecs; c++) loaded.nv.decAlign[c] = {1, 1, 1};
+            loaded.nvcomp = &nvcompOnce;
+            loaded.noteNoNvcomp = &noteOnce;
+            loaded.nvcompStatus = &nvcompStatus;
             result = &loaded;
+#ifndef _WIN32
+            loadedBy = getpid();
+#endif
         }
     }
-    if(!result && why) *why = failure;
+    if(result && !sameProcess()){
+        if(why) *why = forkMessage;
+        return nullptr;
+    }
+    if(!result && why) *why = loadCutShort ? std::string(forkMessage) : failure;
     return result;
 }
 
 const Api* apiIfLoaded(){
     std::lock_guard<std::mutex> g(loadMutex);
-    return result;
+    return result && sameProcess() ? result : nullptr;
 }
 
 namespace {

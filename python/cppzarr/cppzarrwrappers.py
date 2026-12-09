@@ -9,7 +9,7 @@ from .cppzarr import (pybind11_convert_to_v3, pybind11_default_threads, pybind11
                       pybind11_last_read_times, pybind11_on_network, pybind11_open_zarrs, pybind11_read_times_available,
                       pybind11_read_zarr, pybind11_read_zarr_gpu, pybind11_read_zarr_opened, pybind11_region_info,
                       pybind11_release_buffers, pybind11_write_zarr, pybind11_write_zarr_gpu, pybind11_create_zarr,
-                      pybind11_convert_values, pybind11_gpu_release_buffers)
+                      pybind11_convert_values, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version)
 
 
 def _default_chunks(ndim):
@@ -282,10 +282,33 @@ def _find_cufile():
 
 
 def gpu_available():
-    """(True, '') when reads into GPU memory can run here; (False, why) when not (no NVIDIA
-    driver, no nvCOMP: pip install nvidia-libnvcomp-cu12)"""
+    """(True, '') when reads into GPU memory and writes from it can run here: there is an NVIDIA GPU
+    of compute capability 7.0 (Volta) or newer, any of the devices CUDA shows the process (a read or
+    write on an older one fails with the same reason), and a driver that works (it is started, so a
+    child made by fork() after this call cannot use the GPU); (False, why) when not. nvCOMP (pip install "cpp-zarr[gpu]") is not needed for this: GPU reads
+    and writes load it when they first have chunks it decompresses or compresses, and without it (or
+    with a version other than 5 or 6) do those on the CPU, which the first such read or write of a
+    process says once on stderr (CPPZARR_GPU_STRICT=1 makes them fail instead, CPPZARR_GPU_PROFILE=1
+    shows it); gpu_nvcomp_version() tells whether it is in use."""
     _find_nvcomp()
     return pybind11_gpu_available()
+
+
+def gpu_nvcomp_version():
+    """The nvCOMP that reads into GPU memory and writes from it use: (version, '') with its version
+    as 'major.minor.patch' (from nvcompGetProperties, e.g. '6.1.0'), or (None, why) when there is
+    none, with why saying which: no usable NVIDIA driver, nvCOMP not found, a version other than 5 or
+    6, functions missing, turned off (CPPZARR_NVCOMP=0), or a child made by fork() after the parent
+    used CUDA. It finds and loads nvCOMP as a GPU read that needs it would (the gpu extra's
+    nvidia-libnvcomp-cu12 package, or CPPZARR_NVCOMP_LIBRARY), and starts CUDA (see gpu_available());
+    the load is tried once, so the answer stays the same for the process. With None, the chunks nvCOMP
+    would decompress or compress (blosc's zstd, lz4, zlib and snappy streams, the zstd and gzip codecs)
+    are decompressed and compressed on the CPU: GPU reads and writes still work, often much more
+    slowly, and the first one in the process that does so prints one line saying so to stderr
+    ("cpp-zarr: nvCOMP is not available (why), ..."); CPPZARR_GPU_STRICT=1 makes such reads and writes
+    fail instead."""
+    _find_nvcomp()
+    return pybind11_gpu_nvcomp_version()
 
 
 def _new_gpu_arrays(requests, order):
@@ -576,7 +599,7 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
     # with __cuda_array_interface__, all on one GPU): the chunks' stored bytes are read on the
     # host (the files with at least 128 threads at once, since reading mostly waits on the
     # storage; num_threads threads prepare them) and decompressed on the GPU (nvCOMP: pip install
-    # nvidia-libnvcomp-cu12), all of the batch's at once, with the GPU work on stream (a
+    # "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version), all of the batch's at once, with the GPU work on stream (a
     # PyTorch or CuPy stream, or a CUDA stream handle; by default the default stream), done
     # when this returns. Bigger batches use the GPU better. gpu=True reads the requests without
     # an out into new CuPy arrays on the current CUDA device (see read_zarr).
@@ -965,7 +988,7 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # while writing).
     # data in GPU memory (a CuPy array, a PyTorch tensor on a CUDA device, or another array with
     # __cuda_array_interface__): the chunks are put together and compressed on the GPU (nvCOMP:
-    # pip install nvidia-libnvcomp-cu12) and their files written here, with the GPU work on stream
+    # pip install "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version) and their files written here, with the GPU work on stream
     # (a PyTorch or CuPy stream, or a CUDA stream handle; by default the data's library's current
     # stream, where the work that made the data most likely went), done when this returns. The GPU compresses blosc's zstd and lz4 and the zstd codec at nvCOMP's one level
     # of each, whatever clevel says (the chunks decode the same, and are about as small as at clevel

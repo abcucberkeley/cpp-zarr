@@ -753,6 +753,20 @@ function test_matlab(mexDir)
         fprintf('SKIP  test arrays not found (make them with tests/make_test_arrays.py)\n');
     end
 
+    % The GPU sections as a GPU run asks for them (CPPZARR_TEST_NVCOMP_VERSION): set to a version (6.1, ...),
+    % with CPPZARR_GPU_STRICT=1, so that a read or write that went to the CPU for want of nvCOMP fails them
+    % rather than passing on the CPU; set to none, with CPPZARR_NVCOMP=0 (nvCOMP not loaded). The GPU mex
+    % files' zarr:noNvcomp warning is checked first (once a session without nvCOMP, never with it).
+    nvExpect = getenv('CPPZARR_TEST_NVCOMP_VERSION');
+    saved = {getenv('CPPZARR_GPU_STRICT'), getenv('CPPZARR_NVCOMP')};
+    restoreEnv = onCleanup(@() restoreGpuEnv(saved)); %#ok<NASGU>
+    if strcmp(nvExpect, 'none')
+        setenv('CPPZARR_NVCOMP', '0');
+    elseif ~isempty(nvExpect)
+        setenv('CPPZARR_GPU_STRICT', '1');
+    end
+    checkNvcompWarning(tmp, nvExpect);
+
     % GPU reads (parallelReadZarrGPU): what parallelReadZarr reads, as gpuArrays
     checkGpuReads(tmp);
 
@@ -827,6 +841,53 @@ function m = hintedMappings()
             m.range{end + 1} = range;
             m.bytes(end + 1) = bytes;
         end
+    end
+end
+
+function restoreGpuEnv(saved)
+% CPPZARR_GPU_STRICT and CPPZARR_NVCOMP as they were before the GPU sections
+    setenv('CPPZARR_GPU_STRICT', saved{1});
+    setenv('CPPZARR_NVCOMP', saved{2});
+end
+
+function checkNvcompWarning(tmp, nvExpect)
+% The GPU mex files' warning zarr:noNvcomp: given by the first GPU read of compressed chunks that went to the
+% CPU for want of nvCOMP (nvExpect 'none'), and by no call after it in the session; never with nvCOMP (nvExpect a
+% version: such a read would fail in strict mode anyway). With nvExpect empty, which happened is only printed.
+    if exist('parallelReadZarrGPU', 'file') ~= 3 || exist('parallelWriteZarrGPU', 'file') ~= 3
+        fprintf('SKIP  nvCOMP warning (the GPU mex files were not built)\n');
+        return;
+    end
+    try
+        hasGpu = gpuDeviceCount > 0;
+    catch
+        hasGpu = false;
+    end
+    if ~hasGpu
+        fprintf('SKIP  nvCOMP warning (no GPU MATLAB can use)\n');
+        return;
+    end
+    data = uint16(randi([0 1000], [40 24 18]));
+    f = fullfile(tmp, 'gpu_nvwarn.zarr');
+    parallelWriteZarr(f, data, 'cname', 'zstd', 'chunks', [16 16 8]);
+    lastwarn('', '');
+    assert(isequal(gather(parallelReadZarrGPU(f)), data), 'GPU read of zstd chunks (nvCOMP warning check)');
+    [~, id1] = lastwarn;
+    first = strcmp(id1, 'zarr:noNvcomp');
+    lastwarn('', '');
+    assert(isequal(gather(parallelReadZarrGPU(f)), data), 'second GPU read (nvCOMP warning check)');
+    parallelWriteZarrGPU(fullfile(tmp, 'gpu_nvwarn_w.zarr'), gpuArray(data), 'cname', 'zstd');
+    assert(isequal(parallelReadZarr(fullfile(tmp, 'gpu_nvwarn_w.zarr')), data), 'GPU write (nvCOMP warning check)');
+    [~, id2] = lastwarn;
+    again = strcmp(id2, 'zarr:noNvcomp');
+    if strcmp(nvExpect, 'none')
+        assert(first && ~again, 'without nvCOMP: warning zarr:noNvcomp %d times at the first read and %d after (1 and 0 expected)', first, again);
+        fprintf('PASS  nvCOMP warning (none: once, at the first read)\n');
+    elseif ~isempty(nvExpect)
+        assert(~first && ~again, 'with nvCOMP %s: warning zarr:noNvcomp given', nvExpect);
+        fprintf('PASS  nvCOMP warning (with nvCOMP %s: none, in strict mode)\n', nvExpect);
+    else
+        fprintf('INFO  nvCOMP warning: %d at the first read, %d after (CPPZARR_TEST_NVCOMP_VERSION not set)\n', first, again);
     end
 end
 

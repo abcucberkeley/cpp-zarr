@@ -1934,7 +1934,7 @@ print(json.dumps(res))
               f"{'OK' if good else 'FAIL'}{'' if good else f' ({seen})'}")
         ok = ok and good
 
-    # Reading into GPU memory (with an NVIDIA GPU, nvCOMP, and CuPy or PyTorch): the same
+    # Reading into GPU memory (with an NVIDIA GPU and CuPy or PyTorch; with nvCOMP or without): the same
     # values as reading into host memory, for every data type and codec, sharded or not,
     # regions that cut chunks, missing chunks, both orders, CuPy arrays and PyTorch tensors,
     # batches of several arrays; and the outputs refused
@@ -1955,11 +1955,18 @@ print(json.dumps(res))
     if not gpu_ok or not libs:
         # (nothing kept: freeing is nothing)
         cppzarr.gpu_release_buffers()
+        if not gpu_ok:
+            # (without a GPU or its driver, gpu_nvcomp_version() gives gpu_available()'s reason)
+            nv = cppzarr.gpu_nvcomp_version()
+            good = why != '' and nv == (None, why)
+            print(f"gpu_nvcomp_version() without a GPU  {'OK' if good else f'FAIL ({nv!r}, where gpu_available() said {why!r})'}")
+            ok = ok and good
         print(f"reading into GPU memory  skipped ({why or 'no CuPy or PyTorch'})")
         print(f"writing from GPU memory  skipped ({why or 'no CuPy or PyTorch'})")
     else:
         ok = ok and test_gpu(tmp, rng, libs)
         ok = ok and test_gpu_write(tmp, rng, libs)
+        ok = ok and test_gpu_nvcomp(tmp, rng, libs)
 
     if not ok:
         sys.exit("cppzarr Python round-trip test FAILED")
@@ -2294,6 +2301,133 @@ def test_gpu_write(tmp, rng, libs):
             good = False
             print('  GPU write or read after gpu_release_buffers differs:', lib)
     print(f"writing from GPU memory ({' and '.join(libs)}, {n} writes)  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_nvcomp(tmp, rng, libs):
+    """The nvCOMP that GPU reads and writes use. gpu_nvcomp_version() gives (version, '') or (None, why), the
+    same each time, and what CPPZARR_TEST_NVCOMP_VERSION expects when it is set ('none', or the start of a
+    version such as 6.1): a run meant to test nvCOMP must not pass without it. Then, each in a process of its
+    own (Linux): nvCOMP is loaded by the first read that needs it and not before (lazy, with nvCOMP); without
+    it (CPPZARR_NVCOMP=0) reads and writes that need none say nothing, the first read of zstd chunks says once
+    that nvCOMP is not available and reads the host reader's values, and a write holds the host writer's bytes
+    (note); with CPPZARR_GPU_STRICT=1 too such a read and write fail with the reason and nothing is said
+    (strict); and with nvCOMP, CPPZARR_GPU_STRICT=1 changes nothing (strictwith)."""
+    good = True
+    nv, nv_why = cppzarr.gpu_nvcomp_version()
+    shaped = ((nv is None and isinstance(nv_why, str) and nv_why != '') or
+              (isinstance(nv, str) and re.fullmatch(r'\d+\.\d+\.\d+', nv) is not None and nv_why == ''))
+    expect = os.environ.get('CPPZARR_TEST_NVCOMP_VERSION')
+    if not shaped or cppzarr.gpu_nvcomp_version() != (nv, nv_why):
+        good = False
+        print(f'  gpu_nvcomp_version() = {(nv, nv_why)!r}, then {cppzarr.gpu_nvcomp_version()!r}')
+    if expect and not ((nv is None) if expect == 'none' else (nv is not None and nv.startswith(expect))):
+        good = False
+        print(f'  gpu_nvcomp_version() = {(nv, nv_why)!r}, expected {expect}')
+    cases = []
+    if sys.platform.startswith('linux'):
+        shape = (40, 24, 18)
+        data = rng.integers(0, 3000, shape).astype(np.uint16)
+        paths = {}
+        for name, kw in (('none', dict(cname='none', clevel=0)), ('blosclz', dict(cname='blosclz')), ('zstd', dict(cname='zstd')),
+                         ('lz4', dict(cname='lz4', zarr_format=3, shards=[32, 16, 18])), ('gzip', dict(cname='gzip'))):
+            paths[name] = os.path.join(tmp, f'gpu_nv_{name}.zarr')
+            cppzarr.write_zarr(paths[name], data, chunks=[16, 8, 9], **kw)
+        code = r"""
+import json, os, sys
+import numpy as np, cppzarr
+case, lib, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+paths = json.loads(sys.argv[4])
+if lib == 'cupy':
+    import cupy
+else:
+    import torch
+def mapped():
+    # whether an nvCOMP is mapped into this process: a file named libnvcomp... (not by a folder's name)
+    with open('/proc/self/maps') as f:
+        return any(os.path.basename(line.rstrip('\n')).startswith('libnvcomp') for line in f if '/' in line)
+def to_gpu(a):
+    return cupy.asarray(a) if lib == 'cupy' else torch.from_numpy(a).cuda()
+def read(name):
+    # a read into GPU memory against the host read; an exception's text when it fails
+    want = cppzarr.read_zarr(paths[name], order='C')
+    try:
+        if lib == 'cupy':
+            got = cppzarr.read_zarr(paths[name], order='C', gpu=True).get()
+        else:
+            out = torch.empty(want.shape, dtype=torch.uint16, device='cuda')
+            cppzarr.read_zarr(paths[name], order='C', out=out)
+            got = out.cpu().numpy()
+    except Exception as e:
+        return str(e)
+    return np.array_equal(got, want)
+def files(p):
+    out = {}
+    for root, _, names in os.walk(p):
+        for n in names:
+            if n not in ('.zarray', 'zarr.json', '.zattrs', '.zgroup'):
+                with open(os.path.join(root, n), 'rb') as f:
+                    out[os.path.relpath(os.path.join(root, n), p)] = f.read()
+    return out
+def write(name, **kw):
+    # a write from GPU memory and the same write from host memory: [the arrays hold files of the same names,
+    # with the same bytes, and the GPU's reads back as the data]; an exception's text when the GPU write fails
+    d = (np.arange(40 * 24 * 18, dtype=np.uint16).reshape(40, 24, 18) * 7 % 3001).astype(np.uint16)
+    pg, ph = os.path.join(tmp, f'gpu_nv_{case}_{name}_g.zarr'), os.path.join(tmp, f'gpu_nv_{case}_{name}_h.zarr')
+    cppzarr.write_zarr(ph, d, chunks=[16, 8, 9], **kw)
+    try:
+        cppzarr.write_zarr(pg, to_gpu(d), chunks=[16, 8, 9], **kw)
+    except Exception as e:
+        return str(e)
+    fg, fh = files(pg), files(ph)
+    return [len(fg) > 0 and sorted(fg) == sorted(fh), fg == fh, bool(np.array_equal(cppzarr.read_zarr(pg), d))]
+r = {'available': cppzarr.gpu_available()[0], 'mapped0': mapped()}
+r['plain'] = [read('none'), read('blosclz'), write('gzip', cname='gzip')]
+r['mapped1'] = mapped()
+sys.stderr.write('MARK\n')
+sys.stderr.flush()
+r['zstd'] = [read('zstd'), read('zstd'), read('lz4'), read('gzip')]
+r['mapped2'] = mapped()
+r['write'] = [write('zstd', cname='zstd'), write('lz4', cname='lz4', zarr_format=3, shards=[32, 16, 18])]
+r['version'] = cppzarr.gpu_nvcomp_version()
+print(json.dumps(r))
+"""
+        # (the note's own start on stderr, which CPPZARR_GPU_PROFILE's lines do not hold, and the words an error has)
+        said, note = 'cpp-zarr: nvCOMP is not available', 'nvCOMP is not available'
+        runs = [('note', dict(CPPZARR_NVCOMP='0')), ('strict', dict(CPPZARR_NVCOMP='0', CPPZARR_GPU_STRICT='1'))]
+        if nv is not None:
+            runs += [('lazy', {}), ('strictwith', dict(CPPZARR_GPU_STRICT='1'))]
+        for case, more in runs:
+            env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_NVCOMP', 'CPPZARR_GPU_STRICT', 'CPPZARR_GPU_WRITE_HOST')}
+            env.update(more)
+            child = subprocess.run([sys.executable, '-c', code, case, libs[0], tmp, json.dumps(paths)], env=env, capture_output=True, text=True)
+            try:
+                r = json.loads(child.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                good = False
+                print(f'  {case}: the child failed ({child.returncode}): {child.stderr[-600:]}')
+                continue
+            before, _, after = child.stderr.partition('MARK\n')
+            # (reads and writes that need no nvCOMP: uncompressed and blosclz chunks, and a gzip array, which is always
+            # written through host memory, with the host writer's bytes)
+            fine = (r['available'] is True and not r['mapped0'] and not r['mapped1'] and r['plain'] == [True, True, [True, True, True]]
+                    and said not in before)
+            if case in ('lazy', 'strictwith'):
+                # (with nvCOMP: loaded by the first read of zstd chunks; the GPU compresses other bytes)
+                fine = (fine and r['zstd'] == [True] * 4 and r['mapped2'] and r['version'] == [nv, ''] and said not in after
+                        and all(isinstance(w, list) and w[0] and w[2] for w in r['write']))
+            elif case == 'note':
+                fine = (fine and r['zstd'] == [True] * 4 and not r['mapped2'] and r['write'] == [[True, True, True]] * 2
+                        and after.count(said) == 1 and 'CPPZARR_NVCOMP=0' in after and r['version'][0] is None
+                        and 'CPPZARR_NVCOMP=0' in r['version'][1])
+            else:
+                named = lambda e: isinstance(e, str) and 'CPPZARR_GPU_STRICT' in e and note in e and 'CPPZARR_NVCOMP=0' in e
+                fine = fine and all(named(e) for e in r['zstd']) and all(named(e) for e in r['write']) and not r['mapped2'] and said not in after
+            cases.append(case)
+            if not fine:
+                good = False
+                print(f'  {case}: {r}; stderr: {child.stderr[-600:]}')
+    print(f"the nvCOMP GPU reads and writes use ({nv if nv else 'none: ' + nv_why}; {', '.join(cases) or 'no cases'})  {'OK' if good else 'FAIL'}")
     return good
 
 

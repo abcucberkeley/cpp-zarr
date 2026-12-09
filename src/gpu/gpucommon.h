@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -84,7 +85,7 @@ struct Ctx {
     CUfunction scatter32 = nullptr, scatter64 = nullptr, resolve = nullptr, fill = nullptr, check = nullptr;
     CUfunction gather32 = nullptr, gather64 = nullptr, pack = nullptr;
     int sms = 1;
-    NvcompAlignments align[NCodecs];
+    int cc = 0;                      // (its device's compute capability, major * 10 + minor)
     CUstream copyStream = nullptr;   // (GDS reads: the stored bytes' copies to the host, on their own)
     std::mutex m;
     std::vector<std::unique_ptr<Slot>> slots;
@@ -136,6 +137,29 @@ struct CtxFor {
 
 // 16-byte aligned
 inline uint64_t al16(uint64_t n){ return (n+15) & ~uint64_t(15); }
+
+// Why a GPU of compute capability cc (major * 10 + minor) cannot run cpp-zarr's GPU code: its kernels are PTX
+// for compute capability 7.0 (Volta), which an older GPU cannot load
+static inline std::string oldGpuText(const int cc){
+    return "the NVIDIA GPU (compute capability "+std::to_string(cc/10)+"."+std::to_string(cc%10)+") is older than cpp-zarr's GPU "
+           "code needs (compute capability 7.0, Volta, or newer)";
+}
+
+// What an nvCOMP status that a build which cannot run here gives (10, invalid value, or 1000, a CUDA error inside
+// nvCOMP: a build for CUDA 13 gave 1000 on a Volta GPU) may mean, after "nvCOMP could not start ...ing (status n, path)";
+// verb: "decompress" or "compress"
+static inline std::string nvcompCannotRunHint(const int status, const char* verb){
+    if(status != 10 && status != 1000) return "";
+    return std::string(": that nvCOMP may not run on this GPU or with this driver (a build for CUDA 13 needs a GPU of compute "
+                       "capability 7.5, Turing, or newer and a driver for CUDA 13): install the CUDA 12 build (pip install "
+                       "\"cpp-zarr[gpu]\"), or set CPPZARR_NVCOMP_LIBRARY to one, or CPPZARR_NVCOMP=0 to ")+verb+" on the CPU";
+}
+
+// Whether an environment variable is set to a number other than 0 (CPPZARR_GPU_STRICT=1)
+static inline bool envOn(const char* name){
+    const char* e = std::getenv(name);
+    return e && *e && std::atoi(e) != 0;
+}
 
 }  // namespace czcuda
 #endif

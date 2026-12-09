@@ -1,6 +1,7 @@
 % parallelWriteZarrGPU needs the Parallel Computing Toolbox (its GPU MEX API: gpu/mxGPUArray.h and
-% the mwgpu library) and no CUDA toolkit: cpp-zarr loads the CUDA driver and nvCOMP when it first
-% writes on the GPU. Linux only for now.
+% the mwgpu library) and no CUDA toolkit: cpp-zarr loads the CUDA driver when it first writes from the
+% GPU, and nvCOMP when a write would first compress with it (without it, the chunks are compressed on the
+% CPU). Linux only for now.
 gpuInclude = ['-I' fullfile(matlabroot, 'toolbox', 'parallel', 'gpu', 'extern', 'include')];
 if isunix && ~ismac
     if ~exist('cppZarrInstall', 'var')

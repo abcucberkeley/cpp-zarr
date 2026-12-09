@@ -8,7 +8,12 @@
 // checksums, transposed chunks, shard indexes at the start); writes after the buffers kept between
 // calls are freed and after the context is reset. Each pair of arrays must hold the same
 // files, each chunk decoding to the same bytes (padding included), and read the same. Exits 0 with
-// a message without an NVIDIA GPU, driver or nvCOMP. Usage: gpuWriteTest <scratch folder>
+// a message without an NVIDIA GPU or driver. Without nvCOMP (CPPZARR_NVCOMP=0, or none installed) the
+// compressed arrays are written through host memory by parallelWriteZarr, and must then hold the CPU
+// writer's bytes, file for file (in every section that writes compressed arrays: the arrays of each pair
+// start from the same files), as a write through host memory on purpose must with nvCOMP too. The
+// test says which nvCOMP it runs with, and fails if that is not what CPPZARR_TEST_NVCOMP_VERSION expects
+// ("none", or the start of a version such as 6.1). Usage: gpuWriteTest <scratch folder>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +49,11 @@ static void setEnv(const char* name, const char* value){
 
 static const Api* A = nullptr;
 static int total = 0, failures = 0;
+// (whether nvCOMP is in use, and whether the arrays compared next must hold the same bytes, file for
+// file: those written through host memory by parallelWriteZarr)
+static bool haveNv = false, bytesToo = false;
+// (the checks that compared the arrays' files byte for byte)
+static int byteChecks = 0;
 
 static void ck(CUresult r, const char* what){
     if(r){ fprintf(stderr, "%s: %s\n", what, errorText(A, r).c_str()); exit(2); }
@@ -114,6 +124,7 @@ static bool sameChunk(zarr &Z, const uint8_t* a, uint64_t na, const uint8_t* b, 
 // The CPU's array (a) and the GPU's (b): the same files, the same chunks, the same data
 static bool sameArrays(const std::string &a, const std::string &b, const std::string &label){
     total++;
+    if(bytesToo) byteChecks++;
     const auto fa = chunkFiles(a), fb = chunkFiles(b);
     if(fa != fb){
         std::string d;
@@ -134,6 +145,7 @@ static bool sameArrays(const std::string &a, const std::string &b, const std::st
     for(const auto &f : fa){
         const auto ba = readFile(a+"/"+f), bb = readFile(b+"/"+f);
         std::string why;
+        if(bytesToo && ba != bb){ fail(label, f+": not the CPU writer's bytes ("+std::to_string(ba.size())+" and "+std::to_string(bb.size())+" bytes)"); return false; }
         if(!Z.get_shard()){
             if(!sameChunk(Z, ba.data(), ba.size(), bb.data(), bb.size(), sB, why)){ fail(label, f+": "+why); return false; }
             continue;
@@ -341,7 +353,18 @@ int main(int argc, char** argv){
     ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
     CUstream stream = nullptr;
     ck(A->cuStreamCreate(&stream, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
-    printf("GPU writes with %s\n", A->nvcompPath.c_str());
+    {
+        // (asked for here, which loads it: the checks below depend on it; that reads and writes load it
+        // only when they need it is tests/nvcompload.cpp's to check)
+        std::string version, nvWhy;
+        haveNv = gpuZarrNvcompVersion(version, nvWhy);
+        const char* expect = std::getenv("CPPZARR_TEST_NVCOMP_VERSION");
+        if(expect && *expect && !(std::string(expect) == "none" ? !haveNv : haveNv && version.rfind(expect, 0) == 0)){
+            printf("FAIL  gpuZarrNvcompVersion: \"%s\" (\"%s\"), expected %s\n", version.c_str(), nvWhy.c_str(), expect);
+            return 1;
+        }
+        printf("GPU writes %s\n", haveNv ? ("with nvCOMP "+version+" ("+A->nvcompPath+")").c_str() : ("without nvCOMP: "+nvWhy).c_str());
+    }
     std::mt19937 rng(91);
 
     struct Case { const char* name; const char* dtype; uint64_t bits; };
@@ -376,6 +399,10 @@ int main(int argc, char** argv){
                         if(!makeArrays(a, b, shape, sharded ? shard : chunks, inner, sharded, cd.clevel, cd.cname, cd.id, cd.shuffle,
                                        c.dtype, fmt, order, fill)) continue;
                         const std::vector<uint64_t> cb = sharded ? inner : chunks;
+                        // (without nvCOMP every compressed array is written through host memory by
+                        // parallelWriteZarr: the same bytes; uncompressed chunks and the ones blosc stores
+                        // as they are at clevel 0 are still put together on the GPU)
+                        bytesToo = !haveNv && std::string(cd.cname) != "none" && cd.clevel != 0;
                         // the whole array, then a crop write that cuts chunks, then one that leaves a
                         // chunk all zero (removed in sparse writes)
                         const auto d1 = makeData(shape, cb, ts, rng, 1);
@@ -393,7 +420,8 @@ int main(int argc, char** argv){
             }
         }
     }
-    printf("%d of %d checks of written arrays matched\n", total-failures, total);
+    bytesToo = false;
+    printf("%d of %d checks of written arrays matched (%d byte for byte)\n", total-failures, total, byteChecks);
 
     // bigger arrays: chunks of 4 MiB (blosc blocks of up to 1 MiB) and 32 MiB, a write in many parts,
     // and 1-D and 5-D arrays
@@ -409,6 +437,9 @@ int main(int argc, char** argv){
             {"one_d", {100000}, {4096}, {}, false, "zstd", "blosc", 1},
             {"five_d_sh", {3, 8, 40, 36, 2}, {2, 8, 32, 32, 2}, {1, 8, 16, 16, 2}, true, "zstd", "blosc", 1},
         };
+        const int bytesBefore = byteChecks;
+        // (all compressed: without nvCOMP written by parallelWriteZarr on both sides)
+        bytesToo = !haveNv;
         for(const Big &g : bigs){
             const std::string a = dir+"/w_"+g.name+"_cpu.zarr", b = dir+"/w_"+g.name+"_gpu.zarr";
             if(!makeArrays(a, b, g.shape, g.chunks, g.inner, g.sharded, g.clevel, g.cname, g.id, 1, "<u2", 3, "C", "0")) continue;
@@ -427,7 +458,9 @@ int main(int argc, char** argv){
             }
             if(parts) setEnv("CPPZARR_GPU_WRITE_PART_MB", "");
         }
-        printf("%d of %d checks of bigger arrays matched\n", (total-before)-(failures-failedBefore), total-before);
+        bytesToo = false;
+        printf("%d of %d checks of bigger arrays matched (%d byte for byte)\n", (total-before)-(failures-failedBefore), total-before,
+               byteChecks-bytesBefore);
     }
 
     // blosc block sizes a Zarr v3 array asks for, which both writers use: a small one, one of more
@@ -445,6 +478,8 @@ int main(int argc, char** argv){
             {"bs_lz4", {256, 128, 128}, {128, 128, 128}, {}, false, "lz4", 5, 2 << 20, 3, 512 << 10},
             {"bs_v2", {128, 64, 64}, {64, 64, 32}, {}, false, "zstd", 1, 16384, 2, 32768},
         };
+        const int bytesBefore = byteChecks;
+        bytesToo = !haveNv;
         for(const Bs &g : sizes){
             const std::string a = dir+"/w_"+g.name+"_cpu.zarr", b = dir+"/w_"+g.name+"_gpu.zarr";
             if(!makeArrays(a, b, g.shape, g.chunks, g.inner, g.sharded, g.clevel, g.cname, "blosc", 1, "<u2", g.fmt, "C", "0", g.blocksize))
@@ -472,7 +507,9 @@ int main(int argc, char** argv){
                 fail(g.name, "blosc blocks of "+std::to_string(bsa)+" bytes (CPU) and "+std::to_string(bsb)+" (GPU), flags "+
                              std::to_string(ha[2])+" and "+std::to_string(hb[2])+"; "+std::to_string(g.expect)+" expected");
         }
-        printf("%d of %d checks of blosc block sizes matched\n", (total-before)-(failures-failedBefore), total-before);
+        bytesToo = false;
+        printf("%d of %d checks of blosc block sizes matched (%d byte for byte)\n", (total-before)-(failures-failedBefore), total-before,
+               byteChecks-bytesBefore);
     }
 
     // through host memory on purpose (CPPZARR_GPU_WRITE_HOST), for a codec the GPU compresses
@@ -480,10 +517,13 @@ int main(int argc, char** argv){
         const int before = total, failedBefore = failures;
         setEnv("CPPZARR_GPU_WRITE_HOST", "1");
         const std::string a = dir+"/w_host_cpu.zarr", b = dir+"/w_host_gpu.zarr";
+        // (written by parallelWriteZarr: the CPU writer's bytes, with nvCOMP or without)
+        bytesToo = true;
         if(makeArrays(a, b, shape, shard, inner, true, 1, "zstd", "blosc", 1, "<f4", 3, "C", "0")){
             const auto d1 = makeData(shape, inner, 4, rng, 5);
             if(writeBoth(a, b, d1, {0, 0, 0}, shape, false, 2, nullptr, "through host memory")) sameArrays(a, b, "through host memory");
         }
+        bytesToo = false;
         setEnv("CPPZARR_GPU_WRITE_HOST", "");
         printf("%d of %d checks through host memory matched\n", (total-before)-(failures-failedBefore), total-before);
     }
@@ -519,7 +559,7 @@ int main(int argc, char** argv){
     // crop writes into arrays other Zarr writers made (copies of them)
 #ifdef CPPZARR_TEST_ARRAYS
     {
-        const int before = total, failedBefore = failures;
+        const int before = total, failedBefore = failures, bytesBefore = byteChecks;
         if(fs::exists(CPPZARR_TEST_ARRAYS)){
             for(const auto &en : fs::directory_iterator(CPPZARR_TEST_ARRAYS)){
                 if(!en.is_directory() || en.path().extension() != ".zarr") continue;
@@ -530,6 +570,9 @@ int main(int argc, char** argv){
                 const DtypeInfo t = dtypeInfo(Z.get_dtype());
                 if(!t.kind) continue;
                 const std::string a = dir+"/o_"+name+"_cpu.zarr", b = dir+"/o_"+name+"_gpu.zarr";
+                // (without nvCOMP a compressed array is written by parallelWriteZarr on both sides; uncompressed
+                // ones and blosc's at clevel 0 are still put together on the GPU)
+                bytesToo = !haveNv && Z.get_compressor() != "none" && !(Z.get_compressor() == "blosc" && Z.get_clevel() == 0);
                 std::error_code ec;
                 fs::remove_all(a, ec);
                 fs::remove_all(b, ec);
@@ -563,7 +606,9 @@ int main(int argc, char** argv){
                 if(writeBoth(a, b, all, zero, whole, false, 2, nullptr, "test array "+name+" anew")) sameArrays(a, b, "test array "+name+" anew");
             }
         }
-        printf("%d of %d checks of other writers' arrays matched\n", (total-before)-(failures-failedBefore), total-before);
+        bytesToo = false;
+        printf("%d of %d checks of other writers' arrays matched (%d byte for byte)\n", (total-before)-(failures-failedBefore), total-before,
+               byteChecks-bytesBefore);
     }
 #endif
 
@@ -581,6 +626,9 @@ int main(int argc, char** argv){
             {"gzip_host", {40, 24, 18}, {16, 16, 16}, {}, false, "gzip", "gzip", 3, "C"},
         };
         int round = 0;
+        const int bytesBefore = byteChecks;
+        // (all compressed: without nvCOMP written by parallelWriteZarr on both sides; gzip always is)
+        bytesToo = !haveNv;
         auto writes = [&](const std::string &label, CUstream st){
             for(const Rc &g : rcs){
                 const std::string l = label+" "+g.name;
@@ -636,7 +684,9 @@ int main(int argc, char** argv){
             writes("after a reset and freeing the buffers:", fresh);
         }
         else printf("(no cuDevicePrimaryCtxReset: the reset case is left out)\n");
-        printf("%d of %d checks around freeing the buffers and a reset matched\n", (total-before)-(failures-failedBefore), total-before);
+        bytesToo = false;
+        printf("%d of %d checks around freeing the buffers and a reset matched (%d byte for byte)\n", (total-before)-(failures-failedBefore),
+               total-before, byteChecks-bytesBefore);
     }
 
     // errors: data that is not GPU memory
@@ -697,6 +747,6 @@ int main(int argc, char** argv){
     }
     else printf("(as root: the crop writes onto files that cannot be opened are left out)\n");
 #endif
-    printf("\n%d/%d GPU write checks matched\n", total-failures, total);
+    printf("\n%d/%d GPU write checks matched (%d of them compared the arrays' files byte for byte)\n", total-failures, total, byteChecks);
     return failures ? 1 : 0;
 }

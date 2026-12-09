@@ -751,8 +751,20 @@ PYBIND11_MODULE(cppzarr, m) {
 	m.def("pybind11_gpu_available", []() { std::string why; const bool ok = gpuReadAvailable(why); return std::make_pair(ok, why); },
 	      "Whether GPU reads can run here, and why not");
 
+	m.def("pybind11_gpu_nvcomp_version", []() -> pybind11::tuple {
+	          std::string version, why;
+	          bool ok;
+	          {
+	              // (the first call loads the driver and nvCOMP)
+	              pybind11::gil_scoped_release release;
+	              ok = gpuZarrNvcompVersion(version, why);
+	          }
+	          if(ok) return pybind11::make_tuple(version, std::string());
+	          return pybind11::make_tuple(pybind11::none(), why);
+	      }, "The nvCOMP GPU reads and writes use, and if none, why");
+
 	m.def("pybind11_gpu_set_nvcomp", &gpuSetNvcompLibrary, pybind11::arg("path"),
-	      "Where to load nvCOMP from, before the first GPU read");
+	      "Where to load nvCOMP from, before it is first loaded");
 
 	m.def("pybind11_gpu_set_cufile", &gpuSetCufileLibrary, pybind11::arg("path"),
 	      "Where to load cuFile (GPUDirect Storage) from, before the first GPU read");

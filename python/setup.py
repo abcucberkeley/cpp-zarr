@@ -141,8 +141,9 @@ setup(
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExt} if system=="Linux" else {"build_ext": PrefixMapBuildExt},
     install_requires=['numpy>=1.20'],
-    # (reads into GPU memory: nvCOMP, which the library loads when it first reads on a GPU)
-    extras_require={'gpu': ['nvidia-libnvcomp-cu12; platform_system != "Darwin"']},
+    # (reads into GPU memory and writes from it: nvCOMP 5 or 6, the versions whose calls the library makes, which it
+    # loads when a GPU read or write first has chunks for it; without it they are decompressed and compressed on the CPU)
+    extras_require={'gpu': ['nvidia-libnvcomp-cu12>=5,<7; platform_system != "Darwin"']},
     package_dir={'cpp-zarr': 'cpp-zarr'},
     package_data={"": shared_libraries} if system!="Linux" else {},
     include_package_data=True,

@@ -1,6 +1,7 @@
 // The CUDA driver API and nvCOMP, loaded when a GPU read or write first needs them (internal to
 // the library, not installed). cpp-zarr builds and runs without either: only GPU reads and writes
-// need them.
+// need the driver, and nvCOMP is loaded when one of them first has streams for it (without nvCOMP
+// those are decoded and encoded on the host).
 // (The driver API works in whatever context the caller's GPU memory belongs to, the one CUDA
 // runtime users such as PyTorch, CuPy and MATLAB share, whatever CUDA version they use.)
 #ifndef CPPZARR_CUDAAPI_H
@@ -28,6 +29,29 @@ struct NvcompAlignments { size_t input, output, temp; };
 
 // The codecs nvCOMP decompresses for cpp-zarr
 enum Codec { Zstd = 0, LZ4 = 1, Deflate = 2, Gzip = 3, Snappy = 4, NCodecs = 5 };
+
+// nvCOMP's functions, per codec (null for one the loaded nvCOMP does not have): plain data, taken as a
+// whole from the candidate library that is used
+struct NvcompApi {
+    int (*decompressAsync[NCodecs])(const void* const*, const size_t*, const size_t*, size_t*, size_t, void*, size_t,
+                                    void* const*, NvcompOpts, int*, void*);
+    // (nvCOMP 6: ...GetTempSize, which takes a stream; nvCOMP 5: ...GetTempSizeAsync, which does not)
+    int (*tempSize6[NCodecs])(size_t, size_t, NvcompOpts, size_t*, size_t, void*);
+    int (*tempSize5[NCodecs])(size_t, size_t, NvcompOpts, size_t*, size_t);
+    int (*alignments[NCodecs])(NvcompOpts, NvcompAlignments*);
+    // nvCOMP's compression (GPU writes), per codec (null for one the loaded nvCOMP does not compress)
+    int (*compressAsync[NCodecs])(const void* const*, const size_t*, size_t, size_t, void*, size_t, void* const*, size_t*,
+                                  NvcompOpts, int*, void*);
+    // (nvCOMP 6: ...CompressGetTempSize, which takes a stream; nvCOMP 5: ...CompressGetTempSizeAsync)
+    int (*compTempSize6[NCodecs])(size_t, size_t, NvcompOpts, size_t*, size_t, void*);
+    int (*compTempSize5[NCodecs])(size_t, size_t, NvcompOpts, size_t*, size_t);
+    int (*compMaxOutput[NCodecs])(size_t, NvcompOpts, size_t*);
+    int (*compAlignments[NCodecs])(NvcompOpts, NvcompAlignments*);
+    // (each decompressor's alignments, which nvCOMP gives without a context: {1, 1, 1} for a codec it lacks)
+    NvcompAlignments decAlign[NCodecs];
+    // (its version as nvcompGetProperties gives it, "major.minor.patch")
+    char version[16];
+};
 
 struct Api {
     // driver
@@ -66,34 +90,44 @@ struct Api {
     CUresult (*cuEventDestroy)(CUevent);
     CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent);
     CUresult (*cuDevicePrimaryCtxReset)(CUdevice);   // (for tests; null when the driver lacks it)
-    // nvCOMP, per codec (null for one the loaded nvCOMP does not have)
-    int (*decompressAsync[NCodecs])(const void* const*, const size_t*, const size_t*, size_t*, size_t, void*, size_t,
-                                    void* const*, NvcompOpts, int*, void*);
-    // (nvCOMP 6: ...GetTempSize, which takes a stream; nvCOMP 5: ...GetTempSizeAsync, which does not)
-    int (*tempSize6[NCodecs])(size_t, size_t, NvcompOpts, size_t*, size_t, void*);
-    int (*tempSize5[NCodecs])(size_t, size_t, NvcompOpts, size_t*, size_t);
-    int (*alignments[NCodecs])(NvcompOpts, NvcompAlignments*);
-    // nvCOMP's compression (GPU writes), per codec (null for one the loaded nvCOMP does not compress)
-    int (*compressAsync[NCodecs])(const void* const*, const size_t*, size_t, size_t, void*, size_t, void* const*, size_t*,
-                                  NvcompOpts, int*, void*);
-    // (nvCOMP 6: ...CompressGetTempSize, which takes a stream; nvCOMP 5: ...CompressGetTempSizeAsync)
-    int (*compTempSize6[NCodecs])(size_t, size_t, NvcompOpts, size_t*, size_t, void*);
-    int (*compTempSize5[NCodecs])(size_t, size_t, NvcompOpts, size_t*, size_t);
-    int (*compMaxOutput[NCodecs])(size_t, NvcompOpts, size_t*);
-    int (*compAlignments[NCodecs])(NvcompOpts, NvcompAlignments*);
+    // nvCOMP: all null until nvcomp (below) has returned true, and for good when it returns false. No code
+    // reads them before.
+    NvcompApi nv;
     int nvcompMajor = 0;
     std::string nvcompPath;
+    // Whether nvCOMP (version 5 or 6) is loaded into this table, loading it the first time it is asked
+    // for: when a GPU read has streams nvCOMP would decompress, or a GPU write chunks it would compress
+    // (and by gpuZarrNvcompVersion); why: the reason when not (not found, a version other than 5 or 6,
+    // functions missing, turned off). (A function of cudaapi.cpp's own, reached through the table: the
+    // library exports no name for it.)
+    bool (*nvcomp)(std::string* why);
+    // Prints, once in a process, that nvCOMP is not available (why) and that GPU reads and writes
+    // decompress and compress on the CPU instead: called by a read or a write that does so for that
+    // reason only. (Reached through the table too.)
+    void (*noteNoNvcomp)(const std::string &why);
+    // What is known of nvCOMP without loading it: 2 once a GPU read or write of the process has
+    // decompressed or compressed on the CPU for want of nvCOMP (noteNoNvcomp was called; why: its reason),
+    // 1 when nvCOMP is loaded and that has not happened, 0 otherwise. (Reached through the table too.)
+    int (*nvcompStatus)(std::string* why);
+    // (the process has one, never copied: a copy's constructor would be one more name the library exports)
+    Api() = default;
+    Api(const Api&) = delete;
+    Api& operator=(const Api&) = delete;
 };
 
-// The loaded API, or nullptr with the reason in why (no NVIDIA driver, no nvCOMP, ...). Loads once.
+// The loaded driver API, or nullptr with the reason in why (no NVIDIA driver, no GPU it can start
+// on, or a child made by fork() after the parent had loaded it, where CUDA cannot be used). Loads
+// once. nvCOMP is not loaded here: see Api::nvcomp.
 const Api* api(std::string* why);
 
-// The API if a GPU read or write has loaded it, without loading it
+// The API if a GPU read or write has loaded it, without loading it (nullptr in a child made by
+// fork() after the parent loaded it)
 const Api* apiIfLoaded();
 
-// Where to load nvCOMP from (a libnvcomp file), before the first GPU read: bindings that know
-// where a pip-installed nvCOMP is (the nvidia-libnvcomp-cu12 package) set it. Otherwise
-// CPPZARR_NVCOMP_LIBRARY, then the system's library path.
+// Where to load nvCOMP from (a libnvcomp file), before it is first loaded (see Api::nvcomp): bindings
+// that know where a pip-installed nvCOMP is (the nvidia-libnvcomp-cu12 package) set it. Otherwise
+// CPPZARR_NVCOMP_LIBRARY, then the system's library path. A candidate of a version other than 5 or 6
+// is closed and the next one tried. CPPZARR_NVCOMP=0: none is loaded.
 void setNvcompLibrary(const std::string &path);
 
 // A driver error's text

@@ -12,15 +12,20 @@
 // and the zstd codec with nvCOMP, at its one level of each whatever the array's clevel (which
 // still sets blosc's block size): the chunks decode as the CPU writer's do, with other bytes.
 // Arrays of other codecs (blosclz, zlib, gzip, bitshuffle) are written from a copy of the region
-// in host memory by parallelWriteZarr.
+// in host memory by parallelWriteZarr, and so is every compressed array without nvCOMP (not found,
+// or a version other than 5 or 6: see gpureadzarr.h), with the bytes parallelWriteZarr writes: the
+// first read or write of a process to go to the host for want of nvCOMP says so once on stderr, and
+// with CPPZARR_GPU_STRICT=1 such a write fails instead.
 //
-// Needs, at run time only, what GPU reads need (gpureadzarr.h): an NVIDIA driver and nvCOMP 5 or
-// later. Linux for now. Environment variables: CPPZARR_GPU_WRITE_PART_MB (a write goes to the GPU
+// Needs, at run time only, what GPU reads need (gpureadzarr.h): an NVIDIA GPU and its driver, and
+// to compress on the GPU nvCOMP 5 or 6, loaded when a write would first compress with it. Linux for
+// now. Environment variables: CPPZARR_GPU_WRITE_PART_MB (a write goes to the GPU
 // in parts of at most this many MB of chunks, 256 by default, so that writing one part's files
 // overlaps the GPU's work on the next and the GPU's buffers stay small); CPPZARR_GPU_PROFILE (each
 // write prints where its time went to stderr).
 
-// Whether GPU writes can run here; if not, why (no NVIDIA driver, no nvCOMP, ...)
+// Whether GPU writes can run here (as gpuReadAvailable: an NVIDIA GPU of compute capability 7.0 or newer
+// and a driver that works; nvCOMP is not needed for this); if not, why
 bool gpuWriteAvailable(std::string &why);
 
 // Writes the region [startCoords, endCoords) of Zarr from data, GPU memory holding the region

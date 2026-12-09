@@ -21,6 +21,7 @@
 #include "blosc.h"
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
+#include "gpureadzarr.h"
 #include "helperfunctions.h"
 #include "parallelreadzarr.h"
 #include "parallelwork.h"
@@ -92,8 +93,10 @@ struct Layout {
     uint64_t maxLen = 0;
 };
 
-// The layout of a write's chunks; false when the GPU does not compress them (why says what)
-bool makeLayout(zarr &Z, const Api* a, const uint64_t ts, const uint64_t celems, const int bloscShuffle, const uint64_t align,
+// The layout of a write's chunks; false when the GPU does not compress them (why says what). With a codec
+// (L.codec >= 0) it is nvCOMP that compresses them: whether it is there, and compresses that codec, is the
+// caller's to find out (gpuWriteZarr loads nvCOMP only for a layout that needs it)
+bool makeLayout(zarr &Z, const uint64_t ts, const uint64_t celems, const int bloscShuffle, const uint64_t align,
                 Layout &L, std::string &why){
     L.ts = ts;
     L.celems = celems;
@@ -107,10 +110,6 @@ bool makeLayout(zarr &Z, const Api* a, const uint64_t ts, const uint64_t celems,
         return true;
     }
     if(comp == "zstd"){
-        if(!a->compressAsync[Zstd]){
-            why = "the nvCOMP loaded ("+a->nvcompPath+") does not compress zstd";
-            return false;
-        }
         if(L.sB > maxStream(Zstd)){
             why = "chunks of more than "+std::to_string(maxStream(Zstd) >> 20)+" MiB are more than nvCOMP compresses in one zstd frame";
             return false;
@@ -152,7 +151,7 @@ bool makeLayout(zarr &Z, const Api* a, const uint64_t ts, const uint64_t celems,
     }
     const int format = flags >> 5;
     L.codec = format == 1 ? LZ4 : format == 4 ? Zstd : -1;
-    if(L.codec < 0 || !a->compressAsync[L.codec]){
+    if(L.codec < 0){
         why = "the GPU does not compress blosc's \""+Z.get_cname()+"\" streams";
         return false;
     }
@@ -396,7 +395,7 @@ struct WriteStats {
 }  // namespace
 
 bool gpuWriteAvailable(std::string &why){
-    return api(&why) != nullptr;
+    return gpuReadAvailable(why);
 }
 
 uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
@@ -515,28 +514,48 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         uint64_t align = 16;
         Layout L;
         std::string notOnGpu;
-        bool onGpu = makeLayout(Zarr, a, ts, celems, bloscShuffle, align, L, notOnGpu);
-        NvcompOpts opts{};
-        if(onGpu && L.codec >= 0){
-            NvcompAlignments al{1, 1, 1};
-            if(!a->compAlignments[L.codec](opts, &al)){
-                const uint64_t need = std::max<uint64_t>({16, al.input, al.output, al.temp});
-                if(need > align){
-                    align = need;
-                    L = Layout();
-                    onGpu = makeLayout(Zarr, a, ts, celems, bloscShuffle, align, L, notOnGpu);
-                }
-            }
-        }
+        bool onGpu = makeLayout(Zarr, ts, celems, bloscShuffle, align, L, notOnGpu);
         // (CPPZARR_GPU_WRITE_HOST=1: always through host memory, for testing)
-        if(const char* e = std::getenv("CPPZARR_GPU_WRITE_HOST")) if(*e && std::atoi(e)){
+        if(envOn("CPPZARR_GPU_WRITE_HOST")){
             onGpu = false;
             notOnGpu = "CPPZARR_GPU_WRITE_HOST is set";
+        }
+        NvcompOpts opts{};
+        if(onGpu && L.codec >= 0){
+            // nvCOMP, loaded only now, when a write would compress with it. Without it (not found, or a
+            // version other than 5 or 6) the chunks are compressed on the host, as for the codecs the GPU
+            // does not compress, which the first read or write of the process to do so says once on
+            // stderr; with CPPZARR_GPU_STRICT=1 the write fails instead
+            std::string nvWhy;
+            if(!a->nvcomp(&nvWhy)){
+                if(envOn("CPPZARR_GPU_STRICT"))
+                    throw Fail("CPPZARR_GPU_STRICT is set, and the chunks of "+Zarr.get_fileName()+" would be compressed on the CPU: "
+                               "nvCOMP is not available ("+nvWhy+")");
+                a->noteNoNvcomp(nvWhy);
+                onGpu = false;
+                notOnGpu = "nvCOMP is not available: "+nvWhy;
+            }
+            else if(!a->nv.compressAsync[L.codec]){
+                onGpu = false;
+                notOnGpu = "the nvCOMP loaded ("+a->nvcompPath+") does not compress "+
+                           (L.kind == 2 ? std::string("zstd") : "blosc's \""+Zarr.get_cname()+"\" streams");
+            }
+            else{
+                NvcompAlignments al{1, 1, 1};
+                if(!a->nv.compAlignments[L.codec](opts, &al)){
+                    const uint64_t need = std::max<uint64_t>({16, al.input, al.output, al.temp});
+                    if(need > align){
+                        align = need;
+                        L = Layout();
+                        onGpu = makeLayout(Zarr, ts, celems, bloscShuffle, align, L, notOnGpu);
+                    }
+                }
+            }
         }
         uint64_t outSlot = 0;
         if(onGpu && L.codec >= 0){
             size_t maxOut = 0;
-            const int mr = a->compMaxOutput[L.codec](L.maxLen, opts, &maxOut);
+            const int mr = a->nv.compMaxOutput[L.codec](L.maxLen, opts, &maxOut);
             if(mr) throw Fail("nvCOMP could not size its compressed streams (status "+std::to_string(mr)+")");
             outSlot = (maxOut+align-1)/align*align;
         }
@@ -899,17 +918,16 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 ck(a, a->cuLaunchKernel(cx->resolve, (unsigned)std::min<uint64_t>((nst+255)/256, 1024), 1, 1, 256, 1, 1, 0, s, rargs, nullptr),
                    "cuLaunchKernel (resolve)");
                 size_t tb = 0;
-                const int tr = a->compTempSize6[L.codec] ? a->compTempSize6[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen, s)
-                                                         : a->compTempSize5[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen);
+                const int tr = a->nv.compTempSize6[L.codec] ? a->nv.compTempSize6[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen, s)
+                                                         : a->nv.compTempSize5[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen);
                 if(tr) throw Fail("nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
                 growDevice(a, sl.temp, sl.tempBytes, std::max<size_t>(tb, 16));
-                const int cr = a->compressAsync[L.codec]((const void* const*)(uintptr_t)pin, (const size_t*)(uintptr_t)(sl.din+inlenAt),
+                const int cr = a->nv.compressAsync[L.codec]((const void* const*)(uintptr_t)pin, (const size_t*)(uintptr_t)(sl.din+inlenAt),
                                                         L.maxLen, nst, (void*)(uintptr_t)sl.temp, sl.tempBytes,
                                                         (void* const*)(uintptr_t)pout, (size_t*)(uintptr_t)(sl.work+p.resAt[0]), opts,
                                                         (int*)(uintptr_t)(sl.work+p.resAt[1]), s);
                 if(cr) throw Fail("nvCOMP could not start compressing (status "+std::to_string(cr)+", "+a->nvcompPath+")"+
-                                  (cr == 10 ? ": that nvCOMP may not run on this GPU (CUDA 13 builds need a Turing or newer one; "
-                                              "pip install nvidia-libnvcomp-cu12, or set CPPZARR_NVCOMP_LIBRARY)" : ""));
+                                  nvcompCannotRunHint(cr, "compress"));
             }
             if(prof) a->cuEventRecord(p.ev[4], s);
             if(workEnd > p.resAt[0]) ck(a, a->cuMemcpyDtoHAsync(sl.hres, sl.work+p.resAt[0], workEnd-p.resAt[0], s), "cuMemcpyDtoHAsync");

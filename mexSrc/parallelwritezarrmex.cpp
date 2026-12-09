@@ -11,6 +11,7 @@
 #include "gpu/mxGPUArray.h"
 #include "../src/gpureadzarr.h"
 #include "../src/gpuwritezarr.h"
+#include "zarrmexgpu.h"
 
 // A gpuArray to write: its dimensions, data type (as mexClassDtype names a class) and GPU memory
 struct MexGpuData {
@@ -397,5 +398,8 @@ void mexFunction(int nlhs, mxArray *plhs[],
     free(zarrC);
 
     if(err) mexErrMsgIdAndTxt("zarr:writeError",Zarr.get_errString().c_str());
-    
+#ifdef CPPZARR_MEX_GPU
+    // (once a session, a warning when chunks were compressed on the CPU for want of nvCOMP)
+    mexWarnNoNvcompOnce();
+#endif
 }

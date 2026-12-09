@@ -11,13 +11,20 @@
 // gzip codecs; others are decompressed on the host) and put in place by the GPU: what the CPU reader
 // gives, in GPU memory, for when the data is needed on the GPU anyway.
 //
-// Needs, at run time only, an NVIDIA driver and nvCOMP 5 or later (pip install
-// nvidia-libnvcomp-cu12, or set CPPZARR_NVCOMP_LIBRARY to its libnvcomp file): cpp-zarr loads
-// them on the first GPU read, and builds and runs without them. Supported on Linux for now:
-// Windows builds include it, untested on a Windows GPU, and macOS has no NVIDIA GPUs
-// (gpuReadAvailable says why a machine cannot read).
+// Needs, at run time only, an NVIDIA GPU and its driver, which cpp-zarr loads on the first GPU
+// read (it builds and runs without them), and for the codecs above nvCOMP 5 or 6 (pip install
+// "nvidia-libnvcomp-cu12>=5,<7", or set CPPZARR_NVCOMP_LIBRARY to its libnvcomp file), which is
+// loaded when a read first has streams for it. Without nvCOMP (not found, or a version other than
+// 5 or 6) those streams are decompressed on the host too, into the same copy: the read gives the
+// same values, often much more slowly, and the first read or write of a process that does so says
+// it once on stderr ("cpp-zarr: nvCOMP is not available (why), ..."); gpuZarrNvcompVersion tells which
+// nvCOMP is in use. Supported on Linux for now: Windows builds include it, untested on a Windows
+// GPU, and macOS has no NVIDIA GPUs (gpuReadAvailable says why a machine cannot read).
 //
-// Environment variables: CPPZARR_NVCOMP_LIBRARY (nvCOMP's library file); CPPZARR_GPU_TIMEOUT
+// Environment variables: CPPZARR_NVCOMP_LIBRARY (nvCOMP's library file); CPPZARR_NVCOMP (0: nvCOMP
+// is not loaded, and its codecs are decompressed and compressed on the host); CPPZARR_GPU_STRICT (1:
+// a read or write that would decompress or compress on the host for want of nvCOMP fails instead,
+// with the reason); CPPZARR_GPU_TIMEOUT
 // (seconds a read waits for the GPU before it fails, 0 for no limit; by default 30 plus 1 per 50 MB
 // decompressed: nvCOMP can hang on damaged data); CPPZARR_GPU_PROFILE (each read prints where its
 // time went to stderr); CPPZARR_GPU_PART_MB (a read goes to the GPU in up to 4 parts of at least
@@ -33,10 +40,27 @@
 // host memory anyway, CPPZARR_GDS=1 reads with cuFile even without nvidia-fs (its compatibility
 // mode, which reads through host memory itself: for testing).
 
-// Whether GPU reads can run here; if not, why (no NVIDIA driver, no nvCOMP, ...)
+// Whether GPU reads can run here: an NVIDIA GPU of compute capability 7.0 (Volta) or newer, the
+// oldest its kernels are built for, and a driver that works, which this starts (a child made by fork()
+// after it cannot use CUDA); if not, why. True when any of the devices CUDA shows this process (under
+// CUDA_VISIBLE_DEVICES) is new enough: a read or write whose memory is on an older one fails with the
+// same reason. nvCOMP is not needed for this (see above).
 bool gpuReadAvailable(std::string &why);
 
-// Where to load nvCOMP from (a libnvcomp file), before the first GPU read
+// The nvCOMP that GPU reads and writes use: true with its version ("major.minor.patch", from
+// nvcompGetProperties) in version, after loading it as a read with streams for it would (and the
+// driver: see gpuReadAvailable), or false with why (no usable driver, nvCOMP not found, a version
+// other than 5 or 6, functions missing, turned off with CPPZARR_NVCOMP=0, a child made by fork()
+// after the parent used CUDA). The load is tried once: the answer stays the same for the process.
+// With load false, nothing is loaded, and the answer is what the process's GPU reads and writes have
+// found so far: false with why once one of them has decompressed or compressed on the CPU for want of
+// nvCOMP (the reason the stderr line gave), true with the version when nvCOMP is loaded and that has
+// not happened, false with why empty otherwise (for callers such as the MATLAB GPU functions, which
+// warn after a call that went to the CPU).
+bool gpuZarrNvcompVersion(std::string &version, std::string &why, bool load = true);
+
+// Where to load nvCOMP from (a libnvcomp file), before it is first loaded (by a GPU read or write
+// that needs it, or by gpuZarrNvcompVersion)
 void gpuSetNvcompLibrary(const std::string &path);
 
 // Where to load cuFile from (a libcufile file), before the first GPU read

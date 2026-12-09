@@ -4,7 +4,11 @@
 // from several arrays in one call, and the arrays other Zarr writers made (tests/test_arrays);
 // float16 and bfloat16 also read as float32s; reads after the buffers kept between calls are freed
 // and after the context is reset; and a damaged chunk, which must be reported. Exits 0 with a message when this machine has no
-// NVIDIA GPU, driver or nvCOMP. Usage: gpuTest <scratch folder>
+// NVIDIA GPU or driver (after checking that gpuZarrNvcompVersion then gives the same reason). nvCOMP is loaded by
+// the first read that needs it; without it (CPPZARR_NVCOMP=0, or none installed) every read here goes through
+// the host's decoders and must still match. At its end the test says which nvCOMP the reads used, and fails if
+// that is not what CPPZARR_TEST_NVCOMP_VERSION expects ("none", or the start of a version such as 6.1), so
+// that a run meant to test nvCOMP cannot pass without it. Usage: gpuTest <scratch folder>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -194,6 +198,12 @@ int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     std::string why;
     if(!gpuReadAvailable(why)){
+        // (without a GPU, gpuZarrNvcompVersion gives the same reason)
+        std::string version, nvWhy;
+        if(gpuZarrNvcompVersion(version, nvWhy) || !version.empty() || nvWhy != why){
+            printf("FAIL  gpuZarrNvcompVersion without a GPU: \"%s\" (\"%s\"), where gpuReadAvailable said: %s\n", version.c_str(), nvWhy.c_str(), why.c_str());
+            return 1;
+        }
         printf("GPU tests skipped: %s\n", why.c_str());
         return 0;
     }
@@ -203,7 +213,6 @@ int main(int argc, char** argv){
     ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
     ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
     ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-    printf("GPU reads with %s\n", A->nvcompPath.c_str());
     std::mt19937 rng(77);
     std::uniform_int_distribution<int> byte(0, 255);
 
@@ -470,6 +479,21 @@ int main(int argc, char** argv){
     }
     printf("%d of %d regions of test arrays from other writers read the same on the GPU\n", (total-before)-(failures-failedBefore), total-before);
 #endif
+    // The nvCOMP the reads above used (loaded by the first of them that needed it), and what the run expected
+    {
+        total++;
+        std::string version, nvWhy, v2, w2;
+        const bool nv = gpuZarrNvcompVersion(version, nvWhy);
+        const char* expect = std::getenv("CPPZARR_TEST_NVCOMP_VERSION");
+        bool good = nv ? (!version.empty() && nvWhy.empty() && version == A->nv.version) : (version.empty() && !nvWhy.empty());
+        good = good && gpuZarrNvcompVersion(v2, w2) == nv && v2 == version && w2 == nvWhy;
+        if(expect && *expect) good = good && (std::string(expect) == "none" ? !nv : nv && version.rfind(expect, 0) == 0);
+        if(!good){
+            printf("FAIL  gpuZarrNvcompVersion: \"%s\" (\"%s\")%s%s\n", version.c_str(), nvWhy.c_str(), expect ? ", expected " : "", expect ? expect : "");
+            failures++;
+        }
+        printf("GPU reads %s\n", nv ? ("with nvCOMP "+version+" ("+A->nvcompPath+")").c_str() : ("without nvCOMP: "+nvWhy).c_str());
+    }
     printf("\n%d/%d GPU reads matched\n", total-failures, total);
     return failures ? 1 : 0;
 }

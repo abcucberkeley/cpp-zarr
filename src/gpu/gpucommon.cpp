@@ -125,6 +125,17 @@ Ctx& context(const Api* a, CUcontext c){
         a->cuMemFree(x->sentinel);
         x->sentinel = 0;
     }
+    // (the device's compute capability: below 7.0 the kernels cannot load, and the read or write fails saying so)
+    {
+        CUdevice d = 0;
+        int ccMajor = 0, ccMinor = 0;
+        if(!a->cuCtxGetDevice(&d) && !a->cuDeviceGetAttribute(&ccMajor, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, d) &&
+           !a->cuDeviceGetAttribute(&ccMinor, 76 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */, d)) x->cc = ccMajor*10+ccMinor;
+        if(x->cc > 0 && x->cc < 70){
+            if(x->sentinel) a->cuMemFree(x->sentinel);
+            throw Fail(oldGpuText(x->cc));
+        }
+    }
     std::string ptx;
     for(const char* p : cppzarrKernelsPtx) ptx += p;
     char log[4096] = {0};
@@ -144,13 +155,6 @@ Ctx& context(const Api* a, CUcontext c){
     CUdevice dev = 0;
     ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
     a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
-    for(int k = 0; k < NCodecs; k++){
-        x->align[k] = {1, 1, 1};
-        if(a->alignments[k]){
-            NvcompOpts o{};
-            if(a->alignments[k](o, &x->align[k])) x->align[k] = {1, 1, 1};
-        }
-    }
     ctxs.push_back(std::move(x));
     return *ctxs.back();
 }
