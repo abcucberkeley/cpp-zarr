@@ -380,7 +380,7 @@ zarr_format(2), subfolders({0,0,0}), shard(false), chunk_shape({1,1,1})
 {
     // Handle the tilde character in filenames on Linux/Mac (as set_fileName and the other constructor do)
     #ifndef _WIN32
-    this->fileName = expandTilde(this->fileName);
+    this->fileName = cppzarrExpandTilde(this->fileName);
     #endif
     // A v2 array (.zarray) is read as before; without one, a Zarr v3 array (zarr.json)
     if(!fileExists(this->fileName+"/.zarray")){
@@ -506,7 +506,7 @@ zarr_format(zarr_format), subfolders(subfolders), shard(shard), chunk_shape(chun
 {
     // Handle the tilde character in filenames on Linux/Mac
     #ifndef _WIN32
-    this->fileName = expandTilde(this->fileName);
+    this->fileName = cppzarrExpandTilde(this->fileName);
     #endif
     set_jsonValues();
 }
@@ -764,7 +764,7 @@ void zarr::set_fileName(const std::string &fileName){
     // Handle the tilde character in filenames on Linux/Mac
     this->fileName = fileName;
     #ifndef _WIN32
-    this->fileName = expandTilde(this->fileName);
+    this->fileName = cppzarrExpandTilde(this->fileName);
     #endif
 }
 

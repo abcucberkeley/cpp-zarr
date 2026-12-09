@@ -37,7 +37,7 @@
 // that does not start with ~, or names a user who does not exist, is returned unchanged. (wordexp,
 // used before, expanded the whole path as a shell word whenever it held a ~ anywhere: it cut the
 // path at spaces, failed on characters such as parentheses, and substituted variables and commands.)
-std::string expandTilde(const std::string &path){
+std::string cppzarrExpandTilde(const std::string &path){
     if(path.empty() || path[0] != '~') return path;
     const size_t end = std::min(path.find('/'), path.size());
     std::string home;
@@ -141,29 +141,6 @@ std::string generateUUID(){
     return std::string(uuidC);
 }
 
-bool folderExists(const std::string &folderName){
-#ifdef _WIN32
-    // (by the wide-character path, as pathutil.h opens files, and without trailing separators, which the
-    // C runtime's stat refuses, but for a drive's root)
-    std::string name = folderName;
-    while(name.size() > 1 && (name.back() == '/' || name.back() == '\\') && !(name.size() == 3 && name[1] == ':'))
-        name.pop_back();
-    const std::wstring wide = widePath(name);
-    struct _stat64 info;
-    if((wide.empty() ? _stat64(name.c_str(), &info) : _wstat64(wide.c_str(), &info)) != 0) return false;
-    return (info.st_mode & _S_IFDIR) != 0;
-#else
-    struct stat info;
-
-    if(stat(folderName.c_str(), &info) != 0)
-        return false;
-    else if(info.st_mode & S_IFDIR)
-        return true;
-    else
-        return false;
-#endif
-}
-
 // Make one directory (its parent has to exist)
 static int makeOneDir(const std::string &dir){
     return mkdirPath(dir);
@@ -207,11 +184,11 @@ void makeDimensionFolders(const std::string &fileName){
     mkdirRecursive(fileName.substr(0,lastSlash).c_str());
 }
 
-int callThreads(){
+int cppzarrCallThreads(){
     return omp_get_max_threads();
 }
 
-void setCallThreads(int n){
+void cppzarrSetCallThreads(int n){
     if(n > 0) omp_set_num_threads(n);
 }
 

@@ -882,7 +882,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     CUcontext ctx = nullptr;
     bool pushed = false;
     Ctx* cx = nullptr;
-    const int threads = threadsIn > 0 ? threadsIn : std::max(1, callThreads());
+    const int threads = threadsIn > 0 ? threadsIn : std::max(1, cppzarrCallThreads());
     // The files are read with at least CPPZARR_GPU_READS (128) threads, however few the call has:
     // reading mostly waits on the storage, and cold reads from network storage need many at once
     // (batches of 4 hypercubes of 128 MiB from VAST, 5 cores: 1.3 times as fast at 32 as at 5;

@@ -47,6 +47,19 @@ bool missingOnOpen(const std::string &path, int e);
 // file is in use. Nothing else depends on which of the two it is: neither is a missing file.
 std::string openFailure(int e);
 
+// The library's own functions that its headers do not install, kept out of its exports where they share a name with
+// cpp-tiff's (both libraries are linked -Bsymbolic on Linux, so that the library's own calls are bound to its own
+// definitions, but a program or module that calls such a name and has both libraries loaded binds it to whichever was
+// loaded first). On Windows, where a function's visibility does not decide what a DLL exports, CMakeLists.txt keeps
+// them out of the DLL's exports by name. (folderExists, which cpp-tiff also exports, had no caller and is gone.)
+#if defined(__GNUC__) && !defined(_WIN32)
+#define CPPZARR_LOCAL __attribute__((visibility("hidden")))
+#else
+#define CPPZARR_LOCAL
+#endif
+// Makes a folder and any of its parents that are missing ("mkdir -p"; helperfunctions.cpp)
+CPPZARR_LOCAL void mkdirRecursive(const char *dir);
+
 // (Inline, in an unnamed namespace: the library's own, not among its exports)
 namespace {
 // Whether something is at path, as a read would find it: not when it, or a folder on its path, is not there

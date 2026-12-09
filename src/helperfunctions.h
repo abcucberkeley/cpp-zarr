@@ -6,7 +6,7 @@
 
 #ifndef _WIN32
 // The path with a leading ~ or ~name expanded to that home folder; any other path unchanged
-std::string expandTilde(const std::string &path);
+std::string cppzarrExpandTilde(const std::string &path);
 #endif
     
 #ifdef _WIN32
@@ -30,8 +30,6 @@ static inline uint64_t envBytes(const double units, const double unitBytes){
 
 std::string generateUUID();
 
-void mkdirRecursive(const char *dir);
-
 bool fileExists(const std::string &fileName);
 
 // Move src onto dst, replacing dst if it already exists (the POSIX rename()
@@ -47,8 +45,8 @@ bool isLittleEndian();
 // for that thread: OMP_NUM_THREADS, or the CPUs it may run on), and setting it for
 // the calling thread only. (The library's own OpenMP runtime: the Python and MATLAB
 // bindings need not link one.)
-int callThreads();
-void setCallThreads(int n);
+int cppzarrCallThreads();
+void cppzarrSetCallThreads(int n);
 
 // The share of its node's CPUs (0 to 1) this process may use: of the CPUs online, those it
 // was bound to when the library loaded (Slurm and other schedulers bind a job's processes to
@@ -131,7 +129,7 @@ void widenToFloat(const uint16_t* src, const bool bfloat16, float* dst, const ui
 // imaginary parts at im, as MATLAB's separate complex API keeps them
 void splitComplex(const float* src, float* re, float* im, const uint64_t n);
 void splitComplex(const double* src, double* re, double* im, const uint64_t n);
-// (These and convertValues run on the calling thread's OpenMP threads, as setCallThreads sets them. The mex
+// (These and convertValues run on the calling thread's OpenMP threads, as cppzarrSetCallThreads sets them. The mex
 // files call them rather than converting with OpenMP of their own: on Windows each mex file has a private
 // OpenMP runtime, whose threads, once started, kept the mex file loaded after MATLAB released it, and the last
 // of them to end unloaded it, holding the loader lock, which hung MATLAB as it exited.)

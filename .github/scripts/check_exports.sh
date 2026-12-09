@@ -43,8 +43,16 @@ runtime=$(printf '%s\n' "$names" | grep -E "$pattern")
 n=$(printf '%s' "$runtime" | grep -c . || true)
 echo "$lib: $(printf '%s\n' "$all" | grep -c .) exports, $n of the C++ runtime or nlohmann/json"
 if [ "$n" -gt 0 ]; then printf '%s\n' "$runtime" | head -10; bad=1; fi
-for api in 'zarr::zarr(' 'zarr::get_shape(' 'parallelReadZarr(' 'parallelWriteZarr(' 'releaseBuffers()' 'gpuZarrNvcompVersion('; do
+for api in 'zarr::zarr(' 'zarr::get_shape(' 'parallelReadZarr(' 'parallelWriteZarr(' 'releaseBuffers()' 'gpuZarrNvcompVersion(' \
+           'cppzarrCallThreads(' 'cppzarrSetCallThreads(' 'cppzarrExpandTilde('; do
     printf '%s\n' "$names" | cut -c1-${#api} | grep -qxF -- "$api" || { echo "$lib does not export $api"; bad=1; }
+done
+# Nor the helpers whose names cpp-tiff's library exports too (cpp-tiff keeps them): cpp-zarr 1.9.0 renamed three (with
+# a cppzarr in front), keeps mkdirRecursive out of its exports and removed folderExists, which had no caller, so that a
+# program calling one of these names in a process with both libraries loaded is not bound to cpp-zarr's copy
+# (check_shared_exports.sh compares the two libraries' exports)
+for gone in 'callThreads(' 'setCallThreads(' 'expandTilde(' 'folderExists(' 'mkdirRecursive('; do
+    if printf '%s\n' "$names" | cut -c1-${#gone} | grep -qxF -- "$gone"; then echo "$lib exports $gone"; bad=1; fi
 done
 if [ -n "$mod" ]; then
     [ -f "$mod" ] || { echo "no module at $mod"; exit 1; }

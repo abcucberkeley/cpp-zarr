@@ -611,6 +611,9 @@ if(MINGW)
     # the Makefile generators would also take the library's own objects, linked from an archive there).
     # Through 1.8.2 the DLL exported zlib-ng's 110 global names, which nothing of cpp-zarr's imported.
     target_link_options(cppZarr_shared PRIVATE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:zlibngstaticCPPZARR>")
+    # Nor the library's own functions that pathutil.h marks CPPZARR_LOCAL (hidden on Linux and macOS), by their
+    # mangled names, one option each (CMake and GCC split a linker option at its commas): mkdirRecursive(const char*)
+    target_link_options(cppZarr_shared PRIVATE "LINKER:--exclude-symbols=_Z14mkdirRecursivePKc")
 endif()
 # CPPZARR_PRIVATE_RUNTIME (Linux and macOS, on by default, as cpp-tiff's CPPTIFF_PRIVATE_RUNTIME is): keep the
 # library's static C++ runtime, and the nlohmann/json code it builds in, out of its exports. Exported, programs and

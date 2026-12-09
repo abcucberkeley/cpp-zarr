@@ -2286,13 +2286,24 @@ int main(int argc, char** argv){
             ok = ok && parallelWriteZarr(Z2, patch.data(), {8, 0, 0}, {16, 8, 6}, {8, 8, 6}, 16, true, true, false) == 0;
             ok = ok && fileExists(dot.path + "/1.0.0") && !fileExists(dot.path + "/1/0/0") && folders(dot.path) == 0;
             std::filesystem::remove_all(dot.path, ec);
-            // mkdirRecursive makes a folder several missing levels deep, and leaves one that exists
+            // An array's folder is made several missing levels deep, one that exists is left as it is, and a name
+            // that ends in / is made too (mkdirRecursive, which the library does not export, through write_zarray,
+            // which calls it when the array has no .zarray: removed before the second write)
             const std::string deep = dir + "/rt_mkdir_p/a/b/c";
             std::filesystem::remove_all(dir + "/rt_mkdir_p", ec);
-            mkdirRecursive(deep.c_str());
-            mkdirRecursive(deep.c_str());
-            mkdirRecursive((deep + "/").c_str());
-            ok = ok && std::filesystem::is_directory(deep);
+            auto writeMeta = [&](const std::string& name){
+                zarr M;
+                M.set_fileName(name); M.set_shape({8, 8}); M.set_chunks({4, 4}); M.set_dtype("<u2");
+                M.write_zarray();
+            };
+            writeMeta(deep);
+            ok = ok && std::filesystem::is_directory(deep) && fileExists(deep + "/.zarray");
+            std::filesystem::remove(deep + "/.zarray", ec);
+            writeMeta(deep);
+            ok = ok && std::filesystem::is_directory(deep) && fileExists(deep + "/.zarray");
+            const std::string slashed = dir + "/rt_mkdir_p/d/e";
+            writeMeta(slashed + "/");
+            ok = ok && std::filesystem::is_directory(slashed) && fileExists(slashed + "/.zarray");
             std::filesystem::remove_all(dir + "/rt_mkdir_p", ec);
             return ok;
         });
@@ -2906,7 +2917,7 @@ int main(int argc, char** argv){
         });
 
 #ifndef _WIN32
-        check("a leading ~ or ~name expanded to that home folder and any other path kept as it is (expandTilde: a ~ "
+        check("a leading ~ or ~name expanded to that home folder and any other path kept as it is (cppzarrExpandTilde: a ~ "
               "elsewhere, spaces, parentheses, $ and backquotes left alone, nothing run), and arrays written and read "
               "in folders of such names and under ~", [&](){
             bool ok = true;
@@ -2915,9 +2926,9 @@ int main(int argc, char** argv){
             struct HomeBack { bool had; std::string value; ~HomeBack(){ if (had) setenv("HOME", value.c_str(), 1); else unsetenv("HOME"); } }
                 homeBack{h0 != nullptr, h0 ? h0 : ""};
             auto expect = [&](const std::string &in, const std::string &want){
-                const std::string got = expandTilde(in);
+                const std::string got = cppzarrExpandTilde(in);
                 if (got != want){
-                    std::fprintf(stderr, "    expandTilde(\"%s\") gave \"%s\", not \"%s\"\n", in.c_str(), got.c_str(), want.c_str());
+                    std::fprintf(stderr, "    cppzarrExpandTilde(\"%s\") gave \"%s\", not \"%s\"\n", in.c_str(), got.c_str(), want.c_str());
                     ok = false;
                 }
             };

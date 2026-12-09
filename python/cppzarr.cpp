@@ -80,12 +80,12 @@ struct CallThreads {
     int prev = 0;
     explicit CallThreads(const int64_t numThreads) {
         if (numThreads > 0) {
-            prev = callThreads();
-            setCallThreads((int)numThreads);
+            prev = cppzarrCallThreads();
+            cppzarrSetCallThreads((int)numThreads);
         }
     }
     ~CallThreads() {
-        if (prev > 0) setCallThreads(prev);
+        if (prev > 0) cppzarrSetCallThreads(prev);
     }
 };
 
@@ -774,6 +774,6 @@ PYBIND11_MODULE(cppzarr, m) {
 	          gpuReleaseBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
-	m.def("pybind11_default_threads", &callThreads,
+	m.def("pybind11_default_threads", &cppzarrCallThreads,
 	      "The threads a call uses by default from the calling thread (OMP_NUM_THREADS, or every CPU it may run on)");
 }

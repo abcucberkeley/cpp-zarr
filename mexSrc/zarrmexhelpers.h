@@ -156,12 +156,12 @@ struct MexCallThreads {
     int prev = 0;
     explicit MexCallThreads(const int threads){
         if(threads > 0){
-            prev = callThreads();
-            setCallThreads(threads);
+            prev = cppzarrCallThreads();
+            cppzarrSetCallThreads(threads);
         }
     }
     ~MexCallThreads(){
-        if(prev > 0) setCallThreads(prev);
+        if(prev > 0) cppzarrSetCallThreads(prev);
     }
     MexCallThreads(const MexCallThreads&) = delete;
     MexCallThreads& operator=(const MexCallThreads&) = delete;
