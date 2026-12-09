@@ -3,6 +3,7 @@
 // Internal to the library (not installed).
 #ifndef CPPZARR_GPUCOMMON_H
 #define CPPZARR_GPUCOMMON_H
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -55,12 +56,9 @@ Pool& pool();
 // A GPU read's part's reusable buffers
 struct Slot {
     bool busy = false;
-    bool lost = false;               // (its GPU work may still run: its buffers are not reused until it has ended)
-    // (a lost slot's work: an event recorded after it on the stream it was queued on, that stream, and whether that
-    // stream synchronizes with the legacy default stream; see lostWorkBlocks)
-    CUevent lostDone = nullptr;
-    CUstream lostStream = nullptr;
-    bool lostBlocking = true;
+    bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPendingLocked sees it ended)
+    bool dead = false;               // (its stream could not be queried, or its context was reset: never used again)
+    CUstream stream = nullptr;       // (its own non-blocking stream, which all of its parts' GPU work goes on; kept with it)
     uint8_t* host = nullptr;         // pinned staging: stored bytes, chunks decoded on the host, tables
     size_t hostBytes = 0;
     uint8_t* small = nullptr;        // pinned: the decompression checks' results
@@ -73,10 +71,10 @@ struct Slot {
 // the stored chunks); GPU memory for the chunks put together, compressed and stored
 struct WriteSlot {
     bool busy = false;
-    bool lost = false;               // (its GPU work may still run: its buffers are not reused until it has ended)
-    CUevent lostDone = nullptr;      // (as Slot's)
-    CUstream lostStream = nullptr;
-    bool lostBlocking = true;
+    bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPendingLocked sees it ended)
+    bool dead = false;               // (as Slot's)
+    CUstream stream = nullptr;       // (its own non-blocking stream, as Slot's; each of a write's parts uses its slot's
+                                     // buffers alone, so that no slot is set aside for another's work)
     uint8_t* hin = nullptr;
     uint8_t* hres = nullptr;
     uint8_t* hops = nullptr;
@@ -103,6 +101,9 @@ struct Ctx {
     std::mutex m;
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::unique_ptr<WriteSlot>> writeSlots;
+    // (buffers calls outgrew while a slot was set aside somewhere, GPU and pinned host memory: freed once none is; see
+    // freeOrKeep)
+    std::vector<uint64_t> laterDev, laterHost;
 };
 
 struct Fail : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -203,7 +204,8 @@ static inline std::string timeoutText(const char* what, const double timeout){
     const bool read = !std::strcmp(what, "read");
     return std::string("the GPU did not finish this ")+what+" within CPPZARR_GPU_TIMEOUT ("+t+" s); its work may still "+
            (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
-           what+"'s GPU buffers are set aside, never to be used again; damaged data can make nvCOMP hang)";
+           what+"'s GPU buffers are set aside, and GPU reads and writes fail until that work ends; damaged data can make "
+           "nvCOMP hang)";
 }
 
 // The error of a read or write whose wait for its GPU work ended in a CUDA error (cudaError) rather than the clock:
@@ -213,7 +215,7 @@ static inline std::string unconfirmedText(const char* what, const std::string &c
     const bool read = !std::strcmp(what, "read");
     return std::string("could not confirm that the GPU finished this ")+what+" ("+cudaError+"); its work may still "+
            (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
-           what+"'s GPU buffers are set aside, never to be used again)";
+           what+"'s GPU buffers are set aside, and GPU reads and writes fail until that work ends)";
 }
 
 // Whether message says that a call's GPU work may still run (timeoutText, unconfirmedText)
@@ -236,11 +238,12 @@ static inline std::string gpuCallError(std::string err, const std::string &lostW
 
 // Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit) with timeoutText, and with
 // unconfirmedText if a query of an event fails; with after, the clock starts once after has completed (the caller's
-// work queued before the call: only the call's own work is timed). what: "read" or "write". (Polled, 50 us apart.)
+// work queued before the call: only the call's own work is timed). what: "read" or "write". (Polled: yielding for
+// the first 5 ms, as a short wait, such as a write's of one chunk, ends sooner so; then 50 us apart.)
 static inline void waitFor(const Api* a, CUevent ev, const double timeout, const char* what, CUevent after = nullptr){
     auto t0 = std::chrono::steady_clock::now();
+    const auto first = t0;
     bool started = after == nullptr;
-    int polls = 0;
     for(;;){
         const CUresult r = a->cuEventQuery(ev);
         if(r == 0) return;
@@ -254,82 +257,188 @@ static inline void waitFor(const Api* a, CUevent ev, const double timeout, const
         }
         else if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > timeout)
             throw Fail(timeoutText(what, timeout));
-        // (a short wait spins a little first, as before)
-        if(++polls > 1000) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        // (on Windows a sleep of 50 us lasts the system timer's period, 1 to 15.6 ms: a wait longer than 5 ms can end that
+        // much after its work; not measured, as no Windows machine here has an NVIDIA GPU)
+        if(std::chrono::steady_clock::now()-first > std::chrono::milliseconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(50));
         else std::this_thread::yield();
     }
 }
 
-// Whether stream s is the legacy default stream (0, or CU_STREAM_LEGACY), and whether it synchronizes with it: the
-// legacy and the per-thread default streams (CU_STREAM_PER_THREAD) and streams made without CU_STREAM_NON_BLOCKING
-// (or whose flags cannot be read) do
-static inline bool legacyStream(CUstream s){ return (uintptr_t)s <= 1; }
-static inline bool blockingStream(const Api* a, CUstream s){
-    if((uintptr_t)s <= 2) return true;
-    unsigned int f = 0;
-    if(!a->cuStreamGetFlags || a->cuStreamGetFlags(s, &f)) return true;
-    return !(f & 1 /* CU_STREAM_NON_BLOCKING */);
-}
+// (kept out of line: inlined into the readers' and writers' big functions, such helpers left the compiler less room to
+// inline vector's push_back elsewhere in the file, whose out-of-line copy the Windows DLL would then export)
+#if defined(__GNUC__)
+#define CPPZARR_NOINLINE __attribute__((noinline, unused))
+#else
+#define CPPZARR_NOINLINE
+#endif
 
-// Sets a read's slot aside whose GPU work, queued on stream s, may still run: an event recorded after that work
-// tells when it has ended (lostWorkBlocks). Under the context's lock.
-static inline void setAsideRead(const Api* a, Slot &sl, CUstream s){
-    sl.lost = true;
-    sl.lostStream = s;
-    sl.lostBlocking = blockingStream(a, s);
-    if(sl.lostDone) return;
-    if(a->cuEventCreate(&sl.lostDone, 0x2 /* CU_EVENT_DISABLE_TIMING */)) sl.lostDone = nullptr;
-    else if(a->cuEventRecord(sl.lostDone, s)){
-        a->cuEventDestroy(sl.lostDone);
-        sl.lostDone = nullptr;
+// After an error: waits for the work queued so far on streams s[0..n) (at most 4; null ones left out), with one time
+// limit for all of them (the first stream waits for the others' events, then the host for one event after it), and
+// returns why that work may still run ("" once it has ended): a timeout, or a CUDA error
+CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream* s, const size_t n, const double timeout,
+                                         const char* what, CUevent after){
+    CUevent ev[4] = {nullptr, nullptr, nullptr, nullptr};
+    CUstream first = nullptr;
+    std::string why;
+    CUresult r = 0;
+    for(size_t i = 0; i < n && i < 4 && !r; i++){
+        if(!s[i]) continue;
+        if(!first){ first = s[i]; continue; }
+        r = a->cuEventCreate(&ev[i], 0x2 /* CU_EVENT_DISABLE_TIMING */);
+        if(!r) r = a->cuEventRecord(ev[i], s[i]);
+        if(!r) r = a->cuStreamWaitEvent(first, ev[i], 0);
     }
-}
-
-// As setAsideRead, for a write's slot
-static inline void setAsideWrite(const Api* a, WriteSlot &sl, CUstream s){
-    sl.lost = true;
-    sl.lostStream = s;
-    sl.lostBlocking = blockingStream(a, s);
-    if(sl.lostDone) return;
-    if(a->cuEventCreate(&sl.lostDone, 0x2 /* CU_EVENT_DISABLE_TIMING */)) sl.lostDone = nullptr;
-    else if(a->cuEventRecord(sl.lostDone, s)){
-        a->cuEventDestroy(sl.lostDone);
-        sl.lostDone = nullptr;
+    CUevent end = nullptr;
+    if(first && !r) r = a->cuEventCreate(&end, 0x2 /* CU_EVENT_DISABLE_TIMING */);
+    if(first && !r) r = a->cuEventRecord(end, first);
+    if(r) why = unconfirmedText(what, errorText(a, r));
+    else if(first){
+        try{ waitFor(a, end, timeout, what, after); }
+        catch(const std::exception &e){ why = e.what(); }
     }
+    if(end) a->cuEventDestroy(end);
+    for(CUevent e : ev) if(e) a->cuEventDestroy(e);
+    return why;
 }
 
-// The error of a call that lostWorkBlocks stops
-static inline std::string lostWorkText(){
-    return "GPU work of an earlier cpp-zarr read or write on this GPU, set aside after it did not finish within "
-           "CPPZARR_GPU_TIMEOUT or its end could not be confirmed, has not finished, and this call's work would wait "
-           "behind it on its stream (the GPU may be stuck): GPU reads and writes on that stream cannot run until that "
-           "work ends (a call on a stream made with CU_STREAM_NON_BLOCKING can)";
-}
-
-// At the start of a read or write on stream s, before anything is queued: the context's set-aside slots whose work
-// has ended are given back; true when work that is still running would hold this call's work back: on the same
-// stream, or where one of the two streams is the legacy default stream and the other synchronizes with it. (Work
-// queued on a stream after lost work that never ends would wait for it with no limit: the clock of a call starts
-// once the work before it on its stream is done.) Slots without an event (its record failed) stay aside.
+// A slot's stream (made the first time: non-blocking, so that it never waits for the legacy default stream's work, nor
+// that stream for its), waiting for after (the event a call records on its caller's stream as it starts) before the
+// work queued on it next: a call's GPU work goes on its slots' streams, never on the caller's, so that work of a call
+// that timed out never holds up the caller's other work on that stream
 template <typename S>
-static inline bool lostWorkOf(const Api* a, S &sl, CUstream s, bool &blocked){
-    if(!sl.lost || !sl.lostDone) return false;
-    if(a->cuEventQuery(sl.lostDone) == 0){
-        a->cuEventDestroy(sl.lostDone);
-        sl.lostDone = nullptr;
-        sl.lost = false;
-        sl.busy = false;
-        return false;
-    }
-    if(sl.lostStream == s || (legacyStream(s) && sl.lostBlocking) || (legacyStream(sl.lostStream) && blockingStream(a, s))) blocked = true;
-    return true;
+static inline CUstream slotStream(const Api* a, S &sl, CUevent after){
+    if(!sl.stream) ck(a, a->cuStreamCreate(&sl.stream, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+    if(after) ck(a, a->cuStreamWaitEvent(sl.stream, after, 0), "cuStreamWaitEvent");
+    return sl.stream;
 }
-static inline bool lostWorkBlocks(const Api* a, Ctx &c, CUstream s){
-    std::lock_guard<std::mutex> g(c.m);
-    bool blocked = false;
-    for(auto &sl : c.slots) lostWorkOf(a, *sl, s, blocked);
-    for(auto &sl : c.writeSlots) lostWorkOf(a, *sl, s, blocked);
-    return blocked;
+
+// Sets a slot aside whose GPU work, on its own stream, may still run (under its context's lock): no call takes it, and
+// every GPU read and write fails at once until that work has ended (lostWorkPendingLocked), however long it runs
+template <typename S>
+static inline void setAside(const Api* a, const Ctx &c, S &sl){
+    // (a slot of a context found reset meanwhile: its work went with the reset, and the slot is never used again)
+    if(c.stale) sl.dead = true;
+    else if(!sl.lost){
+        sl.lost = true;
+        a->lostSlots++;
+    }
+    sl.busy = false;
+}
+
+// Whether a set-aside slot's work may still run (its stream not idle); a slot whose work has ended goes back to use,
+// its buffers kept: never freed while the work may run, as a free waits for the GPU's work. A query that fails (a
+// sticky CUDA error of the context, or the stream captured into a graph) makes the slot dead: no longer set aside nor
+// counted, so that it holds up no free in other contexts, and never used again (every call in a context with a sticky
+// error fails anyway). Under its context's lock.
+template <typename S>
+static inline bool stillLost(const Api* a, S &sl){
+    if(!sl.lost) return false;
+    if(sl.stream){
+        const CUresult r = a->cuStreamQuery(sl.stream);
+        if(r == 600 /* CUDA_ERROR_NOT_READY */) return true;
+        // (an error of a stream capture in another thread, 900-907: the work may still run, and the stream answers
+        // once the capture has ended)
+        if(r >= 900 && r <= 907) return true;
+        if(r) sl.dead = true;
+    }
+    sl.lost = false;
+    a->lostSlots--;
+    return false;
+}
+
+// Whether GPU work of an earlier call that timed out (a slot set aside) is still queued or running in c, under c's lock
+// (c's context current): its slots whose work has ended are put back to use first. Waits for nothing (cuStreamQuery).
+// Every GPU read and write asks it of every context first (context), before any allocation, free or queued work, and
+// fails at once while it is: a free (cuMemFree, cuMemFreeHost) waits for the GPU's work, of every context, and that
+// work may never end.
+static inline bool lostWorkPendingLocked(const Api* a, Ctx &c){
+    bool pending = false;
+    for(auto &sl : c.slots) if(stillLost(a, *sl)) pending = true;
+    for(auto &sl : c.writeSlots) if(stillLost(a, *sl)) pending = true;
+    return pending;
+}
+
+// The error of a call made while lostWorkPendingLocked (cpp-tiff's words)
+static inline std::string lostWorkText(){
+    return "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes cannot run until "
+           "it ends (see CPPZARR_GPU_TIMEOUT)";
+}
+
+// A buffer of a call's slot grown to at least need bytes: the one it outgrew is not freed now but put in dev (GPU
+// memory) or host (pinned host memory), which freeOrKeep frees once the call's GPU work has ended: a free waits for
+// the GPU's work, an earlier part's of the same call too, which may never end
+static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &dev){
+    if(need <= have) return;
+    if(p){
+        const uint64_t old = (uint64_t)p;
+        dev.push_back(old);
+    }
+    p = 0;
+    have = 0;
+    const size_t n = std::max<size_t>(need+need/4, 1 << 20);
+    ck(a, a->cuMemAlloc(&p, n), "Could not allocate GPU memory (cuMemAlloc)");
+    have = n;
+}
+static inline void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, const size_t keep,
+                                   std::vector<uint64_t> &host, const size_t least = 1 << 20){
+    if(need <= have) return;
+    const size_t n = std::max<size_t>(need+need/4, least);
+    void* q = nullptr;
+    ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
+    if(keep && p) memcpy(q, p, keep);
+    if(p){
+        const uint64_t old = (uint64_t)(uintptr_t)p;
+        host.push_back(old);
+    }
+    p = static_cast<uint8_t*>(q);
+    have = n;
+}
+// A GPU read or write under way, from its start to its end (Api's callsInFlight)
+struct CallInFlight {
+    const Api* a;
+    explicit CallInFlight(const Api* api) : a(api) { a->callsInFlight++; }
+    ~CallInFlight(){ a->callsInFlight--; }
+};
+
+// At a call's end, once its GPU work has ended or its slots are set aside: the buffers it let go (dev, host) freed,
+// with those c kept before, unless a slot is set aside anywhere or another call is under way (a free waits for the
+// GPU's work, theirs too, which may be stuck: then they are kept in c, and freed by a later call in c that ends alone
+// with none set aside, or by gpuReleaseBuffers). The check is made under the contexts' lock (Api's ctxMutex), which
+// every call takes in context() before any of its GPU work, and c's lock, which is held through the frees: a call in
+// c that starts meanwhile waits for a slot (takeSlot, takeWriteSlot) until the frees are done, before it queues work
+// on one, while calls on other GPUs go on (ctxMutex is let go before the frees, which wait for c's work alone). (A
+// free still waits for any other GPU work in c, the caller's own on other streams included.) more(arg, host): called
+// under c's lock when the frees are made now, to let go more pinned buffers (into host), such as the slots' buffers a
+// read keeps only below a cap.
+static inline void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
+                              void (*more)(void*, std::vector<uint64_t>&) = nullptr, void* arg = nullptr){
+    // (ctxMutex taken by hand and let go before the frees; c's lock held to the end)
+    struct Held {
+        std::mutex &m;
+        bool held;
+        ~Held(){ if(held) m.unlock(); }
+    } ctxHeld{a->ctxMutex, false};
+    a->ctxMutex.lock();
+    ctxHeld.held = true;
+    std::lock_guard<std::mutex> gc(c.m);
+    if(a->lostSlots.load() > 0 || a->callsInFlight.load() > 1){
+        for(const uint64_t &d : dev) c.laterDev.push_back(d);
+        for(const uint64_t &h : host) c.laterHost.push_back(h);
+        dev.clear();
+        host.clear();
+        return;
+    }
+    for(const uint64_t &d : c.laterDev) dev.push_back(d);
+    for(const uint64_t &h : c.laterHost) host.push_back(h);
+    c.laterDev.clear();
+    c.laterHost.clear();
+    if(more) more(arg, host);
+    ctxHeld.held = false;
+    a->ctxMutex.unlock();
+    for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
+    for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
+    dev.clear();
+    host.clear();
 }
 
 // The seconds a GPU read or write waits for its own GPU work before it fails: CPPZARR_GPU_TIMEOUT (0: no limit), or

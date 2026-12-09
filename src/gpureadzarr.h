@@ -8,8 +8,8 @@
 // The start of the error (errString) of a GPU read or write (gpuwritezarr.h) that failed because the GPU path could
 // not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork() after the parent
 // used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU work not finished
-// within CPPZARR_GPU_TIMEOUT or a wait for it that ended in a CUDA error, earlier GPU work set aside that has not
-// finished, CPPZARR_GPU_STRICT with nvCOMP not usable, or a region beyond the GPU path's own size limits: the same
+// within CPPZARR_GPU_TIMEOUT or a wait for it that ended in a CUDA error, the work of an earlier call that timed out
+// still running, CPPZARR_GPU_STRICT with nvCOMP not usable, or a region beyond the GPU path's own size limits: the same
 // data may well read or write on the CPU. The rest of the message is as without it. Errors about the data (a damaged
 // chunk, a file that cannot be read) and the call's arguments do not start with it, but damaged data that makes
 // nvCOMP fail with a CUDA error or hang comes back as such a failure. (The Python module raises cppzarr.GpuError for
@@ -85,10 +85,13 @@ void gpuSetCufileLibrary(const std::string &path);
 // Frees the GPU memory and pinned host memory that GPU reads and writes (gpuwritezarr.h) keep for
 // the next call: the buffers of the parts a read or write has in flight (their stored and their
 // decompressed or uncompressed chunks: GB of GPU memory after big ones). The next call makes new
-// ones. Buffers of reads and writes running at the time are left to them. After a context is
+// ones. When a GPU read or write is under way in another thread as it is called, it frees nothing
+// (a free waits for the GPU's work, theirs too) and returns at once; a call that starts while it
+// frees waits for it. After a context is
 // reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or destroyed, the next call sees that its
 // kernels and buffers went with it and makes new ones: nothing is to be freed then. Python's gpu_release_buffers() and MATLAB's clear of the GPU mex files (or clear mex) call
-// it; releaseBuffers (parallelwritezarr.h) frees the host buffers of CPU reads and writes.
+// it; releaseBuffers (parallelwritezarr.h) frees the host buffers of CPU reads and writes. While the
+// work of a call that timed out may still run, it frees nothing and returns at once.
 void gpuReleaseBuffers();
 
 // One region to read: an opened array, the region [start, end) (whole array when both are
@@ -101,11 +104,12 @@ struct GpuRegion {
     void* out;
 };
 
-// Reads the regions into their GPU memory, C order or F order (cOrder), with the GPU work on
-// stream (a CUstream / cudaStream_t; nullptr for the default stream), and returns once it is
+// Reads the regions into their GPU memory, C order or F order (cOrder), with the GPU work after the
+// work on stream (a CUstream / cudaStream_t; nullptr for the legacy default stream), on the
+// library's own streams (never on stream itself), and returns once it is
 // done: 0, or 1 with the reason in errString. threads: the host threads that prepare the
 // chunks for the GPU (0: the call's threads, as for parallelReadZarr); the files are read with at
-// least CPPZARR_GPU_READS (32) at once, more for slow storage helping more than it costs, since
+// least CPPZARR_GPU_READS (128) at once, more for slow storage helping more than it costs, since
 // a read waits more than it computes. The regions are read together: one decompression and one
 // placement for all of their chunks, which a GPU does best in big batches.
 // float16AsFloat32: float16 and bfloat16 arrays are read as float32 (their regions' memory
@@ -114,14 +118,24 @@ struct GpuRegion {
 // CPPZARR_GPU_TIMEOUT, "the GPU did not finish this read within ...", or the wait for it ended in a
 // CUDA error, "could not confirm that the GPU finished this read ...") returns while that work may
 // still write into the regions' memory: keep that memory alive and do not reuse it (the read's GPU
-// buffers are set aside until that work has ended). Until it has, a GPU read or write whose work would
-// queue behind it (on the same stream, or where either stream is the legacy default stream and the
-// other synchronizes with it) fails at once with an error that says that earlier GPU work "has not
-// finished"; one on another non-blocking stream runs. After any other error the read's GPU work has
-// finished (but for GPUDirect Storage's own copies, on the library's stream). Waits with no limit that
-// remain: the caller's own work queued on the stream before the call, which the time limit does not
-// count; the allocations of buffers (cuMemFree can wait for the device); and with GPUDirect Storage, a
-// read's copies on the library's stream and the growth of a buffer it keeps part of.
+// buffers are set aside until that work has ended). Until it has, every GPU read and write of the
+// process begun after that call returned fails at once, touching no GPU memory, with an error that
+// says "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes
+// cannot run until it ends", and gpuReleaseBuffers frees nothing; if it never ends (a hung kernel),
+// only a new process (in MATLAB, reset(gpuDevice)) frees the GPU path. The read queues nothing on
+// stream but an event, so the caller's other work there is not held up by it; but on an A100, after
+// two reads timed out together with nvCOMP, the second on slots made while a kernel filled the GPU,
+// the caller's next copy on the legacy default stream waited until that kernel ended (a cause inside
+// nvCOMP, not established). After any other error the read's GPU work has finished. Each wait for
+// the read's GPU work has a limit of its own (its host work between them is not timed), and after
+// an error the read waits for its GPU work once more, up to the limit.
+// Waits with no limit that remain: the caller's own work queued on the stream before the call, which
+// the time limit does not count; CUDA's setup on the process's first GPU call (loading the kernels,
+// first allocations); with GPUDirect Storage, a read's copies on the library's stream; and freeing,
+// at the call's end, the buffers it outgrew, which waits for the device's other GPU work, the
+// caller's own on other streams included (never while another call is under way or set-aside work
+// may run: they are then kept for later; calls on that GPU that start meanwhile wait for it, those on
+// other GPUs do not).
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream,
                     const int threads, std::string &errString, const bool float16AsFloat32 = false);
 

@@ -17,6 +17,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
@@ -580,25 +581,126 @@ int main(int argc, char** argv){
                                                                    "its work may still write into out") == 0;
             if(!said){ printf("FAIL  read with a timeout of 1 us: %s\n", r ? err.c_str() : "it did not fail"); failures++; }
             else printf("ok    read with a timeout of 1 us: %s\n", err.substr(0, 120).c_str());
-            // (kept until its work is done: only then is it freed)
-            ck(A->cuStreamSynchronize(st), "cuStreamSynchronize");
-            A->cuMemFree(kept);
         }
-        // (the next read, with the default limit, is right)
+        // (the next read, with the default limit, is right: it fails at once while the set-aside work runs, retried
+        // for at most 10 s; then the output of the read that timed out is freed, its work done)
         setEnv("CPPZARR_GPU_TIMEOUT", saved.c_str());
         {
             total++;
             std::string err;
-            ck(A->cuMemsetD8Async(d, 0xab, bytes, st), "cuMemsetD8Async");
-            const uint8_t r = readInto(d, st, err);
+            uint8_t r = 1;
+            const auto t0 = std::chrono::steady_clock::now();
+            do{
+                ck(A->cuMemsetD8Async(d, 0xab, bytes, st), "cuMemsetD8Async");
+                r = readInto(d, st, err);
+                if(!r || err.find("the GPU is still running the work of an earlier call") == std::string::npos) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            } while(std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() < 10);
             if(r || !right(d, st)){ printf("FAIL  the read after the timeout: %s\n", r ? err.c_str() : "different data"); failures++; }
+            A->cuMemFree(kept);
         }
-        // Work set aside after a timeout that is still running holds back no call for ever: a kernel that holds
-        // every SM for 10 s (2 blocks of 1024 threads a multiprocessor) keeps the reads' kernels from starting;
-        // a read on stream A with a limit of 1 s times out, and the next read on A fails at once (its work would wait
-        // behind the first's), while a read on another non-blocking stream B runs on its own clock (and times out
-        // too, the GPU being full); the same on the legacy default stream; once the kernel has ended, a read on A
-        // works and the context has no slot set aside
+        // The read's and the write's GPU work goes on their slots' streams, after the work the caller queued before
+        // the call on its stream: a kernel that spins 0.5 s and then sets out (or the data) on the caller's stream is
+        // done before the read writes into out (before the write reads the data), on a non-blocking stream, on the
+        // legacy default stream, and with the work on a blocking stream and the call on the legacy default stream
+        // (which waits for the blocking streams' work: an event recorded on it, which the slots' streams wait for,
+        // does too)
+        {
+            CUstream nb = nullptr, bl = nullptr;
+            ck(A->cuStreamCreate(&nb, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+            ck(A->cuStreamCreate(&bl, 0), "cuStreamCreate");
+            CUdeviceptr src = 0, junk = 0, back = 0;
+            ck(A->cuMemAlloc(&src, bytes), "cuMemAlloc");
+            ck(A->cuMemAlloc(&junk, bytes), "cuMemAlloc");
+            ck(A->cuMemAlloc(&back, bytes), "cuMemAlloc");
+            ck(A->cuMemcpyHtoDAsync(src, data.data(), bytes, nullptr), "cuMemcpyHtoDAsync");
+            ck(A->cuMemsetD8Async(junk, 0x5a, bytes, nullptr), "cuMemsetD8Async");
+            auto syncAll = [&](){ for(CUstream x : {nb, bl, (CUstream)nullptr}) ck(A->cuStreamSynchronize(x), "cuStreamSynchronize"); };
+            syncAll();
+            const std::pair<CUstream, CUstream> cases[] = {{nb, nb}, {nullptr, nullptr}, {bl, nullptr}};
+            const char* names[] = {"a non-blocking stream", "the legacy default stream", "a blocking stream, the call on the legacy default stream"};
+            for(int c = 0; c < 3; c++){
+                const CUstream work = cases[c].first, call = cases[c].second;
+                unsigned long long ns = 500000000ull;
+                void* args[] = {&ns};
+                // (a read: out set to 0xab after the kernel; the read must overwrite it)
+                total++;
+                syncAll();
+                ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, work, args, nullptr), "cuLaunchKernel (spin)");
+                ck(A->cuMemsetD8Async(d, 0xab, bytes, work), "cuMemsetD8Async");
+                std::string err;
+                uint8_t r = readInto(d, call, err);
+                syncAll();
+                if(r || !right(d, nullptr)){ printf("FAIL  stream order, a read, work on %s: %s\n", names[c], r ? err.c_str() : "out holds the caller's later bytes"); failures++; }
+                else printf("ok    stream order: a read after the caller's work on %s\n", names[c]);
+                // (a write: the data copied into its buffer after the kernel; the write must write it, not the junk)
+                total++;
+                ck(A->cuMemcpyDtoDAsync(d, junk, bytes, nullptr), "cuMemcpyDtoDAsync");
+                syncAll();
+                ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, work, args, nullptr), "cuLaunchKernel (spin)");
+                ck(A->cuMemcpyDtoDAsync(d, src, bytes, work), "cuMemcpyDtoDAsync");
+                const std::string wp = dir+"/gpu_order_w.zarr";
+                fs::remove_all(wp, ec);
+                std::string werr;
+                uint8_t w = 1;
+                try{
+                    zarr Zw(wp, {64, 64, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+                    Zw.write_zarray();
+                    zarr Z(wp);
+                    Z.set_chunkInfo(zero, shape);
+                    w = gpuWriteZarr(Z, (const void*)(uintptr_t)d, zero, shape, shape, {1, 256, 65536}, 16, false, false, true, call);
+                    werr = Z.get_errString();
+                    syncAll();
+                    if(!w){
+                        zarr Zr(wp);
+                        Zr.set_chunkInfo(zero, shape);
+                        std::vector<GpuRegion> regions{{&Zr, zero, shape, (void*)(uintptr_t)back}};
+                        if(gpuReadZarr(regions, false, nullptr, 4, werr)) w = 2;
+                    }
+                }
+                catch(const std::string &e){ werr = e; }
+                if(w || !right(back, nullptr)){ printf("FAIL  stream order, a write, work on %s: %s\n", names[c], w ? werr.c_str() : "it wrote the caller's earlier bytes"); failures++; }
+                else printf("ok    stream order: a write after the caller's work on %s\n", names[c]);
+                fs::remove_all(wp, ec);
+            }
+            for(CUdeviceptr p : {src, junk, back}) A->cuMemFree(p);
+        }
+        // A set-aside slot whose stream cannot be queried (a sticky CUDA error of its context, or a stream captured
+        // into a graph: here a stand-in driver table whose cuStreamQuery fails with CUDA_ERROR_ILLEGAL_ADDRESS) is no
+        // longer counted as set aside, so that it holds up no free elsewhere, and is never used again; a slot set aside
+        // in a context found reset is not counted either
+        {
+            total++;
+            Api fake;
+            fake.cuStreamQuery = +[](CUstream) -> CUresult { return 700; };
+            Ctx c;
+            c.slots.emplace_back(new Slot());
+            Slot &sl = *c.slots.back();
+            sl.stream = (CUstream)(uintptr_t)0x1000;
+            sl.busy = true;
+            setAside(&fake, c, sl);
+            const int counted = fake.lostSlots.load();
+            const bool pending = lostWorkPendingLocked(&fake, c);
+            const bool taken = &takeSlot(c) == &sl;
+            Ctx stale;
+            stale.stale = true;
+            stale.writeSlots.emplace_back(new WriteSlot());
+            stale.writeSlots.back()->busy = true;
+            setAside(&fake, stale, *stale.writeSlots.back());
+            const bool ok = counted == 1 && !pending && sl.dead && !sl.lost && fake.lostSlots.load() == 0 && !taken &&
+                            stale.writeSlots.back()->dead && !stale.writeSlots.back()->lost && fake.lostSlots.load() == 0;
+            if(!ok){ printf("FAIL  a set-aside slot whose stream query fails: counted %d, pending %d, dead %d, lost %d, now %d, taken again %d\n",
+                            counted, (int)pending, (int)sl.dead, (int)sl.lost, fake.lostSlots.load(), (int)taken); failures++; }
+            else printf("ok    a set-aside slot whose stream query fails is dead, not counted, and not taken again; one of a reset context is not counted\n");
+        }
+        // Work set aside after a timeout that may still run: while it does, every GPU read and write fails at once,
+        // touching no GPU memory (a free waits for the GPU's work, and the work may never end), on any stream, and
+        // gpuReleaseBuffers frees nothing; the caller's own work on its stream is not held up (the read's work was on
+        // its slots' streams); once it has ended, calls work again. A kernel that holds every SM for 10 s (2 blocks
+        // of 1024 threads a multiprocessor) keeps the reads' kernels from starting: a read on stream A (then the
+        // legacy default stream) with a limit of 1 s times out; then a read on A, a read on another non-blocking
+        // stream B, a read of twice the data (whose buffers would grow) and a write fail at once; once the kernel has
+        // ended, a read and a write on A work, and the context has no slot set aside.
         {
             int sms = 1;
             CUdevice dv = 0;
@@ -613,69 +715,148 @@ int main(int argc, char** argv){
                 void* args[] = {&ns};
                 ck(A->cuLaunchKernel(spin, 2*(unsigned)sms, 1, 1, 1024, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel (hog)");
             };
-            auto timed = [&](CUdeviceptr into, CUstream on, std::string &err, double &sec){
-                const auto t0 = std::chrono::steady_clock::now();
-                const uint8_t r = readInto(into, on, err);
-                sec = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
-                return r;
+            auto since = [](std::chrono::steady_clock::time_point t0){ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
+            const std::string lostText = "GPU: the GPU is still running the work of an earlier call that timed out, so GPU reads and writes cannot run until it ends";
+            auto failsAtOnce = [&](const uint8_t r, const std::string &err, const double sec){
+                return r && err.find(lostText) == 0 && !saysWorkMayRun(err) && sec < 0.1;
+            };
+            auto writeFrom = [&](CUdeviceptr from, CUstream on, std::string &werr){
+                const std::string wp = dir+"/gpu_timeout_w.zarr";
+                fs::remove_all(wp, ec);
+                uint8_t w = 1;
+                try{
+                    zarr Zw(wp, {64, 64, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+                    Zw.write_zarray();
+                    zarr Z(wp);
+                    Z.set_chunkInfo(zero, shape);
+                    w = gpuWriteZarr(Z, (const void*)(uintptr_t)from, zero, shape, shape, {1, 256, 65536}, 16, false, false, true, on);
+                    werr = Z.get_errString();
+                }
+                catch(const std::string &e){ werr = e; }
+                return w;
             };
             std::vector<CUdeviceptr> keptOuts;
-            auto newOut = [&](){ CUdeviceptr p = 0; ck(A->cuMemAlloc(&p, bytes), "cuMemAlloc"); keptOuts.push_back(p); return p; };
-            setEnv("CPPZARR_GPU_TIMEOUT", "1");
+            auto newOut = [&](uint64_t n){ CUdeviceptr p = 0; ck(A->cuMemAlloc(&p, n), "cuMemAlloc"); keptOuts.push_back(p); return p; };
+            std::vector<uint8_t> hostBytes(4096, 7);
+            // (four read slots, made by two reads at once from two threads before the kernel, as the two reads below
+            // take: nvCOMP's first use of one of the library's streams, while the kernel fills the GPU, leaves work
+            // of its own, which the legacy default stream waits for, queued behind the read's: on an A100, the
+            // caller's copy on the legacy default stream then waited for the kernel; see README)
+            {
+                std::string e1, e2;
+                const CUdeviceptr w2 = newOut(bytes);
+                std::thread t2([&](){ readInto(w2, sb, e2); });
+                readInto(d, sa, e1);
+                t2.join();
+                for(CUstream st2 : {sa, sb}) ck(A->cuStreamSynchronize(st2), "cuStreamSynchronize");
+            }
             for(const bool legacy : {false, true}){
                 const CUstream first = legacy ? nullptr : sa;
                 const std::string on = legacy ? "the legacy default stream" : "stream A";
+                // (the outputs made before the kernel: an allocation could wait behind it)
+                const CUdeviceptr o1 = newOut(bytes), o2 = newOut(bytes), o3 = newOut(2*bytes), src = newOut(bytes);
+                ck(A->cuMemcpyHtoDAsync(src, data.data(), bytes, nullptr), "cuMemcpyHtoDAsync");
+                for(CUstream st2 : {hog, sa, sb, (CUstream)nullptr}) ck(A->cuStreamSynchronize(st2), "cuStreamSynchronize");
                 hogFor(10);
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                setEnv("CPPZARR_GPU_TIMEOUT", "1");
                 std::string err;
-                double sec = 0;
-                total++;
-                uint8_t r = timed(newOut(), first, err, sec);
-                if(!r || !saysWorkMayRun(err)){ printf("FAIL  read on %s behind a full GPU, timeout 1 s: %s\n", on.c_str(), r ? err.c_str() : "it worked"); failures++; }
+                total += 2;
+                // (a second read on the same stream from another thread, started 0.3 s after the first, before it
+                // times out: under way then, it ends on its own clock, never waiting for the first's work)
+                auto t0 = std::chrono::steady_clock::now();
+                uint8_t r2 = 0;
+                std::string err2;
+                double sec2 = 0;
+                std::thread second([&](){
+                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                    const auto u0 = std::chrono::steady_clock::now();
+                    r2 = readInto(o3, first, err2);
+                    sec2 = since(u0);
+                });
+                uint8_t r = readInto(o1, first, err);
+                double sec = since(t0);
+                second.join();
+                if(!r || !saysWorkMayRun(err) || sec > 3){ printf("FAIL  read on %s behind a full GPU, timeout 1 s: %.2f s, %s\n", on.c_str(), sec, r ? err.c_str() : "it worked"); failures++; }
                 else printf("ok    read on %s behind a full GPU, timeout 1 s: timed out after %.2f s\n", on.c_str(), sec);
+                if(!r2 || sec2 > 3 || (!saysWorkMayRun(err2) && err2.find(lostText) != 0)){
+                    printf("FAIL  a read on %s from another thread, under way as the first timed out: %.2f s, %s\n", on.c_str(), sec2, r2 ? err2.c_str() : "it worked"); failures++;
+                }
+                else printf("ok    a read on %s from another thread, under way as the first timed out, ends on its own clock: %.2f s, %s\n", on.c_str(), sec2, err2.substr(0, 70).c_str());
+                setEnv("CPPZARR_GPU_TIMEOUT", saved.c_str());
+                // (the caller's own work on its stream runs: a copy to the GPU, which needs no SM)
                 total++;
-                r = timed(newOut(), first, err, sec);
-                if(!r || err.find("has not finished") == std::string::npos || saysWorkMayRun(err) || sec > 0.5){
-                    printf("FAIL  the next read on %s: %.2f s, %s\n", on.c_str(), sec, r ? err.c_str() : "it worked"); failures++;
-                }
-                else printf("ok    the next read on %s fails at once (%.3f s): %s\n", on.c_str(), sec, err.substr(0, 110).c_str());
-                // (and a write on it)
+                t0 = std::chrono::steady_clock::now();
+                ck(A->cuMemcpyHtoDAsync(o2, hostBytes.data(), hostBytes.size(), first), "cuMemcpyHtoDAsync");
+                ck(A->cuStreamSynchronize(first), "cuStreamSynchronize");
+                sec = since(t0);
+                if(sec > 0.5){ printf("FAIL  the caller's copy on %s after the timeout waited %.2f s\n", on.c_str(), sec); failures++; }
+                else printf("ok    the caller's copy on %s after the timeout is done in %.3f s\n", on.c_str(), sec);
+                total++;
+                t0 = std::chrono::steady_clock::now();
+                r = readInto(o2, first, err);
+                sec = since(t0);
+                if(!failsAtOnce(r, err, sec)){ printf("FAIL  the next read on %s: %.3f s, %s\n", on.c_str(), sec, r ? err.c_str() : "it worked"); failures++; }
+                else printf("ok    the next read on %s fails at once (%.4f s): %s\n", on.c_str(), sec, err.substr(0, 110).c_str());
+                total++;
+                t0 = std::chrono::steady_clock::now();
+                r = readInto(o2, sb, err);
+                sec = since(t0);
+                if(!failsAtOnce(r, err, sec)){ printf("FAIL  a read on stream B: %.3f s, %s\n", sec, r ? err.c_str() : "it worked"); failures++; }
+                else printf("ok    a read on stream B fails at once too (%.4f s)\n", sec);
+                total++;
                 {
-                    total++;
-                    const std::string wp = dir+"/gpu_timeout_w.zarr";
-                    fs::remove_all(wp, ec);
-                    uint8_t w = 1;
-                    std::string werr;
-                    const auto t0 = std::chrono::steady_clock::now();
-                    try{
-                        zarr Zw(wp, {64, 64, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
-                        Zw.write_zarray();
-                        zarr Z(wp);
-                        Z.set_chunkInfo(zero, shape);
-                        w = gpuWriteZarr(Z, (const void*)(uintptr_t)d, zero, shape, shape, {1, 256, 65536}, 16, false, false, true, first);
-                        werr = Z.get_errString();
-                    }
-                    catch(const std::string &e){ werr = e; }
-                    const double wsec = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
-                    if(!w || werr.find("has not finished") == std::string::npos || saysWorkMayRun(werr) || wsec > 0.5){
-                        printf("FAIL  a write on %s: %.2f s, %s\n", on.c_str(), wsec, w ? werr.c_str() : "it worked"); failures++;
-                    }
-                    else printf("ok    a write on %s fails at once too (%.3f s)\n", on.c_str(), wsec);
+                    zarr Z1(path), Z2(path);
+                    Z1.set_chunkInfo(zero, shape);
+                    Z2.set_chunkInfo(zero, shape);
+                    std::vector<GpuRegion> regions{{&Z1, zero, shape, (void*)(uintptr_t)o3}, {&Z2, zero, shape, (void*)(uintptr_t)(o3+bytes)}};
+                    t0 = std::chrono::steady_clock::now();
+                    r = gpuReadZarr(regions, false, first, 4, err);
+                    sec = since(t0);
                 }
-                if(!legacy){
-                    total++;
-                    r = timed(newOut(), sb, err, sec);
-                    if(r && err.find("has not finished") != std::string::npos){ printf("FAIL  a read on stream B was held back: %s\n", err.c_str()); failures++; }
-                    else printf("ok    a read on stream B runs on its own clock: %s after %.2f s\n", r ? "timed out" : "worked", sec);
+                if(!failsAtOnce(r, err, sec)){ printf("FAIL  a read of twice the data on %s: %.3f s, %s\n", on.c_str(), sec, r ? err.c_str() : "it worked"); failures++; }
+                else printf("ok    a read of twice the data on %s fails at once (%.4f s)\n", on.c_str(), sec);
+                total++;
+                t0 = std::chrono::steady_clock::now();
+                std::string werr;
+                const uint8_t w = writeFrom(d, first, werr);
+                sec = since(t0);
+                if(!failsAtOnce(w, werr, sec)){ printf("FAIL  a write on %s: %.3f s, %s\n", on.c_str(), sec, w ? werr.c_str() : "it worked"); failures++; }
+                else printf("ok    a write on %s fails at once too (%.4f s)\n", on.c_str(), sec);
+                total++;
+                t0 = std::chrono::steady_clock::now();
+                gpuReleaseBuffers();
+                sec = since(t0);
+                if(sec > 0.1){ printf("FAIL  gpuReleaseBuffers while the work runs: %.3f s\n", sec); failures++; }
+                else printf("ok    gpuReleaseBuffers while the work runs returns at once (%.4f s)\n", sec);
+                ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
+                // (once the kernel has ended, the set-aside work ends soon: retried while it runs, for at most 60 s)
+                total++;
+                t0 = std::chrono::steady_clock::now();
+                do{
+                    ck(A->cuMemsetD8Async(d, 0xab, bytes, sa), "cuMemsetD8Async");
+                    r = readInto(d, sa, err);
+                    if(r && err.find(lostText) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    else break;
+                } while(since(t0) < 60);
+                if(r || !right(d, sa)){ printf("FAIL  the read after the kernel ended: %s\n", r ? err.c_str() : "different data"); failures++; }
+                else printf("ok    the read after the kernel ended works (%.2f s after it)\n", since(t0));
+                total++;
+                werr.clear();
+                uint8_t w2 = writeFrom(src, sa, werr);
+                if(!w2){
+                    zarr Zr(dir+"/gpu_timeout_w.zarr");
+                    Zr.set_chunkInfo(zero, shape);
+                    std::vector<GpuRegion> regions{{&Zr, zero, shape, (void*)(uintptr_t)d}};
+                    if(gpuReadZarr(regions, false, sa, 4, werr)) w2 = 2;
                 }
+                if(w2 || !right(d, sa)){ printf("FAIL  the write after the kernel ended: %s\n", w2 ? werr.c_str() : "different data"); failures++; }
+                else printf("ok    the write after the kernel ended works\n");
                 for(CUstream st2 : {hog, sa, sb, (CUstream)nullptr}) ck(A->cuStreamSynchronize(st2), "cuStreamSynchronize");
             }
-            setEnv("CPPZARR_GPU_TIMEOUT", saved.c_str());
-            // (the kernel ended: a read on A works, and gives every slot back)
+            // (no slot is set aside, and gpuReleaseBuffers frees again)
             {
                 total++;
-                std::string err;
-                ck(A->cuMemsetD8Async(d, 0xab, bytes, sa), "cuMemsetD8Async");
-                const uint8_t r = readInto(d, sa, err);
                 CUcontext cur = nullptr;
                 ck(A->cuCtxGetCurrent(&cur), "cuCtxGetCurrent");
                 int lost = 0;
@@ -683,9 +864,19 @@ int main(int argc, char** argv){
                     Ctx &cx = context(A, cur);
                     std::lock_guard<std::mutex> g(cx.m);
                     for(auto &sl : cx.slots) lost += sl->lost;
+                    for(auto &sl : cx.writeSlots) lost += sl->lost;
                 }
-                if(r || !right(d, sa) || lost){ printf("FAIL  the read after the kernel ended: %s, %d slots still aside\n", r ? err.c_str() : "", lost); failures++; }
-                else printf("ok    the read after the kernel ended works, and no slot is set aside\n");
+                gpuReleaseBuffers();
+                size_t kept = 0;
+                {
+                    Ctx &cx = context(A, cur);
+                    std::lock_guard<std::mutex> g(cx.m);
+                    for(auto &sl : cx.slots) kept += sl->hostBytes+sl->compBytes+sl->decBytes;
+                    for(auto &sl : cx.writeSlots) kept += sl->dinBytes+sl->uncBytes;
+                    kept += cx.laterDev.size()+cx.laterHost.size();
+                }
+                if(lost || kept || A->lostSlots.load()){ printf("FAIL  after the kernel: %d slots aside, %zu bytes kept after gpuReleaseBuffers\n", lost, kept); failures++; }
+                else printf("ok    after the kernel no slot is set aside, and gpuReleaseBuffers frees every buffer\n");
             }
             for(CUdeviceptr p : keptOuts) A->cuMemFree(p);
         }

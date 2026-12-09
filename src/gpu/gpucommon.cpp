@@ -78,7 +78,7 @@ Pool& pool(){
 
 // ---------------------------------------------------------------- GPU state
 namespace {
-std::mutex ctxMutex;
+// (under Api's ctxMutex)
 std::vector<std::unique_ptr<Ctx>> ctxs;
 }  // namespace
 
@@ -97,11 +97,17 @@ static bool stillValid(const Api* a, const Ctx &x){
 
 // A context found reset: kept, not freed, in case a call still holds it (its kernels and buffers
 // went with the reset, and are never used again); the stored-bytes buffers its slots registered
-// with cuFile are deregistered, since new buffers can take their addresses
-static void markStale(Ctx &x){
-    x.stale = true;
+// with cuFile are deregistered, since new buffers can take their addresses; its set-aside slots'
+// work went with the reset, and holds nothing up. (Marked under ctxMutex and the context's lock, which setAside
+// holds when it looks.)
+static void markStale(const Api* a, Ctx &x){
     const Cufile* cf = nullptr;
     std::lock_guard<std::mutex> g(x.m);
+    x.stale = true;
+    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; a->lostSlots--; }
+    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; a->lostSlots--; }
+    x.laterDev.clear();
+    x.laterHost.clear();
     for(auto &s : x.slots){
         if(s->busy || !s->compRegistered) continue;
         if(!cf) cf = cufile(nullptr);
@@ -110,12 +116,33 @@ static void markStale(Ctx &x){
     }
 }
 
+// (under ctxMutex) Whether a slot set aside in any context still has GPU work that may run (lostWorkPendingLocked,
+// each context current for its queries); contexts found reset are marked stale. Nothing to ask while none is aside.
+static bool lostWorkAnywhere(const Api* a){
+    if(a->lostSlots.load() <= 0) return false;
+    bool pending = false;
+    for(auto &x : ctxs){
+        if(x->stale) continue;
+        if(!stillValid(a, *x)){
+            markStale(a, *x);
+            continue;
+        }
+        const CtxFor current(a, x->ctx);
+        std::lock_guard<std::mutex> gs(x->m);
+        if(lostWorkPendingLocked(a, *x)) pending = true;
+    }
+    return pending;
+}
+
 Ctx& context(const Api* a, CUcontext c){
-    std::lock_guard<std::mutex> g(ctxMutex);
+    std::lock_guard<std::mutex> g(a->ctxMutex);
+    // (first: a call fails at once, touching no GPU memory, while the work of an earlier call that timed out may still
+    // run on any GPU of the process, since a free or the setup of a new context could wait for it with no limit)
+    if(lostWorkAnywhere(a)) throw Fail(gpuText(lostWorkText()));
     for(auto &x : ctxs){
         if(x->ctx != c || x->stale) continue;
         if(stillValid(a, *x)) return *x;
-        markStale(*x);
+        markStale(a, *x);
     }
     auto x = std::unique_ptr<Ctx>(new Ctx());
     x->ctx = c;
@@ -160,19 +187,30 @@ Ctx& context(const Api* a, CUcontext c){
 }
 
 void releaseGpuBuffers(const Api* a){
-    std::lock_guard<std::mutex> g(ctxMutex);
+    // (back at once while another GPU read or write is under way, before taking any lock: it may hold the lock of a
+    // context whose frees wait for its GPU work)
+    if(a->callsInFlight.load() > 0) return;
+    std::lock_guard<std::mutex> g(a->ctxMutex);
+    // (nothing freed, and back at once, while the work of a set-aside slot may still run in any context, or a GPU read
+    // or write is under way in another thread: a free waits for the GPU's work, theirs too, which may be stuck. A call
+    // that starts meanwhile waits for ctxMutex in context(); every context's lock is held to the end, so that no call
+    // takes or sets aside a slot in between: a call takes one context's lock at a time, and never ctxMutex under it.)
+    if(a->callsInFlight.load() > 0 || lostWorkAnywhere(a)) return;
+    struct AllLocked {
+        AllLocked(){ for(auto &x : ctxs) x->m.lock(); }
+        ~AllLocked(){ for(auto &x : ctxs) x->m.unlock(); }
+    } locked;
     for(auto &x : ctxs){
-        if(x->stale) continue;
-        if(!stillValid(a, *x)){
-            markStale(*x);
-            continue;
-        }
+        if(x->stale || !stillValid(a, *x) || a->lostSlots.load() > 0) continue;
         const CtxFor current(a, x->ctx);
-        std::lock_guard<std::mutex> gs(x->m);
+        for(const uint64_t d : x->laterDev) a->cuMemFree((CUdeviceptr)d);
+        for(const uint64_t h : x->laterHost) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
+        x->laterDev.clear();
+        x->laterHost.clear();
         // (a slot no call holds has finished its GPU work: slots are given back once it has, or
-        // marked lost)
+        // set aside)
         for(auto &s : x->slots){
-            if(s->busy || s->lost) continue;
+            if(s->busy || s->lost || s->dead) continue;
             if(s->compRegistered){
                 if(const Cufile* cf = cufile(nullptr)) cf->bufDeregister((const void*)(uintptr_t)s->comp);
                 s->compRegistered = false;
@@ -182,7 +220,7 @@ void releaseGpuBuffers(const Api* a){
             s->hostBytes = s->compBytes = s->decBytes = s->workBytes = s->tempBytes = 0;
         }
         for(auto &s : x->writeSlots){
-            if(s->busy || s->lost) continue;
+            if(s->busy || s->lost || s->dead) continue;
             for(CUdeviceptr* p : {&s->din, &s->unc, &s->comp, &s->work, &s->temp, &s->dops, &s->packed}) if(*p){ a->cuMemFree(*p); *p = 0; }
             for(uint8_t** p : {&s->hin, &s->hres, &s->hops, &s->hout}) if(*p){ a->cuMemFreeHost(*p); *p = nullptr; }
             s->hinBytes = s->hresBytes = s->hopsBytes = s->houtBytes = 0;
@@ -193,7 +231,7 @@ void releaseGpuBuffers(const Api* a){
 
 Slot& takeSlot(Ctx &c){
     std::lock_guard<std::mutex> g(c.m);
-    for(auto &s : c.slots) if(!s->busy && !s->lost){ s->busy = true; return *s; }
+    for(auto &s : c.slots) if(!s->busy && !s->lost && !s->dead){ s->busy = true; return *s; }
     c.slots.emplace_back(new Slot());
     c.slots.back()->busy = true;
     return *c.slots.back();
@@ -201,12 +239,14 @@ Slot& takeSlot(Ctx &c){
 
 WriteSlot& takeWriteSlot(Ctx &c){
     std::lock_guard<std::mutex> g(c.m);
-    for(auto &s : c.writeSlots) if(!s->busy && !s->lost){ s->busy = true; return *s; }
+    for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead){ s->busy = true; return *s; }
     c.writeSlots.emplace_back(new WriteSlot());
     c.writeSlots.back()->busy = true;
     return *c.writeSlots.back();
 }
 
+// (growDevice and growPinned have no caller since buffers are freed at a call's end, see growDeviceLater; kept, as
+// the library exports them on every platform)
 void growDevice(const Api* a, CUdeviceptr &p, size_t &have, const size_t need){
     if(need <= have) return;
     if(p) a->cuMemFree(p);

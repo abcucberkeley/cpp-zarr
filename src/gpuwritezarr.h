@@ -32,8 +32,8 @@ bool gpuWriteAvailable(std::string &why);
 
 // Writes the region [startCoords, endCoords) of Zarr from data, GPU memory holding the region
 // (writeShape elements along each axis, inStrides elements apart along each axis), with the GPU
-// work on stream (a CUstream / cudaStream_t; nullptr for the default stream), and returns once
-// the files are written: 0, or 1 with the reason in Zarr's errString. As for parallelWriteZarr:
+// work after the work on stream (a CUstream / cudaStream_t; nullptr for the legacy default stream),
+// and returns once the files are written: 0, or 1 with the reason in Zarr's errString. As for parallelWriteZarr:
 // Zarr's metadata is written (or read, for a crop write into an existing array) and
 // set_chunkInfo(startCoords, endCoords) called before, bits is the element size in bits, and
 // useUuid, crop and sparse mean what they mean there; the files are written with the call's
@@ -41,8 +41,13 @@ bool gpuWriteAvailable(std::string &why);
 // (its GPU work did not finish within CPPZARR_GPU_TIMEOUT, "the GPU did not finish this write within
 // ...", or the wait for it ended in a CUDA error, "could not confirm that the GPU finished this write
 // ...") returns while that work may still read data: keep it alive and do not change or reuse it (the
-// write's GPU buffers in use are set aside for good). After any other error the write's GPU work has
-// finished.
+// write's GPU buffers in use are set aside until it has ended; until then GPU reads and writes fail
+// at once, as after a read's, see gpureadzarr.h). After any other error the write's GPU work has
+// finished (each wait for it has a limit of its own, and after an error the write waits for it once
+// more, up to the limit).
+// The GPU work goes after the work on stream (nullptr: the legacy default stream), on the library's
+// own streams. Freeing the buffers a write outgrew, at its end, waits for the device's other GPU
+// work, as for reads (gpureadzarr.h).
 uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
                      const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
                      const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,

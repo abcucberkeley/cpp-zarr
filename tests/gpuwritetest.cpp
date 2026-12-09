@@ -23,6 +23,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <unistd.h>
@@ -586,13 +587,20 @@ int main(int argc, char** argv){
                               err.find("of its 2 sets of GPU buffers set aside)") != std::string::npos;
             if(!said) fail("write with a timeout of 1 us", r ? err : "it did not fail");
             else printf("ok    write with a timeout of 1 us: %s\n", err.substr(0, 120).c_str());
-            ck(A->cuStreamSynchronize(st), "cuStreamSynchronize");
         }
+        // (the next write is right: it fails at once while the set-aside work runs, on the slots' streams, retried for
+        // at most 10 s)
         setEnv("CPPZARR_GPU_TIMEOUT", saved.c_str());
         {
             total++;
             std::string err;
-            const uint8_t r = writeIt(err);
+            uint8_t r = 1;
+            const auto t0 = std::chrono::steady_clock::now();
+            do{
+                r = writeIt(err);
+                if(!r || err.find("the GPU is still running the work of an earlier call") == std::string::npos) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            } while(std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() < 10);
             if(r || !right()) fail("the write after the timeout", r ? err : "other data than written");
         }
         A->cuMemFree(d);

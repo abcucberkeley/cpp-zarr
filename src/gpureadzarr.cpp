@@ -123,20 +123,21 @@ public:
 
 // ---------------------------------------------------------------- GPU buffers
 // A slot's buffer for stored bytes of at least need bytes, keeping its first keep bytes (copied on
-// stream s, which then finishes); registered with cuFile when cf is given, so that GDS reads go
-// straight into it
-void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const size_t keep, CUstream s){
+// stream s, the GDS reads' own, which then finishes); registered with cuFile when cf is given, so
+// that GDS reads go straight into it. The buffer it outgrew goes to dev (see growDeviceLater).
+void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const size_t keep, CUstream s,
+              std::vector<uint64_t> &dev){
     if(need <= sl.compBytes) return;
     auto release = [&](){
         if(sl.compRegistered){
             if(const Cufile* c = cufile(nullptr)) c->bufDeregister((const void*)(uintptr_t)sl.comp);
         }
-        a->cuMemFree(sl.comp);
+        const uint64_t old = (uint64_t)sl.comp;
+        dev.push_back(old);
         sl.comp = 0;
         sl.compBytes = 0;
         sl.compRegistered = false;
     };
-    // (freed first unless some of it is kept, so that the old and new buffers are not both held)
     if(sl.comp && !keep) release();
     const size_t n = std::max<size_t>(need+need/4, 1 << 20);
     CUdeviceptr p = 0;
@@ -151,16 +152,9 @@ void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const
     sl.compRegistered = cf && cf->bufRegister((const void*)(uintptr_t)p, n, 0).err == 0;
 }
 
-// Pinned host memory of at least need bytes, keeping the first keep bytes
-void growHost(const Api* a, Slot &s, const size_t need, const size_t keep){
-    if(need <= s.hostBytes) return;
-    const size_t n = std::max<size_t>(need+need/4, 64 << 20);
-    void* p = nullptr;
-    ck(a, a->cuMemHostAlloc(&p, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
-    if(keep && s.host) memcpy(p, s.host, keep);
-    if(s.host) a->cuMemFreeHost(s.host);
-    s.host = static_cast<uint8_t*>(p);
-    s.hostBytes = n;
+// Pinned host memory of at least need bytes, keeping the first keep bytes (the buffer it outgrew goes to host)
+void growHost(const Api* a, Slot &s, const size_t need, const size_t keep, std::vector<uint64_t> &host){
+    growPinnedLater(a, s.host, s.hostBytes, need, keep, host, 64 << 20);
 }
 
 // ---------------------------------------------------------------- host phase
@@ -706,6 +700,20 @@ void findChunks(FileJob &f, const Region &r){
     }
 }
 
+// (freeOrKeep's more for a read decoded on the host that ends alone, under the context's lock) The pinned buffers
+// above half of keptBufferCap of every idle slot of the context (arg), its own and those that overlapping reads left,
+// let go into host
+void trimSlots(void* arg, std::vector<uint64_t> &host){
+    for(auto &s : static_cast<Ctx*>(arg)->slots){
+        Slot* sl = s.get();
+        if(sl->busy || sl->lost || sl->dead || !sl->host || sl->hostBytes <= keptBufferCap()/2) continue;
+        const uint64_t h = (uint64_t)(uintptr_t)sl->host;
+        host.push_back(h);
+        sl->host = nullptr;
+        sl->hostBytes = 0;
+    }
+}
+
 // A part of a read whose GPU work is under way: its slot, the event its work ends with, and what
 // the check of its decompression needs (the chunk of each codec's streams)
 struct Pending {
@@ -727,8 +735,9 @@ struct Piece { size_t run; uint64_t off, bytes; };
 // registering failed, as it did for a small chunk file under several threads' reads) or a piece it
 // does not read is read as other reads are, into host memory, and copied to the GPU buffer.
 void readGds(const Api* a, const Cufile* cf, CUcontext ctx, CUstream copyStream, Slot &slot,
-             const std::vector<Run> &runs, const std::vector<Piece> &pieces, const uint64_t stored, const int readers){
-    growComp(a, cf, slot, stored+std::max<uint64_t>(stored/4, 64 << 20), 0, nullptr);
+             const std::vector<Run> &runs, const std::vector<Piece> &pieces, const uint64_t stored, const int readers,
+             std::vector<uint64_t> &dev){
+    growComp(a, cf, slot, stored+std::max<uint64_t>(stored/4, 64 << 20), 0, nullptr, dev);
     // the part's files, opened without the page cache (as GDS reads them) and registered
     std::vector<const std::string*> paths;
     std::map<const std::string*, size_t> fileOf;
@@ -869,6 +878,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         return 1;
     }
     if(regionsIn.empty()) return 0;
+    const CallInFlight inFlight(a);
     CUcontext ctx = nullptr;
     bool pushed = false;
     Ctx* cx = nullptr;
@@ -890,8 +900,13 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     double timeout = 30.0;
     CUevent callerDone = nullptr;
     std::string lostWhy;
-    // (whether the read has queued work on the stream: without, an error waits for nothing)
+    // (whether the read has queued work on its slots' streams: without, an error waits for nothing)
     bool queued = false;
+    // (what each slot's stream waits for before the read's work on it: callerDone, or once the fills are queued an
+    // event after them, fillsDone, so that no part places chunks before the fills; see the fills)
+    CUevent after = nullptr, fillsDone = nullptr;
+    // (the buffers the read's slots outgrew, GPU and pinned host memory: freed as the read ends, see freeOrKeep)
+    std::vector<uint64_t> laterDev, laterHost;
     // (with CPPZARR_GPU_PROFILE set, each read prints where its time went to stderr)
     static const bool prof = std::getenv("CPPZARR_GPU_PROFILE") != nullptr;
     // (CPPZARR_GPU_STRICT=1: a read whose chunks would be decompressed on the host for want of nvCOMP fails
@@ -905,16 +920,14 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     // its parts are made: their parts are then sized by the bytes they stage, and their pinned buffers are not
     // kept above a cap, see below)
     bool hostRoute = false;
-    // (the slots the read's parts used, as addresses: see the end of the read. uint64_t, not Slot*: a vector of a new
-    // element type would add the code of its growth to the names the Windows DLL exports)
-    std::vector<uint64_t> usedSlots;
     Plan P;
     ReadStats stats;
     std::deque<Pending> pending;
     // A part's end: waits for its GPU work, with a time limit (timeout, from the end of the caller's work before
     // the call: nvCOMP never finished on some damaged data, and a call that waited for it would never return),
     // checks its decompression, frees its slot. A part whose work did not finish, or whose wait ended in a CUDA
-    // error, keeps its slot, set aside for good, and the read's error says that its work may still write into out.
+    // error, has its slot set aside until that work ends, and the read's error says that its work may still write into
+    // out.
     auto finishPart = [&](Pending &q){
         try{ waitFor(a, q.done, timeout, "read", callerDone); }
         catch(const std::exception &e){
@@ -932,7 +945,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         a->cuEventDestroy(q.done);
         q.done = nullptr;
         if(!q.slot) return;
-        for(int k = 0; k < NCodecs; k++){
+        for(int k = 0; k < NCodecs && q.slot->small; k++){
             uint64_t bad, first;
             memcpy(&bad, q.slot->small+16*k, 8);
             memcpy(&first, q.slot->small+16*k+8, 8);
@@ -947,26 +960,22 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         q.slot->busy = false;
         q.slot = nullptr;
     };
-    // After an error: the GPU work queued so far ends before its slots are reused, waited for with the same limit
-    // (never without one); if it does not end in time, or the wait ends in a CUDA error, the slots of the parts in
-    // flight are set aside for good and lostWhy says why. The context is popped.
+    // After an error: the GPU work queued so far on the streams of the parts in flight ends before their slots are
+    // reused, waited for with the same limit, one for all of them (never without one); if it does not end in time, or
+    // the wait ends in a CUDA error, those slots are set aside until it ends (see lostWorkPendingLocked) and lostWhy
+    // says why. The buffers the read outgrew are freed or kept, and the context is popped.
     auto fail = [&](){
         if(pushed && queued && lostWhy.empty()){
-            CUevent end = nullptr;
-            CUresult r = a->cuEventCreate(&end, 0x2 /* CU_EVENT_DISABLE_TIMING */);
-            if(!r) r = a->cuEventRecord(end, (CUstream)stream);
-            if(r) lostWhy = unconfirmedText("read", errorText(a, r));
-            else{
-                try{ waitFor(a, end, timeout, "read", callerDone); }
-                catch(const std::exception &e){ lostWhy = e.what(); }
-            }
-            if(end) a->cuEventDestroy(end);
+            CUstream st[2] = {nullptr, nullptr};
+            size_t n = 0;
+            for(auto &q : pending) if(q.slot && q.slot->stream && n < 2) st[n++] = q.slot->stream;
+            lostWhy = waitForStreams(a, st, n, timeout, "read", callerDone);
         }
         if(cx){
             std::lock_guard<std::mutex> g(cx->m);
             for(auto &q : pending){
                 if(!q.slot) continue;
-                if(!lostWhy.empty()) setAsideRead(a, *q.slot, (CUstream)stream);
+                if(!lostWhy.empty()) setAside(a, *cx, *q.slot);
                 else q.slot->busy = false;
             }
         }
@@ -975,6 +984,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             if(q.done) a->cuEventDestroy(q.done);
         }
         pending.clear();
+        if(cx) freeOrKeep(a, *cx, laterDev, laterHost);
         if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }
     };
     try{
@@ -991,12 +1001,13 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         }
         ck(a, a->cuCtxPushCurrent(ctx), "cuCtxPushCurrent");
         pushed = true;
+        // (fails at once while the work of an earlier call that timed out may still run: see lostWorkPendingLocked)
         cx = &context(a, ctx);
-        // (set-aside work of an earlier call that this call's work would wait behind: see lostWorkBlocks)
-        if(lostWorkBlocks(a, *cx, (CUstream)stream)) throw Fail(gpuText(lostWorkText()));
-        // (before any of the read's work on the stream: see timeout)
+        // (before anything else on the caller's stream, the only thing the read queues there: its slots' streams wait
+        // for it, see timeout)
         ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
         ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
+        after = callerDone;
         // (the codecs the chunks are planned for: every one until nvCOMP has been asked for, then the
         // ones it has)
         std::vector<bool> gpuCodec(NCodecs, true);
@@ -1058,8 +1069,27 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 gaxes[kv.second*ndim+k] = (int32_t)axes[k];
             }
         }
-        CUstream s = (CUstream)stream;
-        // regions with chunks that were not found start as the fill value
+        // (the time limit: by default 30 s and 1 s per 50 MB of the read's outputs; before the fills, which
+        // an error waits for with it)
+        {
+            uint64_t outAll = 0;
+            for(const auto &r : P.regions){
+                uint64_t n = r.outTs;
+                for(auto v : r.rshape) n *= v;
+                outAll += n;
+            }
+            timeout = gpuTimeout(a, 30.0+(double)outAll/50e6);
+        }
+        // A part's slot, taken for the read: its stream waits for after (the caller's work, or the fills) first
+        auto takePart = [&](){
+            pending.emplace_back();
+            Pending &q = pending.back();
+            q.slot = &takeSlot(*cx);
+            queued = true;
+            slotStream(a, *q.slot, after);
+        };
+        // regions with chunks that were not found start as the fill value: on the stream of the first part's slot,
+        // taken for them, and every part's slot's stream waits for them (a part places its chunks over a fill)
         for(size_t i = 0; i < nr; i++){
             const Region &r = P.regions[i];
             if(r.present >= r.nChunks) continue;
@@ -1067,7 +1097,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             for(auto v : r.rshape) elems *= v;
             bool same = true;
             for(uint64_t j = 1; j < r.outTs; j++) same = same && r.fill[j] == r.fill[0];
-            queued = true;
+            if(pending.empty()) takePart();
+            const CUstream s = pending.back().slot->stream;
             if(same){
                 ck(a, a->cuMemsetD8Async((CUdeviceptr)rout[i], r.fill[0], elems*r.outTs, s), "cuMemsetD8Async");
             }
@@ -1081,6 +1112,12 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 ck(a, a->cuLaunchKernel(cx->fill, (unsigned)std::max<uint64_t>(1, std::min<uint64_t>((elems+255)/256, 32*(uint64_t)cx->sms)), 1, 1,
                                         256, 1, 1, 0, s, args, nullptr), "cuLaunchKernel (fill)");
             }
+        }
+
+        if(!pending.empty()){
+            ck(a, a->cuEventCreate(&fillsDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+            ck(a, a->cuEventRecord(fillsDone, pending.back().slot->stream), "cuEventRecord");
+            after = fillsDone;
         }
 
         // ---- the parts: up to 4 runs of consecutive chunks of at least CPPZARR_GPU_PART_MB (32) MB
@@ -1114,16 +1151,6 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             if(!cx->copyStream) ck(a, a->cuStreamCreate(&cx->copyStream, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
         }
         stats.gds = cf ? (cf->nvfs ? 2 : 1) : 0;
-        // (the time limit: by default 30 s and 1 s per 50 MB of the read's outputs)
-        {
-            uint64_t outAll = 0;
-            for(const auto &r : P.regions){
-                uint64_t n = r.outTs;
-                for(auto v : r.rshape) n *= v;
-                outAll += n;
-            }
-            timeout = gpuTimeout(a, 30.0+(double)outAll/50e6);
-        }
         double partMB = 32, partMaxMB = 256;
         if(const char* e = std::getenv("CPPZARR_GPU_PART_MB")) partMB = std::atof(e);
         if(const char* e = std::getenv("CPPZARR_GPU_PART_MAX_MB")) partMaxMB = std::atof(e);
@@ -1165,17 +1192,18 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         }
         stats.parts = parts.size();
         for(const auto &part : parts){
-            if(pending.size() == 2){
-                finishPart(pending.front());
-                pending.pop_front();
-            }
+            // (the first part takes the fills' slot, when they took one)
             const double h0 = now();
-            pending.emplace_back();
+            if(pending.empty() || pending.back().done){
+                if(pending.size() == 2){
+                    finishPart(pending.front());
+                    pending.pop_front();
+                }
+                takePart();
+            }
             Pending &q = pending.back();
-            q.slot = &takeSlot(*cx);
-            const uint64_t used = (uint64_t)(uintptr_t)q.slot;
-            if(std::find(usedSlots.begin(), usedSlots.end(), used) == usedSlots.end()) usedSlots.push_back(used);
             Slot &slot = *q.slot;
+            const CUstream s = slot.stream;
             const size_t c0 = part.first, nc = part.second-part.first;
             // runs of the part's chunks in each file (gaps up to 64 KiB read too), laid out in the
             // staging buffer; a chunk's at becomes its place there
@@ -1201,7 +1229,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 const Run &r = runs[runOf[i]];
                 c.at = r.at+(c.at-r.off);
             }
-            growHost(a, slot, stored+(1 << 20), 0);
+            growHost(a, slot, stored+(1 << 20), 0, laterHost);
             // the reads, in pieces of at most 4 MiB (so that every thread shares big runs), and of
             // 1 MiB (the NFS client's largest read) in runs under 8 MiB, so that small runs keep
             // more reads going: single time points of 128^3 x 2 hypercubes (5 MB runs) read cold
@@ -1216,7 +1244,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 for(uint64_t o = 0; o < span; o += pieceBytes) pieces.push_back({i, o, std::min(pieceBytes, span-o)});
             }
             const double r0 = now();
-            if(cf) readGds(a, cf, ctx, cx->copyStream, slot, runs, pieces, stored, readers);
+            if(cf) readGds(a, cf, ctx, cx->copyStream, slot, runs, pieces, stored, readers, laterDev);
             else{
                 // (a run of several pieces is opened once, by whichever of its pieces comes first, and
                 // closed after its last: on network storage an open waits on the server, and a single
@@ -1342,7 +1370,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 stats.onHost++;
             }
             if(hostAt > stored){
-                growHost(a, slot, hostAt+(1 << 20), stored);
+                growHost(a, slot, hostAt+(1 << 20), stored, laterHost);
                 err = pool().run((int64_t)nc, threads, [&](int64_t i){
                     if(!onHost[i]) return;
                     const Chunk &c = P.chunks[c0+i];
@@ -1435,7 +1463,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 q.streamChunk[st.codec].push_back((uint32_t)(c0+blocks[st.block].chunk));
             }
             if(!moves.empty()){
-                growHost(a, slot, dataEnd, hostAt);
+                growHost(a, slot, dataEnd, hostAt, laterHost);
                 for(const auto &m : moves) memcpy(slot.host+m.to, slot.host+m.from, m.bytes);
             }
             uint64_t tab = al16(dataEnd);
@@ -1452,7 +1480,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 put("cap"+n, scap[k].data(), 8*scap[k].size()); put("out"+n, sout[k].data(), 8*sout[k].size());
             }
             const uint64_t total = tab;
-            growHost(a, slot, total, dataEnd);
+            growHost(a, slot, total, dataEnd, laterHost);
             {
                 uint64_t t = al16(dataEnd);
                 for(const auto &p : tables){ if(p.second) memcpy(slot.host+t, p.first, p.second); t = al16(t+p.second); }
@@ -1468,13 +1496,13 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                                std::to_string(freeB >> 20)+" MiB free): read fewer regions at a time");
             }
             queued = true;
-            growComp(a, cf, slot, total, cf ? stored : 0, s);
-            growDevice(a, slot.dec, slot.decBytes, std::max<uint64_t>(decTotal, 16));
+            growComp(a, cf, slot, total, cf ? stored : 0, cx->copyStream, laterDev);
+            growDeviceLater(a, slot.dec, slot.decBytes, std::max<uint64_t>(decTotal, 16), laterDev);
             uint64_t nmax = 1;
             for(int k = 0; k < NCodecs; k++) nmax = std::max<uint64_t>(nmax, sin[k].size());
             // per codec: input and output pointer arrays, decoded sizes, statuses; then the checks
             const uint64_t perCodec = al16(8*nmax)*3+al16(4*nmax);
-            growDevice(a, slot.work, slot.workBytes, perCodec*NCodecs+16*NCodecs+64);
+            growDeviceLater(a, slot.work, slot.workBytes, perCodec*NCodecs+16*NCodecs+64, laterDev);
             if(!slot.small) ck(a, a->cuMemHostAlloc((void**)&slot.small, 4096, 0), "cuMemHostAlloc");
             const CUdeviceptr comp = slot.comp, dec = slot.dec, work = slot.work;
             const CUdeviceptr checks = work+perCodec*NCodecs;
@@ -1505,7 +1533,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 size_t tb = 0;
                 const int tr = a->nv.tempSize6[k] ? a->nv.tempSize6[k](n, maxOut, o, &tb, totOut, s) : a->nv.tempSize5[k](n, maxOut, o, &tb, totOut);
                 if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
-                growDevice(a, slot.temp, slot.tempBytes, std::max<size_t>(tb, 16));
+                growDeviceLater(a, slot.temp, slot.tempBytes, std::max<size_t>(tb, 16), laterDev);
                 const int dr = a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
                                                      (const size_t*)(uintptr_t)(comp+where["cap"+kn]), (size_t*)(uintptr_t)got, n,
                                                      (void*)(uintptr_t)slot.temp, slot.tempBytes, (void* const*)(uintptr_t)outp, o,
@@ -1546,10 +1574,9 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             stats.host += now()-h0;
         }
         // (a read with no chunks at all: only the fills, which the call also waits for)
-        if(parts.empty()){
-            pending.emplace_back();
+        if(parts.empty() && !pending.empty()){
             ck(a, a->cuEventCreate(&pending.back().done, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
-            ck(a, a->cuEventRecord(pending.back().done, s), "cuEventRecord");
+            ck(a, a->cuEventRecord(pending.back().done, pending.back().slot->stream), "cuEventRecord");
         }
         while(!pending.empty()){
             finishPart(pending.front());
@@ -1558,22 +1585,12 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         // Without nvCOMP its codecs' chunks were decoded into the slots' pinned buffers: once the read is done, a
         // slot's buffer is kept for the next call only when it is at most half of CPPZARR_KEEP_MB's cap
         // (keptBufferCap: two slots are in flight). (At the end, not after each part: the parts of the read reuse it.)
-        // (the buffers taken from their slots under the context's lock, and freed after it: a free can wait for the
-        // device, and other calls take slots under that lock)
-        if(hostRoute || (nvAsked && !nvHave)){
-            std::vector<uint64_t> freeing;
-            {
-                std::lock_guard<std::mutex> g(cx->m);
-                for(const uint64_t used : usedSlots){
-                    Slot* sl = reinterpret_cast<Slot*>((uintptr_t)used);
-                    if(sl->busy || sl->lost || !sl->host || sl->hostBytes <= keptBufferCap()/2) continue;
-                    freeing.push_back((uint64_t)(uintptr_t)sl->host);
-                    sl->host = nullptr;
-                    sl->hostBytes = 0;
-                }
-            }
-            for(const uint64_t h : freeing) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
-        }
+        // A buffer above it is taken from its slot only when it is freed now, by a read that ends alone (freeOrKeep's
+        // more, under the context's lock), which takes those of every idle slot of the context: while other calls are
+        // under way it stays in its slot for the next read, which a buffer taken and kept for later would leave to make
+        // a new one, each read.
+        if(hostRoute || (nvAsked && !nvHave)) freeOrKeep(a, *cx, laterDev, laterHost, trimSlots, cx);
+        else freeOrKeep(a, *cx, laterDev, laterHost);
         if(prof){
             uint64_t outBytes = 0;
             for(const auto &r : P.regions){
@@ -1595,6 +1612,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         fail();
         errString = gpuCallError(errString, lostWhy);
         if(callerDone) a->cuEventDestroy(callerDone);
+        if(fillsDone) a->cuEventDestroy(fillsDone);
         return 1;
     }
     catch(const std::string &e){
@@ -1602,9 +1620,11 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         fail();
         errString = gpuCallError(errString, lostWhy);
         if(callerDone) a->cuEventDestroy(callerDone);
+        if(fillsDone) a->cuEventDestroy(fillsDone);
         return 1;
     }
     if(callerDone) a->cuEventDestroy(callerDone);
+    if(fillsDone) a->cuEventDestroy(fillsDone);
     if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }
     return 0;
 }

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
+#include <mutex>
 #include <string>
 
 namespace czcuda {
@@ -85,7 +86,7 @@ struct Api {
     CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
     CUresult (*cuStreamSynchronize)(CUstream);
     CUresult (*cuStreamCreate)(CUstream*, unsigned int);
-    CUresult (*cuStreamGetFlags)(CUstream, unsigned int*);   // (null when the driver lacks it)
+    CUresult (*cuStreamQuery)(CUstream);
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
     CUresult (*cuEventCreate)(CUevent*, unsigned int);
     CUresult (*cuEventRecord)(CUevent, CUstream);
@@ -100,6 +101,14 @@ struct Api {
     int nvcompMajor = 0;
     // (whether the warning about a CPPZARR_GPU_TIMEOUT that is not a number was given: once a process)
     mutable std::atomic<bool> timeoutWarned{false};
+    // (the slots set aside in every context, whose GPU work may still run: see lostWorkPendingLocked; changed under
+    // their context's lock)
+    mutable std::atomic<int> lostSlots{0};
+    // (the GPU reads and writes under way: see freeOrKeep)
+    mutable std::atomic<int> callsInFlight{0};
+    // (the lock of the contexts' list, taken by every GPU read and write in context(), and by the frees of buffers:
+    // see freeOrKeep and releaseGpuBuffers)
+    mutable std::mutex ctxMutex;
     // (the driver's CUDA version, cuDriverGetVersion's: 12080 for CUDA 12.8; 0 if it did not say)
     int driverVersion = 0;
     std::string nvcompPath;

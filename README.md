@@ -256,8 +256,9 @@ out = cupy.empty((128, 128, 128), dtype=cupy.uint16)
 cppzarr.read_zarr('filename.zarr', [0, 0, 0], [128, 128, 128], out=out)
 
 # A batch goes to the GPU together (one decompression for all of its chunks, which is what GPUs
-# do fast), here into the slots of a batch tensor, on a stream (the default stream otherwise);
-# the call returns once the data is in place
+# do fast), here into the slots of a batch tensor. The GPU work goes after the work on stream= (by
+# default the legacy default stream, stream 0; pass stream= to follow another); the call returns once
+# the data is in place
 batch = torch.empty((8, 128, 128, 128), dtype=torch.uint16, device='cuda')
 regions = [('filename.zarr', [0, 0, 128*i], [128, 128, 128*(i+1)]) for i in range(8)]
 cppzarr.read_zarr_batch([r + (batch[i],) for i, r in enumerate(regions)], stream=torch.cuda.current_stream())
@@ -279,7 +280,9 @@ before it copies them to the GPU: it works in parts of about CPPZARR_GPU_PART_MA
 and decoded bytes (a part ends once it holds that much, so it holds up to one chunk more), and after the
 read keeps a part's pinned memory for the next one only when it is at most half of CPPZARR_KEEP_MB (by
 default 1024 MB, or an eighth of the memory the process may use; `gpu_release_buffers()` frees what is
-kept); such a write copies the whole region to host memory first.
+kept; while such reads overlap in threads, each slot keeps its buffer for the next read, and a read that
+ends with no other call under way lets go of every idle slot's buffer above that); such a write copies the
+whole region to host memory first.
 
 The GPU decompresses blosc's zstd, lz4 and zlib streams (byte shuffle or none) and Zarr's zstd and
 gzip codecs; other chunks (blosclz, bitshuffle, ...) are decompressed on the CPU in the same call.
@@ -288,17 +291,32 @@ the CPU's decoders do: the reader checks each zstd stream's structure first (one
 decoded on the CPU, which reports damage), but damage inside a stream's entropy-coded data can
 make nvCOMP fail with a GPU error or never finish (the call then returns an error after
 CPPZARR_GPU_TIMEOUT seconds of its own GPU work, timed from when the work queued on its stream before the
-call is done: 30 plus 1 per 50 MB of its outputs by default). An error that says "its work may still write
-into out" returns while the read's GPU work may still write into the outputs: they must be kept alive and
-not reused (the Python wrapper keeps the arrays it was given or made for the life of the process). Until
-that work has ended, a GPU read or write whose work would queue behind it (on the same stream, or where
-either stream is the legacy default stream, as MATLAB's and Python's default stream are) fails at once
-saying that earlier GPU work "has not finished"; one on another non-blocking stream runs. The time limit
-does not count the caller's own work queued on the stream before the call; buffer allocations, and with
-GPUDirect Storage (nvidia-fs, or CPPZARR_GDS=1) the library's own copies, can still wait without a limit.
+call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). An error that says "its work may
+still write into out" (after "the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (n s)" or, when
+waiting ended in a CUDA error, "could not confirm that the GPU finished this read (error)") returns while
+the read's GPU work may still write into the outputs: they must be kept alive and not reused (the Python
+wrapper and the MATLAB GPU functions keep the arrays they were given or made for the life of the process).
+That work runs on the library's own streams: a call queues nothing on the caller's stream but an event,
+so the caller's other work there goes on. (Measured on an A100: after two reads timed out together with
+nvCOMP, the second on slots made while a kernel filled the GPU, the caller's next copy on the legacy default
+stream waited until that kernel ended, while copies on other streams did not; the cause lies inside nvCOMP
+and is not established.) After such an error, GPU reads and writes on any GPU of the process begun after the failed
+call returned fail at once, touching no GPU memory, with a message containing "the GPU is still running the
+work of an earlier call that timed out, so GPU reads and writes cannot run until it ends" until that work
+ends, and then work again (and `gpu_release_buffers()` frees nothing meanwhile); if that work never ends (a
+hung kernel) only restarting the process (in MATLAB, `reset(gpuDevice)`) frees the GPU path again. The time
+limit bounds the wait for the call's own GPU work, not the caller's work queued on the stream before the
+call, CUDA's setup on a process's first GPU call (loading the kernels, first allocations), nor, with
+GPUDirect Storage (nvidia-fs, or CPPZARR_GDS=1), the library's own copies, which can wait while other work
+fills the GPU, nor freeing, at a call's end, the buffers it outgrew, which waits for the device's other GPU
+work on that GPU, the caller's own on other streams included (it is not done while another call is under way
+or the work of a call that timed out may run: the buffers are then kept for later; calls on that GPU that
+start meanwhile wait for it, those on other GPUs do not). Each of a call's waits for its GPU work has a limit
+of its own, the host's work between them is not timed, and after an error the call waits for its GPU work
+once more, up to the limit.
 A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
-than compute capability 7.0, a CUDA error, too little GPU memory, a timeout, earlier GPU work that has not
-finished, CPPZARR_GPU_STRICT=1 without a usable nvCOMP, a child made by fork() after the parent used CUDA,
+than compute capability 7.0, a CUDA error, too little GPU memory, a timeout, the work of an earlier call
+that timed out still running, CPPZARR_GPU_STRICT=1 without a usable nvCOMP, a child made by fork() after the parent used CUDA,
 a region beyond the GPU path's own size limits) raises `cppzarr.GpuError`, a RuntimeError whose message
 starts with "GPU: " (in MATLAB, the identifier zarr:gpuError): the same data may well read or write on the
 CPU. Errors about the data, such as a damaged chunk, stay RuntimeErrors, but damaged data that makes nvCOMP
@@ -324,9 +342,9 @@ import cppzarr
 im = cupy.random.randint(0, 1000, (512, 512, 512), dtype=cupy.uint16)
 cppzarr.write_zarr('filename.zarr', im, zarr_format=3, chunks=[64, 64, 64], shards=[256, 256, 256])
 
-# The GPU work goes on a stream (a PyTorch or CuPy stream, or a CUDA stream handle; by default the
-# data's library's current stream, where the work that made the data most likely went), after what
-# is already on it; the call returns once the files are written
+# The GPU work goes after the work on stream= (a PyTorch or CuPy stream, or a CUDA stream handle; by
+# default the data's library's current stream, where the work that made the data most likely went);
+# the call returns once the files are written
 cppzarr.write_zarr('filename.zarr', im, stream=cupy.cuda.Stream.null)
 ````
 The GPU compresses blosc's zstd and lz4 streams (byte shuffle or none) and Zarr's zstd codec, at
@@ -344,7 +362,10 @@ it, and any copy it made, for the life of the process).
 
 GPU reads and writes keep their GPU buffers (and pinned host memory) for the next call: after big
 ones, GB of GPU memory. `cppzarr.gpu_release_buffers()` frees them (in C++ gpuReleaseBuffers(), in
-MATLAB clearing parallelReadZarrGPU and parallelWriteZarrGPU), and the next call makes new ones.
+MATLAB clearing parallelReadZarrGPU and parallelWriteZarrGPU), and the next call makes new ones;
+while the work of a call that timed out still runs, or when another GPU read or write is under way in
+another thread as it is called, it frees nothing and returns at once (its frees wait for the GPU's other
+work; a call that starts while it frees waits for it).
 After a reset of the GPU's context (MATLAB's reset(gpuDevice), cudaDeviceReset, CuPy's
 cupy.cuda.runtime.deviceReset()), which frees them itself, the next call makes new ones too.
 

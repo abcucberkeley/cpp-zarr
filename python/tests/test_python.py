@@ -2020,7 +2020,8 @@ def test_gpu_errors(tmp, rng, libs):
     data = ((np.arange(np.prod(shape), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
     path = os.path.join(tmp, 'gpu_err_big.zarr')
     cppzarr.write_zarr(path, data, cname='zstd', chunks=[64, 64, 64])
-    sync = cupy.cuda.Stream.null.synchronize
+    # (the whole device: the work of a call that timed out is on its own streams, not the caller's)
+    sync = cupy.cuda.Device().synchronize
 
     def expect(label, call, work):
         nonlocal good

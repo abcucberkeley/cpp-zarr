@@ -52,14 +52,15 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # array, of which only its own elements are written); it is returned. Or GPU
     # memory: a CuPy array, a PyTorch tensor on a CUDA device, or another array with
     # __cuda_array_interface__ (C- or F-contiguous): the chunks are then decompressed on
-    # the GPU (see read_zarr_batch), with the GPU work on stream (a PyTorch or CuPy stream,
-    # or a CUDA stream handle; by default the default stream), done when this returns.
+    # the GPU (see read_zarr_batch), with the GPU work after the work on stream (a PyTorch or CuPy
+    # stream, or a CUDA stream handle; by default the legacy default stream), done when this returns.
     # gpu=True reads into a new CuPy array on the current CUDA device instead of a NumPy array
     # (needs CuPy; CuPy has no bfloat16: read bfloat16 arrays into a PyTorch tensor with out=).
     # A GPU read's error that says "its work may still write into out" (its GPU work did not finish
     # within CPPZARR_GPU_TIMEOUT, or the wait for it ended in a CUDA error) returns while that work may
     # still write into out: out (or the array made for gpu=True) is then kept for the life of the
-    # process, and must not be reused.
+    # process, and must not be reused. Until that work ends, GPU reads and writes begun after it fail at
+    # once (see GpuError); the work is on the library's own streams, so other work on stream goes on.
     file_name = _path(file_name)
     if order not in (None, 'F', 'C'):
         raise Exception(f"order must be 'F', 'C' or None, not {order!r}")
@@ -379,8 +380,10 @@ class GpuError(RuntimeError):
     """A GPU read or write (read_zarr, read_zarr_batch or write_zarr with GPU memory) that failed because the GPU
     path could not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork()
     after the parent used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU
-    work not finished within CPPZARR_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), earlier GPU work set
-    aside that has not finished, CPPZARR_GPU_STRICT=1 with nvCOMP not usable (a CUDA 13 build on an unsupported GPU
+    work not finished within CPPZARR_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier
+    call that timed out still running ("the GPU is still running the work of an earlier call that timed out, so GPU
+    reads and writes cannot run until it ends": such calls fail at once, touching no GPU memory, until it ends; if it
+    never does, only a new process frees the GPU path), CPPZARR_GPU_STRICT=1 with nvCOMP not usable (a CUDA 13 build on an unsupported GPU
     or driver among them), a region beyond the GPU path's own size limits, or CuPy's or PyTorch's own failures in the
     wrapper (making the CuPy array for gpu=True, finding the data's stream). The same data read or written on the
     CPU may well work. Errors about the data (a damaged chunk, a file that cannot be read) and the arguments stay
@@ -673,8 +676,8 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
     # with __cuda_array_interface__, all on one GPU): the chunks' stored bytes are read on the
     # host (the files with at least 128 threads at once, since reading mostly waits on the
     # storage; num_threads threads prepare them) and decompressed on the GPU (nvCOMP: pip install
-    # "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version), all of the batch's at once, with the GPU work on stream (a
-    # PyTorch or CuPy stream, or a CUDA stream handle; by default the default stream), done
+    # "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version), all of the batch's at once, with the GPU work after the work on
+    # stream (a PyTorch or CuPy stream, or a CUDA stream handle; by default the legacy default stream), done
     # when this returns. Bigger batches use the GPU better. gpu=True reads the requests without
     # an out into new CuPy arrays on the current CUDA device (see read_zarr).
     requests = [tuple(r) + (None,) * (4 - len(r)) for r in requests]
@@ -1062,7 +1065,7 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # while writing).
     # data in GPU memory (a CuPy array, a PyTorch tensor on a CUDA device, or another array with
     # __cuda_array_interface__): the chunks are put together and compressed on the GPU (nvCOMP:
-    # pip install "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version) and their files written here, with the GPU work on stream
+    # pip install "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version) and their files written here, with the GPU work after the work on stream
     # (a PyTorch or CuPy stream, or a CUDA stream handle; by default the data's library's current
     # stream, where the work that made the data most likely went), done when this returns. An error
     # that says "its work may still read the data" (the write's GPU work did not finish within
@@ -1073,7 +1076,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # 1); arrays of other compressors are written from a copy of the data in host memory.
     # A region written into an existing array of another data type is converted to it as the MATLAB writer
     # converts data (see _convert_values: integers rounded, halves away from zero, and saturated, NaN to 0),
-    # in host memory, and written from there (GPU data too).
+    # in host memory, and written from there (GPU data too: waited for on its stream and copied to host memory with
+    # no time limit, as CPPZARR_GPU_TIMEOUT bounds only the library's own GPU work).
     # uuid: each chunk file is written under a unique temporary name and then renamed into place, so that a
     # reader never sees a partly written file (False writes them in place: for a new array with one writer per
     # chunk). sparse: chunks whose values are all zero are left out (and an existing file of one deleted), as
@@ -1110,7 +1114,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
         if gpu:
             if dtype is not None and _gpu_dtype_name(data) != dtype.name:
                 # (converted in host memory and written from there, as the MATLAB writer converts GPU data of
-                # another class; the data is waited for on its stream first)
+                # another class; the data is waited for on its stream first, and these waits and the copy have no
+                # time limit: CPPZARR_GPU_TIMEOUT bounds the library's own GPU work)
                 if stream is not None and hasattr(stream, 'synchronize'):
                     _gpu_library_call('the stream could not be waited for', stream.synchronize)
                 data, gpu = _convert_values(_gpu_library_call('the data could not be copied to host memory',
@@ -1195,7 +1200,9 @@ def gpu_release_buffers():
     # cupy.cuda.runtime.deviceReset() resets it, the next call makes new ones by itself.) The buffers of a
     # call whose GPU work may still run (an error that says "its work may still write into out" or "read
     # the data") are not freed until that work has ended, and the outputs and data such a call used are
-    # kept for the life of the process.
+    # kept for the life of the process; while that work may run, or when another GPU read or write is under way in
+    # another thread as this is called, this frees nothing and returns at once (a GPU read or write that starts while
+    # this frees waits for it).
     pybind11_gpu_release_buffers()
 
 
