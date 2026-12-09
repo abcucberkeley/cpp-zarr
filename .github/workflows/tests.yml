@@ -166,6 +166,19 @@ jobs:
           esac
           python .github/scripts/check_zlib.py "$LIB" "python/cppzarr/cppzarr$EXT"
 
+      # The library and cpp-tiff's released Linux library (in its PyPI wheel, of the version pinned here, changed on
+      # purpose when cpp-tiff releases) export no name in common, but the linker's and the C++ runtime's; and the
+      # check itself finds the five names cpp-zarr 1.8.4's library shared with cpp-tiff 1.8.2's, and fails on input it
+      # cannot read (see the scripts). After the tests, so that a failed download skips none of them.
+      - name: No export in common with cpp-tiff's library
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip download --no-deps --only-binary=:all: --python-version 3.12 --platform manylinux_2_28_x86_64 -d cpptiff-wheel "cpp-tiff==1.8.2"
+          python -m pip download --no-deps --only-binary=:all: --python-version 3.12 --platform manylinux_2_28_x86_64 -d cppzarr184-wheel "cpp-zarr==1.8.4"
+          ls cpptiff-wheel cppzarr184-wheel
+          bash .github/scripts/check_shared_exports.sh install/lib/libcppZarr.so cpptiff-wheel/*.whl
+          bash .github/scripts/test_check_shared_exports.sh install/lib/libcppZarr.so cppzarr184-wheel/*.whl cpptiff-wheel/*.whl
+
   # cpp-zarr built inside a project that has a zlib and a zstd of its own (stock zlib 1.4 and zstd 1.5.7,
   # with their targets, cache entries and find_package answers) and options of its own named BUILD_SHARED,
   # BUILD_TESTS and the like: configuring stops if cpp-zarr makes a target under a name of zlib's or zstd's,
