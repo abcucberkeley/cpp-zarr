@@ -168,7 +168,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
     err = parallelReadZarr(Zarr, zarrArr,startCoords,endCoords,readShape,bytes*8,useCtx,sparse);
     if(err){
         if(viaBuffer) free(zarrArr);
-        mexErrMsgIdAndTxt("zarr:readError",Zarr.get_errString().c_str());
+        mexErrMsgIdAndTxt("zarr:readError","%s",Zarr.get_errString().c_str());
     }
     if(viaBuffer){
         // (widened and split by the library: the mex files run no OpenMP of their own, see helperfunctions.h)

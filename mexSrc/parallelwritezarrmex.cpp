@@ -409,9 +409,9 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
 #endif
 #ifdef CPPZARR_MEX_GPU
-    if(err) mexErrMsgIdAndTxt(mexErrorId(Zarr.get_errString(), "zarr:writeError"),Zarr.get_errString().c_str());
+    if(err) mexErrMsgIdAndTxt(mexErrorId(Zarr.get_errString(), "zarr:writeError"),"%s",Zarr.get_errString().c_str());
 #else
-    if(err) mexErrMsgIdAndTxt("zarr:writeError",Zarr.get_errString().c_str());
+    if(err) mexErrMsgIdAndTxt("zarr:writeError","%s",Zarr.get_errString().c_str());
 #endif
 #ifdef CPPZARR_MEX_GPU
     // (once a session, a warning when chunks were compressed on the CPU for want of nvCOMP)
