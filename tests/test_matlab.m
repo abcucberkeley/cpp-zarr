@@ -889,6 +889,38 @@ function checkNvcompWarning(tmp, nvExpect)
     else
         fprintf('INFO  nvCOMP warning: %d at the first read, %d after (CPPZARR_TEST_NVCOMP_VERSION not set)\n', first, again);
     end
+    % The errors' identifiers: zarr:gpuError where the GPU path could not run (here: CPPZARR_GPU_STRICT=1 without
+    % nvCOMP), zarr:readError for a damaged chunk (cut to half its length)
+    if strcmp(nvExpect, 'none')
+        setenv('CPPZARR_GPU_STRICT', '1');
+        try
+            parallelReadZarrGPU(f);
+            id = '';
+        catch e
+            id = e.identifier;
+        end
+        setenv('CPPZARR_GPU_STRICT', '');
+        assert(strcmp(id, 'zarr:gpuError'), 'a strict GPU read without nvCOMP gave the error identifier "%s", not zarr:gpuError', id);
+    end
+    fb = fullfile(tmp, 'gpu_nvwarn_bad.zarr');
+    parallelWriteZarr(fb, data, 'cname', 'zstd', 'chunks', [40 24 18]);
+    c = dir(fullfile(fb, '**', '*'));
+    c = c(~[c.isdir] & ~startsWith({c.name}, '.'));
+    assert(numel(c) == 1, 'the damaged array has %d chunk files, not 1', numel(c));
+    fid = fopen(fullfile(c.folder, c.name), 'r');
+    bytes = fread(fid, inf, '*uint8');
+    fclose(fid);
+    fid = fopen(fullfile(c.folder, c.name), 'w');
+    fwrite(fid, bytes(1:floor(end/2)));
+    fclose(fid);
+    try
+        parallelReadZarrGPU(fb);
+        id = '';
+    catch e
+        id = e.identifier;
+    end
+    assert(strcmp(id, 'zarr:readError'), 'a GPU read of a damaged chunk gave the error identifier "%s", not zarr:readError', id);
+    fprintf('PASS  GPU error identifiers (zarr:gpuError, zarr:readError)\n');
 end
 
 function checkGpuReads(tmp)

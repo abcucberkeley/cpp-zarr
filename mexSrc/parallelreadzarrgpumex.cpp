@@ -126,7 +126,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
 
     mxGPUArray* out = mxGPUCreateGPUArray((mwSize)dim.size(), dim.data(), mxClass, t.kind == 'c' ? mxCOMPLEX : mxREAL,
                                           MX_GPU_DO_NOT_INITIALIZE);
-    if(!out) mexErrMsgIdAndTxt("zarr:readError","Out of GPU memory");
+    if(!out) mexErrMsgIdAndTxt(CPPZARR_MEX_GPU_ERROR_ID,"%sOut of GPU memory",CPPZARR_GPU_ERROR_PREFIX);
     // (F order, MATLAB's; on MATLAB's current stream's device, the default stream, and done when
     // gpuReadZarr returns)
     std::vector<GpuRegion> regions{{&Zarr, startCoords, endCoords, mxGPUGetData(out)}};
@@ -141,7 +141,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
             mexLock();
         }
         else mxGPUDestroyGPUArray(out);
-        mexErrMsgIdAndTxt("zarr:readError","%s",err.c_str());
+        mexErrMsgIdAndTxt(mexErrorId(err, "zarr:readError"),"%s",err.c_str());
     }
     plhs[0] = mxGPUCreateMxArrayOnGPU(out);
     mxGPUDestroyGPUArray(out);

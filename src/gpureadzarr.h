@@ -5,6 +5,17 @@
 #include <vector>
 #include "zarr.h"
 
+// The start of the error (errString) of a GPU read or write (gpuwritezarr.h) that failed because the GPU path could
+// not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork() after the parent
+// used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU work not finished
+// within CPPZARR_GPU_TIMEOUT or a wait for it that ended in a CUDA error, earlier GPU work set aside that has not
+// finished, CPPZARR_GPU_STRICT with nvCOMP not usable, or a region beyond the GPU path's own size limits: the same
+// data may well read or write on the CPU. The rest of the message is as without it. Errors about the data (a damaged
+// chunk, a file that cannot be read) and the call's arguments do not start with it, but damaged data that makes
+// nvCOMP fail with a CUDA error or hang comes back as such a failure. (The Python module raises cppzarr.GpuError for
+// these, the MATLAB functions the identifier zarr:gpuError.)
+#define CPPZARR_GPU_ERROR_PREFIX "GPU: "
+
 // Reading regions of Zarr arrays straight into GPU memory (NVIDIA GPUs, CUDA). The chunks'
 // stored bytes are read on the host, copied to the GPU as they are, decompressed there with
 // nvCOMP (blosc's zstd, lz4, zlib and snappy streams with byte shuffle or none, and the zstd and

@@ -334,7 +334,8 @@ def _new_gpu_arrays(requests, order):
         if dtype == 'bfloat16':
             raise Exception(f'{file_name} is a bfloat16 array, and CuPy has no bfloat16 type: read it into a PyTorch '
                             'bfloat16 tensor on a CUDA device with out= instead')
-        outs.append(cupy.empty(tuple(shape), dtype=dtype, order=order or storage))
+        outs.append(_gpu_library_call('the CuPy array to read into could not be made',
+                                      lambda: cupy.empty(tuple(shape), dtype=dtype, order=order or storage)))
     return outs
 
 
@@ -360,6 +361,7 @@ def _read_gpu(requests, order, num_threads, stream):
         # their memory on, the arrays made for gpu=True included)
         if _WORK_MAY_RUN[0] in str(e):
             _kept_after_lost_work.extend(out for _, _, _, out in requests)
+        _raise_gpu_error(e)
         raise
 
 
@@ -367,6 +369,58 @@ def _read_gpu(requests, order, num_threads, stream):
 # waiting for it), and the memory that work may still use, kept for the life of the process
 _WORK_MAY_RUN = ('its work may still write into out', 'its work may still read the data')
 _kept_after_lost_work = []
+
+# The start of the library's errors of a GPU read or write that failed because the GPU path could not run
+# (CPPZARR_GPU_ERROR_PREFIX in gpureadzarr.h)
+_GPU_ERROR_PREFIX = 'GPU: '
+
+
+class GpuError(RuntimeError):
+    """A GPU read or write (read_zarr, read_zarr_batch or write_zarr with GPU memory) that failed because the GPU
+    path could not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork()
+    after the parent used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU
+    work not finished within CPPZARR_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), earlier GPU work set
+    aside that has not finished, CPPZARR_GPU_STRICT=1 with nvCOMP not usable (a CUDA 13 build on an unsupported GPU
+    or driver among them), a region beyond the GPU path's own size limits, or CuPy's or PyTorch's own failures in the
+    wrapper (making the CuPy array for gpu=True, finding the data's stream). The same data read or written on the
+    CPU may well work. Errors about the data (a damaged chunk, a file that cannot be read) and the arguments stay
+    plain RuntimeErrors or Exceptions, but damaged data that makes nvCOMP fail with a CUDA error or hang comes back
+    as a GpuError. The message starts with 'GPU: '.
+    work_may_still_run: True when the call returned while its GPU work may still run (the message says "its work
+    may still write into out" or "its work may still read the data"): that work may still write into out (a read)
+    or read the data (a write), which cppzarr then keeps alive for the life of the process; a caller must not
+    reuse that out or change that data, so that a retry on the CPU needs a new output. False otherwise."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.work_may_still_run = any(p in message for p in _WORK_MAY_RUN)
+
+
+def _from_gpu_library(e):
+    # Whether an exception came from CuPy or PyTorch (or the CUDA they use): no GPU, out of GPU memory, a child made by
+    # fork() after the parent used CUDA, ...
+    return (type(e).__module__.split('.')[0] in ('cupy', 'cupy_backends', 'torch') or
+            (isinstance(e, RuntimeError) and 'CUDA' in str(e)))
+
+
+def _gpu_library_call(what, call):
+    # call() (CuPy's or PyTorch's work before or around a GPU read or write), its failures from the GPU library
+    # raised as GpuError (nothing of the library ran: work_may_still_run False), others as they are
+    try:
+        return call()
+    except GpuError:
+        raise
+    except Exception as e:
+        if _from_gpu_library(e):
+            raise GpuError(f'{_GPU_ERROR_PREFIX}{what} ({type(e).__name__}: {e})') from e
+        raise
+
+
+def _raise_gpu_error(e):
+    # e (a RuntimeError from the library) raised again as a GpuError when its message says the GPU path could not run
+    message = str(e)
+    if message.startswith(_GPU_ERROR_PREFIX):
+        raise GpuError(message) from None
 
 
 # The threads that run batches of reads, one pool per number of threads each read uses:
@@ -1058,13 +1112,14 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                 # (converted in host memory and written from there, as the MATLAB writer converts GPU data of
                 # another class; the data is waited for on its stream first)
                 if stream is not None and hasattr(stream, 'synchronize'):
-                    stream.synchronize()
-                data, gpu = _convert_values(_gpu_to_host(data), dtype, num_threads), False
+                    _gpu_library_call('the stream could not be waited for', stream.synchronize)
+                data, gpu = _convert_values(_gpu_library_call('the data could not be copied to host memory',
+                                                              lambda: _gpu_to_host(data)), dtype, num_threads), False
         elif dtype is not None and np.asarray(data).dtype != dtype:
             data = _convert_values(data, dtype, num_threads)
     # (the writer takes data in this machine's byte order)
     if gpu:
-        data = _gpu_ready(data)
+        data = _gpu_library_call('the data could not be prepared on the GPU', lambda: _gpu_ready(data))
     elif not data.dtype.isnative:
         data = data.astype(data.dtype.newbyteorder('='))
     if data.ndim > ndim:
@@ -1096,16 +1151,18 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
         raise Exception(f'The region from start_coords to end_coords does not match the data shape {tuple(data.shape)}')
     if gpu:
         ptr, typestr, shape, strides = _cuda_data(data)
+        handle = _gpu_library_call("the stream to write on could not be found",
+                                   lambda: _stream_handle(stream if stream is not None else _current_stream(data)))
         try:
             pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords, cname, clevel,
                                     order, chunks, dimension_separator, crop, zarr_format, shards or [], _threads(num_threads),
-                                    _stream_handle(stream if stream is not None else _current_stream(data)), bool(uuid),
-                                    bool(sparse))
+                                    handle, bool(uuid), bool(sparse))
         except RuntimeError as e:
             # (the write's GPU work may still read the data: the data given and any copy made of it here kept for the life
             # of the process, so that no pool hands their memory on)
             if _WORK_MAY_RUN[1] in str(e):
                 _kept_after_lost_work.extend([given] if data is given else [given, data])
+            _raise_gpu_error(e)
             raise
         return
     # The writer reads the array in place in any memory layout (C or F order, or a

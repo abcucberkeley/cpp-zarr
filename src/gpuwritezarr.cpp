@@ -413,7 +413,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     std::string why;
     const Api* a = api(&why);
     if(!a){
-        Zarr.set_errString("GPU writes are not available: "+why+"\n");
+        Zarr.set_errString(gpuText("GPU writes are not available: "+why)+"\n");
         return 1;
     }
     const uint64_t nDims = Zarr.get_ndims();
@@ -517,7 +517,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         ck(a, a->cuCtxGetCurrent(&ctx), "cuCtxGetCurrent");
         cx = &context(a, ctx);
         // (set-aside work of an earlier call that this call's work would wait behind: see lostWorkBlocks)
-        if(lostWorkBlocks(a, *cx, s)) throw Fail(lostWorkText());
+        if(lostWorkBlocks(a, *cx, s)) throw Fail(gpuText(lostWorkText()));
         // (before any of the write's work on the stream: see timeout)
         ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
         ck(a, a->cuEventRecord(callerDone, s), "cuEventRecord");
@@ -575,7 +575,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             // (and that it runs on this GPU: a CUDA 13 build does not on a Volta one)
             if(!a->nvcomp(&nvWhy) || !nvcompRunsOn(a, cx->cc, nvWhy)){
                 if(envOn("CPPZARR_GPU_STRICT"))
-                    throw Fail("CPPZARR_GPU_STRICT is set, and the chunks of "+Zarr.get_fileName()+" would be compressed on the CPU: "
+                    throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and the chunks of "+Zarr.get_fileName()+" would be compressed on the CPU: "
                                "nvCOMP is not available ("+nvWhy+")");
                 a->noteNoNvcomp(nvWhy);
                 onGpu = false;
@@ -602,7 +602,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         if(onGpu && L.codec >= 0){
             size_t maxOut = 0;
             const int mr = a->nv.compMaxOutput[L.codec](L.maxLen, opts, &maxOut);
-            if(mr) throw Fail("nvCOMP could not size its compressed streams (status "+std::to_string(mr)+")");
+            if(mr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its compressed streams (status "+std::to_string(mr)+")");
             outSlot = (maxOut+align-1)/align*align;
         }
         // the region's geometry, the same for every part (before each part's tables in its input):
@@ -955,7 +955,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 const uint64_t need = (inBytes > sl.dinBytes ? inBytes : 0)+(nch*L.U > sl.uncBytes ? nch*L.U : 0)+
                                       (nst*outSlot > sl.compBytes ? nst*outSlot : 0)+(storedMax > sl.packedBytes ? storedMax : 0);
                 if(freeB && need > freeB)
-                    throw Fail("Not enough GPU memory for this write ("+std::to_string(need >> 20)+" MiB more needed, "+
+                    throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this write ("+std::to_string(need >> 20)+" MiB more needed, "+
                                std::to_string(freeB >> 20)+" MiB free): set CPPZARR_GPU_WRITE_PART_MB lower, or use smaller shards");
             }
             growDevice(a, sl.packed, sl.packedBytes, storedMax);
@@ -984,13 +984,13 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 size_t tb = 0;
                 const int tr = a->nv.compTempSize6[L.codec] ? a->nv.compTempSize6[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen, s)
                                                          : a->nv.compTempSize5[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen);
-                if(tr) throw Fail("nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
+                if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
                 growDevice(a, sl.temp, sl.tempBytes, std::max<size_t>(tb, 16));
                 const int cr = a->nv.compressAsync[L.codec]((const void* const*)(uintptr_t)pin, (const size_t*)(uintptr_t)(sl.din+inlenAt),
                                                         L.maxLen, nst, (void*)(uintptr_t)sl.temp, sl.tempBytes,
                                                         (void* const*)(uintptr_t)pout, (size_t*)(uintptr_t)(sl.work+p.resAt[0]), opts,
                                                         (int*)(uintptr_t)(sl.work+p.resAt[1]), s);
-                if(cr) throw Fail("nvCOMP could not start compressing (status "+std::to_string(cr)+", "+a->nvcompPath+")"+
+                if(cr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start compressing (status "+std::to_string(cr)+", "+a->nvcompPath+")"+
                                   nvcompCannotRunHint(cr, "compress"));
             }
             if(prof) a->cuEventRecord(p.ev[4], s);
@@ -1017,7 +1017,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             const int32_t* status = reinterpret_cast<const int32_t*>(res+(p.resAt[1]-p.resAt[0]));
             const uint32_t* nonzero = reinterpret_cast<const uint32_t*>(res+(p.resAt[2]-p.resAt[0]));
             for(uint64_t i = 0; i < nst; i++){
-                if(status[i]) throw Fail("nvCOMP could not compress a chunk of "+fileName+" (status "+std::to_string(status[i])+")");
+                if(status[i]) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not compress a chunk of "+fileName+" (status "+std::to_string(status[i])+")");
             }
             // the copies (pieces of at most 64 KiB) that put the stored chunks together: from the
             // compressed streams (kind 0), the chunks put together (1) or the headers (2), after their
@@ -1130,7 +1130,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 a->cuMemGetInfo(&freeB, &totalB);
                 const uint64_t need = (opsBytes > sl.dopsBytes ? opsBytes : 0)+(total > sl.packedBytes ? total : 0);
                 if(freeB && need > freeB)
-                    throw Fail("Not enough GPU memory for this write ("+std::to_string(need >> 20)+" MiB more needed, "+
+                    throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this write ("+std::to_string(need >> 20)+" MiB more needed, "+
                                std::to_string(freeB >> 20)+" MiB free): set CPPZARR_GPU_WRITE_PART_MB lower, or use smaller shards");
             }
             growDevice(a, sl.dops, sl.dopsBytes, std::max<uint64_t>(opsBytes, 16));
@@ -1141,7 +1141,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 CUdeviceptr ps = sl.dops+srcAt, pd = sl.dops+dstAt, pnn = sl.dops+nAt, pp = sl.dops+preAt, pk = sl.dops+kindAt;
                 CUdeviceptr comp = sl.comp, unc = sl.unc, ptab = sl.dops+tabAt, out = sl.packed;
                 void* args[] = {&ps, &pd, &pnn, &pp, &pk, &comp, &unc, &ptab, &out};
-                if(np > 0x7fffffffULL) throw Fail("Too many chunks in one part of a GPU write: set CPPZARR_GPU_WRITE_PART_MB lower");
+                if(np > 0x7fffffffULL) throw Fail(CPPZARR_GPU_ERROR_PREFIX "Too many chunks in one part of a GPU write: set CPPZARR_GPU_WRITE_PART_MB lower");
                 ck(a, a->cuLaunchKernel(cx->pack, (unsigned)np, 1, 1, 256, 1, 1, 0, s, args, nullptr), "cuLaunchKernel (pack)");
             }
             if(na){
@@ -1320,16 +1320,14 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         std::string err = e.what();
         release();
         // (the write's GPU work may still run: said first, with how many of its sets of buffers were set aside)
-        if(!lostWhy.empty()){
-            if(!saysWorkMayRun(err)) err = lostWhy+": "+err;
-            err += " (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAside)+" of its 2 sets of GPU buffers set aside)";
-        }
+        err = gpuCallError(err, lostWhy);
+        if(!lostWhy.empty()) err += " (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAside)+" of its 2 sets of GPU buffers set aside)";
         Zarr.set_errString(err+"\n");
         return 1;
     }
     release();
     if(!lostWhy.empty()){
-        Zarr.set_errString(lostWhy+" (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAside)+" of its 2 sets of GPU buffers set aside)\n");
+        Zarr.set_errString(gpuText(lostWhy)+" (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAside)+" of its 2 sets of GPU buffers set aside)\n");
         return 1;
     }
     return 0;

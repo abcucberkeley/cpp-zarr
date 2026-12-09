@@ -83,7 +83,7 @@ std::vector<std::unique_ptr<Ctx>> ctxs;
 }  // namespace
 
 void ck(const Api* a, CUresult r, const char* what){
-    if(r) throw Fail(std::string(what)+": "+errorText(a, r));
+    if(r) throw Fail(gpuText(std::string(what)+": "+errorText(a, r)));
 }
 
 // Whether the context's kernels and buffers are still its own: not after it was reset or
@@ -133,7 +133,7 @@ Ctx& context(const Api* a, CUcontext c){
            !a->cuDeviceGetAttribute(&ccMinor, 76 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */, d)) x->cc = ccMajor*10+ccMinor;
         if(x->cc > 0 && x->cc < 70){
             if(x->sentinel) a->cuMemFree(x->sentinel);
-            throw Fail(oldGpuText(x->cc));
+            throw Fail(gpuText(oldGpuText(x->cc)));
         }
     }
     std::string ptx;
@@ -142,7 +142,7 @@ Ctx& context(const Api* a, CUcontext c){
     int opts[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */};
     void* vals[2] = {log, (void*)(uintptr_t)sizeof(log)};
     const CUresult r = a->cuModuleLoadDataEx(&x->mod, ptx.c_str(), 2, opts, vals);
-    if(r) throw Fail("The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
+    if(r) throw Fail(CPPZARR_GPU_ERROR_PREFIX "The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
                      "): the NVIDIA driver may be too old");
     ck(a, a->cuModuleGetFunction(&x->scatter32, x->mod, "cz_scatter32"), "cuModuleGetFunction");
     ck(a, a->cuModuleGetFunction(&x->scatter64, x->mod, "cz_scatter64"), "cuModuleGetFunction");

@@ -865,7 +865,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     std::string why;
     const Api* a = api(&why);
     if(!a){
-        errString = "GPU reads are not available: "+why;
+        errString = gpuText("GPU reads are not available: "+why);
         return 1;
     }
     if(regionsIn.empty()) return 0;
@@ -993,7 +993,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         pushed = true;
         cx = &context(a, ctx);
         // (set-aside work of an earlier call that this call's work would wait behind: see lostWorkBlocks)
-        if(lostWorkBlocks(a, *cx, (CUstream)stream)) throw Fail(lostWorkText());
+        if(lostWorkBlocks(a, *cx, (CUstream)stream)) throw Fail(gpuText(lostWorkText()));
         // (before any of the read's work on the stream: see timeout)
         ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
         ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
@@ -1107,7 +1107,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         if(gdsWanted > 0 || (gdsWanted < 0 && nvidiaFsLoaded())){
             std::string w;
             cf = cufile(&w);
-            if(!cf && gdsWanted > 0) throw Fail("GPUDirect Storage was asked for (CPPZARR_GDS=1), but "+w);
+            if(!cf && gdsWanted > 0) throw Fail(gpuText("GPUDirect Storage was asked for (CPPZARR_GDS=1), but "+w));
         }
         if(cf){
             std::lock_guard<std::mutex> g(cx->m);
@@ -1314,7 +1314,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                         every = every && gpuCodec[k];
                     }
                     if(!nvHave){
-                        if(strict) throw Fail("CPPZARR_GPU_STRICT is set, and chunks of "+P.regions[first->region].z->get_fileName()+
+                        if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and chunks of "+P.regions[first->region].z->get_fileName()+
                                               " would be decompressed on the CPU: nvCOMP is not available ("+nvWhy+")");
                         a->noteNoNvcomp(nvWhy);
                     }
@@ -1395,7 +1395,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 const Block &b = blocks[i];
                 bsrc[i] = b.storedAt >= 0 ? ((uint64_t)b.storedAt | (uint64_t(1) << 63)) : decAt[i];
                 bfirst[i] = b.first;
-                if(b.nelem > 0xffffffffULL) throw Fail("A chunk block of more than 4G elements is not supported on the GPU");
+                if(b.nelem > 0xffffffffULL) throw Fail(CPPZARR_GPU_ERROR_PREFIX "A chunk block of more than 4G elements is not supported on the GPU");
                 bnel[i] = (uint32_t)b.nelem;
                 bchunk[i] = b.chunk;
                 bflags[i] = b.shuffled ? 1 : 0;
@@ -1464,7 +1464,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 a->cuMemGetInfo(&freeB, &totalB);
                 const uint64_t need = (total > slot.compBytes ? total : 0)+(decTotal > slot.decBytes ? decTotal : 0);
                 if(freeB && need > freeB)
-                    throw Fail("Not enough GPU memory for this read ("+std::to_string(need >> 20)+" MiB more needed, "+
+                    throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this read ("+std::to_string(need >> 20)+" MiB more needed, "+
                                std::to_string(freeB >> 20)+" MiB free): read fewer regions at a time");
             }
             queued = true;
@@ -1504,13 +1504,13 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 NvcompOpts o{};
                 size_t tb = 0;
                 const int tr = a->nv.tempSize6[k] ? a->nv.tempSize6[k](n, maxOut, o, &tb, totOut, s) : a->nv.tempSize5[k](n, maxOut, o, &tb, totOut);
-                if(tr) throw Fail("nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
+                if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
                 growDevice(a, slot.temp, slot.tempBytes, std::max<size_t>(tb, 16));
                 const int dr = a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
                                                      (const size_t*)(uintptr_t)(comp+where["cap"+kn]), (size_t*)(uintptr_t)got, n,
                                                      (void*)(uintptr_t)slot.temp, slot.tempBytes, (void* const*)(uintptr_t)outp, o,
                                                      (int*)(uintptr_t)st, s);
-                if(dr) throw Fail("nvCOMP could not start decompressing (status "+std::to_string(dr)+", "+a->nvcompPath+")"+
+                if(dr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start decompressing (status "+std::to_string(dr)+", "+a->nvcompPath+")"+
                                   nvcompCannotRunHint(dr, "decompress"));
                 CUdeviceptr pst = st, pgot = got, pcap = comp+where["cap"+kn], pck = ck_;
                 void* cargs[] = {&pst, &pgot, &pcap, &nn, &pck};
@@ -1535,7 +1535,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 void* args[] = {&pbsrc, &pbnel, &pbfirst, &pbchunk, &pbflags, &pcreg, &pcorg, &prout, &prshape, &prstride,
                                 &pgdims, &pgaxes, &phost, &pdec, &nd, &tsv, &sw, &wd};
                 const uint64_t nblk = b1-b0;
-                if(nblk > 0x7fffffffULL) throw Fail("Too many chunk blocks for one GPU read: read fewer regions at a time");
+                if(nblk > 0x7fffffffULL) throw Fail(CPPZARR_GPU_ERROR_PREFIX "Too many chunk blocks for one GPU read: read fewer regions at a time");
                 ck(a, a->cuLaunchKernel(ce < 0xffffffffULL ? cx->scatter32 : cx->scatter64, (unsigned)nblk, 1, 1, 256, 1, 1, 0, s, args, nullptr),
                    "cuLaunchKernel (scatter)");
             }
@@ -1593,14 +1593,14 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     catch(const std::exception &e){
         errString = e.what();
         fail();
-        if(!lostWhy.empty() && !saysWorkMayRun(errString)) errString = lostWhy+": "+errString;
+        errString = gpuCallError(errString, lostWhy);
         if(callerDone) a->cuEventDestroy(callerDone);
         return 1;
     }
     catch(const std::string &e){
         errString = e;
         fail();
-        if(!lostWhy.empty() && !saysWorkMayRun(errString)) errString = lostWhy+": "+errString;
+        errString = gpuCallError(errString, lostWhy);
         if(callerDone) a->cuEventDestroy(callerDone);
         return 1;
     }

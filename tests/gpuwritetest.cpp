@@ -581,7 +581,7 @@ int main(int argc, char** argv){
             total++;
             std::string err;
             const uint8_t r = writeIt(err);
-            const bool said = r && saysWorkMayRun(err) && err.find("the GPU did not finish this write within CPPZARR_GPU_TIMEOUT (1e-06 s); "
+            const bool said = r && saysWorkMayRun(err) && err.find("GPU: the GPU did not finish this write within CPPZARR_GPU_TIMEOUT (1e-06 s); "
                                                                    "its work may still read the data") == 0 &&
                               err.find("of its 2 sets of GPU buffers set aside)") != std::string::npos;
             if(!said) fail("write with a timeout of 1 us", r ? err : "it did not fail");

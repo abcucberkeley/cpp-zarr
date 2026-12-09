@@ -218,6 +218,16 @@ int main(int argc, char** argv){
             printf("FAIL  gpuZarrNvcompVersion without a GPU: \"%s\" (\"%s\"), where gpuReadAvailable said: %s\n", version.c_str(), nvWhy.c_str(), why.c_str());
             return 1;
         }
+        // (and a read fails as a GPU error: CPPZARR_GPU_ERROR_PREFIX)
+        {
+            zarr Z;
+            std::vector<GpuRegion> regions{{&Z, {0}, {1}, (void*)(uintptr_t)0x1000}};
+            std::string err;
+            if(!gpuReadZarr(regions, true, nullptr, 1, err) || err.rfind(CPPZARR_GPU_ERROR_PREFIX "GPU reads are not available: "+why, 0) != 0){
+                printf("FAIL  a GPU read without a GPU: \"%s\", where gpuReadAvailable said: %s\n", err.c_str(), why.c_str());
+                return 1;
+            }
+        }
         printf("GPU tests skipped: %s\n", why.c_str());
         return 0;
     }
@@ -479,6 +489,8 @@ int main(int argc, char** argv){
                 failures++;
             }
             if(gpuFailed){ errors++; printf("damaged %s: %s\n", pick, err.c_str()); }
+            // (damaged data is no failure of the GPU path: its error does not start with CPPZARR_GPU_ERROR_PREFIX)
+            if(gpuFailed && isGpuText(err)){ printf("FAIL  damaged %s: reported as a GPU error: %s\n", pick, err.c_str()); failures++; }
         }
         total++;
         if(!errors){ printf("FAIL  no damaged chunk gave an error\n"); failures++; }
@@ -564,7 +576,7 @@ int main(int argc, char** argv){
             ck(A->cuMemAlloc(&kept, bytes), "cuMemAlloc");
             std::string err;
             const uint8_t r = readInto(kept, st, err);
-            const bool said = r && saysWorkMayRun(err) && err.find("the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (1e-06 s); "
+            const bool said = r && saysWorkMayRun(err) && err.find("GPU: the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (1e-06 s); "
                                                                    "its work may still write into out") == 0;
             if(!said){ printf("FAIL  read with a timeout of 1 us: %s\n", r ? err.c_str() : "it did not fail"); failures++; }
             else printf("ok    read with a timeout of 1 us: %s\n", err.substr(0, 120).c_str());

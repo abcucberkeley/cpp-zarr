@@ -401,7 +401,7 @@ int main(int argc, char** argv){
         writes("gzip", true, "strict: a write of a gzip array");
         writes("none", false, "strict: a write of an uncompressed array");
         auto named = [](const std::string &e){
-            return e.find("CPPZARR_GPU_STRICT") != std::string::npos && e.find("nvCOMP is not available") != std::string::npos &&
+            return e.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) == 0 && e.find("CPPZARR_GPU_STRICT") != std::string::npos && e.find("nvCOMP is not available") != std::string::npos &&
                    e.find("CPPZARR_NVCOMP=0") != std::string::npos;
         };
         for(const char* k : {"zstd", "lz4", "zstdcodec", "gzip"}){

@@ -1961,16 +1961,192 @@ print(json.dumps(res))
             good = why != '' and nv == (None, why)
             print(f"gpu_nvcomp_version() without a GPU  {'OK' if good else f'FAIL ({nv!r}, where gpu_available() said {why!r})'}")
             ok = ok and good
+            ok = ok and test_gpu_error_without_gpu(tmp, why)
         print(f"reading into GPU memory  skipped ({why or 'no CuPy or PyTorch'})")
         print(f"writing from GPU memory  skipped ({why or 'no CuPy or PyTorch'})")
     else:
         ok = ok and test_gpu(tmp, rng, libs)
         ok = ok and test_gpu_write(tmp, rng, libs)
         ok = ok and test_gpu_nvcomp(tmp, rng, libs)
+        ok = ok and test_gpu_errors(tmp, rng, libs)
 
     if not ok:
         sys.exit("cppzarr Python round-trip test FAILED")
     print("cppzarr Python round-trip tests PASSED")
+
+
+class _FakeGpuArray:
+    # An object that says it is GPU memory (__cuda_array_interface__), for the errors of GPU reads and writes where
+    # none can run
+    def __init__(self, shape):
+        self.__cuda_array_interface__ = {'shape': tuple(shape), 'typestr': '<u2', 'data': (4096, False), 'version': 3,
+                                         'strides': None}
+        self.shape, self.ndim, self.dtype = tuple(shape), len(shape), np.dtype('<u2')
+
+
+def test_gpu_error_without_gpu(tmp, why):
+    """Without a GPU, a read into GPU memory and a write from it raise cppzarr.GpuError (a RuntimeError, with
+    work_may_still_run False) that gives gpu_available()'s reason"""
+    good = True
+    path = os.path.join(tmp, 'gpu_err_nogpu.zarr')
+    cppzarr.write_zarr(path, np.zeros((8, 8, 8), dtype=np.uint16), chunks=[4, 4, 4])
+    for what, call in (('read', lambda: cppzarr.read_zarr(path, out=_FakeGpuArray((8, 8, 8)))),
+                       ('write', lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_nogpu_w.zarr'), _FakeGpuArray((8, 8, 8))))):
+        try:
+            call()
+            good = False
+            print(f'  a GPU {what} without a GPU did not fail')
+        except cppzarr.GpuError as e:
+            if not (isinstance(e, RuntimeError) and e.work_may_still_run is False and str(e).startswith('GPU: ') and why in str(e)):
+                good = False
+                print(f'  a GPU {what} without a GPU: {e!r}, work_may_still_run {e.work_may_still_run}')
+        except Exception as e:
+            good = False
+            print(f'  a GPU {what} without a GPU raised {type(e).__name__}: {e}')
+    print(f"GPU errors without a GPU (cppzarr.GpuError)  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_errors(tmp, rng, libs):
+    """The errors of GPU reads and writes: cppzarr.GpuError (a RuntimeError) where the GPU path could not run, with
+    work_may_still_run exactly when the call returned while its GPU work may still run, and that memory kept:
+    a read and a write with CPPZARR_GPU_TIMEOUT of 1 us (work_may_still_run True, the outputs and the data kept), a
+    read and a write of zstd in strict mode without nvCOMP (False), a read and a write in a child made by fork() after
+    the parent used CUDA (False); a damaged chunk is a plain RuntimeError, no GpuError"""
+    import cupy
+    good = True
+    from cppzarr import cppzarrwrappers as w
+    shape = (256, 256, 512)
+    data = ((np.arange(np.prod(shape), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
+    path = os.path.join(tmp, 'gpu_err_big.zarr')
+    cppzarr.write_zarr(path, data, cname='zstd', chunks=[64, 64, 64])
+    sync = cupy.cuda.Stream.null.synchronize
+
+    def expect(label, call, work):
+        nonlocal good
+        try:
+            call()
+            good = False
+            print(f'  {label}: no error')
+        except cppzarr.GpuError as e:
+            if e.work_may_still_run is not work or not str(e).startswith('GPU: '):
+                good = False
+                print(f'  {label}: work_may_still_run {e.work_may_still_run}, {str(e)[:300]}')
+        except Exception as e:
+            good = False
+            print(f'  {label}: {type(e).__name__}: {str(e)[:300]}')
+        sync()
+
+    old = os.environ.get('CPPZARR_GPU_TIMEOUT')
+    kept = len(w._kept_after_lost_work)
+    os.environ['CPPZARR_GPU_TIMEOUT'] = '0.000001'
+    try:
+        expect('a read with a timeout of 1 us', lambda: cppzarr.read_zarr(path, gpu=True), True)
+        read_kept = len(w._kept_after_lost_work) - kept
+        g = cupy.asarray(np.asfortranarray(data))
+        expect('a write with a timeout of 1 us', lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_w.zarr'), g, cname='zstd',
+                                                                              chunks=[64, 64, 64]), True)
+        write_kept = len(w._kept_after_lost_work) - kept - read_kept
+    finally:
+        if old is None:
+            os.environ.pop('CPPZARR_GPU_TIMEOUT', None)
+        else:
+            os.environ['CPPZARR_GPU_TIMEOUT'] = old
+    if read_kept != 1 or write_kept != 1:
+        good = False
+        print(f'  kept after the timeouts: {read_kept} outputs of the read and {write_kept} data of the write (1 and 1 expected)')
+    # (the next read is right)
+    if not np.array_equal(cppzarr.read_zarr(path, gpu=True).get(), data):
+        good = False
+        print('  the read after the timeouts differs')
+    # (a damaged chunk: a plain RuntimeError)
+    bad = os.path.join(tmp, 'gpu_err_bad.zarr')
+    cppzarr.write_zarr(bad, data[:64, :64, :64], cname='zstd', chunks=[64, 64, 64])
+    chunk = [os.path.join(r, n) for r, _, ns in os.walk(bad) for n in ns if not n.startswith('.')][0]
+    # (cut to half its length: a stored chunk shorter than its header says, found before the GPU runs)
+    with open(chunk, 'r+b') as f:
+        f.truncate(os.path.getsize(chunk) // 2)
+    try:
+        cppzarr.read_zarr(bad, gpu=True)
+        good = False
+        print('  a damaged chunk: no error')
+    except cppzarr.GpuError as e:
+        good = False
+        print(f'  a damaged chunk raised GpuError: {e}')
+    except RuntimeError:
+        pass
+    sync()
+    # (each in a process of its own: strict mode without nvCOMP; CUDA hidden, where gpu=True's CuPy array cannot be
+    # made; a region too big for the GPU's memory; and a child made by fork() after the parent used CUDA through CuPy
+    # and PyTorch, with objects that say they are GPU memory and with real CuPy arrays and PyTorch tensors: each a
+    # GpuError with work_may_still_run False)
+    code = r"""
+import json, os, sys
+import numpy as np, cppzarr
+case, path, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+def attempt(call):
+    try:
+        call()
+        return 'no error'
+    except cppzarr.GpuError as e:
+        return ['GpuError', e.work_may_still_run, str(e)[:200]]
+    except Exception as e:
+        return [type(e).__name__, str(e)[:200]]
+if case == 'hidden':
+    print(json.dumps([attempt(lambda: cppzarr.read_zarr(path, gpu=True))]))
+    sys.exit(0)
+import cupy, torch
+g = cupy.zeros((64, 64, 64), dtype=cupy.uint16)
+t = torch.zeros((64, 64, 64), dtype=torch.int16, device='cuda')
+if case == 'strict':
+    r = [attempt(lambda: cppzarr.read_zarr(path, gpu=True)), attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_s.zarr'), g + 1, cname='zstd'))]
+    print(json.dumps(r))
+elif case == 'big':
+    huge = os.path.join(tmp, 'gpu_err_huge.zarr')
+    cppzarr.create_zarr(huge, (400000, 400000, 1), 'uint16', chunks=[4096, 4096, 1])
+    print(json.dumps([attempt(lambda: cppzarr.read_zarr(huge, gpu=True)),
+                      attempt(lambda: cppzarr.read_zarr_batch([(huge, [0, 0, 0], [400000, 400000, 1])], gpu=True))]))
+else:
+    cppzarr.read_zarr(path, gpu=True)
+    rd, wr = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(rd)
+        class Fake:
+            def __init__(self, shape):
+                self.__cuda_array_interface__ = {'shape': shape, 'typestr': '<u2', 'data': (4096, False), 'version': 3, 'strides': None}
+                self.shape, self.ndim, self.dtype = shape, len(shape), np.dtype('<u2')
+        r = [attempt(lambda: cppzarr.read_zarr(path, out=Fake((256, 256, 512)))),
+             attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_f.zarr'), Fake((8, 8, 8)))),
+             attempt(lambda: cppzarr.read_zarr(path, gpu=True)),
+             attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_fc.zarr'), g)),
+             attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_ft.zarr'), t))]
+        os.write(wr, json.dumps(r).encode())
+        os._exit(0)
+    os.close(wr)
+    print(os.read(rd, 100000).decode())
+    os.waitpid(pid, 0)
+"""
+    for case, more in (('strict', dict(CPPZARR_NVCOMP='0', CPPZARR_GPU_STRICT='1')), ('hidden', dict(CUDA_VISIBLE_DEVICES='')),
+                       ('big', {}), ('fork', {})):
+        env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_NVCOMP', 'CPPZARR_GPU_STRICT', 'CPPZARR_GPU_TIMEOUT')}
+        env.update(more)
+        child = subprocess.run([sys.executable, '-c', code, case, path, tmp], env=env, capture_output=True, text=True)
+        try:
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            good = False
+            print(f'  {case}: the child failed ({child.returncode}): {child.stderr[-600:]}')
+            continue
+        # (what each message must name: the strict mode's variable, the fork message for the calls that reach the
+        # library in a forked child; CuPy's and PyTorch's own failures say theirs)
+        want = {'strict': ['CPPZARR_GPU_STRICT'] * 2, 'hidden': [''], 'big': [''] * 2, 'fork': ['fork()', 'fork()', '', '', '']}[case]
+        if len(r) != len(want) or not all(isinstance(x, list) and x[0] == 'GpuError' and x[1] is False and x[2].startswith('GPU: ') and w in x[2]
+                                          for x, w in zip(r, want)):
+            good = False
+            print(f'  {case}: {r}')
+    print(f"GPU errors (cppzarr.GpuError: timeouts, strict, CUDA hidden, too big, fork; a damaged chunk not)  {'OK' if good else 'FAIL'}")
+    return good
 
 
 def test_gpu(tmp, rng, libs):

@@ -295,7 +295,16 @@ that work has ended, a GPU read or write whose work would queue behind it (on th
 either stream is the legacy default stream, as MATLAB's and Python's default stream are) fails at once
 saying that earlier GPU work "has not finished"; one on another non-blocking stream runs. The time limit
 does not count the caller's own work queued on the stream before the call; buffer allocations, and with
-GPUDirect Storage (nvidia-fs, or CPPZARR_GDS=1) the library's own copies, can still wait without a limit. Arrays with checksums (Zarr v3's
+GPUDirect Storage (nvidia-fs, or CPPZARR_GDS=1) the library's own copies, can still wait without a limit.
+A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
+than compute capability 7.0, a CUDA error, too little GPU memory, a timeout, earlier GPU work that has not
+finished, CPPZARR_GPU_STRICT=1 without a usable nvCOMP, a child made by fork() after the parent used CUDA,
+a region beyond the GPU path's own size limits) raises `cppzarr.GpuError`, a RuntimeError whose message
+starts with "GPU: " (in MATLAB, the identifier zarr:gpuError): the same data may well read or write on the
+CPU. Errors about the data, such as a damaged chunk, stay RuntimeErrors, but damaged data that makes nvCOMP
+fail with a CUDA error or hang comes back as a GpuError (a timeout, or a CUDA error), which a read on the
+CPU then reports as the damage it is. Its `work_may_still_run` is True when the call's GPU work may still
+use the memory, as above: then `out` must not be reused, even for a read on the CPU. Arrays with checksums (Zarr v3's
 crc32c codec) are checked on the CPU before anything goes to the GPU. For GPU reads, num_threads
 sets the threads that prepare the chunks; the files are read with at least 128 threads at once
 (CPPZARR_GPU_READS), since reading mostly waits on the storage.

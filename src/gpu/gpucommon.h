@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 #include "cudaapi.h"
+#include "../gpureadzarr.h"
 
 namespace czcuda {
 
@@ -189,6 +190,10 @@ static inline bool nvcompRunsOn(const Api* a, const int cc, std::string &why){
     return false;
 }
 
+// A failure of the GPU path itself (see CPPZARR_GPU_ERROR_PREFIX): m with that prefix; and whether a message has it
+static inline std::string gpuText(const std::string &m){ return CPPZARR_GPU_ERROR_PREFIX+m; }
+static inline bool isGpuText(const std::string &m){ return m.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) == 0; }
+
 // The error of a read or write ("read", "write") whose GPU work did not finish within timeout seconds: it starts with
 // "the GPU did not finish this <what> within CPPZARR_GPU_TIMEOUT (<timeout> s); its work may still write into out" (a
 // write: "read the data"), the words cpp-tiff's reads and writes use, so that callers can match them
@@ -215,6 +220,18 @@ static inline std::string unconfirmedText(const char* what, const std::string &c
 static inline bool saysWorkMayRun(const std::string &message){
     return message.find("its work may still write into out") != std::string::npos ||
            message.find("its work may still read the data") != std::string::npos;
+}
+
+// The error a GPU read or write returns: err, after "<lostWhy>: " when the call's GPU work may still run (lostWhy
+// set) and err does not say so already, with CPPZARR_GPU_ERROR_PREFIX in front when err had it or lostWhy is set
+static inline std::string gpuCallError(std::string err, const std::string &lostWhy){
+    bool gpu = !lostWhy.empty();
+    if(isGpuText(err)){
+        gpu = true;
+        err.erase(0, std::strlen(CPPZARR_GPU_ERROR_PREFIX));
+    }
+    if(!lostWhy.empty() && !saysWorkMayRun(err)) err = lostWhy+": "+err;
+    return gpu ? gpuText(err) : err;
 }
 
 // Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit) with timeoutText, and with

@@ -9,6 +9,14 @@
 #include "mex.h"
 #include "../src/gpureadzarr.h"
 
+// The identifier of a MATLAB error of a GPU read or write that failed because the GPU path could not run (an error
+// that starts with CPPZARR_GPU_ERROR_PREFIX, see gpureadzarr.h): the one the GPU functions have given since they came
+// for no GPU MATLAB can use and GPU reads or writes not available; others keep theirs (other)
+#define CPPZARR_MEX_GPU_ERROR_ID "zarr:gpuError"
+static inline const char* mexErrorId(const std::string &err, const char* other){
+    return err.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) == 0 ? CPPZARR_MEX_GPU_ERROR_ID : other;
+}
+
 static inline void mexWarnNoNvcompOnce(){
     std::string version, why;
     if(gpuZarrNvcompVersion(version, why, false) || why.empty()) return;
