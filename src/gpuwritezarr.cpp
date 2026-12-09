@@ -455,17 +455,57 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     bool pushed = false;
     Ctx* cx = nullptr;
     std::vector<WriteSlot*> slots;
+    // (whether work of the write was queued on each slot's buffers: a slot whose work may still run is set aside)
+    std::vector<uint8_t> slotUsed(2, 0);
     std::deque<Part> parts;
-    // At the end, and after an error: the GPU work queued so far ends before the slots are given
-    // back, and the context is popped
+    // The time limit of the write's own GPU work (CPPZARR_GPU_TIMEOUT: by default 30 s and 1 s per 50 MB of the
+    // write's data, 0 for none), timed from when the work the caller queued on the stream before the call is done
+    // (callerDone, recorded as the call starts); lostWhy: why the write's GPU work may still run when the call
+    // returns (a timeout, or a wait that ended in a CUDA error), which then starts its error
+    uint64_t dataBytes = ts;
+    for(uint64_t d = 0; d < nDims; d++) dataBytes *= writeShape[d];
+    const double timeout = gpuTimeout(a, 30.0+(double)dataBytes/50e6);
+    CUevent callerDone = nullptr;
+    std::string lostWhy;
+    // (whether the write has queued work on the stream: without, an error waits for nothing)
+    bool queued = false;
+    // Waits for the write's GPU work up to ev (lostWhy set when it may still run)
+    auto wait = [&](CUevent ev){
+        try{ waitFor(a, ev, timeout, "write", callerDone); }
+        catch(const std::exception &e){
+            lostWhy = e.what();
+            throw;
+        }
+    };
+    int setAside = 0;
+    // At the end, and after an error: the GPU work queued so far ends before the slots are given back, waited for
+    // with the same limit (never without one): if it does not end in time, or the wait ends in a CUDA error, the
+    // slots it used are set aside for good. The context is popped.
     auto release = [&](){
-        if(pushed) a->cuStreamSynchronize(s);
+        if(pushed && queued && lostWhy.empty()){
+            CUevent end = nullptr;
+            CUresult r = a->cuEventCreate(&end, 0x2 /* CU_EVENT_DISABLE_TIMING */);
+            if(!r) r = a->cuEventRecord(end, s);
+            if(r) lostWhy = unconfirmedText("write", errorText(a, r));
+            else{
+                try{ waitFor(a, end, timeout, "write", callerDone); }
+                catch(const std::exception &e){ lostWhy = e.what(); }
+            }
+            if(end) a->cuEventDestroy(end);
+        }
         for(auto &p : parts) for(CUevent &e : p.ev) if(e){ a->cuEventDestroy(e); e = nullptr; }
         if(cx){
             std::lock_guard<std::mutex> g(cx->m);
-            for(WriteSlot* sl : slots) sl->busy = false;
+            for(size_t i = 0; i < slots.size(); i++){
+                if(!lostWhy.empty() && slotUsed[i]){
+                    setAsideWrite(a, *slots[i], s);
+                    setAside++;
+                }
+                else slots[i]->busy = false;
+            }
         }
         slots.clear();
+        if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
         if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }
         pushed = false;
     };
@@ -476,6 +516,11 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         CUcontext ctx = nullptr;
         ck(a, a->cuCtxGetCurrent(&ctx), "cuCtxGetCurrent");
         cx = &context(a, ctx);
+        // (set-aside work of an earlier call that this call's work would wait behind: see lostWorkBlocks)
+        if(lostWorkBlocks(a, *cx, s)) throw Fail(lostWorkText());
+        // (before any of the write's work on the stream: see timeout)
+        ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+        ck(a, a->cuEventRecord(callerDone, s), "cuEventRecord");
         slots.push_back(&takeWriteSlot(*cx));
         slots.push_back(&takeWriteSlot(*cx));
 
@@ -609,6 +654,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                                  " MiB, through host memory: "+notOnGpu+")");
             const uint64_t per = std::max<uint64_t>(1, std::min<uint64_t>(depth, (uint64_t(256) << 20)/std::max<uint64_t>(plane*ts, 1)));
             WriteSlot &sl = *slots[0];
+            slotUsed[0] = 1;
+            queued = true;
             // (a slab is one chunk of the region's shape, k deep, with F order's storage order)
             std::vector<int64_t> g(geo);
             std::vector<int32_t> ax(saxis);
@@ -636,10 +683,24 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 memcpy(sl.hin+cbaseAt, &none, 8);
                 ck(a, a->cuMemcpyHtoDAsync(sl.din, sl.hin, tabBytes, s), "cuMemcpyHtoDAsync");
                 gather(sl.din, sl.din+corgAt, sl.din+coutAt, sl.din+cbaseAt, sl.din, sl.unc, sl.work, 1, plane*k, plane*k, 1, 0, 0, 0, 0, 0);
+                // (the slab put together, waited for with the write's time limit before its copy to host memory,
+                // which is pageable: a copy into pageable memory waits inside the driver, with no limit, for the
+                // work before it on the stream, and returns once it is done)
+                CUevent slab = nullptr;
+                ck(a, a->cuEventCreate(&slab, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+                try{
+                    ck(a, a->cuEventRecord(slab, s), "cuEventRecord");
+                    wait(slab);
+                }
+                catch(...){
+                    a->cuEventDestroy(slab);
+                    throw;
+                }
+                a->cuEventDestroy(slab);
                 ck(a, a->cuMemcpyDtoHAsync(host.get()+z0*plane*ts, sl.unc, plane*k*ts, s), "cuMemcpyDtoHAsync");
-                ck(a, a->cuStreamSynchronize(s), "cuStreamSynchronize");
             }
             release();
+            if(!lostWhy.empty()) throw Fail(lostWhy);
             std::vector<uint64_t> fStrides(nDims);
             uint64_t acc = 1;
             for(uint64_t d = 0; d < nDims; d++){ fStrides[d] = acc; acc *= writeShape[d]; }
@@ -749,6 +810,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         auto stageA = [&](Part &p, WriteSlot &sl){
             const double h0 = now();
             p.slot = &sl;
+            slotUsed[&sl == slots[0] ? 0 : 1] = 1;
+            queued = true;
             for(int64_t f = p.f0; f < p.f1; f++) if(touched[(size_t)f] == 1) p.chunks.push_back(f);
             p.local.assign((size_t)(p.f1-p.f0), -1);
             for(size_t i = 0; i < p.chunks.size(); i++) p.local[(size_t)(p.chunks[i]-p.f0)] = (int64_t)i;
@@ -945,7 +1008,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         auto stageB = [&](Part &p){
             WriteSlot &sl = *p.slot;
             const double w0 = now();
-            ck(a, a->cuEventSynchronize(p.ev[0]), "cuEventSynchronize");
+            wait(p.ev[0]);
             const double h0 = now();
             stats.wait += h0-w0;
             const uint64_t nch = p.chunks.size(), nst = p.nst;
@@ -1181,7 +1244,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         // parallelWriteZarr writes them (with its chunks' checksums, when the array has them)
         auto stageC = [&](Part &p){
             const double w0 = now();
-            ck(a, a->cuEventSynchronize(p.ev[1]), "cuEventSynchronize");
+            wait(p.ev[1]);
             const double c0 = now();
             stats.wait += c0-w0;
             if(prof){
@@ -1254,10 +1317,20 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         }
     }
     catch(const std::exception &e){
-        Zarr.set_errString(std::string(e.what())+"\n");
+        std::string err = e.what();
         release();
+        // (the write's GPU work may still run: said first, with how many of its sets of buffers were set aside)
+        if(!lostWhy.empty()){
+            if(!saysWorkMayRun(err)) err = lostWhy+": "+err;
+            err += " (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAside)+" of its 2 sets of GPU buffers set aside)";
+        }
+        Zarr.set_errString(err+"\n");
         return 1;
     }
     release();
+    if(!lostWhy.empty()){
+        Zarr.set_errString(lostWhy+" (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAside)+" of its 2 sets of GPU buffers set aside)\n");
+        return 1;
+    }
     return 0;
 }

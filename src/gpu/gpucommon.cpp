@@ -182,7 +182,7 @@ void releaseGpuBuffers(const Api* a){
             s->hostBytes = s->compBytes = s->decBytes = s->workBytes = s->tempBytes = 0;
         }
         for(auto &s : x->writeSlots){
-            if(s->busy) continue;
+            if(s->busy || s->lost) continue;
             for(CUdeviceptr* p : {&s->din, &s->unc, &s->comp, &s->work, &s->temp, &s->dops, &s->packed}) if(*p){ a->cuMemFree(*p); *p = 0; }
             for(uint8_t** p : {&s->hin, &s->hres, &s->hops, &s->hout}) if(*p){ a->cuMemFreeHost(*p); *p = nullptr; }
             s->hinBytes = s->hresBytes = s->hopsBytes = s->houtBytes = 0;
@@ -201,7 +201,7 @@ Slot& takeSlot(Ctx &c){
 
 WriteSlot& takeWriteSlot(Ctx &c){
     std::lock_guard<std::mutex> g(c.m);
-    for(auto &s : c.writeSlots) if(!s->busy){ s->busy = true; return *s; }
+    for(auto &s : c.writeSlots) if(!s->busy && !s->lost){ s->busy = true; return *s; }
     c.writeSlots.emplace_back(new WriteSlot());
     c.writeSlots.back()->busy = true;
     return *c.writeSlots.back();

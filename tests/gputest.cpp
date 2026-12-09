@@ -21,6 +21,7 @@
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
 #include "gpureadzarr.h"
+#include "gpuwritezarr.h"
 #include "helperfunctions.h"
 #include "parallelreadzarr.h"
 #include "parallelwritezarr.h"
@@ -625,6 +626,29 @@ int main(int argc, char** argv){
                     printf("FAIL  the next read on %s: %.2f s, %s\n", on.c_str(), sec, r ? err.c_str() : "it worked"); failures++;
                 }
                 else printf("ok    the next read on %s fails at once (%.3f s): %s\n", on.c_str(), sec, err.substr(0, 110).c_str());
+                // (and a write on it)
+                {
+                    total++;
+                    const std::string wp = dir+"/gpu_timeout_w.zarr";
+                    fs::remove_all(wp, ec);
+                    uint8_t w = 1;
+                    std::string werr;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    try{
+                        zarr Zw(wp, {64, 64, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+                        Zw.write_zarray();
+                        zarr Z(wp);
+                        Z.set_chunkInfo(zero, shape);
+                        w = gpuWriteZarr(Z, (const void*)(uintptr_t)d, zero, shape, shape, {1, 256, 65536}, 16, false, false, true, first);
+                        werr = Z.get_errString();
+                    }
+                    catch(const std::string &e){ werr = e; }
+                    const double wsec = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+                    if(!w || werr.find("has not finished") == std::string::npos || saysWorkMayRun(werr) || wsec > 0.5){
+                        printf("FAIL  a write on %s: %.2f s, %s\n", on.c_str(), wsec, w ? werr.c_str() : "it worked"); failures++;
+                    }
+                    else printf("ok    a write on %s fails at once too (%.3f s)\n", on.c_str(), wsec);
+                }
                 if(!legacy){
                     total++;
                     r = timed(newOut(), sb, err, sec);

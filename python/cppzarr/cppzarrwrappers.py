@@ -1010,7 +1010,11 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # __cuda_array_interface__): the chunks are put together and compressed on the GPU (nvCOMP:
     # pip install "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version) and their files written here, with the GPU work on stream
     # (a PyTorch or CuPy stream, or a CUDA stream handle; by default the data's library's current
-    # stream, where the work that made the data most likely went), done when this returns. The GPU compresses blosc's zstd and lz4 and the zstd codec at nvCOMP's one level
+    # stream, where the work that made the data most likely went), done when this returns. An error
+    # that says "its work may still read the data" (the write's GPU work did not finish within
+    # CPPZARR_GPU_TIMEOUT, or the wait for it ended in a CUDA error) returns while that work may still
+    # read the data: the data (and any copy made of it here) is then kept for the life of the process,
+    # and must not be changed or reused. The GPU compresses blosc's zstd and lz4 and the zstd codec at nvCOMP's one level
     # of each, whatever clevel says (the chunks decode the same, and are about as small as at clevel
     # 1); arrays of other compressors are written from a copy of the data in host memory.
     # A region written into an existing array of another data type is converted to it as the MATLAB writer
@@ -1021,6 +1025,7 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # chunk). sparse: chunks whose values are all zero are left out (and an existing file of one deleted), as
     # missing chunks read as zeros; False writes them too.
     file_name = _path(file_name)
+    given = data
     gpu = _cuda_data(data) is not None
     if gpu:
         _find_nvcomp()
@@ -1091,9 +1096,17 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
         raise Exception(f'The region from start_coords to end_coords does not match the data shape {tuple(data.shape)}')
     if gpu:
         ptr, typestr, shape, strides = _cuda_data(data)
-        pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords, cname, clevel, order,
-                                chunks, dimension_separator, crop, zarr_format, shards or [], _threads(num_threads),
-                                _stream_handle(stream if stream is not None else _current_stream(data)), bool(uuid), bool(sparse))
+        try:
+            pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords, cname, clevel,
+                                    order, chunks, dimension_separator, crop, zarr_format, shards or [], _threads(num_threads),
+                                    _stream_handle(stream if stream is not None else _current_stream(data)), bool(uuid),
+                                    bool(sparse))
+        except RuntimeError as e:
+            # (the write's GPU work may still read the data: the data given and any copy made of it here kept for the life
+            # of the process, so that no pool hands their memory on)
+            if _WORK_MAY_RUN[1] in str(e):
+                _kept_after_lost_work.extend([given] if data is given else [given, data])
+            raise
         return
     # The writer reads the array in place in any memory layout (C or F order, or a
     # strided view), so it is not converted. Only reversed or repeated axes

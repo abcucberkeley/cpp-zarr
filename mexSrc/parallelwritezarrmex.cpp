@@ -73,7 +73,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
         std::string why;
         if(!gpuWriteAvailable(why)) mexErrMsgIdAndTxt("zarr:gpuError","GPU writes are not available: %s",why.c_str());
     }
-    const MexGpuData gpuData(prhs[1]);
+    MexGpuData gpuData(prhs[1]);
     if(!gpuData.elems) mexErrMsgIdAndTxt("zarr:inputError","All input data axes must be of at least size 1");
 #else
     if(mxIsEmpty(prhs[1])) mexErrMsgIdAndTxt("zarr:inputError","All input data axes must be of at least size 1");
@@ -397,6 +397,17 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // zarrC is either a copy for data conversion or NULL
     free(zarrC);
 
+#ifdef CPPZARR_MEX_GPU
+    // (an error after which the write's GPU work may still read the data, see gpuwritezarr.h: its handle is kept,
+    // never destroyed, and this MEX file locked, so that MATLAB never hands its memory on while that work may still
+    // read it)
+    if(err && Zarr.get_errString().find("its work may still read the data") != std::string::npos){
+        static std::vector<const mxGPUArray*> keptAfterLostWork;
+        keptAfterLostWork.push_back(gpuData.g);
+        gpuData.g = nullptr;
+        mexLock();
+    }
+#endif
     if(err) mexErrMsgIdAndTxt("zarr:writeError",Zarr.get_errString().c_str());
 #ifdef CPPZARR_MEX_GPU
     // (once a session, a warning when chunks were compressed on the CPU for want of nvCOMP)

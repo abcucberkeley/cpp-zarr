@@ -328,6 +328,10 @@ host memory, and without nvCOMP every compressed array is, with the bytes `write
 memory. Several writes from as many threads at once overlap: the files of one are written while
 the GPU compresses another's. CPPZARR_GPU_WRITE_PART_MB (256) sets the most of a write the GPU works
 on at once (a bigger write goes in parts, the files of one written while the GPU works on the next).
+CPPZARR_GPU_TIMEOUT limits a write's wait for its own GPU work as a read's (30 s plus 1 s per 50 MB of
+the data by default); an error that says "its work may still read the data" returns while that work may
+still read the data, which must then be kept alive and not changed or reused (the Python wrapper keeps
+it, and any copy it made, for the life of the process).
 
 GPU reads and writes keep their GPU buffers (and pinned host memory) for the next call: after big
 ones, GB of GPU memory. `cppzarr.gpu_release_buffers()` frees them (in C++ gpuReleaseBuffers(), in

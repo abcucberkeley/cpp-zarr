@@ -72,6 +72,10 @@ struct Slot {
 // the stored chunks); GPU memory for the chunks put together, compressed and stored
 struct WriteSlot {
     bool busy = false;
+    bool lost = false;               // (its GPU work may still run: its buffers are not reused until it has ended)
+    CUevent lostDone = nullptr;      // (as Slot's)
+    CUstream lostStream = nullptr;
+    bool lostBlocking = true;
     uint8_t* hin = nullptr;
     uint8_t* hres = nullptr;
     uint8_t* hops = nullptr;
@@ -264,6 +268,19 @@ static inline void setAsideRead(const Api* a, Slot &sl, CUstream s){
     }
 }
 
+// As setAsideRead, for a write's slot
+static inline void setAsideWrite(const Api* a, WriteSlot &sl, CUstream s){
+    sl.lost = true;
+    sl.lostStream = s;
+    sl.lostBlocking = blockingStream(a, s);
+    if(sl.lostDone) return;
+    if(a->cuEventCreate(&sl.lostDone, 0x2 /* CU_EVENT_DISABLE_TIMING */)) sl.lostDone = nullptr;
+    else if(a->cuEventRecord(sl.lostDone, s)){
+        a->cuEventDestroy(sl.lostDone);
+        sl.lostDone = nullptr;
+    }
+}
+
 // The error of a call that lostWorkBlocks stops
 static inline std::string lostWorkText(){
     return "GPU work of an earlier cpp-zarr read or write on this GPU, set aside after it did not finish within "
@@ -277,22 +294,24 @@ static inline std::string lostWorkText(){
 // stream, or where one of the two streams is the legacy default stream and the other synchronizes with it. (Work
 // queued on a stream after lost work that never ends would wait for it with no limit: the clock of a call starts
 // once the work before it on its stream is done.) Slots without an event (its record failed) stay aside.
+template <typename S>
+static inline bool lostWorkOf(const Api* a, S &sl, CUstream s, bool &blocked){
+    if(!sl.lost || !sl.lostDone) return false;
+    if(a->cuEventQuery(sl.lostDone) == 0){
+        a->cuEventDestroy(sl.lostDone);
+        sl.lostDone = nullptr;
+        sl.lost = false;
+        sl.busy = false;
+        return false;
+    }
+    if(sl.lostStream == s || (legacyStream(s) && sl.lostBlocking) || (legacyStream(sl.lostStream) && blockingStream(a, s))) blocked = true;
+    return true;
+}
 static inline bool lostWorkBlocks(const Api* a, Ctx &c, CUstream s){
     std::lock_guard<std::mutex> g(c.m);
     bool blocked = false;
-    for(auto &sl : c.slots){
-        if(!sl->lost || !sl->lostDone) continue;
-        const CUresult q = a->cuEventQuery(sl->lostDone);
-        if(q == 0){
-            a->cuEventDestroy(sl->lostDone);
-            sl->lostDone = nullptr;
-            sl->lost = false;
-            sl->busy = false;
-            continue;
-        }
-        if(sl->lostStream == s || (legacyStream(s) && sl->lostBlocking) || (legacyStream(sl->lostStream) && blockingStream(a, s)))
-            blocked = true;
-    }
+    for(auto &sl : c.slots) lostWorkOf(a, *sl, s, blocked);
+    for(auto &sl : c.writeSlots) lostWorkOf(a, *sl, s, blocked);
     return blocked;
 }
 

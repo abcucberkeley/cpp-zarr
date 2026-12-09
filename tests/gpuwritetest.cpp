@@ -15,6 +15,7 @@
 // test says which nvCOMP it runs with, and fails if that is not what CPPZARR_TEST_NVCOMP_VERSION expects
 // ("none", or the start of a version such as 6.1). Usage: gpuWriteTest <scratch folder>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 #include <unistd.h>
 #endif
 #include "gpu/cudaapi.h"
+#include "gpu/gpucommon.h"
 #include "gpureadzarr.h"
 #include "gpuwritezarr.h"
 #include "helperfunctions.h"
@@ -510,6 +512,93 @@ int main(int argc, char** argv){
         bytesToo = false;
         printf("%d of %d checks of blosc block sizes matched (%d byte for byte)\n", (total-before)-(failures-failedBefore), total-before,
                byteChecks-bytesBefore);
+    }
+
+    // CPPZARR_GPU_TIMEOUT times the write's own GPU work only: a write on a stream where a kernel spins for 4 s
+    // first, with a limit of 1 s, writes the array; a write with a limit of 1 us fails saying that its work may still
+    // read the data (its buffers set aside), and the next write is right
+    {
+        const int before = total, failedBefore = failures;
+        static const char* spinPtx =
+            ".version 7.0\n.target sm_70\n.address_size 64\n"
+            ".visible .entry cz_test_spin(.param .u64 ns){\n"
+            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n"
+            " ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        CUmodule mod = nullptr;
+        CUfunction spin = nullptr;
+        CUstream st = nullptr;
+        ck(A->cuModuleLoadDataEx(&mod, spinPtx, 0, nullptr, nullptr), "cuModuleLoadDataEx (spin)");
+        ck(A->cuModuleGetFunction(&spin, mod, "cz_test_spin"), "cuModuleGetFunction (spin)");
+        ck(A->cuStreamCreate(&st, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+        // (64 MiB of uint16, 256 x 256 x 512 in F order, written as blosc zstd in 64^3 chunks)
+        const std::vector<uint64_t> tshape = {256, 256, 512}, zero = {0, 0, 0}, strides = {1, 256, 65536};
+        const uint64_t elems = 256*256*512, bytes = elems*2;
+        std::vector<uint16_t> data(elems);
+        for(uint64_t i = 0; i < elems; i++) data[i] = (uint16_t)((i/7) % 3000+((i*2654435761u) >> 28));
+        CUdeviceptr d = 0;
+        ck(A->cuMemAlloc(&d, bytes), "cuMemAlloc");
+        ck(A->cuMemcpyHtoDAsync(d, data.data(), bytes, st), "cuMemcpyHtoDAsync");
+        ck(A->cuStreamSynchronize(st), "cuStreamSynchronize");
+        const std::string path = dir+"/w_timeout.zarr";
+        auto writeIt = [&](std::string &err){
+            std::error_code ec;
+            fs::remove_all(path, ec);
+            try{
+                zarr Zw(path, {64, 64, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", tshape, 2, {0, 0, 0}, false, {1, 1, 1});
+                Zw.write_zarray();
+            }
+            catch(const std::string &e){ err = e; return (uint8_t)1; }
+            zarr Z(path);
+            Z.set_chunkInfo(zero, tshape);
+            const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)d, zero, tshape, tshape, strides, 16, false, false, true, st);
+            err = r ? Z.get_errString() : "";
+            return r;
+        };
+        auto right = [&](){
+            zarr Z(path);
+            std::vector<uint16_t> back(elems);
+            Z.set_chunkInfo(zero, tshape);
+            return !parallelReadZarr(Z, back.data(), zero, tshape, tshape, 16, true, false, false) && back == data;
+        };
+        const char* old = std::getenv("CPPZARR_GPU_TIMEOUT");
+        const std::string saved = old ? old : "";
+        setEnv("CPPZARR_GPU_TIMEOUT", "1");
+        {
+            total++;
+            unsigned long long ns = 4000000000ull;
+            void* args[] = {&ns};
+            ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, st, args, nullptr), "cuLaunchKernel (spin)");
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint8_t r = writeIt(err);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+            if(r || !right()) fail("write after a 4 s kernel on its stream, timeout 1 s", r ? err : "other data than written");
+            else printf("ok    write after a 4 s kernel on its stream, timeout 1 s: %.2f s, the data\n", sec);
+        }
+        setEnv("CPPZARR_GPU_TIMEOUT", "0.000001");
+        {
+            total++;
+            std::string err;
+            const uint8_t r = writeIt(err);
+            const bool said = r && saysWorkMayRun(err) && err.find("the GPU did not finish this write within CPPZARR_GPU_TIMEOUT (1e-06 s); "
+                                                                   "its work may still read the data") == 0 &&
+                              err.find("of its 2 sets of GPU buffers set aside)") != std::string::npos;
+            if(!said) fail("write with a timeout of 1 us", r ? err : "it did not fail");
+            else printf("ok    write with a timeout of 1 us: %s\n", err.substr(0, 120).c_str());
+            ck(A->cuStreamSynchronize(st), "cuStreamSynchronize");
+        }
+        setEnv("CPPZARR_GPU_TIMEOUT", saved.c_str());
+        {
+            total++;
+            std::string err;
+            const uint8_t r = writeIt(err);
+            if(r || !right()) fail("the write after the timeout", r ? err : "other data than written");
+        }
+        A->cuMemFree(d);
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        printf("%d of %d timeout checks passed\n", (total-before)-(failures-failedBefore), total-before);
     }
 
     // through host memory on purpose (CPPZARR_GPU_WRITE_HOST), for a codec the GPU compresses

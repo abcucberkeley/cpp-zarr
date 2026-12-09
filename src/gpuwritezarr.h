@@ -21,8 +21,10 @@
 // to compress on the GPU nvCOMP 5 or 6, loaded when a write would first compress with it. Linux for
 // now. Environment variables: CPPZARR_GPU_WRITE_PART_MB (a write goes to the GPU
 // in parts of at most this many MB of chunks, 256 by default, so that writing one part's files
-// overlaps the GPU's work on the next and the GPU's buffers stay small); CPPZARR_GPU_PROFILE (each
-// write prints where its time went to stderr).
+// overlaps the GPU's work on the next and the GPU's buffers stay small); CPPZARR_GPU_TIMEOUT
+// (seconds a write waits for its own GPU work before it fails, timed from when the work queued on its
+// stream before the call is done; 0 for no limit; by default 30 plus 1 per 50 MB of the write's data);
+// CPPZARR_GPU_PROFILE (each write prints where its time went to stderr).
 
 // Whether GPU writes can run here (as gpuReadAvailable: an NVIDIA GPU of compute capability 7.0 or newer
 // and a driver that works; nvCOMP is not needed for this); if not, why
@@ -35,7 +37,12 @@ bool gpuWriteAvailable(std::string &why);
 // Zarr's metadata is written (or read, for a crop write into an existing array) and
 // set_chunkInfo(startCoords, endCoords) called before, bits is the element size in bits, and
 // useUuid, crop and sparse mean what they mean there; the files are written with the call's
-// threads (OpenMP's, as for parallelWriteZarr).
+// threads (OpenMP's, as for parallelWriteZarr). An error that says "its work may still read the data"
+// (its GPU work did not finish within CPPZARR_GPU_TIMEOUT, "the GPU did not finish this write within
+// ...", or the wait for it ended in a CUDA error, "could not confirm that the GPU finished this write
+// ...") returns while that work may still read data: keep it alive and do not change or reuse it (the
+// write's GPU buffers in use are set aside for good). After any other error the write's GPU work has
+// finished.
 uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
                      const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
                      const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
