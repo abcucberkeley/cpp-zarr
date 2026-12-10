@@ -1,6 +1,8 @@
 # cpp-zarr
 An efficient parallel Zarr reader/writer that utilizes c-blosc/c-blosc2 and OpenMP.
 
+Coding agents (and people) building, testing or changing cpp-zarr: see [AGENTS.md](AGENTS.md).
+
 ## Arrays of any dimension
 Arrays with any number of dimensions, including 0D (a single value), can be read and written in F or C order. In Python the only limit is NumPy's (32 dimensions in NumPy 1.x, 64 in NumPy 2.x).
 1. Per-axis arguments take one value per axis: `bbox` is `[starts ends]`, and `chunks`, `start_coords`, and `end_coords` have one value for each axis

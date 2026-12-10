@@ -13,6 +13,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # AGENTS.md names only what the repository has, and names what it declares (see the script). A job of its
+  # own, so that a push that changes only AGENTS.md is checked in seconds too
+  agents-md:
+    name: AGENTS.md
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check AGENTS.md
+        run: python3 .github/scripts/check_agents_md.py
+
   cpp-python:
     name: C++ and Python (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
