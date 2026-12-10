@@ -1,2 +1,13 @@
 # Test arrays made by tests/make_test_arrays.py (zarr-python and TensorStore)
 tests/test_arrays/
+
+# Build and test outputs (CMake, build_mex.m, the Python module built in place, setup.py, CMake's unpacked libuuid)
+build/
+install/
+mex/
+__pycache__/
+python/cppzarr/cppzarr*.so
+python/cppzarr/cppzarr*.pyd
+python/build/
+python/*.egg-info/
+dependencies/libuuid-1.0.3/
