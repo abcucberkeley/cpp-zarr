@@ -113,6 +113,14 @@ def _contiguous(shape, strides):
     return ok(range(n - 1, -1, -1)), ok(range(n))
 
 
+def _cuda_interface(a, what):
+    # a's __cuda_array_interface__, or None when a has none. Reading it can call into CUDA (CuPy asks for its current
+    # stream), which fails in a child made by fork() after the parent used CUDA: such failures of the GPU library are
+    # raised as GpuError, as in _gpu_library_call
+    return _gpu_library_call(f'{what} could not be read as GPU memory',
+                             lambda: getattr(a, '__cuda_array_interface__', None))
+
+
 def _cuda_array(a):
     # (device pointer, data type, shape, C-contiguous, F-contiguous) of GPU memory a (a PyTorch
     # tensor on a CUDA device, or anything with __cuda_array_interface__, such as a CuPy
@@ -124,7 +132,7 @@ def _cuda_array(a):
         shape = tuple(int(v) for v in a.shape)
         c, f = _contiguous(shape, tuple(a.stride()))
         return int(a.data_ptr()), _TORCH_TYPES[name], shape, c, f
-    cai = getattr(a, '__cuda_array_interface__', None)
+    cai = _cuda_interface(a, 'out')
     if cai is None:
         return None
     shape = tuple(int(v) for v in cai['shape'])
@@ -153,7 +161,7 @@ def _cuda_data(a):
         if name not in _TORCH_TYPES:
             raise Exception(f'The data has the data type {a.dtype}, which cpp-zarr does not write')
         return int(a.data_ptr()), _TORCH_TYPES[name], tuple(int(v) for v in a.shape), tuple(int(v) for v in a.stride())
-    cai = getattr(a, '__cuda_array_interface__', None)
+    cai = _cuda_interface(a, 'the data')
     if cai is None:
         return None
     shape = tuple(int(v) for v in cai['shape'])
@@ -385,10 +393,10 @@ class GpuError(RuntimeError):
     reads and writes cannot run until it ends": such calls fail at once, touching no GPU memory, until it ends; if it
     never does, only a new process frees the GPU path), CPPZARR_GPU_STRICT=1 with nvCOMP not usable (a CUDA 13 build on an unsupported GPU
     or driver among them), a region beyond the GPU path's own size limits, or CuPy's or PyTorch's own failures in the
-    wrapper (making the CuPy array for gpu=True, finding the data's stream). The same data read or written on the
-    CPU may well work. Errors about the data (a damaged chunk, a file that cannot be read) and the arguments stay
-    plain RuntimeErrors or Exceptions, but damaged data that makes nvCOMP fail with a CUDA error or hang comes back
-    as a GpuError. The message starts with 'GPU: '.
+    wrapper (making the CuPy array for gpu=True, reading out's or the data's __cuda_array_interface__, finding the
+    data's stream). The same data read or written on the CPU may well work. Errors about the data (a damaged chunk, a
+    file that cannot be read) and the arguments stay plain RuntimeErrors or Exceptions, but damaged data that makes
+    nvCOMP fail with a CUDA error or hang comes back as a GpuError. The message starts with 'GPU: '.
     work_may_still_run: True when the call returned while its GPU work may still run (the message says "its work
     may still write into out" or "its work may still read the data"): that work may still write into out (a read)
     or read the data (a write), which cppzarr then keeps alive for the life of the process; a caller must not

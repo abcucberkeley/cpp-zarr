@@ -200,8 +200,8 @@ export CPPZARR_TEST_NVCOMP_VERSION=6.1 CPPZARR_GPU_STRICT=1   # 6.1: the major.m
 | Tests | Need | Run |
 |---|---|---|
 | C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~5 min, with build/ on network storage) |
-| Python GPU part of the suite | CuPy and PyTorch (its error checks import both) | the Python test line above |
-| GPU work set aside after timeouts (~6 min) | CuPy; not strict; `<dir>`: a scratch folder it makes | `env -u CPPZARR_GPU_STRICT PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
+| Python GPU part of the suite | CuPy; PyTorch with CUDA for its PyTorch calls (skipped, with a note, without it) | the Python test line above |
+| GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | MATLAB GPU sections of test_matlab.m | Parallel Computing Toolbox | the MATLAB line under "Test" |
 | release archives: build paths, symbol versions, names shared with cpp-tiff | the archives | `python3 .github/scripts/check_release_paths.py <archive>`; `python3 .github/scripts/check_release_abi.py --max GLIBCXX_3.4.28 --max CXXABI_1.3.12 <archive>`; `bash .github/scripts/check_shared_exports.sh <libcppZarr> <cpp-tiff's library or wheel>` |
 

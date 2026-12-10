@@ -802,7 +802,9 @@ int main(int argc, char** argv){
             auto failsAtOnce = [&](const uint8_t r, const std::string &err, const double sec){
                 return r && err.find(lostText) == 0 && !saysWorkMayRun(err) && sec < 0.1;
             };
-            auto writeFrom = [&](CUdeviceptr from, CUstream on, std::string &werr){
+            // (sec, when given, gets the time of the gpuWriteZarr call alone: not the file system's work before it,
+            // which on network storage can take longer than the 0.1 s of failsAtOnce)
+            auto writeFrom = [&](CUdeviceptr from, CUstream on, std::string &werr, double *sec = nullptr){
                 const std::string wp = dir+"/gpu_timeout_w.zarr";
                 fs::remove_all(wp, ec);
                 uint8_t w = 1;
@@ -811,7 +813,9 @@ int main(int argc, char** argv){
                     Zw.write_zarray();
                     zarr Z(wp);
                     Z.set_chunkInfo(zero, shape);
+                    const auto t0 = std::chrono::steady_clock::now();
                     w = gpuWriteZarr(Z, (const void*)(uintptr_t)from, zero, shape, shape, {1, 256, 65536}, 16, false, false, true, on);
+                    if(sec) *sec = since(t0);
                     werr = Z.get_errString();
                 }
                 catch(const std::string &e){ werr = e; }
@@ -899,10 +903,9 @@ int main(int argc, char** argv){
                 if(!failsAtOnce(r, err, sec)){ printf("FAIL  a read of twice the data on %s: %.3f s, %s\n", on.c_str(), sec, r ? err.c_str() : "it worked"); failures++; }
                 else printf("ok    a read of twice the data on %s fails at once (%.4f s)\n", on.c_str(), sec);
                 total++;
-                t0 = std::chrono::steady_clock::now();
                 std::string werr;
-                const uint8_t w = writeFrom(d, first, werr);
-                sec = since(t0);
+                sec = 1e9;
+                const uint8_t w = writeFrom(d, first, werr, &sec);
                 if(!failsAtOnce(w, werr, sec)){ printf("FAIL  a write on %s: %.3f s, %s\n", on.c_str(), sec, w ? werr.c_str() : "it worked"); failures++; }
                 else printf("ok    a write on %s fails at once too (%.4f s)\n", on.c_str(), sec);
                 total++;

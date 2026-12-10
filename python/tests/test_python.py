@@ -2079,12 +2079,15 @@ def test_gpu_errors(tmp, rng, libs):
     sync()
     # (each in a process of its own: strict mode without nvCOMP; CUDA hidden, where gpu=True's CuPy array cannot be
     # made; a region too big for the GPU's memory; and a child made by fork() after the parent used CUDA through CuPy
-    # and PyTorch, with objects that say they are GPU memory and with real CuPy arrays and PyTorch tensors: each a
-    # GpuError with work_may_still_run False)
+    # and PyTorch, with objects that say they are GPU memory and with real CuPy arrays (as data and as out) and PyTorch
+    # tensors: each a GpuError with work_may_still_run False. Without PyTorch, its calls are skipped)
+    torch_too = 'torch' in libs
+    if not torch_too:
+        print('  (no PyTorch: the forked child\'s write of a PyTorch tensor skipped)')
     code = r"""
 import json, os, sys
 import numpy as np, cppzarr
-case, path, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+case, path, tmp, torch_too = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == '1'
 def attempt(call):
     try:
         call()
@@ -2096,9 +2099,11 @@ def attempt(call):
 if case == 'hidden':
     print(json.dumps([attempt(lambda: cppzarr.read_zarr(path, gpu=True))]))
     sys.exit(0)
-import cupy, torch
+import cupy
 g = cupy.zeros((64, 64, 64), dtype=cupy.uint16)
-t = torch.zeros((64, 64, 64), dtype=torch.int16, device='cuda')
+if torch_too:
+    import torch
+    t = torch.zeros((64, 64, 64), dtype=torch.int16, device='cuda')
 if case == 'strict':
     r = [attempt(lambda: cppzarr.read_zarr(path, gpu=True)), attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_s.zarr'), g + 1, cname='zstd'))]
     print(json.dumps(r))
@@ -2121,7 +2126,10 @@ else:
              attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_f.zarr'), Fake((8, 8, 8)))),
              attempt(lambda: cppzarr.read_zarr(path, gpu=True)),
              attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_fc.zarr'), g)),
-             attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_ft.zarr'), t))]
+             attempt(lambda: cppzarr.read_zarr(path, [0, 0, 0], [64, 64, 64], out=g)),
+             attempt(lambda: cppzarr.read_zarr_batch([(path, [0, 0, 0], [64, 64, 64], g)]))]
+        if torch_too:
+            r.append(attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_ft.zarr'), t)))
         os.write(wr, json.dumps(r).encode())
         os._exit(0)
     os.close(wr)
@@ -2132,7 +2140,8 @@ else:
                        ('big', {}), ('fork', {})):
         env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_NVCOMP', 'CPPZARR_GPU_STRICT', 'CPPZARR_GPU_TIMEOUT')}
         env.update(more)
-        child = subprocess.run([sys.executable, '-c', code, case, path, tmp], env=env, capture_output=True, text=True)
+        child = subprocess.run([sys.executable, '-c', code, case, path, tmp, '1' if torch_too else '0'], env=env,
+                               capture_output=True, text=True)
         try:
             r = json.loads(child.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
@@ -2141,7 +2150,8 @@ else:
             continue
         # (what each message must name: the strict mode's variable, the fork message for the calls that reach the
         # library in a forked child; CuPy's and PyTorch's own failures say theirs)
-        want = {'strict': ['CPPZARR_GPU_STRICT'] * 2, 'hidden': [''], 'big': [''] * 2, 'fork': ['fork()', 'fork()', '', '', '']}[case]
+        want = {'strict': ['CPPZARR_GPU_STRICT'] * 2, 'hidden': [''], 'big': [''] * 2,
+                'fork': ['fork()', 'fork()', '', '', '', ''] + [''] * torch_too}[case]
         if len(r) != len(want) or not all(isinstance(x, list) and x[0] == 'GpuError' and x[1] is False and x[2].startswith('GPU: ') and w in x[2]
                                           for x, w in zip(r, want)):
             good = False

@@ -221,7 +221,8 @@ for name, st in (('stream S', S), ('stream 0', 0)):
 # (v) pinned buffers of reads decoded on the host, from threads that overlap, stay one per slot: a child process
 # with CPPZARR_NVCOMP=0 and CPPZARR_KEEP_MB=64 (so that the slots' pinned buffers are above the half of the cap
 # that a read keeps) reads a 32 MiB array 20 times from each of 1 and 2 threads; its resident memory may grow by
-# less than 256 MiB from thread 0's 5th read to its 20th (a new buffer a slot each read grew it about 128 MiB a read)
+# less than 256 MiB from thread 0's 5th read to its 20th (a new buffer a slot each read grew it about 128 MiB a read).
+# The child drops CPPZARR_GPU_STRICT, which would fail its reads without nvCOMP
 LEAK = r"""
 import os, sys, threading
 import numpy as np, cupy, cppzarr
@@ -247,7 +248,8 @@ cppzarr.write_zarr(pl, ((np.arange(256 ** 3, dtype=np.uint64) // 7) % 3000).asty
                    cname='zstd', chunks=[64, 64, 64])
 import subprocess
 for nth in (1, 2):
-    env = dict(os.environ, CPPZARR_NVCOMP='0', CPPZARR_KEEP_MB='64')
+    env = {k: v for k, v in os.environ.items() if k != 'CPPZARR_GPU_STRICT'}
+    env.update(CPPZARR_NVCOMP='0', CPPZARR_KEEP_MB='64')
     r = subprocess.run([sys.executable, '-c', LEAK, pl, str(nth)], env=env, capture_output=True, text=True, timeout=600)
     line = [l for l in r.stdout.splitlines() if l.startswith('RSS')]
     if r.returncode or not line:
