@@ -824,17 +824,36 @@ int main(int argc, char** argv){
             std::vector<CUdeviceptr> keptOuts;
             auto newOut = [&](uint64_t n){ CUdeviceptr p = 0; ck(A->cuMemAlloc(&p, n), "cuMemAlloc"); keptOuts.push_back(p); return p; };
             std::vector<uint8_t> hostBytes(4096, 7);
-            // (four read slots, made by two reads at once from two threads before the kernel, as the two reads below
-            // take: nvCOMP's first use of one of the library's streams, while the kernel fills the GPU, leaves work
-            // of its own, which the legacy default stream waits for, queued behind the read's: on an A100, the
-            // caller's copy on the legacy default stream then waited for the kernel; see README)
+            // (the two read slots that the two reads below take, one each with nvCOMP as the array is then read in one
+            // part, whose streams both do their first work on an idle GPU: after a read with nvCOMP timed out on a
+            // stream that did its first work while the GPU had other work pending, the caller's copy on the legacy
+            // default stream waited for the kernel on an A100; see README. Two reads at once made the second slot only
+            // when they overlapped, so one read is made after the other, the second with the first's slot marked busy)
             {
-                std::string e1, e2;
-                const CUdeviceptr w2 = newOut(bytes);
-                std::thread t2([&](){ readInto(w2, sb, e2); });
-                readInto(d, sa, e1);
-                t2.join();
-                for(CUstream st2 : {sa, sb}) ck(A->cuStreamSynchronize(st2), "cuStreamSynchronize");
+                CUcontext cur = nullptr;
+                ck(A->cuCtxGetCurrent(&cur), "cuCtxGetCurrent");
+                Ctx &cx = context(A, cur);
+                for(CUstream st2 : {hog, sa, sb, (CUstream)nullptr}) ck(A->cuStreamSynchronize(st2), "cuStreamSynchronize");
+                std::vector<Slot*> held;
+                std::string werr;
+                for(int k = 0; k < 2 && werr.empty(); k++){
+                    if(readInto(d, k ? sb : sa, werr)) break;
+                    ck(A->cuStreamSynchronize(k ? sb : sa), "cuStreamSynchronize");
+                    // (the read took the first free slot)
+                    std::lock_guard<std::mutex> g(cx.m);
+                    for(auto &sl : cx.slots) if(!sl->busy && !sl->lost && !sl->dead){ sl->busy = true; held.push_back(sl.get()); break; }
+                }
+                size_t usable = 0;
+                {
+                    std::lock_guard<std::mutex> g(cx.m);
+                    for(Slot* sl : held) sl->busy = false;
+                    for(auto &sl : cx.slots) if(!sl->busy && !sl->lost && !sl->dead && sl->stream) usable++;
+                }
+                if(!werr.empty() || held.size() != 2 || usable < 2){
+                    printf("FAIL  the timeout checks' setup: %zu read slots before the kernel, not 2 %s\n", usable, werr.c_str());
+                    total++;
+                    failures++;
+                }
             }
             for(const bool legacy : {false, true}){
                 const CUstream first = legacy ? nullptr : sa;

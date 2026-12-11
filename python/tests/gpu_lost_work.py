@@ -14,7 +14,8 @@
 #       for the first's work; for reads and for writes;
 # (v)   pinned buffers of reads decoded on the host from overlapping threads stay one per slot (see below).
 # (iii) and (iv) run on slots that the phases before made: the caller's copy on the legacy default stream can wait
-# where a read that timed out was the first to use a slot's stream with nvCOMP (see README).
+# after a read with nvCOMP timed out on a slot whose stream did its first work while the GPU had other work pending
+# (see README).
 # The process's first GPU calls are made before the kernel: CUDA's setup (loading kernels, first allocations) can wait
 # while other work fills the GPU, which CPPZARR_GPU_TIMEOUT does not bound.
 import os

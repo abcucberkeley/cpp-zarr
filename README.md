@@ -299,14 +299,15 @@ waiting ended in a CUDA error, "could not confirm that the GPU finished this rea
 the read's GPU work may still write into the outputs: they must be kept alive and not reused (the Python
 wrapper and the MATLAB GPU functions keep the arrays they were given or made for the life of the process).
 That work runs on the library's own streams: a call queues nothing on the caller's stream but an event,
-so the caller's other work there goes on. (Measured on an A100: after two reads timed out together with
-nvCOMP, the second on slots made while a kernel filled the GPU, the caller's next copy on the legacy default
-stream waited until that kernel ended, while copies on other streams did not; the cause lies inside nvCOMP
-and is not established.) After such an error, GPU reads and writes on any GPU of the process begun after the failed
-call returned fail at once, touching no GPU memory, with a message containing "the GPU is still running the
-work of an earlier call that timed out, so GPU reads and writes cannot run until it ends" until that work
-ends, and then work again (and `gpu_release_buffers()` frees nothing meanwhile); if that work never ends (a
-hung kernel) only restarting the process (in MATLAB, `reset(gpuDevice)`) frees the GPU path again. The time
+so the caller's other work there goes on. (Measured on an A100: while a read with nvCOMP, timed out or not,
+waited for a kernel that filled the GPU, the caller's first copy on the legacy default stream also waited for
+that kernel, if the library's stream the read used had done its first work while the GPU had other work pending.
+Later copies there did not wait, nor did copies on other streams, or any copy beside a read without nvCOMP or
+on a stream first used on an idle GPU. The cause is not established.) After such an error, GPU reads and
+writes on any GPU of the process begun after the failed call returned fail at once, touching no GPU memory,
+with a message containing "the GPU is still running the work of an earlier call that timed out, so GPU reads
+and writes cannot run until it ends" until that work ends, and then work again (and `gpu_release_buffers()`
+frees nothing meanwhile); if that work never ends (a hung kernel) only restarting the process (in MATLAB, `reset(gpuDevice)`) frees the GPU path again. The time
 limit bounds the wait for the call's own GPU work, not the caller's work queued on the stream before the
 call, CUDA's setup on a process's first GPU call (loading the kernels, first allocations), nor, with
 GPUDirect Storage (nvidia-fs, or CPPZARR_GDS=1), the library's own copies, which can wait while other work

@@ -123,12 +123,13 @@ struct GpuRegion {
 // says "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes
 // cannot run until it ends", and gpuReleaseBuffers frees nothing; if it never ends (a hung kernel),
 // only a new process (in MATLAB, reset(gpuDevice)) frees the GPU path. The read queues nothing on
-// stream but an event, so the caller's other work there is not held up by it; but on an A100, after
-// two reads timed out together with nvCOMP, the second on slots made while a kernel filled the GPU,
-// the caller's next copy on the legacy default stream waited until that kernel ended (a cause inside
-// nvCOMP, not established). After any other error the read's GPU work has finished. Each wait for
-// the read's GPU work has a limit of its own (its host work between them is not timed), and after
-// an error the read waits for its GPU work once more, up to the limit.
+// stream but an event, so the caller's other work there is not held up by it; but on an A100, after a
+// read with nvCOMP timed out on one of the library's streams whose first work had been queued while
+// the GPU had other work pending, the caller's next copy on the legacy default stream waited until
+// the kernel that filled the GPU ended (see README.md; the cause is not established). After any
+// other error the read's GPU work has finished. Each wait for the read's GPU work has a limit of
+// its own (its host work between them is not timed), and after an error the read waits for its GPU
+// work once more, up to the limit.
 // Waits with no limit that remain: the caller's own work queued on the stream before the call, which
 // the time limit does not count; CUDA's setup on the process's first GPU call (loading the kernels,
 // first allocations); with GPUDirect Storage, a read's copies on the library's stream; and freeing,
