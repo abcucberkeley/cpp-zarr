@@ -305,8 +305,10 @@ CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream*
     return why;
 }
 
-// A slot's stream (made the first time: non-blocking, so that it never waits for the legacy default stream's work, nor
-// that stream for its), waiting for after (the event a call records on its caller's stream as it starts) before the
+// A slot's stream (made the first time: non-blocking, so that it and the legacy default stream do not synchronize with
+// each other; the driver can still run the work of both on one hardware channel, where the legacy default stream's
+// copies then wait while this stream has two or more kernels or memsets queued that cannot start: see README.md),
+// waiting for after (the event a call records on its caller's stream as it starts) before the
 // work queued on it next: a call's GPU work goes on its slots' streams, never on the caller's, so that work of a call
 // that timed out never holds up the caller's other work on that stream
 template <typename S>

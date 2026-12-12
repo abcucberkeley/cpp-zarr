@@ -825,10 +825,14 @@ int main(int argc, char** argv){
             auto newOut = [&](uint64_t n){ CUdeviceptr p = 0; ck(A->cuMemAlloc(&p, n), "cuMemAlloc"); keptOuts.push_back(p); return p; };
             std::vector<uint8_t> hostBytes(4096, 7);
             // (the two read slots that the two reads below take, one each with nvCOMP as the array is then read in one
-            // part, whose streams both do their first work on an idle GPU: after a read with nvCOMP timed out on a
-            // stream that did its first work while the GPU had other work pending, the caller's copy on the legacy
-            // default stream waited for the kernel on an A100; see README. Two reads at once made the second slot only
-            // when they overlapped, so one read is made after the other, the second with the first's slot marked busy)
+            // part, whose streams both do their first work on an idle GPU, one after the other: on an A100 the driver
+            // ran a slot's stream that was first used while another slot's stream was in use on the hardware channel
+            // of the legacy default stream, and the caller's copy on that stream then waited behind that slot's
+            // kernels for the kernel that fills the GPU; see README. Two reads at once made the second slot only when
+            // they overlapped, so one read is made after the other, the second with the first's slot marked busy.
+            // Which channel the driver gives a slot's stream also changed with the streams the program had used
+            // before: if a stream's first use is added or removed before this point and the copy on the legacy default
+            // stream below starts to wait for as long as the kernel has left to run, that is this effect)
             {
                 CUcontext cur = nullptr;
                 ck(A->cuCtxGetCurrent(&cur), "cuCtxGetCurrent");

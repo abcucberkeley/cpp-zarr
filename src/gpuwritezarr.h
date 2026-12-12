@@ -46,8 +46,10 @@ bool gpuWriteAvailable(std::string &why);
 // finished (each wait for it has a limit of its own, and after an error the write waits for it once
 // more, up to the limit).
 // The GPU work goes after the work on stream (nullptr: the legacy default stream), on the library's
-// own streams. Freeing the buffers a write outgrew, at its end, waits for the device's other GPU
-// work, as for reads (gpureadzarr.h).
+// own streams (on an A100 the caller's copies on the legacy default stream at times waited behind a
+// write's kernels that could not start, as behind a read's: gpureadzarr.h, README.md). Freeing the
+// buffers a write outgrew, at its end, waits for the device's other GPU work, as for reads
+// (gpureadzarr.h).
 uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
                      const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
                      const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,

@@ -123,16 +123,18 @@ struct GpuRegion {
 // says "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes
 // cannot run until it ends", and gpuReleaseBuffers frees nothing; if it never ends (a hung kernel),
 // only a new process (in MATLAB, reset(gpuDevice)) frees the GPU path. The read queues nothing on
-// stream but an event, so the caller's other work there is not held up by it; but on an A100, after a
-// read with nvCOMP timed out on one of the library's streams whose first work had been queued while
-// the GPU had other work pending, the caller's next copy on the legacy default stream waited until
-// the kernel that filled the GPU ended (see README.md; the cause is not established). After any
+// stream but an event, so the caller's other work there is not held up by it; but on an A100 the driver
+// at times ran one of the library's streams on the hardware channel it runs the legacy default
+// stream's work on, and while that stream had two or more kernels or memsets queued that could not
+// start, behind a kernel that filled the GPU, the caller's copies on the legacy default stream waited
+// for that kernel's end (see README.md). After any
 // other error the read's GPU work has finished. Each wait for the read's GPU work has a limit of
 // its own (its host work between them is not timed), and after an error the read waits for its GPU
 // work once more, up to the limit.
 // Waits with no limit that remain: the caller's own work queued on the stream before the call, which
-// the time limit does not count; CUDA's setup on the process's first GPU call (loading the kernels,
-// first allocations); with GPUDirect Storage, a read's copies on the library's stream; and freeing,
+// the time limit does not count; CUDA's setup on the process's first GPU call (first allocations, and
+// loading the kernels, which waits for any kernel then running in the context: on an A100 the CUDA
+// calls of other threads, copies on any stream, did not return until it had); with GPUDirect Storage, a read's copies on the library's stream; and freeing,
 // at the call's end, the buffers it outgrew, which waits for the device's other GPU work, the
 // caller's own on other streams included (never while another call is under way or set-aside work
 // may run: they are then kept for later; calls on that GPU that start meanwhile wait for it, those on
