@@ -149,6 +149,17 @@ bool loadDriver(Api &a, std::string &why){
               get(lib, a.cuEventQuery, "cuEventQuery") && get(lib, a.cuEventDestroy, "cuEventDestroy_v2") &&
               get(lib, a.cuEventElapsedTime, "cuEventElapsedTime");
     if(ok && !get(lib, a.cuDevicePrimaryCtxReset, "cuDevicePrimaryCtxReset_v2")) a.cuDevicePrimaryCtxReset = nullptr;
+    // (stream capture: optional, see cudaapi.h; a driver without them has nothing to guard against)
+    if(ok){
+        if(!get(lib, a.cuThreadExchangeStreamCaptureMode, "cuThreadExchangeStreamCaptureMode")) a.cuThreadExchangeStreamCaptureMode = nullptr;
+        if(!get(lib, a.cuStreamIsCapturing, "cuStreamIsCapturing")) a.cuStreamIsCapturing = nullptr;
+        if(!get(lib, a.cuStreamBeginCapture, "cuStreamBeginCapture_v2")) a.cuStreamBeginCapture = nullptr;
+        if(!get(lib, a.cuStreamEndCapture, "cuStreamEndCapture")) a.cuStreamEndCapture = nullptr;
+        if(!get(lib, a.cuGraphInstantiate, "cuGraphInstantiateWithFlags")) a.cuGraphInstantiate = nullptr;
+        if(!get(lib, a.cuGraphLaunch, "cuGraphLaunch")) a.cuGraphLaunch = nullptr;
+        if(!get(lib, a.cuGraphExecDestroy, "cuGraphExecDestroy")) a.cuGraphExecDestroy = nullptr;
+        if(!get(lib, a.cuGraphDestroy, "cuGraphDestroy")) a.cuGraphDestroy = nullptr;
+    }
     if(!ok){
         why = "the NVIDIA driver (libcuda) lacks functions cpp-zarr needs: it may be too old";
         return false;
@@ -380,6 +391,16 @@ const Api* apiIfLoaded(){
     return result && sameProcess() ? result : nullptr;
 }
 
+CaptureRelaxed::CaptureRelaxed(const Api* api) : a(api) {
+    if(!a || !a->cuThreadExchangeStreamCaptureMode) return;
+    was = 2 /* CU_STREAM_CAPTURE_MODE_RELAXED */;
+    set = a->cuThreadExchangeStreamCaptureMode(&was) == 0;
+}
+
+CaptureRelaxed::~CaptureRelaxed(){
+    if(set) a->cuThreadExchangeStreamCaptureMode(&was);
+}
+
 namespace {
 std::string cufilePathSet;
 bool cufileTried = false;
@@ -435,7 +456,8 @@ const Cufile* cufile(std::string* why){
             // (on a thread of its own: opening cuFile's driver leaves a context of its own current,
             // which the caller's later calls would then have used, its stream created in it)
             CUfileError_t e{};
-            std::thread t([&](){ e = c.driverOpen(); });
+            // (and with that thread's capture mode relaxed, see CaptureRelaxed: opening it allocates)
+            std::thread t([&](){ const CaptureRelaxed relaxed(result); e = c.driverOpen(); });
             t.join();
             if(e.err) cufileFailure = "cuFile's driver could not be opened (cuFile error "+std::to_string(e.err)+")";
             else{

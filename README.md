@@ -326,7 +326,8 @@ once more, up to the limit.
 A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
 than compute capability 7.0, a CUDA error, too little GPU memory, a timeout, the work of an earlier call
 that timed out still running, CPPZARR_GPU_STRICT=1 without a usable nvCOMP, a child made by fork() after the parent used CUDA,
-a region beyond the GPU path's own size limits) raises `cppzarr.GpuError`, a RuntimeError whose message
+a stream that cannot be followed beside a CUDA graph capture (below), a region beyond the GPU path's own size
+limits) raises `cppzarr.GpuError`, a RuntimeError whose message
 starts with "GPU: " (in MATLAB, the identifier zarr:gpuError): the same data may well read or write on the
 CPU. Errors about the data, such as a damaged chunk, stay RuntimeErrors, but damaged data that makes nvCOMP
 fail with a CUDA error or hang comes back as a GpuError (a timeout, or a CUDA error), which a read on the
@@ -335,6 +336,32 @@ use the memory, as above: then `out` must not be reused, even for a read on the 
 crc32c codec) are checked on the CPU before anything goes to the GPU. For GPU reads, num_threads
 sets the threads that prepare the chunks; the files are read with at least 128 threads at once
 (CPPZARR_GPU_READS), since reading mostly waits on the storage.
+
+GPU reads and writes run beside CUDA graph captures (`torch.cuda.graph`, CuPy's `Stream.begin_capture`,
+cuStreamBeginCapture) and leave them valid: a reader thread can feed a training loop that captures and replays graphs.
+While a stream is captured in global mode (CUDA's default, and `torch.cuda.graph`'s), CUDA refuses the process's other
+threads the calls it holds unsafe beside a capture (allocating and freeing GPU memory, asking whether a stream's or an
+event's work is done) and invalidates the capture when one is tried; cpp-zarr makes its CUDA calls, and `gpu=True`'s
+CuPy array, with the calling thread's capture mode set to relaxed, and sets the thread's mode back before it returns.
+Its GPU work is on its own streams and never becomes part of a graph: a call made while its own thread captures runs
+at once too. Two things CUDA forbids in every mode make a call fail before it queues anything, with a `GpuError`
+whose `work_may_still_run` is False and the capture left as it was. A call given the stream that is being captured
+("the stream given to this read is being captured into a CUDA graph ..."): inside `torch.cuda.graph` that is a
+write's default stream, the data's library's current one. And a call given the legacy default stream, a read's
+default, while a stream that is not non-blocking is being captured ("this read was given the legacy default stream
+(or none), which CUDA lets nobody use while ..."): a CuPy `Stream()` is such a stream, PyTorch's streams are
+non-blocking. Give such a call a non-blocking stream that is not being captured (`stream=torch.cuda.Stream()`,
+`stream=cupy.cuda.Stream(non_blocking=True)`), or make it once the capture has ended. The Python wrapper copies
+or converts some data to write before the library sees it (data with repeated or reversed axes, of another type than
+the array's, or not in this machine's byte order), on the data's library's current stream. So a GPU write whose data's
+library's current stream is being captured (inside `torch.cuda.graph` on the calling thread) raises `GpuError` before
+it copies, waits for or queues anything, whatever stream it is given ("the current stream of the data's library ...
+is being captured into a CUDA graph ..."): such a copy would be recorded into the caller's graph instead of run. A
+write that needs such a copy while its current stream is the legacy default stream and a blocking stream is being
+captured raises `GpuError` in the same way. `gpu=True`'s CuPy array is allocated with the thread's capture mode relaxed
+too: should CuPy's memory pool free its cached blocks to retry after running out of memory while another thread
+captures, CUDA no longer refuses that. Memory the caller allocates itself beside a capture (a tensor for `out=`) is its
+own library's business.
 
 #### Write from GPU memory
 Data in GPU memory (a CuPy array, a PyTorch CUDA tensor, or anything with

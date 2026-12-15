@@ -45,6 +45,10 @@ bool gpuWriteAvailable(std::string &why);
 // at once, as after a read's, see gpureadzarr.h). After any other error the write's GPU work has
 // finished (each wait for it has a limit of its own, and after an error the write waits for it once
 // more, up to the limit).
+// CUDA graphs: as for reads (gpureadzarr.h). A write runs beside a stream capture in any thread and leaves it valid;
+// one given a stream that is being captured, or the legacy default stream while a stream that synchronizes with it is
+// being captured, fails before it queues anything ("the stream given to this write is being captured into a CUDA
+// graph ...", "this write was given the legacy default stream ..."), with the capture as it was.
 // The GPU work goes after the work on stream (nullptr: the legacy default stream), on the library's
 // own streams (on an A100 the caller's copies on the legacy default stream at times waited behind a
 // write's kernels that could not start, as behind a read's: gpureadzarr.h, README.md). Freeing the

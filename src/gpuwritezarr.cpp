@@ -417,6 +417,9 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         return 1;
     }
     const CallInFlight inFlight(a);
+    // (the thread's capture mode relaxed for the call, so that it runs beside a CUDA graph capture and leaves it
+    // valid: see CaptureRelaxed)
+    const CaptureRelaxed relaxed(a);
     const uint64_t nDims = Zarr.get_ndims();
     if(writeShape.size() != nDims || inStrides.size() != nDims || startCoords.size() != nDims || endCoords.size() != nDims){
         Zarr.set_errString("The input has "+std::to_string(writeShape.size())+" dimensions and "+
@@ -470,8 +473,10 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     CUevent callerDone = nullptr;
     std::string lostWhy;
     // (whether the write has queued work on its slots' streams: without, an error waits for nothing; allDone: all of
-    // it waited for already, as at the end of a write that worked)
-    bool queued = false, allDone = false;
+    // it waited for already, as at the end of a write that worked; ownWork: whether any of it is work of its own, which
+    // reads the data, and not only the streams' waits for the caller's event: without, an error whose wait fails does
+    // not say that work may still read the data)
+    bool queued = false, allDone = false, ownWork = false;
     // (whether the write took its slots: a write that took none outgrew no buffer, and frees nothing at its end, see
     // freeOrKeep)
     bool tookSlots = false;
@@ -503,7 +508,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             CUstream st[2] = {nullptr, nullptr};
             size_t n = 0;
             for(size_t i = 0; i < slots.size() && i < 2; i++) if(slotUsed[i] && slots[i]->stream) st[n++] = slots[i]->stream;
-            lostWhy = waitForStreams(a, st, n, timeout, "write", callerDone);
+            lostWhy = waitForStreams(a, st, n, timeout, "write", callerDone, ownWork);
         }
         for(auto &p : parts) for(CUevent &e : p.ev) if(e){ a->cuEventDestroy(e); e = nullptr; }
         if(cx){
@@ -528,6 +533,9 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         pushed = true;
         CUcontext ctx = nullptr;
         ck(a, a->cuCtxGetCurrent(&ctx), "cuCtxGetCurrent");
+        // (a stream that is being captured into a CUDA graph, or the legacy default stream beside such a capture of a
+        // stream that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
+        checkCallerStream(a, (CUstream)stream, "write");
         // (fails at once while the work of an earlier call that timed out may still run: see lostWorkPendingLocked)
         cx = &context(a, ctx);
         // (before anything else on the caller's stream, the only thing the write queues there: its slots' streams wait
@@ -694,6 +702,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 memcpy(sl.hin+corgAt, corg.data(), 8*corg.size());
                 memcpy(sl.hin+coutAt, &zero, 8);
                 memcpy(sl.hin+cbaseAt, &none, 8);
+                ownWork = true;
                 ck(a, a->cuMemcpyHtoDAsync(sl.din, sl.hin, tabBytes, s), "cuMemcpyHtoDAsync");
                 gather(sl.din, sl.din+corgAt, sl.din+coutAt, sl.din+cbaseAt, sl.din, sl.unc, sl.work, 1, plane*k, plane*k, 1, 0, 0, 0, 0, 0, s);
                 // (the slab put together, waited for with the write's time limit before its copy to host memory,
@@ -983,6 +992,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 for(int k = 0; k < 6; k++) if(!p.ev[k]) ck(a, a->cuEventCreate(&p.ev[k], k < 2 ? 0x1 /* CU_EVENT_BLOCKING_SYNC */ : 0), "cuEventCreate");
                 a->cuEventRecord(p.ev[2], s);
             }
+            ownWork = true;
             ck(a, a->cuMemcpyHtoDAsync(sl.din, sl.hin, inBytes, s), "cuMemcpyHtoDAsync");
             ck(a, a->cuMemsetD8Async(sl.work+p.resAt[2], 0, 4*nch, s), "cuMemsetD8Async");
             gather(sl.din, sl.din+corgAt, sl.din+coutAt, sl.din+cbaseAt, sl.din+p.baseAt, sl.unc, sl.work+p.resAt[2], nch, celems, L.be,

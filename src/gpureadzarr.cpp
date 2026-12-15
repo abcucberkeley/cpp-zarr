@@ -768,6 +768,7 @@ void readGds(const Api* a, const Cufile* cf, CUcontext ctx, CUstream copyStream,
         CUfileDescr_t d{};
         d.type = 1;                  // CU_FILE_HANDLE_TYPE_OPAQUE_FD
         d.handle.fd = files.fds[i];
+        const CaptureRelaxed relaxed(a);
         const CtxFor current(a, ctx);
         if(cf->handleRegister(&files.fhs[i], &d).err) files.fhs[i] = nullptr;
     #endif
@@ -783,6 +784,7 @@ void readGds(const Api* a, const Cufile* cf, CUcontext ctx, CUstream copyStream,
         const uint64_t need = std::min<uint64_t>(p.bytes, r.off+r.bytes-from-std::min<uint64_t>(p.off, r.off+r.bytes-from));
         const CUfileHandle_t fh = files.fhs[fileOf.at(r.path)];
         if(fh){
+            const CaptureRelaxed relaxed(a);
             const CtxFor current(a, ctx);
             const long long got = cf->read(fh, (void*)(uintptr_t)slot.comp, p.bytes, (long long)(from+p.off), (long long)(place+p.off));
             if(got >= (long long)need) return;
@@ -813,6 +815,7 @@ struct ReadStats {
 bool gpuReadAvailable(std::string &why){
     const Api* a = api(&why);
     if(!a) return false;
+    const CaptureRelaxed relaxed(a);
     CUdevice dev = 0;
     if(a->cuDeviceGet(&dev, 0)){
         why = "no NVIDIA GPU was found";
@@ -846,7 +849,9 @@ bool gpuZarrNvcompVersion(std::string &version, std::string &why, const bool loa
     // (without a GPU the driver can start on, that is the reason: a read would not get to nvCOMP)
     if(!gpuReadAvailable(why)) return false;
     const Api* a = api(&why);
-    if(!a || !a->nvcomp(&why)) return false;
+    if(!a) return false;
+    const CaptureRelaxed relaxed(a);
+    if(!a->nvcomp(&why)) return false;
     // (and that it runs on device 0, the GPU gpuReadAvailable checked)
     CUdevice dev = 0;
     int major = 0, minor = 0;
@@ -866,7 +871,25 @@ void gpuSetCufileLibrary(const std::string &path){
 
 void gpuReleaseBuffers(){
     // (no GPU read or write has loaded the driver: nothing was kept)
-    if(const Api* a = apiIfLoaded()) releaseGpuBuffers(a);
+    if(const Api* a = apiIfLoaded()){
+        // (its frees and stream queries with the thread's capture mode relaxed: see CaptureRelaxed)
+        const CaptureRelaxed relaxed(a);
+        releaseGpuBuffers(a);
+    }
+}
+
+int gpuZarrRelaxCaptureMode(){
+    const Api* a = api(nullptr);
+    if(!a || !a->cuThreadExchangeStreamCaptureMode) return -1;
+    int mode = 2 /* CU_STREAM_CAPTURE_MODE_RELAXED */;
+    return a->cuThreadExchangeStreamCaptureMode(&mode) ? -1 : mode;
+}
+
+void gpuZarrRestoreCaptureMode(const int mode){
+    const Api* a = mode >= 0 ? apiIfLoaded() : nullptr;
+    if(!a || !a->cuThreadExchangeStreamCaptureMode) return;
+    int m = mode;
+    a->cuThreadExchangeStreamCaptureMode(&m);
 }
 
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
@@ -879,6 +902,9 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     }
     if(regionsIn.empty()) return 0;
     const CallInFlight inFlight(a);
+    // (the thread's capture mode relaxed for the call, so that it runs beside a CUDA graph capture and leaves it
+    // valid: see CaptureRelaxed)
+    const CaptureRelaxed relaxed(a);
     CUcontext ctx = nullptr;
     bool pushed = false;
     Ctx* cx = nullptr;
@@ -900,8 +926,10 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     double timeout = 30.0;
     CUevent callerDone = nullptr;
     std::string lostWhy;
-    // (whether the read has queued work on its slots' streams: without, an error waits for nothing)
-    bool queued = false;
+    // (whether the read has queued work on its slots' streams: without, an error waits for nothing; ownWork: whether
+    // any of it is work of its own, which may write into the outputs, and not only the streams' waits for the caller's
+    // event: without, an error whose wait fails does not say that work may still write into out)
+    bool queued = false, ownWork = false;
     // (whether the read took a slot: a read that took none outgrew no buffer, and frees nothing at its end, see
     // freeOrKeep)
     bool tookSlot = false;
@@ -972,7 +1000,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             CUstream st[2] = {nullptr, nullptr};
             size_t n = 0;
             for(auto &q : pending) if(q.slot && q.slot->stream && n < 2) st[n++] = q.slot->stream;
-            lostWhy = waitForStreams(a, st, n, timeout, "read", callerDone);
+            lostWhy = waitForStreams(a, st, n, timeout, "read", callerDone, ownWork);
         }
         if(cx){
             std::lock_guard<std::mutex> g(cx->m);
@@ -1004,6 +1032,9 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         }
         ck(a, a->cuCtxPushCurrent(ctx), "cuCtxPushCurrent");
         pushed = true;
+        // (a stream that is being captured into a CUDA graph, or the legacy default stream beside such a capture of a
+        // stream that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
+        checkCallerStream(a, (CUstream)stream, "read");
         // (fails at once while the work of an earlier call that timed out may still run: see lostWorkPendingLocked)
         cx = &context(a, ctx);
         // (before anything else on the caller's stream, the only thing the read queues there: its slots' streams wait
@@ -1103,6 +1134,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             for(uint64_t j = 1; j < r.outTs; j++) same = same && r.fill[j] == r.fill[0];
             if(pending.empty()) takePart();
             const CUstream s = pending.back().slot->stream;
+            ownWork = true;
             if(same){
                 ck(a, a->cuMemsetD8Async((CUdeviceptr)rout[i], r.fill[0], elems*r.outTs, s), "cuMemsetD8Async");
             }
@@ -1512,6 +1544,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             const CUdeviceptr checks = work+perCodec*NCodecs;
             if(prof) for(CUevent &e : q.ev) ck(a, a->cuEventCreate(&e, 0), "cuEventCreate");
             queued = true;
+            // (from here on the part's own work is queued: before, an error has only allocated)
+            ownWork = true;
             if(prof) a->cuEventRecord(q.ev[0], s);
             const uint64_t onGpu = cf ? stored : 0;
             if(total > onGpu) ck(a, a->cuMemcpyHtoDAsync(comp+onGpu, slot.host+onGpu, total-onGpu, s), "cuMemcpyHtoDAsync");

@@ -774,6 +774,12 @@ PYBIND11_MODULE(cppzarr, m) {
 	          gpuReleaseBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
+	m.def("pybind11_gpu_relax_capture_mode", &gpuZarrRelaxCaptureMode,
+	      "Set the calling thread's CUDA stream capture mode to relaxed; returns the mode it had, or -1 when nothing was changed");
+
+	m.def("pybind11_gpu_restore_capture_mode", &gpuZarrRestoreCaptureMode, pybind11::arg("mode"),
+	      "Set the calling thread's CUDA stream capture mode back to what pybind11_gpu_relax_capture_mode returned");
+
 	m.def("pybind11_default_threads", &cppzarrCallThreads,
 	      "The threads a call uses by default from the calling thread (OMP_NUM_THREADS, or every CPU it may run on)");
 }

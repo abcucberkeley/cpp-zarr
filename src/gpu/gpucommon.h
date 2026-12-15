@@ -202,9 +202,18 @@ static inline bool isGpuText(const std::string &m){ return m.rfind(CPPZARR_GPU_E
 // The error of a read or write ("read", "write") whose GPU work did not finish within timeout seconds: it starts with
 // "the GPU did not finish this <what> within CPPZARR_GPU_TIMEOUT (<timeout> s); its work may still write into out" (a
 // write: "read the data"), the words cpp-tiff's reads and writes use, so that callers can match them
-static inline std::string timeoutText(const char* what, const double timeout){
+// (work false, for a call that had queued no work of its own on its streams when it failed, so that nothing of it can
+// touch the caller's memory: "the streams of this <what> were not idle within CPPZARR_GPU_TIMEOUT (<timeout> s); it
+// had queued no GPU work, so nothing of it writes into out"; its buffers are set aside all the same)
+static inline std::string noWorkText(const char* what){
+    const bool read = !std::strcmp(what, "read");
+    return std::string("; it had queued no GPU work, so nothing of it ")+(read ? "writes into out" : "reads the data")+" (the "+what+
+           "'s GPU buffers are set aside, and GPU reads and writes fail until those streams answer)";
+}
+static inline std::string timeoutText(const char* what, const double timeout, const bool work = true){
     char t[64];
     std::snprintf(t, sizeof t, "%g", timeout);
+    if(!work) return std::string("the streams of this ")+what+" were not idle within CPPZARR_GPU_TIMEOUT ("+t+" s)"+noWorkText(what);
     const bool read = !std::strcmp(what, "read");
     return std::string("the GPU did not finish this ")+what+" within CPPZARR_GPU_TIMEOUT ("+t+" s); its work may still "+
            (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
@@ -214,8 +223,10 @@ static inline std::string timeoutText(const char* what, const double timeout){
 
 // The error of a read or write whose wait for its GPU work ended in a CUDA error (cudaError) rather than the clock:
 // "could not confirm that the GPU finished this <what> (<error>); its work may still write into out" (a write: "read
-// the data")
-static inline std::string unconfirmedText(const char* what, const std::string &cudaError){
+// the data"). (work false, as timeoutText's: "could not confirm that the streams of this <what> are idle (<error>); it
+// had queued no GPU work, so nothing of it writes into out".)
+static inline std::string unconfirmedText(const char* what, const std::string &cudaError, const bool work = true){
+    if(!work) return std::string("could not confirm that the streams of this ")+what+" are idle ("+cudaError+")"+noWorkText(what);
     const bool read = !std::strcmp(what, "read");
     return std::string("could not confirm that the GPU finished this ")+what+" ("+cudaError+"); its work may still "+
            (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
@@ -243,8 +254,10 @@ static inline std::string gpuCallError(std::string err, const std::string &lostW
 // Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit) with timeoutText, and with
 // unconfirmedText if a query of an event fails; with after, the clock starts once after has completed (the caller's
 // work queued before the call: only the call's own work is timed). what: "read" or "write". (Polled: yielding for
-// the first 5 ms, as a short wait, such as a write's of one chunk, ends sooner so; then 50 us apart.)
-static inline void waitFor(const Api* a, CUevent ev, const double timeout, const char* what, CUevent after = nullptr){
+// the first 5 ms, as a short wait, such as a write's of one chunk, ends sooner so; then 50 us apart.) work: whether the
+// call has queued work of its own before ev (see timeoutText).
+static inline void waitFor(const Api* a, CUevent ev, const double timeout, const char* what, CUevent after = nullptr,
+                           const bool work = true){
     auto t0 = std::chrono::steady_clock::now();
     const auto first = t0;
     bool started = after == nullptr;
@@ -252,15 +265,15 @@ static inline void waitFor(const Api* a, CUevent ev, const double timeout, const
         const CUresult r = a->cuEventQuery(ev);
         if(r == 0) return;
         // (a CUDA error, not the clock: whether the work has ended is not known)
-        if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, errorText(a, r)));
+        if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, errorText(a, r), work));
         // (the clock starts once the caller's work before the call is done: only the call's own work is timed)
         if(!started){
             const CUresult q = a->cuEventQuery(after);
             if(q == 0){ started = true; t0 = std::chrono::steady_clock::now(); }
-            else if(q != 600) throw Fail(unconfirmedText(what, errorText(a, q)));
+            else if(q != 600) throw Fail(unconfirmedText(what, errorText(a, q), work));
         }
         else if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > timeout)
-            throw Fail(timeoutText(what, timeout));
+            throw Fail(timeoutText(what, timeout, work));
         // (on Windows a sleep of 50 us lasts the system timer's period, 1 to 15.6 ms: a wait longer than 5 ms can end that
         // much after its work; not measured, as no Windows machine here has an NVIDIA GPU)
         if(std::chrono::steady_clock::now()-first > std::chrono::milliseconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -278,9 +291,11 @@ static inline void waitFor(const Api* a, CUevent ev, const double timeout, const
 
 // After an error: waits for the work queued so far on streams s[0..n) (at most 4; null ones left out), with one time
 // limit for all of them (the first stream waits for the others' events, then the host for one event after it), and
-// returns why that work may still run ("" once it has ended): a timeout, or a CUDA error
+// returns why that work may still run ("" once it has ended): a timeout, or a CUDA error. work: whether the call has
+// queued work of its own on them, which may touch the caller's memory; without, only their waits for the caller's
+// event are there, and the reason says so (see timeoutText).
 CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream* s, const size_t n, const double timeout,
-                                         const char* what, CUevent after){
+                                         const char* what, CUevent after, const bool work = true){
     CUevent ev[4] = {nullptr, nullptr, nullptr, nullptr};
     CUstream first = nullptr;
     std::string why;
@@ -295,14 +310,49 @@ CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream*
     CUevent end = nullptr;
     if(first && !r) r = a->cuEventCreate(&end, 0x2 /* CU_EVENT_DISABLE_TIMING */);
     if(first && !r) r = a->cuEventRecord(end, first);
-    if(r) why = unconfirmedText(what, errorText(a, r));
+    if(r) why = unconfirmedText(what, errorText(a, r), work);
     else if(first){
-        try{ waitFor(a, end, timeout, what, after); }
+        try{ waitFor(a, end, timeout, what, after, work); }
         catch(const std::exception &e){ why = e.what(); }
     }
     if(end) a->cuEventDestroy(end);
     for(CUevent e : ev) if(e) a->cuEventDestroy(e);
     return why;
+}
+
+// The errors of a read or write ("read", "write") given a stream it cannot follow, said before anything is queued
+// (checkCallerStream): the stream is being captured into a CUDA graph; or it is the legacy default stream while a
+// stream that synchronizes with it (one not made non-blocking) is being captured in its context
+static inline std::string capturingStreamText(const char* what, const bool invalidated){
+    return std::string("the stream given to this ")+what+" is being captured into a CUDA graph (cuStreamBeginCapture, torch.cuda.graph, "
+           "CuPy's begin_capture)"+(invalidated ? ", a capture that an earlier error has invalidated" : "")+": a GPU "+what+
+           " runs at once and cannot be captured. Nothing was queued, and the capture is as it was: give the "+what+
+           " a stream that is not being captured, or call it once the capture has ended";
+}
+static inline std::string legacyCaptureText(const char* what){
+    return std::string("this ")+what+" was given the legacy default stream (or none), which CUDA lets nobody use while a stream that "
+           "is not non-blocking is being captured into a CUDA graph in the same context (CuPy's Stream() is such a stream; "
+           "PyTorch's streams are non-blocking). Nothing was queued, and the capture is as it was: give the "+what+
+           " a non-blocking stream of your own, capture on a non-blocking stream, or call it once the capture has ended";
+}
+
+// Before a call records its event on the caller's stream (the only thing it puts there): fails, with nothing queued and
+// without touching a capture under way, when CUDA would refuse that event in every capture mode and invalidate the
+// capture. cuStreamIsCapturing only looks: it says that stream is being captured (its status: 1 active, 2 invalidated),
+// and for the legacy default stream it fails with CUDA_ERROR_STREAM_CAPTURE_IMPLICIT (906) while a stream that
+// synchronizes with the legacy stream is being captured in the context. (An event recorded on a stream that is being
+// captured is a captured event, and a stream that waits for one joins the capture: the call's work on its slot's
+// stream would be captured instead of run, its own wait would fail with CUDA_ERROR_CAPTURED_EVENT, and the capture
+// would be invalidated. The legacy default stream takes nothing while it would depend on a captured stream:
+// cuEventRecord fails with CUDA_ERROR_STREAM_CAPTURE_IMPLICIT, and the capture is invalidated.) Anything else it
+// answers is left to cuEventRecord. The context must be current. what: "read" or "write". (Kept out of line, as
+// waitForStreams is.)
+CPPZARR_NOINLINE static void checkCallerStream(const Api* a, CUstream stream, const char* what){
+    if(!a->cuStreamIsCapturing) return;
+    int status = 0;
+    const CUresult r = a->cuStreamIsCapturing(stream, &status);
+    if(r == 906 /* CUDA_ERROR_STREAM_CAPTURE_IMPLICIT */) throw Fail(gpuText(legacyCaptureText(what)));
+    if(!r && status != 0 /* CU_STREAM_CAPTURE_STATUS_NONE */) throw Fail(gpuText(capturingStreamText(what, status == 2)));
 }
 
 // A slot's stream (made the first time: non-blocking, so that it and the legacy default stream do not synchronize with

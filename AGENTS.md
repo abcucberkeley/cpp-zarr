@@ -116,6 +116,9 @@ Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZA
 - The device is the memory's (`out=`: CuPy, PyTorch; the data), or CuPy's current one for `gpu=True`. A `GpuError`
   ("GPU: ...") whose `work_may_still_run` is true: never reuse `out` or the data. A child forked after its parent
   used CUDA (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
+- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread and leave them valid; one given the
+  capturing stream, or no stream while a blocking stream is captured (CuPy's `Stream()`), raises `GpuError`: `README.md`.
+  A write inside `torch.cuda.graph` on its own thread fails too: its default stream (the data's current one) is captured.
 
 ### Threads and memory
 
@@ -182,8 +185,9 @@ PYTHONPATH=python python python/tests/test_python.py    # ~35 s on 24 cores; end
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `gpu`, `gpuwrite`, `nvcomp_*` (Linux; without a GPU they pass as skipped), `winhandles`,
-  `winextended` (Windows). MATLAB (a licence; CI: R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
+- CTest: `roundtrip`, `gpu`, `gpucapture`, `gpuwrite`, `nvcomp_*` (Linux; without a GPU they pass as skipped),
+  `winhandles`, `winextended` (Windows). MATLAB (a licence; CI: R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests
+  PASSED".
 - No linter or formatter. Before a commit: the C++ and Python tests pass, and the MATLAB tests for changes under `mexSrc/`.
 
 ### Tests that CI does not run

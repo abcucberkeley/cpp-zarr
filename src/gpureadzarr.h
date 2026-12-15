@@ -9,11 +9,12 @@
 // not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork() after the parent
 // used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU work not finished
 // within CPPZARR_GPU_TIMEOUT or a wait for it that ended in a CUDA error, the work of an earlier call that timed out
-// still running, CPPZARR_GPU_STRICT with nvCOMP not usable, or a region beyond the GPU path's own size limits: the same
-// data may well read or write on the CPU. The rest of the message is as without it. Errors about the data (a damaged
-// chunk, a file that cannot be read) and the call's arguments do not start with it, but damaged data that makes
-// nvCOMP fail with a CUDA error or hang comes back as such a failure. (The Python module raises cppzarr.GpuError for
-// these, the MATLAB functions the identifier zarr:gpuError.)
+// still running, CPPZARR_GPU_STRICT with nvCOMP not usable, a stream that cannot be followed beside a CUDA graph capture
+// (see gpuReadZarr), or a region beyond the GPU path's own size limits: the same data may well read or write on the
+// CPU. The rest of the message is as without it. Errors about the data (a damaged chunk, a file that cannot be read)
+// and the call's arguments do not start with it, but damaged data that makes nvCOMP fail with a CUDA error or hang
+// comes back as such a failure. (The Python module raises cppzarr.GpuError for these, the MATLAB functions the
+// identifier zarr:gpuError.)
 #define CPPZARR_GPU_ERROR_PREFIX "GPU: "
 
 // Reading regions of Zarr arrays straight into GPU memory (NVIDIA GPUs, CUDA). The chunks'
@@ -94,6 +95,15 @@ void gpuSetCufileLibrary(const std::string &path);
 // work of a call that timed out may still run, it frees nothing and returns at once.
 void gpuReleaseBuffers();
 
+// For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's
+// CuPy arrays, and copies data the writer cannot take as it is): gpuZarrRelaxCaptureMode sets the calling thread's CUDA
+// stream capture mode to relaxed, as GPU reads and writes do around their own CUDA calls (see "CUDA graphs" below),
+// and returns the mode the thread had, which gpuZarrRestoreCaptureMode sets back; -1, which gpuZarrRestoreCaptureMode
+// ignores, when nothing was changed (no driver that works, which this loads as gpuReadAvailable does, or one without
+// capture modes; a child made by fork() after the parent used CUDA).
+int gpuZarrRelaxCaptureMode();
+void gpuZarrRestoreCaptureMode(int mode);
+
 // One region to read: an opened array, the region [start, end) (whole array when both are
 // empty) and the GPU memory it goes to (the region's shape, in the call's order), all regions'
 // on the GPU of one CUDA context (the device's primary context for memory that CUDA runtime
@@ -131,6 +141,27 @@ struct GpuRegion {
 // other error the read's GPU work has finished. Each wait for the read's GPU work has a limit of
 // its own (its host work between them is not timed), and after an error the read waits for its GPU
 // work once more, up to the limit.
+// CUDA graphs: reads and writes run beside stream captures (cuStreamBeginCapture, torch.cuda.graph, CuPy's
+// begin_capture) and leave them valid. While a stream is captured in global mode, CUDA's default and PyTorch's, the
+// driver refuses the process's other threads the calls it holds potentially unsafe beside a capture (cuMemAlloc,
+// cuMemFree, cuMemHostAlloc, cuMemFreeHost, cuEventQuery, cuEventSynchronize, cuStreamQuery, cuStreamSynchronize: each
+// fails with CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, and the capture is invalidated), and a thread whose own capture is
+// open in global or thread-local mode is refused them too. The library makes its CUDA calls with the calling thread's
+// capture mode set to relaxed (cuThreadExchangeStreamCaptureMode), which lifts that, and sets the thread's mode back
+// before it returns; so do gpuReleaseBuffers, gpuReadAvailable and gpuZarrNvcompVersion. Its work is on its own
+// streams, and none of it becomes part of a graph: a call made while its own thread captures runs at once as well.
+// Two things CUDA forbids in every mode make a read or write fail before it queues or allocates anything, with the
+// capture left as it was and an error that does not say that work may still run: stream is being captured ("the
+// stream given to this read is being captured into a CUDA graph ..."; its event there would join the library's
+// streams to the capture), or stream is the legacy default stream while a stream that synchronizes with it (one not
+// made with CU_STREAM_NON_BLOCKING, the per-thread default stream among them) is being captured in the context ("this
+// read was given the legacy default stream (or none), which CUDA lets nobody use while ..."): give the call a
+// non-blocking stream that is not being captured, or make it once the capture has ended. (Measured on an A100 with
+// driver 580.95: tests/gputest.cpp has the cases.) An error that says "could not confirm that the streams of this read
+// are idle (...); it had queued no GPU work, so nothing of it writes into out" is a wait that failed before the read
+// had queued work of its own: its buffers are set aside as after a timeout, and the memory is not written to.
+// (These are the library's own checks. The Python wrapper also refuses a write whose data's library's current stream
+// is being captured, before it copies or converts the data on that stream: see README.md.)
 // Waits with no limit that remain: the caller's own work queued on the stream before the call, which
 // the time limit does not count; CUDA's setup on the process's first GPU call (first allocations, and
 // loading the kernels, which waits for any kernel then running in the context: on an A100 the CUDA

@@ -9,7 +9,8 @@ from .cppzarr import (pybind11_convert_to_v3, pybind11_default_threads, pybind11
                       pybind11_last_read_times, pybind11_on_network, pybind11_open_zarrs, pybind11_read_times_available,
                       pybind11_read_zarr, pybind11_read_zarr_gpu, pybind11_read_zarr_opened, pybind11_region_info,
                       pybind11_release_buffers, pybind11_write_zarr, pybind11_write_zarr_gpu, pybind11_create_zarr,
-                      pybind11_convert_values, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version)
+                      pybind11_convert_values, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version,
+                      pybind11_gpu_relax_capture_mode, pybind11_gpu_restore_capture_mode)
 
 
 def _default_chunks(ndim):
@@ -61,6 +62,10 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # still write into out: out (or the array made for gpu=True) is then kept for the life of the
     # process, and must not be reused. Until that work ends, GPU reads and writes begun after it fail at
     # once (see GpuError); the work is on the library's own streams, so other work on stream goes on.
+    # GPU reads run beside CUDA graph captures (torch.cuda.graph, CuPy's begin_capture) in any thread and leave
+    # them valid; one given a stream that is being captured, or no stream (the legacy default stream) while a
+    # stream that is not non-blocking is being captured (a CuPy Stream()), raises GpuError before it queues
+    # anything: pass stream= a non-blocking stream that is not being captured (README.md).
     file_name = _path(file_name)
     if order not in (None, 'F', 'C'):
         raise Exception(f"order must be 'F', 'C' or None, not {order!r}")
@@ -191,13 +196,18 @@ def _gpu_dtype_name(a):
     return np.dtype(a.dtype).name
 
 
-def _gpu_ready(a):
+def _gpu_ready(a, refused=None):
     # GPU data the writer takes: in this machine's byte order, with positive strides (others are
-    # copied on the GPU first: reversed or repeated axes)
+    # copied on the GPU first: reversed or repeated axes). refused: a GpuError raised before such a copy
+    # (_check_current_stream)
     if type(a).__module__.split('.')[0] != 'torch' and hasattr(a, 'dtype') and not np.dtype(a.dtype).isnative:
+        if refused is not None:
+            raise refused
         a = a.astype(np.dtype(a.dtype).newbyteorder('='))
     _, _, shape, strides = _cuda_data(a)
     if any(n > 1 and s <= 0 for s, n in zip(strides, shape)):
+        if refused is not None:
+            raise refused
         if type(a).__module__.split('.')[0] == 'torch':
             a = a.contiguous()
         elif type(a).__module__.split('.')[0] == 'cupy':
@@ -218,6 +228,47 @@ def _current_stream(a):
     if module == 'cupy':
         import cupy
         return cupy.cuda.get_current_stream()
+    return None
+
+
+def _check_current_stream(a):
+    # Before a GPU write does any GPU work of the wrapper's own (copying, converting or waiting for the data, all on
+    # the data's library's current stream): GpuError (nothing queued: work_may_still_run False) when that stream is
+    # being captured into a CUDA graph (inside torch.cuda.graph on this thread: a copy would be recorded into the
+    # caller's graph instead of run, and the write would write the unfilled copy). When that stream is the legacy
+    # default stream while a stream that is not non-blocking is being captured (which CUDA lets nobody use then), the
+    # GpuError is returned instead, for the caller to raise before the wrapper's first GPU work, if it does any (the
+    # data written as it is, on a stream given, needs none). Asking is allowed beside a capture and leaves it as it was.
+    module = type(a).__module__.split('.')[0]
+    try:
+        if module == 'torch':
+            import torch
+            with torch.cuda.device(a.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+        elif module == 'cupy':
+            import cupy
+            query = getattr(cupy.cuda.get_current_stream(), 'is_capturing', None)
+            capturing = query() if query is not None else False
+        else:
+            return None
+    except Exception as e:
+        if 'legacy stream' in str(e) or 'Implicit' in str(e):
+            return GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library ({module}), on which this write "
+                            "would copy or wait for the data, is the legacy default stream, which CUDA lets nobody use while "
+                            "a stream that is not non-blocking is being captured into a CUDA graph in the same context (CuPy's "
+                            "Stream() is such a stream; PyTorch's streams are non-blocking). Nothing was queued, and the "
+                            "capture is as it was: make a non-blocking stream current, or write once the capture has ended "
+                            f"({type(e).__name__}: {e})")
+        if _from_gpu_library(e):
+            raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library could not be checked "
+                           f"({type(e).__name__}: {e})") from e
+        raise
+    if capturing:
+        raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library ({module}), on which this write would "
+                       "copy or wait for the data and which is its default stream, is being captured into a CUDA graph "
+                       "(cuStreamBeginCapture, torch.cuda.graph, CuPy's begin_capture): a GPU write runs at once and "
+                       "cannot be captured. Nothing was queued, and the capture is as it was: write once the capture has "
+                       "ended")
     return None
 
 
@@ -344,7 +395,7 @@ def _new_gpu_arrays(requests, order):
             raise Exception(f'{file_name} is a bfloat16 array, and CuPy has no bfloat16 type: read it into a PyTorch '
                             'bfloat16 tensor on a CUDA device with out= instead')
         outs.append(_gpu_library_call('the CuPy array to read into could not be made',
-                                      lambda: cupy.empty(tuple(shape), dtype=dtype, order=order or storage)))
+                                      lambda: cupy.empty(tuple(shape), dtype=dtype, order=order or storage), relaxed=True))
     return outs
 
 
@@ -392,7 +443,11 @@ class GpuError(RuntimeError):
     call that timed out still running ("the GPU is still running the work of an earlier call that timed out, so GPU
     reads and writes cannot run until it ends": such calls fail at once, touching no GPU memory, until it ends; if it
     never does, only a new process frees the GPU path), CPPZARR_GPU_STRICT=1 with nvCOMP not usable (a CUDA 13 build on an unsupported GPU
-    or driver among them), a region beyond the GPU path's own size limits, or CuPy's or PyTorch's own failures in the
+    or driver among them), a stream that cannot be followed beside a CUDA graph capture (the stream being captured, or
+    the legacy default stream while a stream that is not non-blocking is being captured; for a write, also the data's
+    library's current stream being captured, as inside torch.cuda.graph, or being the legacy default stream then when
+    the write would copy the data on it: nothing was queued, and the capture is as it was), a region beyond the GPU path's
+    own size limits, or CuPy's or PyTorch's own failures in the
     wrapper (making the CuPy array for gpu=True, reading out's or the data's __cuda_array_interface__, finding the
     data's stream). The same data read or written on the CPU may well work. Errors about the data (a damaged chunk, a
     file that cannot be read) and the arguments stay plain RuntimeErrors or Exceptions, but damaged data that makes
@@ -414,9 +469,14 @@ def _from_gpu_library(e):
             (isinstance(e, RuntimeError) and 'CUDA' in str(e)))
 
 
-def _gpu_library_call(what, call):
+def _gpu_library_call(what, call, relaxed=False):
     # call() (CuPy's or PyTorch's work before or around a GPU read or write), its failures from the GPU library
-    # raised as GpuError (nothing of the library ran: work_may_still_run False), others as they are
+    # raised as GpuError (nothing of the library ran: work_may_still_run False), others as they are.
+    # relaxed (for calls on GPU memory that allocate or wait: making gpu=True's array, copying or converting the
+    # data to write): with the thread's CUDA stream capture mode relaxed, as the library's own CUDA calls run. While
+    # another thread captures a CUDA graph in global mode (torch.cuda.graph's default), CUDA refuses a thread in the
+    # default mode such calls and invalidates the capture; the call is part of this read or write, not of that graph.
+    mode = pybind11_gpu_relax_capture_mode() if relaxed else -1
     try:
         return call()
     except GpuError:
@@ -425,6 +485,9 @@ def _gpu_library_call(what, call):
         if _from_gpu_library(e):
             raise GpuError(f'{_GPU_ERROR_PREFIX}{what} ({type(e).__name__}: {e})') from e
         raise
+    finally:
+        if mode >= 0:
+            pybind11_gpu_restore_capture_mode(mode)
 
 
 def _raise_gpu_error(e):
@@ -1082,6 +1145,12 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # and must not be changed or reused. The GPU compresses blosc's zstd and lz4 and the zstd codec at nvCOMP's one level
     # of each, whatever clevel says (the chunks decode the same, and are about as small as at clevel
     # 1); arrays of other compressors are written from a copy of the data in host memory.
+    # GPU writes run beside CUDA graph captures as GPU reads do (read_zarr). While the data's library's current
+    # stream is being captured (inside torch.cuda.graph on this thread), the write raises GpuError before it copies,
+    # waits for or queues anything, whatever stream is given (the wrapper's own copies of the data go on that stream):
+    # write once the capture has ended. When it is the legacy default stream while a stream that is not non-blocking
+    # is being captured, a write that needs such a copy (data of another type than the array's, or with reversed or
+    # repeated axes, or not in this machine's byte order) raises it in the same way.
     # A region written into an existing array of another data type is converted to it as the MATLAB writer
     # converts data (see _convert_values: integers rounded, halves away from zero, and saturated, NaN to 0),
     # in host memory, and written from there (GPU data too: waited for on its stream and copied to host memory with
@@ -1094,6 +1163,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     given = data
     gpu = _cuda_data(data) is not None
     if gpu:
+        # (raised before the wrapper's first GPU work, if it does any)
+        legacy = _check_current_stream(data)
         _find_nvcomp()
     crop = start_coords is not None or end_coords is not None
     existing = _existing_format(file_name)
@@ -1124,15 +1195,17 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                 # (converted in host memory and written from there, as the MATLAB writer converts GPU data of
                 # another class; the data is waited for on its stream first, and these waits and the copy have no
                 # time limit: CPPZARR_GPU_TIMEOUT bounds the library's own GPU work)
+                if legacy is not None:
+                    raise legacy
                 if stream is not None and hasattr(stream, 'synchronize'):
-                    _gpu_library_call('the stream could not be waited for', stream.synchronize)
+                    _gpu_library_call('the stream could not be waited for', stream.synchronize, relaxed=True)
                 data, gpu = _convert_values(_gpu_library_call('the data could not be copied to host memory',
-                                                              lambda: _gpu_to_host(data)), dtype, num_threads), False
+                                                              lambda: _gpu_to_host(data), relaxed=True), dtype, num_threads), False
         elif dtype is not None and np.asarray(data).dtype != dtype:
             data = _convert_values(data, dtype, num_threads)
     # (the writer takes data in this machine's byte order)
     if gpu:
-        data = _gpu_library_call('the data could not be prepared on the GPU', lambda: _gpu_ready(data))
+        data = _gpu_library_call('the data could not be prepared on the GPU', lambda: _gpu_ready(data, legacy), relaxed=True)
     elif not data.dtype.isnative:
         data = data.astype(data.dtype.newbyteorder('='))
     if data.ndim > ndim:
