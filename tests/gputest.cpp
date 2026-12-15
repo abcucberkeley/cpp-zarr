@@ -793,9 +793,16 @@ int main(int argc, char** argv){
         while(hi-lo > (uint64_t(2) << 20)){
             const uint64_t mid = lo+(hi-lo)/2;
             std::vector<CUdeviceptr> blocks = fillTo(mid);
-            const bool fits = !read(err) && right();
+            const bool worked = !read(err);
+            const bool fits = worked && right();
             unfill(blocks);
             gpuReleaseBuffers();
+            // (a read that worked but gave other data is a failure, not too little memory)
+            if(worked && !fits){
+                total++;
+                printf("FAIL  a read with %llu MiB free (it takes %llu MiB at ease) gave different data\n", (unsigned long long)(mid >> 20), (unsigned long long)(needRead >> 20));
+                failures++;
+            }
             (fits ? hi : lo) = mid;
         }
         for(const double frac : {0.6, 0.3, 0.0}){

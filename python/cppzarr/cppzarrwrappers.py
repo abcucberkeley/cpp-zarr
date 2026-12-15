@@ -219,15 +219,17 @@ def _gpu_ready(a, refused=None):
 
 
 def _current_stream(a):
-    # The current stream of GPU data's library (PyTorch's on the tensor's device, or CuPy's), which
-    # the work that made the data most likely went on; None (the default stream) for other data
+    # The current stream of GPU data's library (PyTorch's on the tensor's device, or CuPy's on the array's device: CuPy
+    # keeps a current stream for each device), which the work that made the data most likely went on; None (the default
+    # stream) for other data
     module = type(a).__module__.split('.')[0]
     if module == 'torch':
         import torch
         return torch.cuda.current_stream(a.device)
     if module == 'cupy':
         import cupy
-        return cupy.cuda.get_current_stream()
+        with a.device:
+            return cupy.cuda.get_current_stream()
     return None
 
 
@@ -239,36 +241,49 @@ def _check_current_stream(a):
     # default stream while a stream that is not non-blocking is being captured (which CUDA lets nobody use then), the
     # GpuError is returned instead, for the caller to raise before the wrapper's first GPU work, if it does any (the
     # data written as it is, on a stream given, needs none). Asking is allowed beside a capture and leaves it as it was.
+    # (The stream asked about is the current one on the data's device, the one _current_stream gives.)
     module = type(a).__module__.split('.')[0]
+    # (invalidated: the stream's capture is one an earlier error has invalidated, which CuPy's is_capturing raises a plain
+    # RuntimeError for, "the stream was capturing, but an error has invalidated the capture sequence"; PyTorch says
+    # capturing; it is still being captured, until the capture is ended)
+    invalidated = None
     try:
         if module == 'torch':
             import torch
+            # (False with a PyTorch that cannot say, as for a CuPy without is_capturing)
+            query = getattr(torch.cuda, 'is_current_stream_capturing', None)
             with torch.cuda.device(a.device):
-                capturing = torch.cuda.is_current_stream_capturing()
+                capturing = query() if query is not None else False
         elif module == 'cupy':
             import cupy
-            query = getattr(cupy.cuda.get_current_stream(), 'is_capturing', None)
-            capturing = query() if query is not None else False
+            with a.device:
+                query = getattr(cupy.cuda.get_current_stream(), 'is_capturing', None)
+                capturing = query() if query is not None else False
         else:
             return None
     except Exception as e:
-        if 'legacy stream' in str(e) or 'Implicit' in str(e):
+        if 'invalidated the capture' in str(e):
+            capturing, invalidated = True, e
+        elif 'legacy stream' in str(e) or 'Implicit' in str(e):
             return GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library ({module}), on which this write "
                             "would copy or wait for the data, is the legacy default stream, which CUDA lets nobody use while "
                             "a stream that is not non-blocking is being captured into a CUDA graph in the same context (CuPy's "
                             "Stream() is such a stream; PyTorch's streams are non-blocking). Nothing was queued, and the "
                             "capture is as it was: make a non-blocking stream current, or write once the capture has ended "
                             f"({type(e).__name__}: {e})")
-        if _from_gpu_library(e):
+        elif _from_gpu_library(e):
             raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library could not be checked "
                            f"({type(e).__name__}: {e})") from e
-        raise
+        else:
+            raise
     if capturing:
+        how = ("(cuStreamBeginCapture, torch.cuda.graph, CuPy's begin_capture)" +
+               (", a capture that an earlier error has invalidated" if invalidated is not None else ''))
+        said = f" ({type(invalidated).__name__}: {invalidated})" if invalidated is not None else ''
         raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library ({module}), on which this write would "
-                       "copy or wait for the data and which is its default stream, is being captured into a CUDA graph "
-                       "(cuStreamBeginCapture, torch.cuda.graph, CuPy's begin_capture): a GPU write runs at once and "
-                       "cannot be captured. Nothing was queued, and the capture is as it was: write once the capture has "
-                       "ended")
+                       f"copy or wait for the data and which is its default stream, is being captured into a CUDA graph {how}: "
+                       "a GPU write runs at once and cannot be captured. Nothing was queued, and the capture is as it was: "
+                       f"write once the capture has ended{said}")
     return None
 
 

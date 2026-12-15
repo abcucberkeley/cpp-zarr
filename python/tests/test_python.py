@@ -2175,8 +2175,12 @@ def test_gpu_capture(tmp, libs):
     legacy default stream, which CUDA lets nobody use then) and a write of data the wrapper would copy on that stream
     raise GpuError in the same way, while a read given a non-blocking stream and a write of data as it is work; inside
     a capture on a non-blocking CuPy stream current on this thread, writes of data to copy or convert raise GpuError,
-    reads given another stream (gpu=True's too) work; the graphs are captured and replay. Skipped, with a note,
-    without PyTorch or CuPy"""
+    reads given another stream (gpu=True's too) work; the graphs are captured and replay. Inside a capture on a
+    non-blocking CuPy stream current on this thread that an error has invalidated (its synchronize()), a write given no
+    stream and a read given that stream raise GpuError saying so (CuPy's is_capturing raises a plain RuntimeError
+    then), nothing written and out untouched, a read given no stream works, and after end_capture a read and a write on
+    that stream work. With PyTorch, a write given no stream works where torch.cuda has no is_current_stream_capturing
+    (PyTorch before 1.10). Skipped, with a note, without PyTorch or CuPy"""
     for lib, what in (('torch', "PyTorch: the torch.cuda.graph cases"), ('cupy', "CuPy: the cases of CuPy's stream capture and of gpu=True")):
         if lib not in libs:
             print(f'  (no {what} skipped)')
@@ -2195,7 +2199,7 @@ def attempt(call):
         call()
         return 'ok'
     except cppzarr.GpuError as e:
-        return ['GpuError', e.work_may_still_run, str(e)[:200]]
+        return ['GpuError', e.work_may_still_run, str(e)[:600]]
     except Exception as e:
         return [type(e).__name__, str(e)[:200]]
 def in_thread(calls):
@@ -2269,6 +2273,15 @@ if 'torch' in libs:
         torch.cuda.synchronize()
         res['torch_same_thread_' + mode] = dict(calls=r, capture=cap, t3_untouched=bool((t3.cpu().numpy() == 7).all()), t4=bool((t4.cpu().numpy() == want).all()),
                                                 not_written=gone('gpu_capture_w2.zarr', 'gpu_capture_w3.zarr'), conv_kept=back('gpu_capture_conv.zarr'))
+    # (a PyTorch without torch.cuda.is_current_stream_capturing, before 1.10: a write given no stream takes its current
+    # stream as not being captured)
+    query = torch.cuda.is_current_stream_capturing
+    del torch.cuda.is_current_stream_capturing
+    try:
+        r = attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_capture_w9.zarr'), td, chunks=[32, 32, 32]))
+    finally:
+        torch.cuda.is_current_stream_capturing = query
+    res['torch_no_query'] = dict(call=r, wrote=r == 'ok' and back('gpu_capture_w9.zarr'))
 if 'cupy' in libs:
     a, b = cupy.zeros(1000, dtype=cupy.float32), cupy.zeros(1000, dtype=cupy.float32)
     cupy.multiply(a, 2, out=b)
@@ -2334,6 +2347,44 @@ if 'cupy' in libs:
     cupy.cuda.Device().synchronize()
     res['cupy_same_thread'] = dict(calls=r, capture=cap, c3=bool((cupy.asnumpy(c3) == want).all()), gpu_true='g' in held and bool((cupy.asnumpy(held['g']) == want).all()),
                                    not_written=gone('gpu_capture_w6.zarr'), conv_kept=back('gpu_capture_conv.zarr'))
+    # (a capture on a non-blocking stream current on this thread that an error has invalidated: CuPy's is_capturing raises a
+    # plain RuntimeError for it, "... an error has invalidated the capture sequence", until the capture is ended. A write
+    # given no stream (its default: that stream) and a read given that stream are refused, saying so; a read given no
+    # stream, the legacy default stream, which a non-blocking stream's capture leaves free, works; after end_capture, which
+    # raises for the invalidated capture, a read and a write on that stream work)
+    c4, c5, c6 = (cupy.full(want.shape, 7, dtype=cupy.uint16) for _ in range(3))
+    s3 = cupy.cuda.Stream(non_blocking=True)
+    r, after, said, ended = None, None, None, None
+    with s3:
+        s3.begin_capture()
+        try:
+            cupy.multiply(a, 2, out=b)
+            try:
+                s3.synchronize()
+                said = 'synchronize() worked'
+            except Exception as e:
+                said = f'{type(e).__name__}: {str(e)[:200]}'
+            r = [attempt(lambda: s3.is_capturing()),
+                 attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_capture_w7.zarr'), cwant, chunks=[32, 32, 32])),
+                 attempt(lambda: cppzarr.read_zarr(path, out=c4, order='C', stream=s3)),
+                 attempt(lambda: cppzarr.read_zarr(path, out=c5, order='C'))]
+        finally:
+            try:
+                s3.end_capture()
+                ended = 'ended'
+            except Exception as e:
+                ended = f'{type(e).__name__}: {str(e)[:200]}'
+        def ended_capture():
+            if s3.is_capturing():
+                raise Exception('still capturing after end_capture')
+        after = [attempt(ended_capture),
+                 attempt(lambda: cppzarr.read_zarr(path, out=c6, order='C', stream=s3)),
+                 attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_capture_w8.zarr'), cwant, chunks=[32, 32, 32]))]
+        s3.synchronize()
+    cupy.cuda.Device().synchronize()
+    res['cupy_invalidated'] = dict(synchronize=said, calls=r, end_capture=ended, after=after, c4_untouched=bool((c4 == 7).all()),
+                                   c5=bool((cupy.asnumpy(c5) == want).all()), c6=bool((cupy.asnumpy(c6) == want).all()),
+                                   not_written=gone('gpu_capture_w7.zarr'), wrote=os.path.exists(os.path.join(tmp, 'gpu_capture_w8.zarr')) and back('gpu_capture_w8.zarr'))
 print(json.dumps(res))
 """
     try:
@@ -2369,6 +2420,10 @@ print(json.dumps(res))
                     and t.get('not_written') and t.get('conv_kept')):
                 good = False
                 print(f'  inside torch.cuda.graph ({mode}), on its thread: {t}')
+        t = r.get('torch_no_query', {})
+        if not (t.get('call') == 'ok' and t.get('wrote')):
+            good = False
+            print(f'  a write without torch.cuda.is_current_stream_capturing: {t}')
     if 'cupy' in libs:
         b = r.get('cupy_blocking', {})
         c = b.get('calls') or [None] * 4
@@ -2382,6 +2437,15 @@ print(json.dumps(res))
                 and b.get('gpu_true') and b.get('not_written') and b.get('conv_kept')):
             good = False
             print(f"  inside a capture on a non-blocking CuPy stream, on its thread: {b}")
+        b = r.get('cupy_invalidated', {})
+        c = b.get('calls') or [None] * 4
+        late = b.get('after') or [None] * 3
+        invalid = 'a capture that an earlier error has invalidated'
+        if not (refused(c[1], current) and isinstance(c[1], list) and invalid in c[1][2] and refused(c[2], invalid) and c[3] == 'ok'
+                and all(x == 'ok' for x in late) and b.get('c4_untouched') and b.get('c5') and b.get('c6') and b.get('not_written')
+                and b.get('wrote')):
+            good = False
+            print(f"  inside an invalidated capture on a non-blocking CuPy stream, on its thread: {b}")
     print(f"GPU reads and writes beside CUDA graph captures (torch.cuda.graph, CuPy's begin_capture)  {'OK' if good else 'FAIL'}")
     return good
 
