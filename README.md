@@ -259,11 +259,13 @@ cppzarr.read_zarr('filename.zarr', [0, 0, 0], [128, 128, 128], out=out)
 
 # A batch goes to the GPU together (one decompression for all of its chunks, which is what GPUs
 # do fast), here into the slots of a batch tensor. The GPU work goes after the work on stream= (by
-# default the legacy default stream, stream 0; pass stream= to follow another); the call returns once
-# the data is in place
+# default out's library's current stream: PyTorch's on the tensor's device, CuPy's on the array's,
+# gpu=True's too; for other memory the stream its __cuda_array_interface__ names, else the legacy
+# default stream; a batch goes on its first out's, after the work on the other outs' streams, waited
+# for on the GPU; through 1.9.0 the legacy default stream); the call returns once the data is in place
 batch = torch.empty((8, 128, 128, 128), dtype=torch.uint16, device='cuda')
 regions = [('filename.zarr', [0, 0, 128*i], [128, 128, 128*(i+1)]) for i in range(8)]
-cppzarr.read_zarr_batch([r + (batch[i],) for i, r in enumerate(regions)], stream=torch.cuda.current_stream())
+cppzarr.read_zarr_batch([r + (batch[i],) for i, r in enumerate(regions)])
 
 # Whether GPU reads and writes can run here (a GPU of compute capability 7.0, Volta, or newer and a driver that works:
 # nvCOMP is not needed), and if not, why
@@ -346,11 +348,18 @@ CuPy array, with the calling thread's capture mode set to relaxed, and sets the 
 Its GPU work is on its own streams and never becomes part of a graph: a call made while its own thread captures runs
 at once too. Two things CUDA forbids in every mode make a call fail before it queues anything, with a `GpuError`
 whose `work_may_still_run` is False and the capture left as it was. A call given the stream that is being captured
-("the stream given to this read is being captured into a CUDA graph ..."): inside `torch.cuda.graph` that is a
-write's default stream, the data's library's current one. And a call given the legacy default stream, a read's
-default, while a stream that is not non-blocking is being captured ("this read was given the legacy default stream
+("the stream given to this read is being captured into a CUDA graph ..."): inside `torch.cuda.graph` that is the
+default stream of a read and a write, out's or the data's library's current one. And a call given the legacy default
+stream while a stream that is not non-blocking is being captured ("this read was given the legacy default stream
 (or none), which CUDA lets nobody use while ..."): a CuPy `Stream()` is such a stream, PyTorch's streams are
-non-blocking. Give such a call a non-blocking stream that is not being captured (`stream=torch.cuda.Stream()`,
+non-blocking. The legacy default stream is PyTorch's and CuPy's current stream until another is made current (with
+CUPY_CUDA_PER_THREAD_DEFAULT_STREAM=1, CuPy's is the per-thread default stream instead). The Python wrapper checks
+a read's default streams, out's library's current one for each out, before it asks or queues anything on them (and,
+for `gpu=True`, before CuPy makes the array on its current stream), and refuses such a read itself ("the current stream of out's library ... is being captured into a
+CUDA graph ..." or "... is the legacy default stream, which CUDA lets nobody use while ..."); so a read given no
+stream inside `torch.cuda.graph` on the calling thread, or inside CuPy's `begin_capture` on its current stream,
+raises `GpuError` (through 1.9.0 it ran on the legacy default stream).
+Give such a call a non-blocking stream that is not being captured (`stream=torch.cuda.Stream()`,
 `stream=cupy.cuda.Stream(non_blocking=True)`), or make it once the capture has ended. The Python wrapper copies
 or converts some data to write before the library sees it (data with repeated or reversed axes, of another type than
 the array's, or not in this machine's byte order), on the data's library's current stream. So a GPU write whose data's
@@ -379,8 +388,9 @@ im = cupy.random.randint(0, 1000, (512, 512, 512), dtype=cupy.uint16)
 cppzarr.write_zarr('filename.zarr', im, zarr_format=3, chunks=[64, 64, 64], shards=[256, 256, 256])
 
 # The GPU work goes after the work on stream= (a PyTorch or CuPy stream, or a CUDA stream handle; by
-# default the data's library's current stream, where the work that made the data most likely went);
-# the call returns once the files are written
+# default the data's library's current stream, where the work that made the data most likely went, or
+# for other memory the stream its __cuda_array_interface__ names; through 1.9.0 such memory was written
+# on the legacy default stream); the call returns once the files are written
 cppzarr.write_zarr('filename.zarr', im, stream=cupy.cuda.Stream.null)
 ````
 The GPU compresses blosc's zstd and lz4 streams (byte shuffle or none) and Zarr's zstd codec, at

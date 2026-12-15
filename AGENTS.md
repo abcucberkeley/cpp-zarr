@@ -117,8 +117,8 @@ Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZA
   ("GPU: ...") whose `work_may_still_run` is true: never reuse `out` or the data. A child forked after its parent
   used CUDA (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
 - GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread and leave them valid; one given the
-  capturing stream, or no stream while a blocking stream is captured (CuPy's `Stream()`), raises `GpuError`: `README.md`.
-  A write inside `torch.cuda.graph` on its own thread fails too: its default stream (the data's current one) is captured.
+  capturing stream, or the legacy stream while a blocking stream is captured (CuPy's `Stream()`), raises `GpuError`.
+  The default stream is out's or the data's library's current one: a call given none inside `torch.cuda.graph` on its own thread fails (`README.md`).
 - GPU buffers are kept between calls (1.1 GiB after a 1 GiB read). Short of GPU memory, a call frees idle ones and works
   in smaller parts before it raises `GpuError` ("GPU: Not enough GPU memory ...").
 

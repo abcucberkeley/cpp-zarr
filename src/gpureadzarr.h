@@ -173,7 +173,8 @@ struct GpuRegion {
 // are idle (...); it had queued no GPU work, so nothing of it writes into out" is a wait that failed before the read
 // had queued work of its own: its buffers are set aside as after a timeout, and the memory is not written to.
 // (These are the library's own checks. The Python wrapper also refuses a write whose data's library's current stream
-// is being captured, before it copies or converts the data on that stream: see README.md.)
+// is being captured, before it copies or converts the data on that stream, and a read given no stream whose out's
+// library's current stream, its default, is being captured, before it asks or queues anything there: see README.md.)
 // Waits with no limit that remain: the caller's own work queued on the stream before the call, which
 // the time limit does not count; CUDA's setup on the process's first GPU call (first allocations, and
 // loading the kernels, which waits for any kernel then running in the context: on an A100 the CUDA

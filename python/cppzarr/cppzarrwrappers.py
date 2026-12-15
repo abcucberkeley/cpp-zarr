@@ -1,5 +1,6 @@
 import json
 import math
+import operator
 import numpy as np
 import os
 import threading
@@ -54,23 +55,29 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # memory: a CuPy array, a PyTorch tensor on a CUDA device, or another array with
     # __cuda_array_interface__ (C- or F-contiguous): the chunks are then decompressed on
     # the GPU (see read_zarr_batch), with the GPU work after the work on stream (a PyTorch or CuPy
-    # stream, or a CUDA stream handle; by default the legacy default stream), done when this returns.
+    # stream, or a CUDA stream handle), done when this returns. By default stream is the current stream of
+    # out's library: PyTorch's on the tensor's device, CuPy's on the array's device (and for gpu=True, on
+    # the current device); for other GPU memory, the stream its __cuda_array_interface__ names (version 3:
+    # 1 the legacy default stream, 2 the per-thread default stream, or a handle; 0 raises GpuError), or the
+    # legacy default stream when it names none. (Through 1.9.0 the default was the legacy default stream.)
     # gpu=True reads into a new CuPy array on the current CUDA device instead of a NumPy array
-    # (needs CuPy; CuPy has no bfloat16: read bfloat16 arrays into a PyTorch tensor with out=).
+    # (needs CuPy; CuPy has no bfloat16: read bfloat16 arrays into a PyTorch tensor with out=), made with
+    # stream, when one is given, as CuPy's current stream.
     # A GPU read's error that says "its work may still write into out" (its GPU work did not finish
     # within CPPZARR_GPU_TIMEOUT, or the wait for it ended in a CUDA error) returns while that work may
     # still write into out: out (or the array made for gpu=True) is then kept for the life of the
     # process, and must not be reused. Until that work ends, GPU reads and writes begun after it fail at
     # once (see GpuError); the work is on the library's own streams, so other work on stream goes on.
     # GPU reads run beside CUDA graph captures (torch.cuda.graph, CuPy's begin_capture) in any thread and leave
-    # them valid; one given a stream that is being captured, or no stream (the legacy default stream) while a
-    # stream that is not non-blocking is being captured (a CuPy Stream()), raises GpuError before it queues
-    # anything: pass stream= a non-blocking stream that is not being captured (README.md).
+    # them valid; one whose stream (by default out's library's current stream) is being captured (inside
+    # torch.cuda.graph on this thread, or CuPy's begin_capture on out's current stream), or is the legacy default
+    # stream while a stream that is not non-blocking is being captured (a CuPy Stream()), raises GpuError before it
+    # queues anything: pass stream= a non-blocking stream that is not being captured (README.md).
     file_name = _path(file_name)
     if order not in (None, 'F', 'C'):
         raise Exception(f"order must be 'F', 'C' or None, not {order!r}")
     if gpu and out is None:
-        out = _new_gpu_arrays([(file_name, start_coords, end_coords)], order)[0]
+        out = _new_gpu_arrays([(file_name, start_coords, end_coords)], order, stream is None, stream)[0]
     if out is not None and _cuda_array(out) is not None:
         # (a missing array is reported when its metadata is read)
         _read_gpu([(file_name, start_coords, end_coords, out)], order, num_threads, stream)
@@ -233,16 +240,29 @@ def _current_stream(a):
     return None
 
 
-def _check_current_stream(a):
-    # Before a GPU write does any GPU work of the wrapper's own (copying, converting or waiting for the data, all on
-    # the data's library's current stream): GpuError (nothing queued: work_may_still_run False) when that stream is
-    # being captured into a CUDA graph (inside torch.cuda.graph on this thread: a copy would be recorded into the
-    # caller's graph instead of run, and the write would write the unfilled copy). When that stream is the legacy
-    # default stream while a stream that is not non-blocking is being captured (which CUDA lets nobody use then), the
-    # GpuError is returned instead, for the caller to raise before the wrapper's first GPU work, if it does any (the
-    # data written as it is, on a stream given, needs none). Asking is allowed beside a capture and leaves it as it was.
-    # (The stream asked about is the current one on the data's device, the one _current_stream gives.)
+def _check_current_stream(a, what):
+    # Before a GPU read given no stream or a GPU write does any GPU work of the wrapper's own (looking up or waiting for
+    # the streams of a read's outs, copying, converting or waiting for a write's data, all on out's or the data's
+    # library's current stream, the call's default stream): GpuError (nothing queued: work_may_still_run False) when that
+    # stream is being captured into a CUDA graph (inside torch.cuda.graph on this thread: a copy would be recorded into
+    # the caller's graph instead of run, the write would write the unfilled copy, and a read's own event there would be
+    # captured). When that stream is the legacy default stream while a stream that is not non-blocking is being captured
+    # (which CUDA lets nobody use then), the GpuError is returned instead, for the caller to raise before the wrapper's
+    # first GPU work on it, if it does any (a read given no stream always does; data written as it is, on a stream given,
+    # needs none). what: 'read' or 'write'. Asking is allowed beside a capture and leaves it as it was. (The stream asked
+    # about is the current one on the memory's device, the one _current_stream gives.) Other GPU memory than CuPy's and
+    # PyTorch's: None (the library, or _read_gpu for the outs a read waits for, checks the stream its
+    # __cuda_array_interface__ names).
     module = type(a).__module__.split('.')[0]
+    if module not in ('torch', 'cupy'):
+        return None
+    return _check_library_stream(module, a.device, what)
+
+
+def _check_library_stream(module, device, what):
+    # _check_current_stream for the current stream of library module ('torch' or 'cupy') on device (a PyTorch device or a
+    # CuPy Device): also for gpu=True's array before CuPy makes it on its current stream
+    whose = "the data's library" if what == 'write' else "out's library"
     # (invalidated: the stream's capture is one an earlier error has invalidated, which CuPy's is_capturing raises a plain
     # RuntimeError for, "the stream was capturing, but an error has invalidated the capture sequence"; PyTorch says
     # capturing; it is still being captured, until the capture is ended)
@@ -252,27 +272,32 @@ def _check_current_stream(a):
             import torch
             # (False with a PyTorch that cannot say, as for a CuPy without is_capturing)
             query = getattr(torch.cuda, 'is_current_stream_capturing', None)
-            with torch.cuda.device(a.device):
-                capturing = query() if query is not None else False
-        elif module == 'cupy':
-            import cupy
-            with a.device:
-                query = getattr(cupy.cuda.get_current_stream(), 'is_capturing', None)
+            with torch.cuda.device(device):
                 capturing = query() if query is not None else False
         else:
-            return None
+            import cupy
+            with device:
+                query = getattr(cupy.cuda.get_current_stream(), 'is_capturing', None)
+                capturing = query() if query is not None else False
     except Exception as e:
         if 'invalidated the capture' in str(e):
             capturing, invalidated = True, e
         elif 'legacy stream' in str(e) or 'Implicit' in str(e):
-            return GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library ({module}), on which this write "
-                            "would copy or wait for the data, is the legacy default stream, which CUDA lets nobody use while "
-                            "a stream that is not non-blocking is being captured into a CUDA graph in the same context (CuPy's "
-                            "Stream() is such a stream; PyTorch's streams are non-blocking). Nothing was queued, and the "
-                            "capture is as it was: make a non-blocking stream current, or write once the capture has ended "
+            if what == 'write':
+                return GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library ({module}), on which this write "
+                                "would copy or wait for the data, is the legacy default stream, which CUDA lets nobody use while "
+                                "a stream that is not non-blocking is being captured into a CUDA graph in the same context (CuPy's "
+                                "Stream() is such a stream; PyTorch's streams are non-blocking). Nothing was queued, and the "
+                                "capture is as it was: make a non-blocking stream current, or write once the capture has ended "
+                                f"({type(e).__name__}: {e})")
+            return GpuError(f"{_GPU_ERROR_PREFIX}the current stream of out's library ({module}), which is this read's default "
+                            "stream, is the legacy default stream, which CUDA lets nobody use while a stream that is not "
+                            "non-blocking is being captured into a CUDA graph in the same context (CuPy's Stream() is such a "
+                            "stream; PyTorch's streams are non-blocking). Nothing was queued, and the capture is as it was: pass "
+                            "stream= a non-blocking stream, make one current, or read once the capture has ended "
                             f"({type(e).__name__}: {e})")
         elif _from_gpu_library(e):
-            raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library could not be checked "
+            raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of {whose} could not be checked "
                            f"({type(e).__name__}: {e})") from e
         else:
             raise
@@ -280,11 +305,200 @@ def _check_current_stream(a):
         how = ("(cuStreamBeginCapture, torch.cuda.graph, CuPy's begin_capture)" +
                (", a capture that an earlier error has invalidated" if invalidated is not None else ''))
         said = f" ({type(invalidated).__name__}: {invalidated})" if invalidated is not None else ''
-        raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library ({module}), on which this write would "
-                       f"copy or wait for the data and which is its default stream, is being captured into a CUDA graph {how}: "
-                       "a GPU write runs at once and cannot be captured. Nothing was queued, and the capture is as it was: "
-                       f"write once the capture has ended{said}")
+        if what == 'write':
+            raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of the data's library ({module}), on which this write would "
+                           f"copy or wait for the data and which is its default stream, is being captured into a CUDA graph {how}: "
+                           "a GPU write runs at once and cannot be captured. Nothing was queued, and the capture is as it was: "
+                           f"write once the capture has ended{said}")
+        raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of out's library ({module}), which is this read's default stream, "
+                       f"is being captured into a CUDA graph {how}: a GPU read runs at once and cannot be captured. Nothing was "
+                       "queued, and the capture is as it was: pass stream= a non-blocking stream that is not being captured, or "
+                       f"read once the capture has ended{said}")
     return None
+
+
+def _cai_stream(a, what='out'):
+    # The stream __cuda_array_interface__ (version 3 and later) names for GPU memory a, whose work a consumer must order
+    # its own after: a handle (any integer, NumPy's too), 1 the legacy default stream, 2 the per-thread default stream
+    # (which the driver takes as they are); None when it names none. 0, which version 3 forbids (it would not say which
+    # default stream), and anything else (a bool among them) are refused. what: 'out' or 'the data'
+    cai = _cuda_interface(a, what)
+    if not cai or cai.get('version', 0) < 3:
+        return None
+    st = cai.get('stream')
+    if st is None:
+        return None
+    try:
+        h = None if isinstance(st, (bool, np.bool_)) else operator.index(st)
+    except TypeError:
+        h = None
+    if h is None or h <= 0:
+        whose = "out's" if what == 'out' else "the data's"
+        raise GpuError(f"{_GPU_ERROR_PREFIX}{whose} __cuda_array_interface__ names the stream {st!r}, which is not None, 1 (the "
+                       "legacy default stream), 2 (the per-thread default stream) or a stream's handle (0 and negative "
+                       "numbers are not allowed): "
+                       "nothing was queued; pass stream=")
+    return h
+
+
+def _stream_of(a, what='out'):
+    # The stream a GPU read given no stream goes on for out a, or a write given no stream for its data: the current
+    # stream of its library (PyTorch's on the tensor's device, CuPy's on the array's device), or the stream its
+    # __cuda_array_interface__ names, or None (the legacy default stream)
+    module = type(a).__module__.split('.')[0]
+    if module in ('torch', 'cupy'):
+        return _current_stream(a)
+    return _cai_stream(a, what)
+
+
+def _library_key(a):
+    # (library, device) of a PyTorch tensor or CuPy array, whose current stream is one per pair; None for other memory
+    module = type(a).__module__.split('.')[0]
+    if module == 'torch':
+        return module, a.device.index
+    if module == 'cupy':
+        return module, a.device.id
+    return None
+
+
+def _device_of(a):
+    # The CUDA device of GPU memory a: a PyTorch tensor's or a CuPy array's, else the device its pointer is on (asked of
+    # CuPy, or without CuPy of the driver: cuPointerGetAttribute)
+    module = type(a).__module__.split('.')[0]
+    if module == 'torch':
+        import torch
+        return a.device.index if a.device.index is not None else torch.cuda.current_device()
+    if module == 'cupy':
+        return a.device.id
+    ptr = int(_cuda_interface(a, 'GPU memory')['data'][0])
+    try:
+        import cupy
+    except ImportError:
+        cupy = None
+    if cupy is not None:
+        return cupy.cuda.runtime.pointerGetAttributes(ptr).device
+    import ctypes
+    ordinal = ctypes.c_int(-1)
+    # (CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, 9)
+    if ctypes.CDLL('libcuda.so.1').cuPointerGetAttribute(ctypes.byref(ordinal), 9, ctypes.c_uint64(ptr)) != 0:
+        raise GpuError(f"{_GPU_ERROR_PREFIX}the GPU of memory known only by its __cuda_array_interface__ could not be found")
+    return ordinal.value
+
+
+def _same_stream(h1, h2):
+    # (0 and 1 are both the legacy default stream)
+    return (h1 or 1) == (h2 or 1)
+
+
+def _check_named_stream(h, device, what='read'):
+    # For a stream only a __cuda_array_interface__ names, that a read given no stream waits for or waits on (what 'read'),
+    # or on which CuPy copies a write's data to host memory to convert it (what 'write'): GpuError
+    # (nothing queued) when it is being captured, or is the legacy default stream beside a capture that forbids it, as
+    # _check_current_stream says for CuPy's and PyTorch's streams (asking leaves the capture as it was)
+    try:
+        import cupy
+    except ImportError:
+        cupy = None
+    try:
+        if cupy is not None:
+            with cupy.cuda.Device(device):
+                capturing = cupy.cuda.runtime.streamIsCapturing(h)
+        else:
+            import torch
+            with torch.cuda.device(device), torch.cuda.stream(_torch_stream(h, device)):
+                capturing = torch.cuda.is_current_stream_capturing()
+    except Exception as e:
+        if 'legacy stream' in str(e) or 'Implicit' in str(e) or 'IMPLICIT' in str(e):
+            capturing = 'legacy'
+        else:
+            raise
+    if capturing:
+        how = ("is the legacy default stream, which CUDA lets nobody use while a stream that is not non-blocking is being "
+               "captured into a CUDA graph in the same context" if capturing == 'legacy' else
+               "is being captured into a CUDA graph (cuStreamBeginCapture, torch.cuda.graph, CuPy's begin_capture)")
+        whose = "an out's" if what == 'read' else "the data's"
+        which = (f"the stream {h} that {whose} __cuda_array_interface__ names" if h not in (0, 1) else
+                 f"the legacy default stream, {whose} stream as its __cuda_array_interface__ names no stream (or names 1)")
+        if what == 'write':
+            raise GpuError(f"{_GPU_ERROR_PREFIX}{which}, on which this write would copy the data to host memory to convert it, "
+                           f"{how}. Nothing was queued or written, and the capture is as it was: write once the capture has ended")
+        raise GpuError(f"{_GPU_ERROR_PREFIX}{which}, which this read given no stream would wait for or on, {how}. Nothing was "
+                       "queued, and the capture is as it was: pass stream= a non-blocking stream that is not being captured, or "
+                       "read once the capture has ended")
+
+
+def _torch_stream(h, device):
+    # A PyTorch stream for handle h on device (PyTorch's ExternalStream refuses 1 and 2: 0 and 1, the legacy default
+    # stream, are PyTorch's default stream; 2, the per-thread default stream, has none)
+    import torch
+    if h in (0, 1):
+        return torch.cuda.default_stream(device)
+    if h == 2:
+        raise GpuError(f"{_GPU_ERROR_PREFIX}a __cuda_array_interface__ names the per-thread default stream (2), which cannot be "
+                       "waited for here without CuPy (PyTorch has no handle for it): nothing was queued; install CuPy, or pass "
+                       "stream= (with the memory's work ordered before it)")
+    return torch.cuda.ExternalStream(h, device=device)
+
+
+def _wait_on_gpu(waiter, waited, device):
+    # Make the work queued on stream waiter from now on wait, on the GPU, for the work queued on stream waited so far
+    # (handles; an event recorded on waited, waited for on waiter: nothing waits on the host). With CuPy's runtime when
+    # CuPy is there (it takes any handle), else PyTorch's streams (_torch_stream). (An event may be destroyed while
+    # waits for it are queued: CUDA lets it go once its work is done.)
+    try:
+        import cupy
+    except ImportError:
+        cupy = None
+    if cupy is not None:
+        rt = cupy.cuda.runtime
+        with cupy.cuda.Device(device):
+            event = rt.eventCreateWithFlags(rt.eventDisableTiming)
+            try:
+                rt.eventRecord(event, waited)
+                rt.streamWaitEvent(waiter, event, 0)
+            finally:
+                rt.eventDestroy(event)
+        return
+    import torch
+    with torch.cuda.device(device):
+        event = torch.cuda.Event()
+        event.record(_torch_stream(waited, device))
+        _torch_stream(waiter, device).wait_event(event)
+
+
+def _default_read_stream(outs):
+    # The stream a GPU read given no stream goes on (a handle): the first out's (_stream_of), after the work queued on the
+    # other outs' streams, waited for on the GPU. The outs' current streams must have been checked first
+    # (_check_current_stream): this asks and queues on them. Outs on different GPUs: no waits, the first out's stream,
+    # and the library refuses the read ("All outputs of one GPU read must be on the same GPU")
+    seen = {}
+
+    def handle(out):
+        key = _library_key(out)
+        if key is None:
+            return _stream_handle(_stream_of(out))
+        if key not in seen:
+            seen[key] = _stream_handle(_stream_of(out))
+        return seen[key]
+    first = handle(outs[0])
+    others = []
+    for out in outs[1:]:
+        h = handle(out)
+        if not _same_stream(h, first) and not any(_same_stream(h, o) for o, _ in others):
+            others.append((h, out))
+    if others:
+        device = _device_of(outs[0])
+        if any(_device_of(out) != device for out in outs[1:]):
+            return first
+        # (streams that only __cuda_array_interface__ names, which _check_current_stream could not check)
+        if _library_key(outs[0]) is None:
+            _check_named_stream(first, device)
+        for h, out in others:
+            if _library_key(out) is None:
+                _check_named_stream(h, device)
+        for h, _ in others:
+            _wait_on_gpu(first, h, device)
+    return first
 
 
 def _stream_handle(stream):
@@ -393,15 +607,23 @@ def gpu_nvcomp_version():
     return pybind11_gpu_nvcomp_version()
 
 
-def _new_gpu_arrays(requests, order):
+def _new_gpu_arrays(requests, order, check=False, stream=None):
     # New CuPy arrays on the current CUDA device for (file_name, start_coords, end_coords)
     # requests: of each region's shape and its array's data type, in order (by default the
-    # array's storage order), as read_zarr makes NumPy arrays
+    # array's storage order), as read_zarr makes NumPy arrays. check (a read given no stream, whose stream is then
+    # CuPy's current one): CuPy's current stream checked first (_check_current_stream), before CuPy makes anything on
+    # it (its stream-ordered pool, MemoryAsyncPool, would allocate into a capture of it). stream (a read's stream= given):
+    # the arrays made with that stream current, so that a stream-ordered pool allocates on the read's stream
     try:
         import cupy
     except ImportError:
         raise Exception('gpu=True makes CuPy arrays, and CuPy is not installed (pip install cupy-cuda12x); or pass GPU '
                         'memory to read into as out= (a PyTorch tensor on a CUDA device, for one)')
+    if check:
+        refused = _check_library_stream('cupy', _gpu_library_call("CuPy's current device could not be found", cupy.cuda.Device),
+                                        'read')
+        if refused is not None:
+            raise refused
     coords = lambda c: [int(v) for v in c] if c is not None else [0, 0, 0]
     info = pybind11_region_info([(f, coords(s), coords(e)) for f, s, e in requests])
     outs = []
@@ -410,8 +632,21 @@ def _new_gpu_arrays(requests, order):
             raise Exception(f'{file_name} is a bfloat16 array, and CuPy has no bfloat16 type: read it into a PyTorch '
                             'bfloat16 tensor on a CUDA device with out= instead')
         outs.append(_gpu_library_call('the CuPy array to read into could not be made',
-                                      lambda: cupy.empty(tuple(shape), dtype=dtype, order=order or storage), relaxed=True))
+                                      lambda: _cupy_empty_on(cupy, stream, tuple(shape), dtype, order or storage), relaxed=True))
     return outs
+
+
+def _cupy_empty_on(cupy, stream, shape, dtype, order):
+    # cupy.empty, with stream (a read's stream= given: a CuPy or PyTorch stream, or a handle) current if one is given
+    if stream is None:
+        return cupy.empty(shape, dtype=dtype, order=order)
+    if isinstance(stream, cupy.cuda.Stream):
+        on = stream
+    else:
+        h = _stream_handle(stream)
+        on = cupy.cuda.Stream.null if h in (0, 1) else cupy.cuda.Stream.ptds if h == 2 else cupy.cuda.ExternalStream(h)
+    with on:
+        return cupy.empty(shape, dtype=dtype, order=order)
 
 
 def _read_gpu(requests, order, num_threads, stream):
@@ -428,9 +663,26 @@ def _read_gpu(requests, order, num_threads, stream):
         o = order or ('C' if c else 'F')
         groups.setdefault(o, []).append((file_name, [int(v) for v in (start if start is not None else [0, 0, 0])],
                                          [int(v) for v in (end if end is not None else [0, 0, 0])], ptr, typestr, list(shape)))
+    if stream is None:
+        # (the first out's stream, its library's current one or what its __cuda_array_interface__ names; the others'
+        # work waited for first, on the GPU. None of the outs' current streams may be being captured, nor be the legacy
+        # default stream beside a capture that forbids it: checked before anything asks or queues on them)
+        outs = [out for _, _, _, out in requests]
+        checked = set()
+        for out in outs:
+            key = _library_key(out)
+            if key is not None and key in checked:
+                continue
+            checked.add(key)
+            refused = _check_current_stream(out, 'read')
+            if refused is not None:
+                raise refused
+        handle = _gpu_library_call('the stream to read on could not be found', lambda: _default_read_stream(outs), relaxed=True)
+    else:
+        handle = _stream_handle(stream)
     try:
         for o, reqs in groups.items():
-            pybind11_read_zarr_gpu(reqs, o, _threads(num_threads), _stream_handle(stream))
+            pybind11_read_zarr_gpu(reqs, o, _threads(num_threads), handle)
     except RuntimeError as e:
         # (the read's GPU work may still write into the outs: kept for the life of the process, so that no pool hands
         # their memory on, the arrays made for gpu=True included)
@@ -459,12 +711,14 @@ class GpuError(RuntimeError):
     reads and writes cannot run until it ends": such calls fail at once, touching no GPU memory, until it ends; if it
     never does, only a new process frees the GPU path), CPPZARR_GPU_STRICT=1 with nvCOMP not usable (a CUDA 13 build on an unsupported GPU
     or driver among them), a stream that cannot be followed beside a CUDA graph capture (the stream being captured, or
-    the legacy default stream while a stream that is not non-blocking is being captured; for a write, also the data's
-    library's current stream being captured, as inside torch.cuda.graph, or being the legacy default stream then when
-    the write would copy the data on it: nothing was queued, and the capture is as it was), a region beyond the GPU path's
-    own size limits, or CuPy's or PyTorch's own failures in the
-    wrapper (making the CuPy array for gpu=True, reading out's or the data's __cuda_array_interface__, finding the
-    data's stream). The same data read or written on the CPU may well work. Errors about the data (a damaged chunk, a
+    the legacy default stream while a stream that is not non-blocking is being captured, a read's default stream, out's
+    library's current one, among them; for a write, also the data's library's current stream being captured, as inside
+    torch.cuda.graph, or being the legacy default stream then when the write would copy the data on it: nothing was
+    queued, and the capture is as it was), out's or the data's __cuda_array_interface__
+    naming stream 0, a negative number or a bool (a read or write given no stream), a
+    region beyond the GPU path's own size limits, or CuPy's or PyTorch's own failures in the
+    wrapper (making the CuPy array for gpu=True, reading out's or the data's __cuda_array_interface__, finding or
+    waiting for the outs' or the data's streams). The same data read or written on the CPU may well work. Errors about the data (a damaged chunk, a
     file that cannot be read) and the arguments stay plain RuntimeErrors or Exceptions, but damaged data that makes
     nvCOMP fail with a CUDA error or hang comes back as a GpuError. The message starts with 'GPU: '.
     work_may_still_run: True when the call returned while its GPU work may still run (the message says "its work
@@ -763,8 +1017,9 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
     # host (the files with at least 128 threads at once, since reading mostly waits on the
     # storage; num_threads threads prepare them) and decompressed on the GPU (nvCOMP: pip install
     # "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version), all of the batch's at once, with the GPU work after the work on
-    # stream (a PyTorch or CuPy stream, or a CUDA stream handle; by default the legacy default stream), done
-    # when this returns. Bigger batches use the GPU better. gpu=True reads the requests without
+    # stream (a PyTorch or CuPy stream, or a CUDA stream handle), done when this returns. By default stream
+    # is the first out's stream as read_zarr picks it, and the work queued on the other outs' streams is
+    # waited for first, on the GPU (an event on each). Bigger batches use the GPU better. gpu=True reads the requests without
     # an out into new CuPy arrays on the current CUDA device (see read_zarr).
     requests = [tuple(r) + (None,) * (4 - len(r)) for r in requests]
     if any(len(r) != 4 for r in requests):
@@ -774,7 +1029,7 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
         return []
     if gpu:
         new = [i for i, r in enumerate(requests) if r[3] is None]
-        for i, a in zip(new, _new_gpu_arrays([requests[i][:3] for i in new], order) if new else []):
+        for i, a in zip(new, _new_gpu_arrays([requests[i][:3] for i in new], order, stream is None, stream) if new else []):
             requests[i] = requests[i][:3] + (a,)
     on_gpu = [r[3] is not None and _cuda_array(r[3]) is not None for r in requests]
     if gpu or any(on_gpu):
@@ -1153,7 +1408,9 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # __cuda_array_interface__): the chunks are put together and compressed on the GPU (nvCOMP:
     # pip install "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version) and their files written here, with the GPU work after the work on stream
     # (a PyTorch or CuPy stream, or a CUDA stream handle; by default the data's library's current
-    # stream, where the work that made the data most likely went), done when this returns. An error
+    # stream, where the work that made the data most likely went, or for other GPU memory the stream its
+    # __cuda_array_interface__ names, as for read_zarr; through 1.9.0 such memory was written on the legacy
+    # default stream), done when this returns. An error
     # that says "its work may still read the data" (the write's GPU work did not finish within
     # CPPZARR_GPU_TIMEOUT, or the wait for it ended in a CUDA error) returns while that work may still
     # read the data: the data (and any copy made of it here) is then kept for the life of the process,
@@ -1179,7 +1436,7 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     gpu = _cuda_data(data) is not None
     if gpu:
         # (raised before the wrapper's first GPU work, if it does any)
-        legacy = _check_current_stream(data)
+        legacy = _check_current_stream(data, 'write')
         _find_nvcomp()
     crop = start_coords is not None or end_coords is not None
     existing = _existing_format(file_name)
@@ -1214,6 +1471,12 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                     raise legacy
                 if stream is not None and hasattr(stream, 'synchronize'):
                     _gpu_library_call('the stream could not be waited for', stream.synchronize, relaxed=True)
+                elif stream is None and _library_key(data) is None:
+                    # (data known only by its __cuda_array_interface__: CuPy's copy to host memory waits on the stream it
+                    # names, which must not be being captured, nor be the legacy default stream beside a blocking capture)
+                    named = _stream_of(data, 'the data')
+                    _gpu_library_call('the stream of the data could not be checked',
+                                      lambda: _check_named_stream(named or 0, _device_of(data), 'write'), relaxed=True)
                 data, gpu = _convert_values(_gpu_library_call('the data could not be copied to host memory',
                                                               lambda: _gpu_to_host(data), relaxed=True), dtype, num_threads), False
         elif dtype is not None and np.asarray(data).dtype != dtype:
@@ -1253,7 +1516,7 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     if gpu:
         ptr, typestr, shape, strides = _cuda_data(data)
         handle = _gpu_library_call("the stream to write on could not be found",
-                                   lambda: _stream_handle(stream if stream is not None else _current_stream(data)))
+                                   lambda: _stream_handle(stream if stream is not None else _stream_of(data, 'the data')))
         try:
             pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords, cname, clevel,
                                     order, chunks, dimension_separator, crop, zarr_format, shards or [], _threads(num_threads),
