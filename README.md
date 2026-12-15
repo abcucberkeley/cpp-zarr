@@ -397,7 +397,12 @@ still read the data, which must then be kept alive and not changed or reused (th
 it, and any copy it made, for the life of the process).
 
 GPU reads and writes keep their GPU buffers (and pinned host memory) for the next call: after big
-ones, GB of GPU memory. `cppzarr.gpu_release_buffers()` frees them (in C++ gpuReleaseBuffers(), in
+ones, GB of GPU memory (on an A100 with nvCOMP 6.1, uint16 data in blosc zstd chunks of 128^3: 0.3 GiB
+after a read of 64 MiB and 2.4 GiB after one of 1 GiB, 0.9 and 3.1 GiB after such writes; two thirds
+of it is nvCOMP's own work memory, which grows with the number of compressed blocks in a part).
+CPPZARR_KEEP_MB does not limit them (it is about host memory); a lower CPPZARR_GPU_PART_MAX_MB or
+CPPZARR_GPU_WRITE_PART_MB makes them smaller.
+`cppzarr.gpu_release_buffers()` frees them (in C++ gpuReleaseBuffers(), in
 MATLAB clearing parallelReadZarrGPU and parallelWriteZarrGPU), and the next call makes new ones;
 while the work of a call that timed out still runs, or when another GPU read or write is under way in
 another thread as it is called, it frees nothing and returns at once (its frees wait for the GPU's other
@@ -405,10 +410,30 @@ work; a call that starts while it frees waits for it).
 After a reset of the GPU's context (MATLAB's reset(gpuDevice), cudaDeviceReset, CuPy's
 cupy.cuda.runtime.deviceReset()), which frees them itself, the next call makes new ones too.
 A warm call, whose kept buffers are big enough, does not ask the driver for its free memory, a query that
-waits behind other processes' driver calls. A process's first calls, calls whose buffers grow, and calls
-after `gpu_release_buffers()` do: beside a process that frees and allocates tens of GB of GPU memory, on
+waits behind other processes' driver calls. A process's first calls, calls whose buffers grow, calls that
+run short of GPU memory (below) and calls after `gpu_release_buffers()` do: beside a process that frees and allocates tens of GB of GPU memory, on
 any GPU of the machine, they can wait for seconds. Warm up with the largest region first, and
 don't release the buffers in a loop.
+
+When the GPU is short of memory, a read or a write does not fail at once. A call whose next part has
+no room for its GPU buffers first lets its GPU work so far end, then goes on with one part in flight
+instead of two, frees the library's own kept buffers that no
+call is using (when no other GPU read or write is under way: a free waits for the GPU's work), and
+cuts its parts down to what the free memory holds: for a read down to a quarter of CPPZARR_GPU_PART_MB
+(8 MB of stored bytes), for a write down to 8 MB of chunk data, and never below one chunk (one shard,
+in a write into part of a sharded array). The values and the files are the same, more slowly
+(CPPZARR_GPU_PROFILE=1 says when a call did so). If its smallest part still has no room while other
+GPU reads or writes are under way, it waits for them to end, up to its time limit (CPPZARR_GPU_TIMEOUT), and
+tries once more (calls that other threads start meanwhile can keep it from freeing the library's idle buffers). Then it fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
+(57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
+(`work_may_still_run` False) and none of its GPU buffers kept (while other GPU reads or writes are under way,
+they are freed later). A read of 1 GiB that takes 2.4 GiB at
+ease so worked with 64 MiB free; a write needs more, because nvCOMP's compressor takes about 0.65 GiB
+however small the part (the same write worked with 1 GiB free). The library cannot free what other code
+holds: memory that PyTorch's or CuPy's allocator caches counts as used until `torch.cuda.empty_cache()`
+or `cupy.get_default_memory_pool().free_all_blocks()` gives it back (in MATLAB, clearing gpuArrays that
+are no longer needed), which the error says; `gpu=True` reads also need the output array's memory,
+which CuPy makes before the read.
 
 #### Write a region to an existing Zarr file
 ````

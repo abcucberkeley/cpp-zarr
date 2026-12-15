@@ -248,6 +248,7 @@ struct Part {
     std::vector<int64_t> local;          // (each chunk f's place in chunks, at f-f0; -1 if untouched)
     std::vector<int64_t> cbase;          // (a chunk's current contents in the slot's input, or -1)
     WriteSlot* slot = nullptr;
+    bool begun = false, filed = false;   // (its chunks' GPU work queued: stage A; its files written: stage C)
     // its GPU work's ends (the compressed sizes back, the stored chunks back), and for
     // CPPZARR_GPU_PROFILE its start and the ends of putting the chunks together, compressing and
     // putting the stored chunks together
@@ -463,6 +464,11 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     // (the buffers the write's slots outgrew, GPU and pinned host memory: freed as the write ends, see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
     std::deque<Part> parts;
+    // A write that the GPU lacks the memory for goes on "tight" (see the parts, below). noMemory: it failed for want
+    // of GPU memory, and gives back its slots' GPU buffers as it ends; freedIdle: whether the library's idle buffers
+    // were freed for it the last time it made room; turn: its wait for the other calls under way, once
+    bool tight = false, noMemory = false, freedIdle = false, waited = false;
+    RoomTurn turn(a);
     // The time limit of the write's own GPU work (CPPZARR_GPU_TIMEOUT: by default 30 s and 1 s per 50 MB of the
     // write's data, 0 for none), timed from when the work the caller queued on the stream before the call is done
     // (callerDone, recorded as the call starts); lostWhy: why the write's GPU work may still run when the call
@@ -518,11 +524,17 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                     setAside(a, *cx, *slots[i]);
                     setAsideCount++;
                 }
-                else slots[i]->busy = false;
+                else{
+                    // (a write that failed for want of GPU memory keeps none: its slots' GPU buffers go with the
+                    // ones it outgrew)
+                    if(noMemory) dropDevice(*slots[i], laterDev);
+                    slots[i]->busy = false;
+                }
             }
         }
         slots.clear();
-        if(cx && tookSlots) freeOrKeep(a, *cx, laterDev, laterHost);
+        // (after a failure for want of GPU memory, with the idle slots' GPU buffers when they are freed now)
+        if(cx && tookSlots) freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, noMemory && lostWhy.empty());
         if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
         if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }
         pushed = false;
@@ -674,7 +686,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             std::unique_ptr<uint8_t[]> host(new (std::nothrow) uint8_t[std::max<uint64_t>(elems*ts, 1)]);
             if(!host) throw Fail("Not enough host memory to write "+Zarr.get_fileName()+" from the GPU ("+std::to_string(elems*ts >> 20)+
                                  " MiB, through host memory: "+notOnGpu+")");
-            const uint64_t per = std::max<uint64_t>(1, std::min<uint64_t>(depth, (uint64_t(256) << 20)/std::max<uint64_t>(plane*ts, 1)));
+            uint64_t per = std::max<uint64_t>(1, std::min<uint64_t>(depth, (uint64_t(256) << 20)/std::max<uint64_t>(plane*ts, 1)));
             WriteSlot &sl = *slots[0];
             const CUstream s = streamOf(0);
             // (a slab is one chunk of the region's shape, k deep, with F order's storage order)
@@ -686,9 +698,38 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             }
             const uint64_t corgAt = geoBytes, coutAt = corgAt+al16(8*nd1), cbaseAt = coutAt+16, tabBytes = cbaseAt+16;
             growPinnedLater(a, sl.hin, sl.hinBytes, tabBytes, 0, laterHost);
-            growDeviceLater(a, sl.din, sl.dinBytes, tabBytes, laterDev);
-            growDeviceLater(a, sl.unc, sl.uncBytes, per*plane*ts, laterDev);
-            growDeviceLater(a, sl.work, sl.workBytes, 16, laterDev);
+            // (the slabs' GPU buffers, made before any slab is queued. A GPU that lacks the memory for them:
+            // the idle slots' buffers freed when no other call is under way, then thinner slabs,
+            // halved down to one plane, then once the end of the other calls under way: as for the parts, below)
+            for(;;){
+                const size_t need[3] = {(size_t)tabBytes, (size_t)(per*plane*ts), 16};
+                CUdeviceptr* const ptr[3] = {&sl.din, &sl.unc, &sl.work};
+                size_t* const have[3] = {&sl.dinBytes, &sl.uncBytes, &sl.workBytes};
+                try{
+                    reserveDevice(a, *cx, ptr, have, need, 3, tight, laterDev, laterHost, freedIdle);
+                    break;
+                }
+                catch(const NoGpuMemory &e){
+                    if(!tight){
+                        tight = true;
+                        continue;
+                    }
+                    if(per > 1){
+                        per = (per+1)/2;
+                        continue;
+                    }
+                    if(!waited && (!freedIdle || a->callsInFlight.load()-a->callsWaiting.load() > 1)){
+                        waited = true;
+                        // (its slots' GPU buffers let go: into the context's list while others are under way)
+                        dropDevice(*slots[0], laterDev);
+                        dropDevice(*slots[1], laterDev);
+                        freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                        if(turn.wait(timeout)) continue;
+                    }
+                    noMemory = true;
+                    throw Fail(noMemoryText("write", e, freedIdle, true, false));
+                }
+            }
             for(uint64_t z0 = 0; z0 < depth; z0 += per){
                 const uint64_t k = std::min(per, depth-z0);
                 if(nDims) g[4*nd1] = (int64_t)k;
@@ -835,13 +876,12 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             const double h0 = now();
             p.slot = &sl;
             const CUstream s = streamOf(&sl == slots[0] ? 0 : 1);
+            p.chunks.clear();
             for(int64_t f = p.f0; f < p.f1; f++) if(touched[(size_t)f] == 1) p.chunks.push_back(f);
             p.local.assign((size_t)(p.f1-p.f0), -1);
             for(size_t i = 0; i < p.chunks.size(); i++) p.local[(size_t)(p.chunks[i]-p.f0)] = (int64_t)i;
             const uint64_t nch = p.chunks.size(), nst = nch*per;
             p.nst = nst;
-            stats.chunks += nch;
-            stats.inBytes += nch*sB;
             // (in a crop write, the chunks the region cuts, whose other elements keep their values)
             p.cbase.assign(nch, -1);
             std::vector<size_t> partial;
@@ -961,7 +1001,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                     }
                 }
             }
-            // the GPU's buffers (a write fails with what it needs where the GPU lacks the memory);
+            // the GPU's buffers, all of them before any of the part's GPU work is queued (a part that the GPU lacks
+            // the memory for queues nothing, and is begun again: NoGpuMemory, see the parts below);
             // in work: the streams' input and output pointers, then their compressed sizes and
             // statuses and the chunks' nonzero flags, copied back together
             p.resAt[0] = 2*al16(8*nst);
@@ -972,23 +1013,31 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             // so that they are not made bigger part by part: a bigger buffer of pinned host memory took
             // longer than the part's GPU work)
             const uint64_t storedMax = std::max<uint64_t>(16, nch*al16(std::max<uint64_t>(sB+16, L.kind == 2 ? outSlot : 0)));
-            {
-                // (asked only when a buffer must grow: see the read's)
-                size_t freeB = 0, totalB = 0;
-                const uint64_t need = (inBytes > sl.dinBytes ? inBytes : 0)+(nch*L.U > sl.uncBytes ? nch*L.U : 0)+
-                                      (nst*outSlot > sl.compBytes ? nst*outSlot : 0)+(storedMax > sl.packedBytes ? storedMax : 0);
-                if(need) a->cuMemGetInfo(&freeB, &totalB);
-                if(freeB && need > freeB)
-                    throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this write ("+std::to_string(need >> 20)+" MiB more needed, "+
-                               std::to_string(freeB >> 20)+" MiB free): set CPPZARR_GPU_WRITE_PART_MB lower, or use smaller shards");
+            // (nvCOMP's own memory)
+            size_t tb = 0;
+            if(nst){
+                const int tr = a->nv.compTempSize6[L.codec] ? a->nv.compTempSize6[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen, s)
+                                                         : a->nv.compTempSize5[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen);
+                if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
             }
-            growDeviceLater(a, sl.packed, sl.packedBytes, storedMax, laterDev);
+            // (and stage B's tables, for as many pieces as the stored chunks can come to: each chunk's header and
+            // block starts, and its streams, or its bytes as they are, in pieces of 64 KiB; and the chunks put
+            // together again)
+            const uint64_t npMax = nch*(per+3+(std::max<uint64_t>(sB, outSlot)+16+65535)/65536+(16+4*L.nblocks+65535)/65536);
+            const uint64_t opsMax = 2*al16(8*npMax)+2*al16(4*npMax)+al16(npMax)+al16(nch*(16+4*L.nblocks))+al16(8*nch*nd1)+
+                                    2*al16(8*nch)+al16(4*nch);
+            {
+                const size_t need[7] = {(size_t)inBytes, (size_t)std::max<uint64_t>(nch*L.U, 16), (size_t)workEnd, (size_t)(nst*outSlot),
+                                        nst ? std::max<size_t>(tb, 16) : 0, (size_t)storedMax, (size_t)opsMax};
+                CUdeviceptr* const ptr[7] = {&sl.din, &sl.unc, &sl.work, &sl.comp, &sl.temp, &sl.packed, &sl.dops};
+                size_t* const have[7] = {&sl.dinBytes, &sl.uncBytes, &sl.workBytes, &sl.compBytes, &sl.tempBytes, &sl.packedBytes, &sl.dopsBytes};
+                reserveDevice(a, *cx, ptr, have, need, 7, tight, laterDev, laterHost, freedIdle);
+            }
             growPinnedLater(a, sl.hout, sl.houtBytes, storedMax, 0, laterHost);
-            growDeviceLater(a, sl.din, sl.dinBytes, inBytes, laterDev);
-            growDeviceLater(a, sl.unc, sl.uncBytes, std::max<uint64_t>(nch*L.U, 16), laterDev);
-            growDeviceLater(a, sl.work, sl.workBytes, workEnd, laterDev);
-            if(nst) growDeviceLater(a, sl.comp, sl.compBytes, nst*outSlot, laterDev);
             growPinnedLater(a, sl.hres, sl.hresBytes, workEnd-p.resAt[0], 0, laterHost);
+            p.begun = true;
+            stats.chunks += nch;
+            stats.inBytes += nch*sB;
             if(prof){
                 for(int k = 0; k < 6; k++) if(!p.ev[k]) ck(a, a->cuEventCreate(&p.ev[k], k < 2 ? 0x1 /* CU_EVENT_BLOCKING_SYNC */ : 0), "cuEventCreate");
                 a->cuEventRecord(p.ev[2], s);
@@ -1006,11 +1055,6 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 void* rargs[] = {&tin, &tout, &pin, &pout, &unc, &comp, &nn};
                 ck(a, a->cuLaunchKernel(cx->resolve, (unsigned)std::min<uint64_t>((nst+255)/256, 1024), 1, 1, 256, 1, 1, 0, s, rargs, nullptr),
                    "cuLaunchKernel (resolve)");
-                size_t tb = 0;
-                const int tr = a->nv.compTempSize6[L.codec] ? a->nv.compTempSize6[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen, s)
-                                                         : a->nv.compTempSize5[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen);
-                if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
-                growDeviceLater(a, sl.temp, sl.tempBytes, std::max<size_t>(tb, 16), laterDev);
                 const int cr = a->nv.compressAsync[L.codec]((const void* const*)(uintptr_t)pin, (const size_t*)(uintptr_t)(sl.din+inlenAt),
                                                         L.maxLen, nst, (void*)(uintptr_t)sl.temp, sl.tempBytes,
                                                         (void* const*)(uintptr_t)pout, (size_t*)(uintptr_t)(sl.work+p.resAt[0]), opts,
@@ -1151,16 +1195,9 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 reinterpret_cast<uint64_t*>(h+coutAt)[k] = p.at[i]+16;
                 reinterpret_cast<int64_t*>(h+cbaseAt)[k] = p.cbase[i];
             }
-            {
-                size_t freeB = 0, totalB = 0;
-                const uint64_t need = (opsBytes > sl.dopsBytes ? opsBytes : 0)+(total > sl.packedBytes ? total : 0);
-                if(need) a->cuMemGetInfo(&freeB, &totalB);
-                if(freeB && need > freeB)
-                    throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this write ("+std::to_string(need >> 20)+" MiB more needed, "+
-                               std::to_string(freeB >> 20)+" MiB free): set CPPZARR_GPU_WRITE_PART_MB lower, or use smaller shards");
-            }
-            growDeviceLater(a, sl.dops, sl.dopsBytes, std::max<uint64_t>(opsBytes, 16), laterDev);
-            growDeviceLater(a, sl.packed, sl.packedBytes, std::max<uint64_t>(total, 16), laterDev);
+            // (both made in stage A for as much as they can come to: nothing grows here)
+            growDeviceLater(a, sl.dops, sl.dopsBytes, std::max<uint64_t>(opsBytes, 16), laterDev, tight);
+            growDeviceLater(a, sl.packed, sl.packedBytes, std::max<uint64_t>(total, 16), laterDev, tight);
             growPinnedLater(a, sl.hout, sl.houtBytes, std::max<uint64_t>(total, 16), 0, laterHost);
             ck(a, a->cuMemcpyHtoDAsync(sl.dops, sl.hops, opsBytes, s), "cuMemcpyHtoDAsync");
             if(np){
@@ -1312,6 +1349,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 }
             }
             stats.files += now()-c0;
+            p.filed = true;
             // (its lists, no longer needed)
             std::vector<int64_t>().swap(p.chunks);
             std::vector<int64_t>().swap(p.local);
@@ -1322,16 +1360,123 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         };
 
         // ---- the parts, two at a time: the GPU puts the next one together while this one's files
-        // are written
+        // are written.
+        // A part whose GPU buffers the GPU lacks the memory for (NoGpuMemory, thrown by stage A before any of the
+        // part's GPU work is queued; its host work is then done again): the write goes on tight. One part in flight,
+        // not two: the part before it is finished first (its files written), and its slot, whose buffers fit a part of
+        // that size, takes every part from then on. The buffers of the context's
+        // idle slots freed first, when no other call is under way (reserveDevice). If that is not enough the part is
+        // cut to what the free memory holds, going by what the try needed, and at least halved each time, down to
+        // minPart of chunk bytes (8 MB, or a quarter of CPPZARR_GPU_WRITE_PART_MB when that is less) or one chunk (in
+        // a crop write of a sharded array, one shard); the parts after it are
+        // cut to the size that fit (partCap). A write whose smallest part still lacks the memory waits once for the
+        // other calls under way to end (RoomTurn: their buffers are then freed for it), and fails with what it needs
+        // after that. The files are the same whatever the parts (nvCOMP compresses each chunk's streams on their own).
+        uint64_t partCap = 0;
+        const uint64_t minPart = std::min<uint64_t>(8000000, std::max<uint64_t>(1, maxBytes/4));
+        size_t one = 0;                  // (tight: the slot every part uses)
+        auto partBytesOf = [&](const Part &p){
+            uint64_t n = 0;
+            for(int64_t f = p.f0; f < p.f1; f++) n += touched[(size_t)f] == 1 ? L.U : 0;
+            return n;
+        };
+        // Cuts part k so that it puts together at most cap bytes (one chunk at least, and whole shards in a crop write
+        // of a sharded array); what is left of it becomes the part after it. False when it cannot be cut.
+        auto cutPart = [&](const size_t k, const uint64_t cap){
+            const int64_t f0 = parts[k].f0, f1 = parts[k].f1;
+            const uint64_t all = partBytesOf(parts[k]);
+            uint64_t acc = 0;
+            int64_t mid = -1;
+            for(int64_t f = f0; f+1 < f1; f++){
+                acc += touched[(size_t)f] == 1 ? L.U : 0;
+                if(!acc || (wholeShards && (f+1) % perShard != 0)) continue;
+                if(acc >= all || (mid >= 0 && acc > cap)) break;
+                mid = f+1;
+                if(acc > cap) break;
+            }
+            if(mid < 0) return false;
+            parts[k].f1 = mid;
+            Part rest;
+            rest.f0 = mid;
+            rest.f1 = f1;
+            parts.insert(parts.begin()+(std::ptrdiff_t)k+1, std::move(rest));
+            return true;
+        };
+        // Stage A of part k, in its slot (tight: the one slot), begun again as above while the GPU lacks the memory
+        auto beginPart = [&](const size_t k){
+            for(;;){
+                if(tight && partCap) cutPart(k, partCap);
+                try{
+                    stageA(parts[k], *slots[tight ? one : k%2]);
+                    return;
+                }
+                catch(const NoGpuMemory &e){
+                    const bool first = !tight;
+                    tight = true;
+                    // (the write's GPU work so far ends first, each wait with the write's time limit: the part before
+                    // it, whose files are written now; nothing of the write's is queued after that, so that frees wait
+                    // for none of it)
+                    if(k > 0 && !parts[k-1].filed){
+                        stageC(parts[k-1]);
+                        if(first){
+                            // (in the slot of the part before it: its buffers fit; the other slot's are let go)
+                            one = parts[k-1].slot == slots[0] ? 0 : 1;
+                            dropDevice(*slots[1-one], laterDev);
+                            continue;
+                        }
+                    }
+                    uint64_t need = e.need, freeB = e.freeB;
+                    if(first){
+                        // (room made now, when no other call is under way: its slots' buffers and the idle slots'. While
+                        // others are, its slots keep their buffers: they could only wait in the context's list, and the
+                        // part tried again uses those that fit)
+                        one = k%2;
+                        if(freesNow(a)){
+                            dropDevice(*slots[0], laterDev);
+                            dropDevice(*slots[1], laterDev);
+                        }
+                        freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                        freeB = freeGpuMemory(a);
+                        if(!freeB || need <= freeB) continue;
+                    }
+                    // (a smaller part: what the free memory holds of it, at most half)
+                    const uint64_t all = partBytesOf(parts[k]);
+                    uint64_t cap = all/2;
+                    if(need > 0 && freeB > 0 && freeB < need) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)freeB/(double)need*0.9));
+                    cap = std::max<uint64_t>(cap, minPart);
+                    if(all > minPart && cutPart(k, cap)){
+                        partCap = cap;
+                        continue;
+                    }
+                    // (its smallest part: once, the other calls under way end first, and their buffers are freed for it; also when
+                    // its last try could not free them, as the calls then under way may have ended since: the wait then ends at once)
+                    if(!waited && (!freedIdle || a->callsInFlight.load()-a->callsWaiting.load() > 1)){
+                        waited = true;
+                        // (its slots' GPU buffers let go: into the context's list while others are under way)
+                        dropDevice(*slots[0], laterDev);
+                        dropDevice(*slots[1], laterDev);
+                        freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                        if(turn.wait(timeout)) continue;
+                    }
+                    noMemory = true;
+                    throw Fail(noMemoryText("write", NoGpuMemory(need, freeB), freedIdle, true, false));
+                }
+            }
+        };
         if(!parts.empty()){
-            stageA(parts[0], *slots[0]);
+            beginPart(0);
             stageB(parts[0]);
         }
         for(size_t k = 0; k < parts.size(); k++){
-            if(k+1 < parts.size()) stageA(parts[k+1], *slots[(k+1)%2]);
-            stageC(parts[k]);
-            if(k+1 < parts.size()) stageB(parts[k+1]);
+            // (tight: the next part begins once this one's files are written)
+            if(!tight && k+1 < parts.size()) beginPart(k+1);
+            if(!parts[k].filed) stageC(parts[k]);
+            if(k+1 < parts.size()){
+                if(!parts[k+1].begun) beginPart(k+1);
+                stageB(parts[k+1]);
+            }
         }
+        stats.parts = parts.size();
         for(const auto &kv : shardFiles) if(!kv.second.done) throw Fail("Write error: the shard "+kv.second.path+" was not finished");
         // (each part's last event waited for: its GPU work done)
         allDone = true;
@@ -1342,7 +1487,29 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                     fileName.c_str(), (unsigned long long)stats.chunks, (unsigned long long)stats.again, stats.parts, stats.inBytes/1e6,
                     stats.outBytes/1e6, stats.plan, stats.prep, stats.layout, stats.files, stats.wait, stats.gpu[0], stats.gpu[1],
                     stats.gpu[2], stats.gpu[3], now());
+            // (the GPU buffers the write's two slots hold after it: the chunks put together, compressed and stored,
+            // with the tables; nvCOMP's own)
+            double held[4] = {0, 0, 0, 0};
+            for(const WriteSlot* sl : slots){
+                held[0] += (double)(sl->uncBytes+sl->dinBytes+sl->workBytes+sl->dopsBytes);
+                held[1] += (double)sl->compBytes;
+                held[2] += (double)sl->packedBytes;
+                held[3] += (double)sl->tempBytes;
+            }
+            fprintf(stderr, "cppzarr GPU write: GPU buffers kept: %.0f MiB (chunks put together and tables %.0f, compressed %.0f, stored "
+                    "%.0f, nvCOMP's %.0f)%s\n", (held[0]+held[1]+held[2]+held[3])/1048576.0, held[0]/1048576.0, held[1]/1048576.0,
+                    held[2]/1048576.0, held[3]/1048576.0, tight ? " | short of GPU memory: one part at a time, in smaller parts where needed" : "");
         }
+    }
+    catch(const NoGpuMemory &e){
+        // (GPU memory for something other than a part's buffers, which smaller parts do not help)
+        noMemory = true;
+        std::string err = noMemoryText("write", e, freedIdle, false, false);
+        release();
+        err = gpuCallError(err, lostWhy);
+        if(!lostWhy.empty()) err += " (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAsideCount)+" of its 2 sets of GPU buffers set aside)";
+        Zarr.set_errString(err+"\n");
+        return 1;
     }
     catch(const std::exception &e){
         std::string err = e.what();

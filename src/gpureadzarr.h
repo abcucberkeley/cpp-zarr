@@ -40,12 +40,24 @@
 // (seconds a read waits for its own GPU work before it fails, timed from when the work queued on its
 // stream before the call is done; 0 for no limit; by default 30 plus 1 per 50 MB of the read's outputs:
 // nvCOMP can hang on damaged data); CPPZARR_GPU_PROFILE (each read prints where its
-// time went to stderr); CPPZARR_GPU_PART_MB (a read goes to the GPU in up to 4 parts of at least
+// time went, and its GPU buffers' sizes, to stderr); CPPZARR_GPU_PART_MB (a read goes to the GPU in up to 4 parts of at least
 // this many MB of stored bytes, 32 by default, so that reading the next part overlaps the GPU's
-// work on the one before); CPPZARR_GPU_READS (the files are read with at least this many threads
+// work on the one before; a read short of GPU memory cuts its parts down to a quarter of it); CPPZARR_GPU_READS (the files are read with at least this many threads
 // at once, 128 by default: reading mostly waits on the storage); CPPZARR_GPU_PART_MAX_MB (bigger
 // reads go in parts of at most this many MB, 256 by default, so that a read's own GPU buffers stay
 // small next to its outputs).
+//
+// GPU memory: a read keeps the GPU buffers of its two parts in flight for the next call (the stored bytes, the
+// decoded blocks and nvCOMP's own work memory, which is most of it: 2.4 GiB after a read of 1 GiB of uint16 in
+// blosc zstd chunks on an A100; gpuReleaseBuffers frees them). A read whose next part the GPU lacks the memory for
+// lets its GPU work so far end, and goes on with one part in flight, the
+// library's own idle buffers freed (when no other GPU read or write is under way) and parts cut down to what the
+// free memory holds, to a quarter of CPPZARR_GPU_PART_MB or one chunk at the least: the same values, more
+// slowly. If its smallest part still has no room while other GPU reads or writes are under way, it waits for
+// them to end (up to the time limit) and tries once more; then it fails with "GPU: Not enough GPU memory for
+// this read (N MiB more needed, M MiB free, for its smallest part): ..." and what gives memory back, its GPU work
+// finished and none of its GPU buffers kept (freed later while other calls are under way). (The frees a read short of memory makes wait for the device's
+// other GPU work, as the frees at a call's end do: see gpuReadZarr.)
 //
 // GPUDirect Storage (Linux): where its nvidia-fs driver is loaded, the stored bytes are read with
 // cuFile straight into GPU memory (pip install nvidia-cufile-cu12, or set CPPZARR_CUFILE_LIBRARY to

@@ -1968,6 +1968,7 @@ print(json.dumps(res))
         ok = ok and test_gpu(tmp, rng, libs)
         ok = ok and test_gpu_write(tmp, rng, libs)
         ok = ok and test_gpu_nvcomp(tmp, rng, libs)
+        ok = ok and test_gpu_memory(tmp, libs)
         ok = ok and test_gpu_errors(tmp, rng, libs)
         ok = ok and test_gpu_capture(tmp, libs)
 
@@ -2840,6 +2841,262 @@ print(json.dumps(r))
                 good = False
                 print(f'  {case}: {r}; stderr: {child.stderr[-600:]}')
     print(f"the nvCOMP GPU reads and writes use ({nv if nv else 'none: ' + nv_why}; {', '.join(cases) or 'no cases'})  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_memory(tmp, libs):
+    """GPU reads and writes with too little free GPU memory (a child process fills the GPU with PyTorch tensors, on a
+    256 MiB array): a read with half of what it takes at ease, or less, works and gives the same values, in smaller
+    parts; with next to none it raises cppzarr.GpuError (work_may_still_run False) that says how much it needs and how
+    much is free, and what gives memory back, and keeps no GPU memory; a read frees the library's own kept buffers (a
+    write's) rather than fail; two reads at once with room for little more than one both work, and four with room
+    for little more than one read's smallest parts take turns and all work; memory that PyTorch
+    caches is named in the error, and the read works once it is emptied; a write with 0.6 of what it takes works and
+    reads back the same, and with next to none fails as a read does; at the end gpu_release_buffers() gives back
+    everything. Needs CuPy and PyTorch and a GPU with 12 GiB free; skipped, with a note, otherwise."""
+    if 'cupy' not in libs or 'torch' not in libs:
+        print("GPU reads and writes short of GPU memory  skipped (needs both CuPy and PyTorch with CUDA)")
+        return True
+    code = r"""
+import json, os, shutil, sys, threading
+import numpy as np, torch, cupy, cppzarr
+tmp = sys.argv[1]
+MiB = 1 << 20
+SHAPE = (512, 512, 512)
+KW = dict(chunks=[64, 64, 64], cname='zstd', clevel=1, order='C')
+res = {}
+
+def free():
+    torch.cuda.synchronize()
+    return torch.cuda.mem_get_info()[0]
+
+if free() < 12 * 1024 * MiB:
+    print(json.dumps({'skip': f'{free() >> 20} MiB of GPU memory free'}))
+    sys.exit(0)
+
+def fill_to(target):
+    # PyTorch tensors that leave about target bytes of the device free (2 MiB steps)
+    blocks, step = [], 2 * MiB
+    n = (free() - target) // step * step
+    while n >= step:
+        try:
+            blocks.append(torch.empty(int(n), dtype=torch.uint8, device='cuda'))
+            break
+        except torch.OutOfMemoryError:
+            n = n // 2 // step * step
+    while free() - target >= step:
+        try:
+            blocks.append(torch.empty(step, dtype=torch.uint8, device='cuda'))
+        except torch.OutOfMemoryError:
+            # (PyTorch takes small tensors from blocks of 20 MiB: with less than that free it has no room for one more)
+            break
+    return blocks
+
+def unfill(blocks):
+    blocks.clear()
+    torch.cuda.empty_cache()
+
+def reset():
+    cppzarr.gpu_release_buffers()
+    torch.cuda.empty_cache()
+    cupy.get_default_memory_pool().free_all_blocks()
+
+def host(t):
+    return t.view(torch.int16).cpu().numpy().view(np.uint16)
+
+def sized(e, what):
+    # the error of a call the GPU lacks the memory for: sizes, what gives memory back, nothing left running
+    m = str(e)
+    return (m.startswith(f'GPU: Not enough GPU memory for this {what} (') and 'MiB more needed, ' in m and 'MiB free' in m and
+            'torch.cuda.empty_cache()' in m and 'free_all_blocks()' in m and 'cuMemAlloc' not in m and
+            'fewer regions' not in m and e.work_may_still_run is False)
+
+x = np.arange(SHAPE[0], dtype=np.uint32)[:, None, None] * 3 + np.arange(SHAPE[1], dtype=np.uint32)[None, :, None] * 5 + \
+    np.arange(SHAPE[2], dtype=np.uint32)[None, None, :] * 7
+ref = (x % 3000).astype(np.uint16) + np.random.default_rng(1).integers(0, 16, SHAPE, dtype=np.uint8)
+src = os.path.join(tmp, 'gpu_mem_src.zarr')
+cppzarr.write_zarr(src, ref, **KW)
+out = torch.empty(SHAPE, dtype=torch.int16, device='cuda').view(torch.uint16)
+data = torch.from_numpy(ref.view(np.int16)).cuda().view(torch.uint16)
+# (the context, the kernels, nvCOMP and PyTorch's own kernels loaded before memory is counted)
+small = torch.empty((64, 64, 64), dtype=torch.int16, device='cuda').view(torch.uint16)
+cppzarr.read_zarr(src, [0, 0, 0], [64, 64, 64], out=small)
+cppzarr.write_zarr(os.path.join(tmp, 'gpu_mem_w0.zarr'), small, **KW)
+out.view(torch.int16).fill_(-1)
+host(small)
+reset()
+f_start = free()
+
+def read_ok():
+    out.view(torch.int16).fill_(-1)
+    cppzarr.read_zarr(src, out=out)
+    return bool(np.array_equal(host(out), ref))
+
+def write_ok(tag):
+    p = os.path.join(tmp, f'gpu_mem_{tag}.zarr')
+    shutil.rmtree(p, ignore_errors=True)
+    try:
+        cppzarr.write_zarr(p, data, **KW)
+        return bool(np.array_equal(cppzarr.read_zarr(p), ref))
+    finally:
+        shutil.rmtree(p, ignore_errors=True)
+
+# what a read and a write take at ease (their kept buffers, from none)
+f = free()
+good = read_ok()
+need_r = f - free()
+reset()
+f = free()
+good = write_ok('ease') and good
+need_w = f - free()
+reset()
+res['at ease'] = [good and need_r > 16 * MiB and need_w > 16 * MiB, f'read {need_r >> 20} MiB, write {need_w >> 20} MiB']
+
+# (without nvCOMP, whose own memory a part cannot do without, a call's smallest part can fit in next to nothing)
+nvcomp = cppzarr.gpu_nvcomp_version()[0] is not None
+# reads at levels of free memory: right values, or the sized error and no memory kept; works from half of its need
+bad = []
+for frac in (0.99, 0.75, 0.5, 0.3, 0.15, 0.05, 0):
+    blocks = fill_to(int(need_r * frac) if frac else 4 * MiB)
+    f = free()
+    try:
+        if not read_ok():
+            bad.append(f'{frac}: wrong values')
+    except cppzarr.GpuError as e:
+        if frac >= 0.5 or not sized(e, 'read'):
+            bad.append(f'{frac}: {str(e)[:200]}')
+        if f - free() > 2 * MiB:
+            bad.append(f'{frac}: {(f - free()) >> 20} MiB kept after the failure')
+    else:
+        if not frac and nvcomp:
+            bad.append('a read with 4 MiB free worked')
+    unfill(blocks)
+    if not read_ok():
+        bad.append(f'{frac}: the next read is wrong')
+    reset()
+res['reads short of memory'] = [not bad, str(bad)]
+
+# a read with a write's buffers kept and next to nothing free: the library frees them
+f = free()
+good = write_ok('kept')
+kept = f - free()
+blocks = fill_to(32 * MiB)
+try:
+    good = read_ok() and good
+    why = 'wrong values'
+except cppzarr.GpuError as e:
+    good, why = False, str(e)[:200]
+unfill(blocks)
+reset()
+res['kept buffers freed'] = [good or kept < need_r, why if kept >= need_r else f'left out: the write kept {kept >> 20} MiB']
+
+# reads at once: two with room for little more than one at ease, and four with room for little more than one's
+# smallest parts (the least free memory one read works with, found by halving, and 1.3 times that: they take turns)
+def at_once(outs, level):
+    blocks = fill_to(level)
+    got = [None] * len(outs)
+    bar = threading.Barrier(len(outs))
+
+    def one(i, o):
+        bar.wait()
+        try:
+            o.view(torch.int16).fill_(-1)
+            cppzarr.read_zarr(src, out=o)
+            got[i] = 'ok' if np.array_equal(host(o), ref) else 'wrong values'
+        except Exception as e:
+            got[i] = str(e)[:200]
+
+    ths = [threading.Thread(target=one, args=(i, o), daemon=True) for i, o in enumerate(outs)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(180)
+    if any(t.is_alive() for t in ths):
+        res['reads at once'] = [False, f'hung with {level >> 20} MiB free: {got}']
+        print(json.dumps(res))
+        os._exit(0)
+    unfill(blocks)
+    reset()
+    return got
+
+more = [torch.empty_like(out) for _ in range(3)]
+two = at_once([out, more[0]], int(need_r * 1.15))
+lo, hi = 2 * MiB, need_r
+while hi - lo > 8 * MiB:
+    mid = (lo + hi) // 2 // (2 * MiB) * 2 * MiB
+    blocks = fill_to(mid)
+    try:
+        fits = read_ok()
+    except cppzarr.GpuError:
+        fits = False
+    unfill(blocks)
+    reset()
+    lo, hi = (lo, mid) if fits else (mid, hi)
+four = at_once([out] + more, max(int(hi * 1.3), 8 * MiB))
+res['reads at once'] = [two == ['ok'] * 2 and four == ['ok'] * 4, f'two: {two}; four with {int(hi * 1.3) >> 20} MiB free: {four}']
+del more
+reset()
+
+# memory in PyTorch's cache: the error says what empties it, and the read works after that
+# (as little free as the search above found too little for a read: a fixed level fails where a read's smallest part needs less)
+big = torch.empty(int((free() - lo) // (2 * MiB) * 2 * MiB), dtype=torch.uint8, device='cuda')
+del big
+try:
+    # (without nvCOMP the read's smallest part fits)
+    good, why = read_ok() and not nvcomp, f'it worked with {lo >> 20} MiB free'
+except cppzarr.GpuError as e:
+    good, why = sized(e, 'read'), str(e)[:300]
+torch.cuda.empty_cache()
+good = read_ok() and good
+reset()
+res['the caller\'s cache'] = [good, why]
+
+# writes: with 0.6 of what one takes at ease it works; with next to nothing, the sized error, nothing kept
+bad = []
+for frac in (0.6, 0):
+    blocks = fill_to(int(need_w * frac) if frac else 4 * MiB)
+    f = free()
+    try:
+        if not write_ok('short'):
+            bad.append(f'{frac}: wrong values')
+        elif not frac and nvcomp:
+            bad.append('a write with 4 MiB free worked')
+    except cppzarr.GpuError as e:
+        if frac or not sized(e, 'write'):
+            bad.append(f'{frac}: {str(e)[:200]}')
+        if f - free() > 2 * MiB:
+            bad.append(f'{frac}: {(f - free()) >> 20} MiB kept after the failure')
+    unfill(blocks)
+    reset()
+if not write_ok('after'):
+    bad.append('the write after is wrong')
+res['writes short of memory'] = [not bad, str(bad)]
+
+reset()
+res['all given back'] = [abs(f_start - free()) <= 2 * MiB, f'{(f_start - free()) >> 20} MiB']
+print(json.dumps(res))
+"""
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_TIMEOUT', 'CPPZARR_GPU_PART_MB', 'CPPZARR_GPU_PART_MAX_MB',
+                                                             'CPPZARR_GPU_WRITE_PART_MB', 'PYTORCH_CUDA_ALLOC_CONF')}
+    good = True
+    try:
+        child = subprocess.run([sys.executable, '-c', code, tmp], env=env, capture_output=True, text=True, timeout=900)
+        r = json.loads(child.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+        print(f'  the child failed ({type(e).__name__}): {getattr(e, "stderr", None) or (child.stderr[-800:] if "child" in dir() else "")}')
+        print("GPU reads and writes short of GPU memory  FAIL")
+        return False
+    if 'skip' in r:
+        print(f"GPU reads and writes short of GPU memory  skipped (needs 12 GiB of GPU memory free: {r['skip']})")
+        return True
+    want = ('at ease', 'reads short of memory', 'kept buffers freed', 'reads at once', "the caller's cache",
+            'writes short of memory', 'all given back')
+    for name in want:
+        if name not in r or not r[name][0]:
+            good = False
+            print(f'  {name}: {r.get(name, "not run")}')
+    notes = '; '.join(f'{k}: {v[1]}' for k, v in r.items() if k in ('at ease',) or 'left out' in str(v[1]))
+    print(f"GPU reads and writes short of GPU memory ({notes})  {'OK' if good else 'FAIL'}")
     return good
 
 

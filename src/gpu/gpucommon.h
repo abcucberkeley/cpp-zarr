@@ -422,10 +422,38 @@ static inline std::string lostWorkText(){
            "it ends (see CPPZARR_GPU_TIMEOUT)";
 }
 
+// Thrown where a part of a read or a write cannot have its GPU buffers: need more bytes of GPU memory, with freeB free.
+// The call then makes room and works in smaller parts (see RoomTurn, freeOrKeep's idle, and the calls' "again"), and
+// fails with noMemoryText when that is not enough either. (In an unnamed namespace, as RoomTurn is: thrown and caught
+// within one source file, on the calling thread, and so no name of it is among the library's exports.)
+namespace {
+struct NoGpuMemory : Fail {
+    uint64_t need, freeB;
+    NoGpuMemory(const uint64_t n, const uint64_t f) : Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory"), need(n), freeB(f) {}
+};
+}  // namespace
+
+// The device's free memory, as the driver gives it (0 when it does not say)
+static inline uint64_t freeGpuMemory(const Api* a){
+    size_t freeB = 0, totalB = 0;
+    if(a->cuMemGetInfo(&freeB, &totalB)) return 0;
+    return freeB;
+}
+
+// The bytes a GPU buffer for need bytes is made with: need (at least 1 MiB, so that small calls of changing sizes do
+// not make their buffers anew; exact, a call short of GPU memory: at least 16 bytes). No more than that: through
+// 1.9.0 a quarter was added, which kept a fifth more GPU memory between calls and saved calls that each need a
+// little more than the last 2 ms each (33 reads growing from 0.5 to 1 GiB on an A100: 2523 against 2457 ms).
+static inline size_t grownBytes(const size_t need, const bool exact){
+    return std::max<size_t>(need, exact ? 16 : 1 << 20);
+}
+
 // A buffer of a call's slot grown to at least need bytes: the one it outgrew is not freed now but put in dev (GPU
 // memory) or host (pinned host memory), which freeOrKeep frees once the call's GPU work has ended: a free waits for
-// the GPU's work, an earlier part's of the same call too, which may never end
-static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &dev){
+// the GPU's work, an earlier part's of the same call too, which may never end. Throws NoGpuMemory when the GPU lacks
+// the memory.
+static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &dev,
+                                   const bool exact = false){
     if(need <= have) return;
     if(p){
         const uint64_t old = (uint64_t)p;
@@ -433,9 +461,30 @@ static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, c
     }
     p = 0;
     have = 0;
-    const size_t n = std::max<size_t>(need+need/4, 1 << 20);
-    ck(a, a->cuMemAlloc(&p, n), "Could not allocate GPU memory (cuMemAlloc)");
+    const size_t n = grownBytes(need, exact);
+    const CUresult r = a->cuMemAlloc(&p, n);
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
+        p = 0;
+        throw NoGpuMemory(n, freeGpuMemory(a));
+    }
+    ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
     have = n;
+}
+// What a part's GPU buffers need more than the device has free, before any of them is made: buffers of n sizes
+// (need[i] bytes where have[i] are there) that must grow throw NoGpuMemory together when the device's free memory is
+// less than they come to, so that a part that cannot have all of its buffers makes none. (Nothing is asked of the
+// driver when none must grow, as in every call after the first of its size.)
+static inline void checkGpuMemory(const Api* a, const size_t* need, const size_t* have, const size_t n, const bool exact){
+    uint64_t more = 0, least = 0;
+    for(size_t i = 0; i < n; i++){
+        if(need[i] <= have[i]) continue;
+        more += grownBytes(need[i], exact);
+        least += grownBytes(need[i], true);
+    }
+    if(!more) return;
+    const uint64_t freeB = freeGpuMemory(a);
+    // (with the bytes it needs at the least)
+    if(freeB && more > freeB) throw NoGpuMemory(least, freeB);
 }
 static inline void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, const size_t keep,
                                    std::vector<uint64_t> &host, const size_t least = 1 << 20){
@@ -458,6 +507,28 @@ struct CallInFlight {
     ~CallInFlight(){ a->callsInFlight--; }
 };
 
+// A slot's GPU buffers let go into dev, for freeOrKeep to free (its pinned host memory stays: pinning it again takes
+// far longer than making GPU buffers again); under its context's lock, or for a slot the call holds with none of its
+// work queued
+static inline void dropDevice(Slot &s, std::vector<uint64_t> &dev){
+    if(s.compRegistered){
+        if(const Cufile* cf = cufile(nullptr)) cf->bufDeregister((const void*)(uintptr_t)s.comp);
+        s.compRegistered = false;
+    }
+    for(CUdeviceptr* p : {&s.comp, &s.dec, &s.work, &s.temp}) if(*p){ dev.push_back((uint64_t)*p); *p = 0; }
+    s.compBytes = s.decBytes = s.workBytes = s.tempBytes = 0;
+}
+static inline void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
+    for(CUdeviceptr* p : {&s.din, &s.unc, &s.comp, &s.work, &s.temp, &s.dops, &s.packed}) if(*p){ dev.push_back((uint64_t)*p); *p = 0; }
+    s.dinBytes = s.uncBytes = s.compBytes = s.workBytes = s.tempBytes = s.dopsBytes = s.packedBytes = 0;
+}
+
+// Whether freeOrKeep would free now: no slot is set aside anywhere and no other call is under way (calls that wait for
+// the others' end for want of GPU memory do not count: see RoomTurn). (Only a hint, unless made under ctxMutex.)
+static inline bool freesNow(const Api* a){
+    return a->lostSlots.load() <= 0 && a->callsInFlight.load()-a->callsWaiting.load() <= 1;
+}
+
 // At a call's end, once its GPU work has ended or its slots are set aside: the buffers it let go (dev, host) freed,
 // with those c kept before, unless a slot is set aside anywhere or another call is under way (a free waits for the
 // GPU's work, theirs too, which may be stuck: then they are kept in c, and freed by a later call in c that ends alone
@@ -473,8 +544,14 @@ struct CallInFlight {
 // is let go and nothing is freed: the call's own buffers are put in c's, for a later call that ends alone, its lock
 // then waited for without ctxMutex (only this call waits, as it would for a slot). A call that took no slot outgrew
 // no buffer and does not come here.
-static inline void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
-                              void (*more)(void*, std::vector<uint64_t>&) = nullptr, void* arg = nullptr){
+// Also where a call short of GPU memory makes room, with none of its GPU work queued (idle true): when the frees are
+// made now, the GPU buffers of every slot of c that no call holds, reads' and writes', are freed with them (the
+// library's own kept buffers; the next call that takes such a slot makes its buffers again). Calls that wait for the
+// others' end for want of GPU memory (Api's callsWaiting: see RoomTurn) do not count as under way: they have no GPU
+// work queued, and the GPU buffers of their slots are in c's list, freed here with the rest. Returns whether the
+// frees were made now.
+static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
+                              void (*more)(void*, std::vector<uint64_t>&) = nullptr, void* arg = nullptr, const bool idle = false){
     // (ctxMutex taken by hand and let go before the frees; c's lock held to the end)
     struct Held {
         std::mutex &m;
@@ -487,32 +564,121 @@ static inline void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
     if(!gc.owns_lock()){
         ctxHeld.held = false;
         a->ctxMutex.unlock();
-        if(dev.empty() && host.empty()) return;
+        if(dev.empty() && host.empty()) return false;
         gc.lock();
         for(const uint64_t &d : dev) c.laterDev.push_back(d);
         for(const uint64_t &h : host) c.laterHost.push_back(h);
         dev.clear();
         host.clear();
-        return;
+        return false;
     }
-    if(a->lostSlots.load() > 0 || a->callsInFlight.load() > 1){
+    if(!freesNow(a)){
         for(const uint64_t &d : dev) c.laterDev.push_back(d);
         for(const uint64_t &h : host) c.laterHost.push_back(h);
         dev.clear();
         host.clear();
-        return;
+        return false;
     }
     for(const uint64_t &d : c.laterDev) dev.push_back(d);
     for(const uint64_t &h : c.laterHost) host.push_back(h);
     c.laterDev.clear();
     c.laterHost.clear();
     if(more) more(arg, host);
+    if(idle && !c.stale){
+        for(auto &s : c.slots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);
+        for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);
+    }
     ctxHeld.held = false;
     a->ctxMutex.unlock();
     for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
     dev.clear();
     host.clear();
+    return true;
+}
+
+// GPU buffers of a call's slot made together, before any of the GPU work that uses them is queued: n buffers p[i] of
+// *have[i] bytes that need[i] are asked of (0: not needed). Throws NoGpuMemory when the GPU lacks the memory, before
+// it makes any when the driver's count of free memory says so. tight (a call short of GPU memory, with none of its
+// GPU work queued): the buffers that are too small are let go first and freed, with the
+// buffers of the context's idle slots, when no other call is under way (freeOrKeep; freed: whether they were).
+// Nothing is asked of the driver when every buffer is big enough, as in every call after the first of its size.
+static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, size_t* const* have, const size_t* need, const size_t n,
+                                 const bool tight, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freed){
+    bool grows = false;
+    for(size_t i = 0; i < n; i++) grows = grows || need[i] > *have[i];
+    if(!grows) return;
+    if(tight){
+        for(size_t i = 0; i < n; i++){
+            if(need[i] <= *have[i] || !*p[i]) continue;
+            dev.push_back((uint64_t)*p[i]);
+            *p[i] = 0;
+            *have[i] = 0;
+        }
+        freed = freeOrKeep(a, c, dev, host, nullptr, nullptr, true);
+    }
+    size_t has[16];
+    for(size_t i = 0; i < n && i < 16; i++) has[i] = *have[i];
+    checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight);
+    for(size_t i = 0; i < n; i++) if(need[i]) growDeviceLater(a, *p[i], *have[i], need[i], dev, tight);
+}
+
+// The turn of a call that found too little GPU memory even for its smallest part while other calls were under way:
+// it waits, with none of its GPU work queued and its slots' GPU buffers let go (dropDevice, then freeOrKeep, which
+// puts them in the context's list while others are under way, so that whichever call next frees alone frees them),
+// until every other call has ended or waits too, and then goes on alone (freeOrKeep then frees the idle slots'
+// buffers for it); the others that wait go on one by one as it ends, in no set order. A call that has its turn keeps
+// it to its end. Calls that find the memory they need never come here.
+namespace {
+struct RoomTurn {
+    const Api* a;
+    bool held = false;
+    explicit RoomTurn(const Api* api) : a(api) {}
+    ~RoomTurn(){ if(held) a->roomTurn.unlock(); }
+    RoomTurn(const RoomTurn&) = delete;
+    RoomTurn& operator=(const RoomTurn&) = delete;
+    // Waits up to seconds (0: no limit) for the other calls; false when they were still under way then. (Polled, 1 ms
+    // apart: a call comes here at most twice.)
+    bool wait(const double seconds){
+        const auto t0 = std::chrono::steady_clock::now();
+        auto late = [&](){ return seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > seconds; };
+        if(!held){
+            a->callsWaiting++;
+            for(;;){
+                if(a->callsInFlight.load()-a->callsWaiting.load() <= 0 && a->roomTurn.try_lock()){ held = true; break; }
+                if(late()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            a->callsWaiting--;
+            if(!held) return false;
+        }
+        // (its turn: calls that began meanwhile end, or come to wait for this one)
+        while(a->callsInFlight.load()-a->callsWaiting.load() > 1){
+            if(late()) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
+};
+}  // namespace
+
+// The error of a read or write ("read", "write") that the GPU lacks the memory for, after the library freed its own
+// idle buffers (freed) and tried parts down to its smallest (smallest; false: a part that cannot be made smaller, or
+// memory for something other than a part): what the part needs more, what is free, and what gives memory back.
+// several: a read of several regions.
+static inline std::string noMemoryText(const char* what, const NoGpuMemory &e, const bool freed, const bool smallest, const bool several){
+    const bool read = !std::strcmp(what, "read");
+    std::string t = std::string(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this ")+what+" ("+std::to_string((e.need+((1 << 20)-1)) >> 20)+
+                    " MiB more needed, "+std::to_string(e.freeB >> 20)+" MiB free"+(smallest ? std::string(", for its smallest part") : std::string())+
+                    "): ";
+    t += freed ? "cpp-zarr freed its own kept GPU buffers first"
+               : "cpp-zarr could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() "
+                 "frees them between calls)";
+    t += "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
+         "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
+    if(read && several) t += ", or read fewer regions at a time";
+    if(!read) t += ", or write on the CPU from a copy of the data in host memory";
+    return t;
 }
 
 // The seconds a GPU read or write waits for its own GPU work before it fails: CPPZARR_GPU_TIMEOUT (0: no limit), or
