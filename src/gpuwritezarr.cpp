@@ -973,10 +973,11 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             // longer than the part's GPU work)
             const uint64_t storedMax = std::max<uint64_t>(16, nch*al16(std::max<uint64_t>(sB+16, L.kind == 2 ? outSlot : 0)));
             {
+                // (asked only when a buffer must grow: see the read's)
                 size_t freeB = 0, totalB = 0;
-                a->cuMemGetInfo(&freeB, &totalB);
                 const uint64_t need = (inBytes > sl.dinBytes ? inBytes : 0)+(nch*L.U > sl.uncBytes ? nch*L.U : 0)+
                                       (nst*outSlot > sl.compBytes ? nst*outSlot : 0)+(storedMax > sl.packedBytes ? storedMax : 0);
+                if(need) a->cuMemGetInfo(&freeB, &totalB);
                 if(freeB && need > freeB)
                     throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this write ("+std::to_string(need >> 20)+" MiB more needed, "+
                                std::to_string(freeB >> 20)+" MiB free): set CPPZARR_GPU_WRITE_PART_MB lower, or use smaller shards");
@@ -1152,8 +1153,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             }
             {
                 size_t freeB = 0, totalB = 0;
-                a->cuMemGetInfo(&freeB, &totalB);
                 const uint64_t need = (opsBytes > sl.dopsBytes ? opsBytes : 0)+(total > sl.packedBytes ? total : 0);
+                if(need) a->cuMemGetInfo(&freeB, &totalB);
                 if(freeB && need > freeB)
                     throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this write ("+std::to_string(need >> 20)+" MiB more needed, "+
                                std::to_string(freeB >> 20)+" MiB free): set CPPZARR_GPU_WRITE_PART_MB lower, or use smaller shards");

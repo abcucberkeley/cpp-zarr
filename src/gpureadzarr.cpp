@@ -1524,9 +1524,12 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
 
             // ---- the part's GPU work
             {
+                // (the free memory is asked only when a buffer must grow: the query is a call into the driver, which waits
+                // behind other processes' driver calls on any GPU of the machine, at times for seconds; a read whose
+                // buffers are kept makes none)
                 size_t freeB = 0, totalB = 0;
-                a->cuMemGetInfo(&freeB, &totalB);
                 const uint64_t need = (total > slot.compBytes ? total : 0)+(decTotal > slot.decBytes ? decTotal : 0);
+                if(need) a->cuMemGetInfo(&freeB, &totalB);
                 if(freeB && need > freeB)
                     throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this read ("+std::to_string(need >> 20)+" MiB more needed, "+
                                std::to_string(freeB >> 20)+" MiB free): read fewer regions at a time");

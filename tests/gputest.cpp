@@ -1239,6 +1239,83 @@ int main(int argc, char** argv){
         printf("%d of %d timeout checks passed\n", (total-before)-(failures-failedBefore), total-before);
     }
 
+    // Warm reads and writes (their buffers kept and big enough) ask the driver for no free memory: cuMemGetInfo
+    // waits behind other processes' driver calls on any GPU of the machine, for seconds while one of them frees and
+    // allocates tens of GiB. Counted through the library's table of driver functions, whose cuMemGetInfo is swapped
+    // for a counting one while no GPU call runs; a read after gpuReleaseBuffers, whose buffers grow, still asks.
+    {
+        const int before = total, failedBefore = failures;
+        static std::atomic<int> infoCalls{0};
+        static CUresult (*realInfo)(size_t*, size_t*) = nullptr;
+        Api* table = const_cast<Api*>(A);
+        realInfo = table->cuMemGetInfo;
+        const std::vector<uint64_t> shape = {128, 128, 128}, zero = {0, 0, 0};
+        const uint64_t elems = 128*128*128, bytes = elems*2;
+        std::vector<uint16_t> data(elems);
+        for(uint64_t i = 0; i < elems; i++) data[i] = (uint16_t)((i/7) % 3000+((i*2654435761u) >> 28));
+        const std::string path = dir+"/gpu_warm.zarr", wpath = dir+"/gpu_warm_w.zarr";
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        try{
+            zarr Zw(path, {64, 64, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+            Zw.write_zarray();
+            Zw.set_chunkInfo(zero, shape);
+            if(parallelWriteZarr(Zw, data.data(), zero, shape, shape, 16, false, false, false)) throw std::string("write: ")+Zw.get_errString();
+            zarr Zo(wpath, {64, 64, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+            Zo.write_zarray();
+        }
+        catch(const std::string &e){ printf("FAIL  the warm-call test's arrays: %s\n", e.c_str()); failures++; }
+        CUdeviceptr d = 0;
+        ck(A->cuMemAlloc(&d, bytes), "cuMemAlloc");
+        auto readOnce = [&](std::string &err){
+            zarr Z(path);
+            Z.set_chunkInfo(zero, shape);
+            std::vector<GpuRegion> regions{{&Z, zero, shape, (void*)(uintptr_t)d}};
+            uint8_t r = gpuReadZarr(regions, false, nullptr, 4, err);
+            if(!r){
+                std::vector<uint16_t> back(elems);
+                ck(A->cuMemcpyDtoHAsync(back.data(), d, bytes, nullptr), "cuMemcpyDtoHAsync");
+                ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                if(back != data){ err = "different data"; r = 1; }
+            }
+            return r;
+        };
+        auto writeOnce = [&](std::string &err){
+            zarr Z(wpath);
+            Z.set_chunkInfo(zero, shape);
+            const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)d, zero, shape, shape, {1, 128, 16384}, 16, false, false, true, nullptr);
+            if(r) err = Z.get_errString();
+            return r;
+        };
+        std::string err;
+        // (the first read and write make the buffers)
+        total++;
+        if(readOnce(err) || writeOnce(err)){ printf("FAIL  warm-up of the warm-call test: %s\n", err.c_str()); failures++; }
+        else{
+            table->cuMemGetInfo = [](size_t* f, size_t* t){ infoCalls++; return realInfo(f, t); };
+            total++;
+            int bad = 0;
+            for(int i = 0; i < 5 && !bad; i++) bad = readOnce(err) || writeOnce(err);
+            const int warm = infoCalls.exchange(0);
+            if(bad){ printf("FAIL  warm reads and writes: %s\n", err.c_str()); failures++; }
+            else if(warm){ printf("FAIL  5 warm reads and 5 warm writes asked the driver for its free memory %d times (expected none)\n", warm); failures++; }
+            else printf("ok    5 warm reads and 5 warm writes asked the driver for no free memory\n");
+            // (and the count sees the library's calls: a read whose buffers were freed asks)
+            total++;
+            gpuReleaseBuffers();
+            bad = readOnce(err);
+            const int cold = infoCalls.exchange(0);
+            if(bad){ printf("FAIL  the read after gpuReleaseBuffers: %s\n", err.c_str()); failures++; }
+            else if(!cold){ printf("FAIL  the read after gpuReleaseBuffers asked for no free memory: the count does not see the library's calls\n"); failures++; }
+            else printf("ok    the read after gpuReleaseBuffers asked for the free memory (%d times)\n", cold);
+            table->cuMemGetInfo = realInfo;
+        }
+        A->cuMemFree(d);
+        fs::remove_all(path, ec);
+        fs::remove_all(wpath, ec);
+        printf("%d of %d warm-call checks passed\n", (total-before)-(failures-failedBefore), total-before);
+    }
+
     // The nvCOMP the reads above used (loaded by the first of them that needed it), and what the run expected
     {
         total++;

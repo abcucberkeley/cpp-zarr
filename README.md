@@ -404,6 +404,11 @@ another thread as it is called, it frees nothing and returns at once (its frees 
 work; a call that starts while it frees waits for it).
 After a reset of the GPU's context (MATLAB's reset(gpuDevice), cudaDeviceReset, CuPy's
 cupy.cuda.runtime.deviceReset()), which frees them itself, the next call makes new ones too.
+A warm call, whose kept buffers are big enough, does not ask the driver for its free memory, a query that
+waits behind other processes' driver calls. A process's first calls, calls whose buffers grow, and calls
+after `gpu_release_buffers()` do: beside a process that frees and allocates tens of GB of GPU memory, on
+any GPU of the machine, they can wait for seconds. Warm up with the largest region first, and
+don't release the buffers in a loop.
 
 #### Write a region to an existing Zarr file
 ````
