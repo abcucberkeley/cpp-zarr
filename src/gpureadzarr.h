@@ -44,11 +44,11 @@
 // this many MB of stored bytes, 32 by default, so that reading the next part overlaps the GPU's
 // work on the one before; a read short of GPU memory cuts its parts down to a quarter of it); CPPZARR_GPU_READS (the files are read with at least this many threads
 // at once, 128 by default: reading mostly waits on the storage); CPPZARR_GPU_PART_MAX_MB (bigger
-// reads go in parts of at most this many MB, 256 by default, so that a read's own GPU buffers stay
+// reads go in parts of about this many MB (up to a chunk more), 64 by default, so that a read's own GPU buffers stay
 // small next to its outputs).
 //
 // GPU memory: a read keeps the GPU buffers of its two parts in flight for the next call (the stored bytes, the
-// decoded blocks and nvCOMP's own work memory, which is most of it: 2.4 GiB after a read of 1 GiB of uint16 in
+// decoded blocks and nvCOMP's own work memory, which is most of it: 1.1 GiB after a read of 1 GiB of uint16 in
 // blosc zstd chunks on an A100; gpuReleaseBuffers frees them). A read whose next part the GPU lacks the memory for
 // lets its GPU work so far end, and goes on with one part in flight, the
 // library's own idle buffers freed (when no other GPU read or write is under way) and parts cut down to what the

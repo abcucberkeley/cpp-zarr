@@ -97,7 +97,7 @@ int main(){
 | `CPPZARR_NVCOMP_LIBRARY`, `CPPZARR_NVCOMP` | the libnvcomp file to load (else the `gpu` extra's); `CPPZARR_NVCOMP=0`: never load nvCOMP |
 | `CPPZARR_GPU_STRICT` | `1`: GPU reads and writes fail instead of going to the CPU for want of nvCOMP |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its own GPU work (default 30 + 1 per 50 MB; `0`: no limit) |
-| `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | a GPU read's parts: at least 32 MB, at most 256 MB; a GPU write's (256); smaller when GPU memory is short |
+| `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | a GPU read's parts: at least 32 MB, about 64 MB; a GPU write's (256); smaller when GPU memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU reads' file threads (128); GPUDirect Storage (`src/gpureadzarr.h`) |
 | `CPPZARR_GPU_PROFILE` | `1`: print where each GPU read's or write's time went, and its GPU buffers' sizes (stderr) |
 
@@ -119,7 +119,7 @@ Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZA
 - GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread and leave them valid; one given the
   capturing stream, or no stream while a blocking stream is captured (CuPy's `Stream()`), raises `GpuError`: `README.md`.
   A write inside `torch.cuda.graph` on its own thread fails too: its default stream (the data's current one) is captured.
-- GPU buffers are kept between calls (2.4 GiB after a 1 GiB read). Short of GPU memory, a call frees idle ones and works
+- GPU buffers are kept between calls (1.1 GiB after a 1 GiB read). Short of GPU memory, a call frees idle ones and works
   in smaller parts before it raises `GpuError` ("GPU: Not enough GPU memory ...").
 
 ### Threads and memory

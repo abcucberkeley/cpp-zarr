@@ -278,7 +278,7 @@ the arrays are the same, often much more slowly. The first read or write of a pr
 says it once on stderr ("cpp-zarr: nvCOMP is not available (why), ..."), CPPZARR_GPU_PROFILE=1 shows it
 for each read, and CPPZARR_GPU_STRICT=1 makes such reads and writes fail instead, with the reason.
 CPPZARR_NVCOMP=0 keeps nvCOMP from being loaded. Such a read decodes the chunks into pinned host memory
-before it copies them to the GPU: it works in parts of about CPPZARR_GPU_PART_MAX_MB (256) MB of stored
+before it copies them to the GPU: it works in parts of about CPPZARR_GPU_PART_MAX_MB (64) MB of stored
 and decoded bytes (a part ends once it holds that much, so it holds up to one chunk more), and after the
 read keeps a part's pinned memory for the next one only when it is at most half of CPPZARR_KEEP_MB (by
 default 1024 MB, or an eighth of the memory the process may use; `gpu_release_buffers()` frees what is
@@ -398,7 +398,7 @@ it, and any copy it made, for the life of the process).
 
 GPU reads and writes keep their GPU buffers (and pinned host memory) for the next call: after big
 ones, GB of GPU memory (on an A100 with nvCOMP 6.1, uint16 data in blosc zstd chunks of 128^3: 0.3 GiB
-after a read of 64 MiB and 2.4 GiB after one of 1 GiB, 0.9 and 3.1 GiB after such writes; two thirds
+after a read of 64 MiB and 1.1 GiB after one of 1 GiB, 0.9 and 3.1 GiB after such writes; two thirds
 of it is nvCOMP's own work memory, which grows with the number of compressed blocks in a part).
 CPPZARR_KEEP_MB does not limit them (it is about host memory); a lower CPPZARR_GPU_PART_MAX_MB or
 CPPZARR_GPU_WRITE_PART_MB makes them smaller.
@@ -427,7 +427,7 @@ GPU reads or writes are under way, it waits for them to end, up to its time limi
 tries once more (calls that other threads start meanwhile can keep it from freeing the library's idle buffers). Then it fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
 (57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
 (`work_may_still_run` False) and none of its GPU buffers kept (while other GPU reads or writes are under way,
-they are freed later). A read of 1 GiB that takes 2.4 GiB at
+they are freed later). A read of 1 GiB that takes 1.1 GiB at
 ease so worked with 64 MiB free; a write needs more, because nvCOMP's compressor takes about 0.65 GiB
 however small the part (the same write worked with 1 GiB free). The library cannot free what other code
 holds: memory that PyTorch's or CuPy's allocator caches counts as used until `torch.cuda.empty_cache()`
