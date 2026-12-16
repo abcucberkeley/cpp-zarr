@@ -91,13 +91,13 @@ int main(){
 | Name | Effect |
 |---|---|
 | `CPPZARR_KEEP_MB` | host buffers kept between calls (default 1024, or 1/8 of the process's memory; `0`: none); `release_buffers()` frees them, `gpu_release_buffers()` the GPU's (not capped) |
-| `CPPZARR_MADVISE_HUGEPAGE`, `CPPZARR_OUTPUTS`, `CPPZARR_OUTPUT_MIN_MB`, `CPPZARR_OUTPUT_KEEP` | huge pages for, and mapping and keeping of, new read outputs (Linux; `README.md`) |
+| `CPPZARR_MADVISE_HUGEPAGE`, `CPPZARR_OUTPUTS`, `CPPZARR_OUTPUT_MIN_MB`, `CPPZARR_OUTPUT_KEEP` | huge pages, mapping and keeping of new read outputs (Linux; `README.md`) |
 | `CPPZARR_READ_AHEAD_MB`, `CPPZARR_READS`, `CPPZARR_READ_AHEAD_THREADS`, `CPPZARR_BATCH_READS_PER_THREAD` | read-ahead on network storage (Linux; `README.md`) |
 | `CPPZARR_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
-| `CPPZARR_NVCOMP_LIBRARY`, `CPPZARR_NVCOMP` | the libnvcomp file to load (else the `gpu` extra's); `CPPZARR_NVCOMP=0`: never load nvCOMP |
+| `CPPZARR_NVCOMP_LIBRARY`, `CPPZARR_NVCOMP` | the libnvcomp file to load (else the `gpu` extra's); `0`: never load nvCOMP |
 | `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP |
-| `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its own GPU work (default 30 + 1 per 50 MB; `0`: no limit) |
-| `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | a GPU read's parts: at least 32 MB, about 64 MB; a GPU write's (256); smaller when GPU memory is short |
+| `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its GPU work (default 30 + 1 per 50 MB; `0`: none, turn waits too; entry waits keep the default) |
+| `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | a GPU read's parts: at least 32 MB, about 64 MB; a GPU write's (256); smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU reads' file threads (128); GPUDirect Storage (`src/gpureadzarr.h`) |
 | `CPPZARR_GPU_LEND` | `0`: no GPU call borrows from PyTorch or CuPy |
 | `CPPZARR_GPU_PROFILE` | `1`: print each GPU call's times and GPU buffer sizes (stderr) |
@@ -129,7 +129,7 @@ Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZA
 - A call uses `num_threads` (Python), else `OMP_NUM_THREADS`, else every CPU the process may use. MATLAB on
   Linux uses `maxNumCompThreads` and ignores `OMP_NUM_THREADS`. `read_zarr_batch` shares one thread budget.
 - Python calls release the GIL; forked children (multiprocessing, DataLoader) read and write too. Give each thread
-  or process a share of the CPUs (all on every CPU is several times slower). Free-threaded Pythons: the GIL comes on.
+  or process a share of the CPUs (all on every CPU is far slower). Free-threaded Pythons: the GIL comes on.
 
 ### Limits and pitfalls
 
@@ -207,7 +207,7 @@ export CPPZARR_TEST_NVCOMP_VERSION=6.1 CPPZARR_GPU_STRICT=1   # 6.1: the major.m
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~5 min, with build/ on network storage) |
+| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~8 min, with build/ on network storage) |
 | Python GPU part of the suite | CuPy; PyTorch with CUDA for its PyTorch, memory and lending checks (else skipped) | the Python test line above |
 | GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | MATLAB GPU sections of test_matlab.m | Parallel Computing Toolbox | the MATLAB line under "Test" |

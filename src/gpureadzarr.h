@@ -52,13 +52,18 @@
 // blosc zstd chunks on an A100; gpuReleaseBuffers frees them), unless the caller lends it GPU memory for them
 // (GpuZarrScratch, below: the Python wrapper lends PyTorch's and CuPy's memory). A read whose next part the GPU lacks the memory for
 // lets its GPU work so far end, and goes on with one part in flight, the
-// library's own idle buffers freed (when no other GPU read or write is under way) and parts cut down to what the
+// library's own idle buffers freed (when no other GPU read or write is under way in its CUDA context) and parts cut
+// down to what the
 // free memory holds, to a quarter of CPPZARR_GPU_PART_MB or one chunk at the least: the same values, more
-// slowly. If its smallest part still has no room while other GPU reads or writes are under way, it waits for
-// them to end (up to the time limit) and tries once more; then it fails with "GPU: Not enough GPU memory for
-// this read (N MiB more needed, M MiB free, for its smallest part): ..." and what gives memory back, its GPU work
-// finished and none of its GPU buffers kept (freed later while other calls are under way). (The frees a read short of memory makes wait for the device's
-// other GPU work, as the frees at a call's end do: see gpuReadZarr.)
+// slowly. If its smallest part still has no room while other GPU reads or writes are under way in its context, it waits for
+// them to end (up to the time limit) and tries once more, the rest in parts of their planned size again (GPU reads and
+// writes that start meanwhile on its GPU (its CUDA context) wait at their start until it has made the buffers of a part
+// after its turn: a read up to CPPZARR_GPU_TIMEOUT if set, else 30 s, a write up to its own time limit, 30 s and 1 s per
+// 50 MB of its data by default, and those also where CPPZARR_GPU_TIMEOUT is 0: the gate always has a limit; then they go
+// on, after the caller's stream is checked again for a capture begun meanwhile); then it fails with "GPU: Not enough GPU
+// memory for this read (N MiB more needed, M MiB free, for its smallest part): ..." and what gives memory back, its GPU
+// work finished and none of its GPU buffers kept (freed later while other calls are under way). (The frees a read short
+// of memory makes wait for its CUDA context's other GPU work, as the frees at a call's end do: see gpuReadZarr.)
 //
 // GPUDirect Storage (Linux): where its nvidia-fs driver is loaded, the stored bytes are read with
 // cuFile straight into GPU memory (pip install nvidia-cufile-cu12, or set CPPZARR_CUFILE_LIBRARY to
@@ -182,9 +187,9 @@ struct GpuRegion {
 // loading the kernels, which waits for any kernel then running in the context: on an A100 the CUDA
 // calls of other threads, copies on any stream, did not return until it had); with GPUDirect Storage, a read's copies on the library's stream; and freeing,
 // at the call's end, the buffers it outgrew, which waits for the device's other GPU work, the
-// caller's own on other streams included (never while another call is under way or set-aside work
-// may run: they are then kept for later; calls on that GPU that start meanwhile wait for it, those on
-// other GPUs do not).
+// caller's own on other streams included; it waits for the work of the read's CUDA context alone (measured on a V100
+// and a TITAN V), never while another call is under way in that context or set-aside work may run in any: they are
+// then kept for later; calls in that context that start meanwhile wait for it, those in others do not.
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream,
                     const int threads, std::string &errString, const bool float16AsFloat32 = false);
 

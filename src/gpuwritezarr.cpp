@@ -432,6 +432,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         return 1;
     }
     const CallInFlight inFlight(a);
+    // (counted as under way in its context once that is known, after its entry gate: see CtxCall)
+    CtxCall ctxCall;
     // (the thread's capture mode relaxed for the call, so that it runs beside a CUDA graph capture and leaves it
     // valid: see CaptureRelaxed)
     const CaptureRelaxed relaxed(a);
@@ -482,6 +484,11 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     // of GPU memory, and gives back its slots' GPU buffers as it ends; freedIdle: whether the library's idle buffers
     // were freed for it the last time it made room; turn: its wait for the other calls under way, once
     bool tight = false, noMemory = false, freedIdle = false, waited = false;
+    // (gateWaited: the seconds it waited at its entry for a call short of GPU memory, for the profile)
+    double gateWaited = 0;
+    // (droppedOwn: whether its slots' buffers were let go while no other call was under way: a write whose first shortfall
+    // came beside another call keeps those of the slot it goes on in, and lets them go at a later one, see beginPart)
+    bool droppedOwn = false;
     RoomTurn turn(a);
     // GPU memory lent to the write (scratch, see GpuZarrScratch): its two slots' parts' places in it (owners 1 and 2), and
     // what they needed; lending: a scratch whose call makes no buffers of its own to keep (keep false). mine: the buffers
@@ -615,6 +622,18 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         checkCallerStream(a, (CUstream)stream, "write");
         // (fails at once while the work of an earlier call that timed out may still run: see lostWorkPendingLocked)
         cx = &context(a, ctx);
+        // (while another call in the context waits for its turn for want of GPU memory, this one waits for it first, up to
+        // its own time limit, that of its GPU work: CPPZARR_GPU_TIMEOUT, by default 30 s and 1 s per 50 MB of its data; see
+        // roomGate)
+        if(cx->roomWanted.load() > 0){
+            const auto tg = std::chrono::steady_clock::now();
+            roomGate(*cx, gateSeconds(timeout, 30.0+(double)dataBytes/50e6));
+            gateWaited = std::chrono::duration<double>(std::chrono::steady_clock::now()-tg).count();
+            // (a capture begun on its stream meanwhile is refused before anything is recorded there)
+            checkCallerStream(a, (CUstream)stream, "write");
+            cx = &context(a, ctx);
+        }
+        ctxCall.enter(*cx);
         // (before anything else on the caller's stream, the only thing the write queues there: its slots' streams wait
         // for it, see timeout)
         ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
@@ -768,12 +787,15 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             // halved down to one plane, then once the end of the other calls under way: as for the parts, below)
             PartBufs v;
             uint64_t vNeed = 0;
+            const uint64_t per0 = per;
             for(;;){
                 const size_t need[3] = {(size_t)tabBytes, (size_t)(per*plane*ts), 16};
                 CUdeviceptr* const ptr[3] = {&sl.din, &sl.unc, &sl.work};
                 size_t* const have[3] = {&sl.dinBytes, &sl.uncBytes, &sl.workBytes};
                 try{
                     partBuffers(v, vNeed, 0, ptr, have, need, 3);
+                    // (after a wait for its turn: its frees made and its slabs' buffers made, the gate let down)
+                    turn.lowerGate();
                     break;
                 }
                 catch(const NoGpuMemory &e){
@@ -782,19 +804,35 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                         tight = true;
                         continue;
                     }
+                    // (its slots' other buffers let go, once, when no other call is under way: the write would fail holding
+                    // them, see beginPart)
+                    if(!droppedOwn && freesNow(a, *cx)){
+                        droppedOwn = true;
+                        dropDevice(*slots[0], laterDev);
+                        dropDevice(*slots[1], laterDev);
+                        dropMine(0);
+                        dropMine(1);
+                        freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                        continue;
+                    }
                     if(per > 1){
                         per = (per+1)/2;
                         continue;
                     }
-                    if(!waited && (!freedIdle || a->callsInFlight.load()-a->callsWaiting.load() > 1)){
+                    if(!waited && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
                         waited = true;
+                        droppedOwn = true;
                         // (its slots' GPU buffers let go: into the context's list while others are under way)
                         dropDevice(*slots[0], laterDev);
                         dropDevice(*slots[1], laterDev);
                         dropMine(0);
                         dropMine(1);
                         freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
-                        if(turn.wait(timeout)) continue;
+                        if(turn.wait(*cx, timeout)){
+                            // (its turn: slabs of their planned size again)
+                            per = per0;
+                            continue;
+                        }
                     }
                     noMemory = true;
                     throw Fail(noMemoryText("write", e, freedIdle, true, false, lending, lent.room()));
@@ -1494,12 +1532,37 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             parts.insert(parts.begin()+(std::ptrdiff_t)k+1, std::move(rest));
             return true;
         };
+        // The parts from k on planned again at their planned size, as above (after a wait that got its turn: the parts
+        // cut down before it would keep the write slow; see RoomTurn). None of them is begun.
+        auto replan = [&](const size_t k){
+            const int64_t f0 = parts[k].f0;
+            parts.erase(parts.begin()+(std::ptrdiff_t)k, parts.end());
+            int64_t s0 = f0;
+            uint64_t acc = 0;
+            for(int64_t f = f0; f < numChunks; f++){
+                acc += touched[(size_t)f] == 1 ? L.U : 0;
+                if(acc >= partBytes && (!wholeShards || (f+1) % perShard == 0)){
+                    parts.emplace_back();
+                    parts.back().f0 = s0;
+                    parts.back().f1 = f+1;
+                    s0 = f+1;
+                    acc = 0;
+                }
+            }
+            if(s0 < numChunks){
+                parts.emplace_back();
+                parts.back().f0 = s0;
+                parts.back().f1 = numChunks;
+            }
+        };
         // Stage A of part k, in its slot (tight: the one slot), begun again as above while the GPU lacks the memory
         auto beginPart = [&](const size_t k){
             for(;;){
                 if(tight && partCap) cutPart(k, partCap);
                 try{
                     stageA(parts[k], *slots[tight ? one : k%2]);
+                    // (after a wait for its turn: its frees made and its part begun again, the gate let down)
+                    turn.lowerGate();
                     return;
                 }
                 catch(const NoGpuMemory &e){
@@ -1526,17 +1589,30 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                         // others are, its slots keep their buffers: they could only wait in the context's list, and the
                         // part tried again uses those that fit)
                         one = k%2;
-                        if(freesNow(a)){
-                            dropDevice(*slots[0], laterDev);
-                            dropDevice(*slots[1], laterDev);
-                            dropMine(0);
-                            dropMine(1);
+                        // (the other slot's buffers are let go in any case: tight, no part uses them again)
+                        dropDevice(*slots[1-one], laterDev);
+                        dropMine(1-one);
+                        if(freesNow(a, *cx)){
+                            dropDevice(*slots[one], laterDev);
+                            dropMine(one);
+                            droppedOwn = true;
                         }
                         freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
                         freeB = freeGpuMemory(a);
                         if(!freeB || need <= freeB) continue;
                         // (lent memory, with the part before it done: the part tried again may fit it now)
                         if(parts[k].lentNeed && parts[k].lentNeed <= lent.room()) continue;
+                    }
+                    else if(!droppedOwn && freesNow(a, *cx)){
+                        // (a later shortfall, the first having come beside another call: the buffers of the slot it goes on
+                        // in let go now that none is under way. The ones big enough for the part stayed, however big, and
+                        // the write would fail holding them)
+                        droppedOwn = true;
+                        dropDevice(*slots[one], laterDev);
+                        dropMine(one);
+                        freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                        freeB = freeGpuMemory(a);
+                        if(!freeB || need <= freeB) continue;
                     }
                     // (a smaller part: what the free memory holds of it, at most half; lent memory counts as room, as the
                     // part goes in it whole when it fits, else in buffers of its own)
@@ -1551,15 +1627,21 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                     }
                     // (its smallest part: once, the other calls under way end first, and their buffers are freed for it; also when
                     // its last try could not free them, as the calls then under way may have ended since: the wait then ends at once)
-                    if(!waited && (!freedIdle || a->callsInFlight.load()-a->callsWaiting.load() > 1)){
+                    if(!waited && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
                         waited = true;
+                        droppedOwn = true;
                         // (its slots' GPU buffers let go: into the context's list while others are under way)
                         dropDevice(*slots[0], laterDev);
                         dropDevice(*slots[1], laterDev);
                         dropMine(0);
                         dropMine(1);
                         freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
-                        if(turn.wait(timeout)) continue;
+                        if(turn.wait(*cx, timeout)){
+                            // (its turn: the rest of the write in parts of their planned size again, one in flight)
+                            replan(k);
+                            partCap = 0;
+                            continue;
+                        }
                     }
                     noMemory = true;
                     throw Fail(noMemoryText("write", NoGpuMemory(need, freeB), freedIdle, true, false, lending, lent.room()));
@@ -1609,6 +1691,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 fprintf(stderr, " | lent %.0f MiB%s: used %.0f, needed %.0f, made its own %.0f MiB", (double)lent.room()/1048576.0,
                         scratch->keep ? " (keep)" : "", (double)lent.used/1048576.0, (double)lent.needed/1048576.0, (double)own/1048576.0);
             }
+            if(gateWaited > 0) fprintf(stderr, " | waited %.3f s at entry for a call short of GPU memory", gateWaited);
             fprintf(stderr, "\n");
         }
     }

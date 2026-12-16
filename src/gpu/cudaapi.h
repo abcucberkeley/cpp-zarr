@@ -117,13 +117,9 @@ struct Api {
     // (the slots set aside in every context, whose GPU work may still run: see lostWorkPendingLocked; changed under
     // their context's lock)
     mutable std::atomic<int> lostSlots{0};
-    // (the GPU reads and writes under way: see freeOrKeep)
+    // (the GPU reads and writes under way in the process: gpuReleaseBuffers frees nothing while there is one. Each
+    // context counts its own for the frees a call makes, see Ctx's inFlight)
     mutable std::atomic<int> callsInFlight{0};
-    // (those of them that wait for the others to end, for want of GPU memory, with none of their own GPU work queued
-    // and their slots' GPU buffers handed to their context's list: frees do not wait for them; and the lock of the one
-    // that then goes on, held to its end: see RoomTurn)
-    mutable std::atomic<int> callsWaiting{0};
-    mutable std::mutex roomTurn;
     // (the lock of the contexts' list, taken by every GPU read and write in context(), and by the frees of buffers:
     // see freeOrKeep and releaseGpuBuffers)
     mutable std::mutex ctxMutex;

@@ -1976,6 +1976,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_lending(tmp, libs)
         ok = ok and test_gpu_lending_pressure(tmp, libs)
         ok = ok and test_gpu_lending_contexts(tmp, libs)
+        ok = ok and test_gpu_gate(tmp, libs)
         ok = ok and test_gpu_errors(tmp, rng, libs)
         ok = ok and test_gpu_capture(tmp, libs)
         ok = ok and test_gpu_read_streams(tmp, libs)
@@ -5891,6 +5892,135 @@ print(json.dumps(res))
         good = good and ok
         print(f'  {name}: {"OK" if ok else "FAIL"} {str(why)[:300]}')
     print(f"GPU reads lent GPU memory, short of it  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_gate(tmp, libs):
+    """A GPU read short of GPU memory beside other threads' reads back to back, on the library's kept buffers
+    (CPPZARR_GPU_LEND=0, a child process): with 4 MiB free and the room held by a write's idle kept buffers, the read
+    works, 5 times beside one busy thread and 3 times beside two (calls that start while it waits for its turn wait at
+    their start, so that it is left alone to free those buffers); and a read that cut its parts down and waited for its
+    turn while another read was under way for 2 s (its stream behind a spinning kernel) goes on in parts of their
+    planned size again: at most 5 parts (CPPZARR_GPU_PROFILE's line; it took 10 or more cut down). Needs CuPy and a GPU
+    with 4 GiB free; skipped, with a note, otherwise."""
+    if 'cupy' not in libs:
+        print("the entry gate of GPU reads short of memory  skipped (needs CuPy)")
+        return True
+    code = r"""
+import json, os, re, sys, threading, time
+import numpy as np, cupy, cppzarr
+tmp = sys.argv[1]
+MiB = 1 << 20
+def free():
+    cupy.cuda.Device().synchronize()
+    return cupy.cuda.runtime.memGetInfo()[0]
+if free() < 4096 * MiB:
+    print(json.dumps({'skip': f'{free() >> 20} MiB free'}))
+    sys.exit(0)
+def fill_to(target):
+    blocks, step = [], 1 << 30
+    while step >= 2 * MiB:
+        if free() < target + step:
+            step //= 2
+            continue
+        try:
+            blocks.append(cupy.cuda.runtime.malloc(step))
+        except cupy.cuda.runtime.CUDARuntimeError:
+            step //= 2
+    return blocks
+def unfill(blocks):
+    for b in blocks:
+        cupy.cuda.runtime.free(b)
+S = (512, 512, 256)
+x = (1000 + 40 * np.random.default_rng(3).standard_normal(S, dtype=np.float32)).clip(0, 65535).astype(np.uint16)
+p = os.path.join(tmp, 'gate.zarr')
+cppzarr.write_zarr(p, x, chunks=[64, 64, 64], cname='zstd', clevel=1, order='C')
+res = {'starve': []}
+def kept_write():
+    w = cupy.asarray(np.random.default_rng(2).integers(0, 4000, (256, 256, 512), dtype=np.uint16))
+    cppzarr.write_zarr(os.path.join(tmp, 'gate_w.zarr'), w, chunks=[64, 64, 64], cname='zstd', clevel=1, order='C')
+    del w
+    cupy.get_default_memory_pool().free_all_blocks()
+for busy, rounds in ((1, 5), (2, 3)):
+    for r in range(rounds):
+        outA = cupy.empty((256, 256, 256), dtype=np.uint16)
+        outsB = [cupy.empty((64, 64, 64), dtype=np.uint16) for _ in range(busy)]
+        cppzarr.gpu_release_buffers()
+        kept_write()
+        for o in outsB:
+            cppzarr.read_zarr(p, [0, 0, 0], [64, 64, 64], out=o)
+        blocks = fill_to(4 * MiB)
+        stop = threading.Event()
+        def other(o):
+            while not stop.is_set():
+                try:
+                    cppzarr.read_zarr(p, [0, 0, 0], [64, 64, 64], out=o, num_threads=2)
+                except Exception:
+                    pass
+        th = [threading.Thread(target=other, args=(o,), daemon=True) for o in outsB]
+        [t.start() for t in th]
+        time.sleep(0.3)
+        try:
+            cppzarr.read_zarr(p, [0, 0, 0], [256, 256, 256], out=outA, num_threads=4)
+            ok = bool(np.array_equal(cupy.asnumpy(outA), x[:256, :256, :256]))
+        except Exception as e:
+            ok = str(e)[:120]
+        stop.set()
+        [t.join(60) for t in th]
+        unfill(blocks)
+        del outA, outsB
+        cupy.get_default_memory_pool().free_all_blocks()
+        res['starve'].append([busy, ok])
+# the re-plan after the turn
+with open(os.path.join(tmp, 'spin.ptx'), 'w') as f:
+    f.write('.version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns){\n'
+            ' .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n'
+            'L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n')
+spin = cupy.RawModule(path=os.path.join(tmp, 'spin.ptx')).get_function('spin')
+st = cupy.cuda.Stream(non_blocking=True)
+outA = cupy.empty(S, dtype=np.uint16)
+outB = cupy.empty((64, 64, 64), dtype=np.uint16)
+cppzarr.gpu_release_buffers()
+kept_write()
+cppzarr.read_zarr(p, [0, 0, 0], [64, 64, 64], out=outB, stream=st)
+st.synchronize()
+blocks = fill_to(4 * MiB)
+spin((1,), (1,), (np.uint64(2_000_000_000),), stream=st)
+held = threading.Thread(target=lambda: cppzarr.read_zarr(p, [0, 0, 0], [64, 64, 64], out=outB, stream=st, num_threads=1))
+held.start()
+time.sleep(0.3)
+sys.stderr.write('-- the starved read\n')
+sys.stderr.flush()
+try:
+    cppzarr.read_zarr(p, out=outA, num_threads=4)
+    res['replan_right'] = bool(np.array_equal(cupy.asnumpy(outA), x))
+except Exception as e:
+    res['replan_right'] = str(e)[:120]
+held.join(60)
+unfill(blocks)
+print(json.dumps(res))
+"""
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_PART_MB', 'CPPZARR_GPU_PART_MAX_MB', 'CPPZARR_GPU_WRITE_PART_MB')}
+    env.update(CPPZARR_GPU_LEND='0', CPPZARR_GPU_TIMEOUT='10', CPPZARR_GPU_PROFILE='1')
+    try:
+        child = subprocess.run([sys.executable, '-c', code, tmp], env=env, capture_output=True, text=True, timeout=900)
+        r = json.loads(child.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+        print(f'  the child failed ({type(e).__name__}): {(child.stderr[-1500:] if "child" in dir() else "")}')
+        print("the entry gate of GPU reads short of memory  FAIL")
+        return False
+    if 'skip' in r:
+        print(f"the entry gate of GPU reads short of memory  skipped (needs 4 GiB of GPU memory free: {r['skip']})")
+        return True
+    after = child.stderr.split('-- the starved read', 1)[-1]
+    m = re.search(r'in (\d+) parts, [0-9.]+ MB read, 134\.2 MB out', after)
+    parts = int(m.group(1)) if m else None
+    starve_ok = all(ok is True for _, ok in r['starve'])
+    replan_ok = r.get('replan_right') is True and parts is not None and parts <= 5
+    print(f"  beside busy threads: {sum(ok is True for _, ok in r['starve'])} of {len(r['starve'])} right {r['starve'] if not starve_ok else ''}")
+    print(f"  after its turn: {parts} parts, values {r.get('replan_right')}")
+    good = starve_ok and replan_ok
+    print(f"the entry gate of GPU reads short of memory  {'OK' if good else 'FAIL'}")
     return good
 
 

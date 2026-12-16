@@ -322,10 +322,11 @@ call, CUDA's setup on a process's first GPU call (first allocations, and loading
 any kernel then running in that CUDA context: on an A100, CUDA calls of the process's other threads, copies on any
 stream, did not return until it had), nor, with
 GPUDirect Storage (nvidia-fs, or CPPZARR_GDS=1), the library's own copies, which can wait while other work
-fills the GPU, nor freeing, at a call's end, the buffers it outgrew, which waits for the device's other GPU
-work on that GPU, the caller's own on other streams included (it is not done while another call is under way
-or the work of a call that timed out may run: the buffers are then kept for later; calls on that GPU that
-start meanwhile wait for it, those on other GPUs do not). Each of a call's waits for its GPU work has a limit
+fills the GPU, nor freeing, at a call's end, the buffers it outgrew, which waits for the other GPU work in its
+CUDA context (for PyTorch's, CuPy's and MATLAB's memory: on its GPU), the caller's own on other streams included
+(it is not done while another call is under way on that GPU, or the work of a call that timed out may run on
+any: the buffers are then kept for later; calls on that GPU that start meanwhile wait for it, those on other
+GPUs do not). Each of a call's waits for its GPU work has a limit
 of its own, the host's work between them is not timed, and after an error the call waits for its GPU work
 once more, up to the limit.
 A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
@@ -472,18 +473,26 @@ don't release the buffers in a loop.
 When the GPU is short of memory, a read or a write does not fail at once. A call whose next part has
 no room for its GPU buffers first lets its GPU work so far end, then goes on with one part in flight
 instead of two (in the memory it borrowed, when the part fits it), frees the library's own kept buffers that no
-call is using (when no other GPU read or write is under way: a free waits for the GPU's work), and
+call is using (when no other GPU read or write is under way on that GPU: a free waits for the GPU work in its
+context), and
 cuts its parts down to what the free (or borrowed) memory holds: for a read down to a quarter of CPPZARR_GPU_PART_MB
 (8 MB of stored bytes), for a write down to 8 MB of chunk data, and never below one chunk (one shard,
 in a write into part of a sharded array). The values and the files are the same, more slowly
 (CPPZARR_GPU_PROFILE=1 says when a call did so). If its smallest part still has no room while other
-GPU reads or writes are under way, it waits for them to end, up to its time limit (CPPZARR_GPU_TIMEOUT), and
-tries once more (calls that other threads start meanwhile can keep it from freeing the library's idle kept buffers;
-borrowing calls leave none). A call that borrows and fails so, a small call kept on the library's buffers among them,
-is run once more in its turn: it waits at the head of the line until no other borrowing call is under way on that
-GPU, asks the allocators it borrows from for as much memory as it needed, and runs with it, or with none, the line
-held: the allocator hands over what it caches (other calls' borrowed memory among it), and gives back to the device
-what it caches when it must refuse.
+GPU reads or writes are under way on that GPU, it waits for them to end, up to its time limit (CPPZARR_GPU_TIMEOUT), and
+tries once more, the rest of it in parts of their planned size again (GPU reads and writes that other threads start
+on that GPU meanwhile wait at their start until it has made the buffers of a part after its turn, so that it is left alone to free
+the library's idle buffers and they do not take that memory first: a read up to CPPZARR_GPU_TIMEOUT if set above 0,
+else 30 s, as its size is not known yet; a write up to its own time limit, by default 30 s and 1 s per 50 MB of its
+data, and that also where CPPZARR_GPU_TIMEOUT is 0: the gate always has a limit; then each goes on as before, its
+stream checked again for a capture begun meanwhile, so the wait never fails a call. Calls on other GPUs are neither
+waited for nor held: a free waits for the GPU work of its own CUDA context alone, measured on a V100 and a TITAN V.
+On one GPU, two calls short of memory go one after the other, and new calls wait at its gate through both turns;
+CPPZARR_GPU_PROFILE=1 says how long a call waited there). A call that borrows and fails so, a small call kept on the
+library's buffers among them, is run once more in its turn: it waits at the head of the line until no other
+borrowing call is under way on that GPU, asks the allocators it borrows from for as much memory as it needed, and
+runs with it, or with none, the line held: the allocator hands over what it caches (other calls' borrowed memory
+among it), and gives back to the device what it caches when it must refuse.
 Then it fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
 (57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
 (`work_may_still_run` False) and none of its GPU buffers kept (while other GPU reads or writes are under way,

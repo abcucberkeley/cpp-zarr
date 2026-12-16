@@ -982,6 +982,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     }
     if(regionsIn.empty()) return 0;
     const CallInFlight inFlight(a);
+    // (counted as under way in its context once that is known, after its entry gate: see CtxCall)
+    CtxCall ctxCall;
     // (the thread's capture mode relaxed for the call, so that it runs beside a CUDA graph capture and leaves it
     // valid: see CaptureRelaxed)
     const CaptureRelaxed relaxed(a);
@@ -1039,6 +1041,11 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     // freed for it the last time it made room; turn: its wait for the other calls under way, once (after pending in
     // this scope, so that it ends before the call stops counting as under way)
     bool tight = false, noMemory = false, freedIdle = false, waited = false;
+    // (gateWaited: the seconds it waited at its entry for a call short of GPU memory, for the profile)
+    double gateWaited = 0;
+    // (droppedOwn: whether the buffers of the slot its part is tried in were let go while no other call was under way: a
+    // read whose first shortfall came beside another call keeps them then, and lets them go at a later one, see again)
+    bool droppedOwn = false;
     RoomTurn turn(a);
     // GPU memory lent to the read (scratch, see GpuZarrScratch): its parts' places in it, and what they needed; lending:
     // a scratch whose call makes no buffers of its own to keep (keep false). mine: the buffers the read made for itself
@@ -1173,6 +1180,18 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         checkCallerStream(a, (CUstream)stream, "read");
         // (fails at once while the work of an earlier call that timed out may still run: see lostWorkPendingLocked)
         cx = &context(a, ctx);
+        // (while another call in the context waits for its turn for want of GPU memory, this one waits for it first, up to
+        // CPPZARR_GPU_TIMEOUT if set, else 30 s: its outputs, by which its own limit goes, are not looked at yet; see
+        // roomGate)
+        if(cx->roomWanted.load() > 0){
+            const auto tg = std::chrono::steady_clock::now();
+            roomGate(*cx, gateSeconds(gpuTimeout(a, 30.0), 30.0));
+            gateWaited = std::chrono::duration<double>(std::chrono::steady_clock::now()-tg).count();
+            // (a capture begun on its stream meanwhile is refused before anything is recorded there)
+            checkCallerStream(a, (CUstream)stream, "read");
+            cx = &context(a, ctx);
+        }
+        ctxCall.enter(*cx);
         // (before anything else on the caller's stream, the only thing the read queues there: its slots' streams wait
         // for it, see timeout)
         ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
@@ -1390,6 +1409,23 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             parts.insert(parts.begin()+(std::ptrdiff_t)pi+1, {mid, c1});
             return true;
         };
+        // The parts from pi on planned again at their planned size, as above (after a wait that got its turn: the parts
+        // cut down before it would keep the read slow; see RoomTurn)
+        auto replan = [&](const size_t from){
+            const size_t c0 = parts[from].first;
+            parts.resize(from);
+            size_t s0 = c0;
+            uint64_t acc = 0;
+            for(size_t i = c0; i < P.chunks.size(); i++){
+                acc += staged(P.chunks[i]);
+                if(acc >= partBytes){
+                    parts.push_back({s0, i+1});
+                    s0 = i+1;
+                    acc = 0;
+                }
+            }
+            if(s0 < P.chunks.size()) parts.push_back({s0, P.chunks.size()});
+        };
         for(size_t pi = 0; pi < parts.size(); ){
             if(tight && partCap) cutPart(pi, partCap);
             const std::pair<size_t, size_t> part = parts[pi];
@@ -1467,9 +1503,10 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     // (room made now, when no other call is under way: this slot's buffers and the idle slots'. While
                     // others are, the slot keeps its buffers: they could only wait in the context's list, and the part
                     // tried again uses those that fit)
-                    if(freesNow(a)){
+                    if(freesNow(a, *cx)){
                         dropDevice(*pending.back().slot, laterDev);
                         dropMine(pending.back().slot);
+                        droppedOwn = true;
                     }
                     freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
                     freeB = freeGpuMemory(a);
@@ -1477,14 +1514,25 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     // (lent memory, with the other part's work done: the part tried again may fit it now)
                     if(pending.back().lentNeed && pending.back().lentNeed <= lent.room()) return;
                 }
-                else if(!freedIdle){
-                    // (the idle slots' buffers freed before the part is cut, when they were not yet: with GPUDirect
-                    // Storage the stored bytes' buffer is made in readGds, which frees nothing, after the first try took
-                    // the slot of the part before it)
-                    freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
-                    if(freedIdle){
-                        freeB = freeGpuMemory(a);
-                        if(!freeB || need <= freeB) return;
+                else{
+                    // (a later shortfall. The slot's own buffers, kept at the first one beside another call, are let go
+                    // once none is under way: the ones big enough for the part stay otherwise, however big, and the read
+                    // would fail holding them. And the idle slots' buffers freed before the part is cut, when they were
+                    // not yet: with GPUDirect Storage the stored bytes' buffer is made in readGds, which frees nothing,
+                    // after the first try took the slot of the part before it)
+                    bool room = false;
+                    if(!droppedOwn && freesNow(a, *cx)){
+                        dropDevice(*pending.back().slot, laterDev);
+                        dropMine(pending.back().slot);
+                        droppedOwn = true;
+                        room = true;
+                    }
+                    if(room || !freedIdle){
+                        freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                        if(freedIdle){
+                            freeB = freeGpuMemory(a);
+                            if(!freeB || need <= freeB) return;
+                        }
                     }
                 }
                 // (a smaller part: what the free memory holds of it, at most half)
@@ -1501,14 +1549,20 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 }
                 // (its smallest part: once, the other calls under way end first, and their buffers are freed for it; also when
                 // its last try could not free them, as the calls then under way may have ended since: the wait then ends at once)
-                if(!waited && (!freedIdle || a->callsInFlight.load()-a->callsWaiting.load() > 1)){
+                if(!waited && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
                     waited = true;
                     // (with none of its GPU work queued, and its slot's GPU buffers let go: into the context's list
                     // while others are under way, for whichever call next frees alone)
                     dropDevice(*pending.back().slot, laterDev);
                     dropMine(pending.back().slot);
+                    droppedOwn = true;
                     freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
-                    if(turn.wait(timeout)) return;
+                    if(turn.wait(*cx, timeout)){
+                        // (its turn: the rest of the read in parts of their planned size again, one in flight)
+                        replan(pi);
+                        partCap = 0;
+                        return;
+                    }
                 }
                 noMemory = true;
                 throw Fail(noMemoryText("read", NoGpuMemory(need, freeB), freedIdle, true, nr > 1, lending, lent.room()));
@@ -1862,6 +1916,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 again(e);
                 continue;
             }
+            // (after a wait for its turn: its frees made and its part tried again, the gate let down)
+            turn.lowerGate();
             queued = true;
             if(!slot.small) ck(a, a->cuMemHostAlloc((void**)&slot.small, 4096, 0), "cuMemHostAlloc");
             const CUdeviceptr comp = q.bufs.p[0], dec = q.bufs.p[1], work = q.bufs.p[2];
@@ -1977,6 +2033,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     (held[0]+held[1]+held[2])/1048576.0, held[0]/1048576.0, held[1]/1048576.0, held[2]/1048576.0,
                     tight ? " | short of GPU memory: one part at a time, in smaller parts where needed" : "",
                     nvAsked && !nvHave ? " | no nvCOMP: its codecs' chunks decoded on the host" : "", lentProfile(scratch, lent, ownMade).c_str());
+            if(gateWaited > 0) fprintf(stderr, "cppzarr GPU read: waited %.3f s at entry for a call short of GPU memory\n", gateWaited);
         }
     }
     catch(const NoGpuMemory &e){

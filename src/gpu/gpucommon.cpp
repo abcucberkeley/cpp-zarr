@@ -141,7 +141,8 @@ static bool lostWorkAnywhere(const Api* a){
 Ctx& context(const Api* a, CUcontext c){
     std::lock_guard<std::mutex> g(a->ctxMutex);
     // (first: a call fails at once, touching no GPU memory, while the work of an earlier call that timed out may still
-    // run on any GPU of the process, since a free or the setup of a new context could wait for it with no limit)
+    // run on any GPU of the process: a free in its context, or the setup there, could wait for it with no limit; kept
+    // process-wide for now, though a free waits for its own context's GPU work alone, see Ctx's inFlight)
     if(lostWorkAnywhere(a)) throw Fail(gpuText(lostWorkText()));
     for(auto &x : ctxs){
         if(x->ctx != c || x->stale) continue;
