@@ -1973,6 +1973,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_capture(tmp, libs)
         ok = ok and test_gpu_read_streams(tmp, libs)
         ok = ok and test_gpu_byte_order(tmp, libs)
+        ok = ok and test_gpu_given_streams(tmp, libs)
 
     if not ok:
         sys.exit("cppzarr Python round-trip test FAILED")
@@ -3136,6 +3137,416 @@ print(json.dumps(res))
             good = False
             print(f'  {phase}: a read into a big-endian CuPy out: {b}')
     print(f"GPU data in the other byte order (big-endian CuPy views written swapped, read into refused)  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_given_streams(tmp, libs):
+    """GPU calls given stream=, in processes of their own. A write given stream= another stream than the one the wrapper
+    copies its data on (reversed CuPy data, a big-endian CuPy view, an expanded PyTorch tensor: copied on the data's
+    library's current stream) waits there for the copy: the data, filled late on the current stream behind a
+    spin of about 0.9 s, must be written as filled (a value of its own for each race; through 1.9.0 the write could read the copy before it was made). Refused
+    with GpuError before the wrapper copies, allocates or queues anything (a counting allocator), the capture valid and
+    nothing written: inside torch.cuda.graph, a write of reversed CuPy data given the capturing stream (and of strided
+    data, which needs no copy: refused by the library); inside a capture on a non-blocking CuPy stream, an expanded
+    PyTorch tensor written given that stream; inside torch.cuda.graph, a write of CuPy float data into an existing
+    uint16 array (converted on the host) given the capturing stream, which the wrapper used to synchronize; gpu=True
+    given stream= a stream being captured with CuPy's MemoryAsyncPool, before anything is allocated. gpu=True given
+    stream= a handle works and warns nothing. A write converted on the host (into a uint16 array) given stream= a plain
+    handle, its data filled late there, waits for it. Beside a capture on a blocking CuPy Stream(), in another thread, a
+    write of reversed data and gpu=True given the legacy default stream are refused before anything is allocated, the
+    capture valid. A batch given no stream of outs known only by __cuda_array_interface__ on
+    two streams, with neither CuPy nor PyTorch importable, raises GpuError saying so, outs untouched. Without CuPy, an
+    expanded PyTorch tensor filled late on a PyTorch stream and written given the per-thread default stream (2), which
+    PyTorch has no stream for, waits for its copy on the host and is written as filled. Needs CuPy and PyTorch for most
+    cases (skipped, with a note, without)"""
+    good = True
+    shape = (64, 64, 64)
+    data = ((np.arange(np.prod(shape), dtype=np.int64) // 5) % 3000).astype(np.int16).reshape(shape)
+    path = os.path.join(tmp, 'gpu_given.zarr')
+    cppzarr.write_zarr(path, data, cname='zstd', chunks=[32, 32, 32])
+    if 'cupy' in libs and 'torch' in libs:
+        code = r"""
+import json, os, sys, warnings
+import numpy as np, cupy, torch, cppzarr
+path, tmp = sys.argv[1], sys.argv[2]
+want = cppzarr.read_zarr(path, order='C')
+shape = want.shape
+res = {}
+def attempt(call):
+    try:
+        call()
+        return 'ok'
+    except cppzarr.GpuError as e:
+        return ['GpuError', e.work_may_still_run, str(e)[:500]]
+    except Exception as e:
+        return [type(e).__name__, str(e)[:300]]
+def gone(*names):
+    return not any(os.path.exists(os.path.join(tmp, n)) for n in names)
+cycles = 400_000_000
+kernels = cupy.RawModule(code='''
+extern "C" __global__ void spin(long long cycles){
+    const long long t0 = clock64();
+    while(clock64() - t0 < cycles){}
+}
+extern "C" __global__ void fill(short* p, long long n, short v){
+    for(long long i = blockIdx.x*(long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x*blockDim.x) p[i] = v;
+}''')
+spin, fill = kernels.get_function('spin'), kernels.get_function('fill')
+# (a) the wrapper's copy on the current stream, the write on another stream given: the write must wait for the copy
+cs, ws = cupy.cuda.Stream(non_blocking=True), cupy.cuda.Stream(non_blocking=True)
+# (the library's first GPU writes, of data like the races' on their stream, before them: the library's setup, nvCOMP's,
+# and the buffers it keeps, whose making or freeing (cuMemFree waits for the whole GPU) would otherwise outlast the spin)
+# (and of the races' own kinds, whose first copies load CuPy's and PyTorch's kernels: loading a module waits for the GPU)
+nine = cupy.full(shape, 9, dtype=np.int16)
+for i, v in enumerate([nine, nine, nine[::-1], nine.view('>i2'), torch.full((1, 64, 64), 9, dtype=torch.int16, device='cuda').expand(shape)]):
+    with cs:
+        cppzarr.write_zarr(os.path.join(tmp, f'gpu_given_w{i}.zarr'), v, chunks=[32, 32, 32], stream=ws)
+cupy.cuda.Device().synchronize()
+torch.cuda.synchronize()
+# (each race fills its own value, so that a copy's block handed on from an earlier race cannot hold it)
+def race_cupy(kind, value):
+    with cs:
+        src = cupy.zeros(shape, dtype=np.int16)
+        # (a block of the copy's size, holding 3s, freed to CuPy's pool on cs: the copy gets it, so that a write that
+        # reads it before the copy finds 3s, not the 7s an earlier copy left in a block handed on)
+        junk = cupy.full(shape, 3, dtype=np.int16)
+        cs.synchronize()
+        del junk
+        if kind == 'big-endian':
+            # (its bytes: a big-endian view of them holds the 7s once filled)
+            v = src.view('>i2')
+        spin((1,), (1,), (np.int64(3 * cycles),))
+        fill((64,), (256,), (np.uint64(src.data.ptr), np.int64(src.size), np.int16(value)))
+        if kind == 'reversed':
+            v = src[::-1]
+        p = os.path.join(tmp, f'gpu_given_race_{kind}.zarr')
+        r = attempt(lambda: cppzarr.write_zarr(p, v, chunks=[32, 32, 32], stream=ws))
+    cupy.cuda.Device().synchronize()
+    want_v = value if kind == 'reversed' else value * 256
+    return dict(call=r, filled=r == 'ok' and bool((cppzarr.read_zarr(p) == want_v).all()))
+res['race_cupy_reversed'] = race_cupy('reversed', 11)
+res['race_cupy_big_endian'] = race_cupy('big-endian', 13)
+ts = torch.cuda.Stream()
+with torch.cuda.stream(ts):
+    one = torch.zeros((1, 64, 64), dtype=torch.int16, device='cuda')
+    junk = torch.full(shape, 3, dtype=torch.int16, device='cuda')
+    ts.synchronize()
+    del junk
+    torch.cuda._sleep(3 * cycles)
+    one.fill_(17)
+    pt = os.path.join(tmp, 'gpu_given_race_torch.zarr')
+    r = attempt(lambda: cppzarr.write_zarr(pt, one.expand(shape), chunks=[32, 32, 32], stream=ws))
+torch.cuda.synchronize()
+cupy.cuda.Device().synchronize()
+res['race_torch_expanded'] = dict(call=r, filled=r == 'ok' and bool((cppzarr.read_zarr(pt) == 17).all()))
+
+# (b), (e) inside torch.cuda.graph, given the capturing stream
+x, y = torch.zeros(1000, device='cuda'), torch.zeros(1000, device='cuda')
+y.copy_(x * 2 + 1)
+def graph(body):
+    g = torch.cuda.CUDAGraph()
+    r = None
+    try:
+        with torch.cuda.graph(g):
+            y.copy_(x * 2 + 1)
+            r = body()
+            y.add_(x)
+        x.fill_(3)
+        y.zero_()
+        g.replay()
+        torch.cuda.synchronize()
+        x.zero_()
+        return r, 'ok' if bool((y == 10).all()) else 'the replayed graph gave other values'
+    except Exception as e:
+        return r, f'{type(e).__name__}: {str(e)[:200]}'
+asked = []
+pool = cupy.get_default_memory_pool()
+def counted(n):
+    asked.append(n)
+    return pool.malloc(n)
+ca = cupy.asarray(want)
+cupy.cuda.Device().synchronize()
+def counting(call):
+    del asked[:]
+    cupy.cuda.set_allocator(counted)
+    try:
+        return [attempt(call), len(asked)]
+    finally:
+        cupy.cuda.set_allocator(pool.malloc)
+r, cap = graph(lambda: [counting(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_given_g1.zarr'), ca[::-1], chunks=[32, 32, 32],
+                                                            stream=torch.cuda.current_stream())),
+                        counting(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_given_g2.zarr'), ca[:, ::2], chunks=[32, 32, 32],
+                                                            stream=torch.cuda.current_stream()))])
+torch.cuda.synchronize()
+# (the strided write, refused by the library, may leave its new array's metadata)
+res['torch_graph_copy'] = dict(calls=r, capture=cap, not_written=gone('gpu_given_g1.zarr'))
+conv = os.path.join(tmp, 'gpu_given_conv.zarr')
+cppzarr.write_zarr(conv, want.astype(np.uint16), chunks=[32, 32, 32])
+cf = cupy.asarray(want.astype(np.float32) + 1)
+cupy.cuda.Device().synchronize()
+r, cap = graph(lambda: attempt(lambda: cppzarr.write_zarr(conv, cf, start_coords=[0, 0, 0], stream=torch.cuda.current_stream())))
+torch.cuda.synchronize()
+res['torch_graph_convert'] = dict(call=r, capture=cap,
+                                  conv_kept=bool(np.array_equal(cppzarr.read_zarr(conv, order='C'), want.astype(np.uint16))))
+
+# (b) inside a capture on a non-blocking CuPy stream: an expanded PyTorch tensor given that stream
+a, b = cupy.zeros(1000, dtype=cupy.float32), cupy.zeros(1000, dtype=cupy.float32)
+cupy.multiply(a, 2, out=b)
+tone = torch.full((1, 64, 64), 5, dtype=torch.int16, device='cuda')
+torch.cuda.synchronize()
+def cupy_capture(body):
+    sc = cupy.cuda.Stream(non_blocking=True)
+    r, cap = None, 'ok'
+    try:
+        with sc:
+            sc.begin_capture()
+            try:
+                cupy.multiply(a, 2, out=b)
+                r = body(sc)
+                cupy.add(b, a, out=b)
+            finally:
+                gr = sc.end_capture()
+            a.fill(3)
+            b.fill(0)
+            gr.launch()
+        sc.synchronize()
+        if not bool((b == 9).all()):
+            cap = 'the launched graph gave other values'
+    except Exception as e:
+        cap = f'{type(e).__name__}: {str(e)[:200]}'
+    cupy.cuda.Device().synchronize()
+    return r, cap
+def torch_counting(call):
+    before = torch.cuda.memory_stats().get('allocation.all.allocated', 0)
+    r = attempt(call)
+    return [r, torch.cuda.memory_stats().get('allocation.all.allocated', 0) - before]
+r, cap = cupy_capture(lambda sc: torch_counting(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_given_c1.zarr'), tone.expand(shape),
+                                                                           chunks=[32, 32, 32], stream=sc)))
+res['cupy_capture_torch'] = dict(call=r, capture=cap, not_written=gone('gpu_given_c1.zarr'))
+
+# (c) gpu=True given stream= the stream being captured, with MemoryAsyncPool: refused before anything is allocated
+apool = cupy.cuda.MemoryAsyncPool()
+def acounted(n):
+    asked.append(n)
+    return apool.malloc(n)
+def gpu_true(sc):
+    del asked[:]
+    cupy.cuda.set_allocator(acounted)
+    try:
+        return [attempt(lambda: cppzarr.read_zarr(path, gpu=True, order='C', stream=sc)), len(asked)]
+    finally:
+        cupy.cuda.set_allocator(pool.malloc)
+r, cap = cupy_capture(gpu_true)
+res['gpu_true_captured'] = dict(call=r, capture=cap)
+# (g) gpu=True given stream= a handle: works, and warns nothing
+hs = cupy.cuda.Stream(non_blocking=True)
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    held = {}
+    r = attempt(lambda: held.update(g=cppzarr.read_zarr(path, gpu=True, order='C', stream=hs.ptr)))
+hs.synchronize()
+res['gpu_true_handle'] = dict(call=r, right='g' in held and bool(np.array_equal(cupy.asnumpy(held['g']), want)),
+                              warnings=[f'{w.category.__name__}: {str(w.message)[:200]}' for w in caught])
+# (e) a converted write given stream= a plain handle: float data filled late on that stream (behind a spin of about 0.9 s),
+# copied to host memory on the current stream (the legacy default stream) and converted: it must wait for that stream
+conv2 = os.path.join(tmp, 'gpu_given_conv2.zarr')
+cppzarr.write_zarr(conv2, np.zeros(shape, np.uint16), chunks=[32, 32, 32])
+srcf = cupy.zeros(shape, dtype=np.float32)
+cppzarr.write_zarr(conv2, srcf, start_coords=[0, 0, 0], stream=cs.ptr)
+cupy.cuda.Device().synchronize()
+with cs:
+    spin((1,), (1,), (np.int64(3 * cycles),))
+    srcf.fill(23)
+r = attempt(lambda: cppzarr.write_zarr(conv2, srcf, start_coords=[0, 0, 0], stream=cs.ptr))
+cupy.cuda.Device().synchronize()
+res['convert_handle'] = dict(call=r, filled=r == 'ok' and bool((cppzarr.read_zarr(conv2) == 23).all()))
+# (b), (c) beside a capture on a blocking CuPy Stream(), in another thread whose current stream is non-blocking: a write of
+# reversed data and gpu=True's read, given the legacy default stream, which CUDA lets nobody use then: refused before
+# anything is allocated (a counting allocator in that thread), the capture valid
+import threading
+nb, sb = cupy.cuda.Stream(non_blocking=True), cupy.cuda.Stream()
+def legacy_given():
+    got, mine = [], []
+    def counted_here(n):
+        mine.append(n)
+        return pool.malloc(n)
+    cupy.cuda.set_allocator(counted_here)
+    try:
+        with nb:
+            got.append([attempt(lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_given_l1.zarr'), ca[::-1], chunks=[32, 32, 32],
+                                                            stream=cupy.cuda.Stream.null)), len(mine)])
+            del mine[:]
+            got.append([attempt(lambda: cppzarr.read_zarr(path, gpu=True, order='C', stream=cupy.cuda.Stream.null)), len(mine)])
+    finally:
+        cupy.cuda.set_allocator(pool.malloc)
+    return got
+out, cap = [], 'ok'
+try:
+    with sb:
+        sb.begin_capture()
+        try:
+            cupy.multiply(a, 2, out=b)
+            th = threading.Thread(target=lambda: out.extend(legacy_given()), daemon=True)
+            th.start()
+            th.join(300)
+            cupy.add(b, a, out=b)
+        finally:
+            gr = sb.end_capture()
+        a.fill(3)
+        b.fill(0)
+        gr.launch()
+    sb.synchronize()
+    if not bool((b == 9).all()):
+        cap = 'the launched graph gave other values'
+except Exception as e:
+    cap = f'{type(e).__name__}: {str(e)[:200]}'
+cupy.cuda.Device().synchronize()
+res['legacy_given'] = dict(calls=out, capture=cap, not_written=gone('gpu_given_l1.zarr'))
+print(json.dumps(res))
+"""
+        try:
+            child = subprocess.run([sys.executable, '-c', code, path, tmp], capture_output=True, text=True, timeout=900)
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except subprocess.TimeoutExpired as e:
+            print(f'  the child gave no answer in 900 s: {str(e.stderr or "")[-800:]}')
+            r, good = None, False
+        except (ValueError, IndexError):
+            print(f'  the child failed ({child.returncode}): {child.stderr[-800:]}')
+            r, good = None, False
+        if r is not None:
+            def refused(x, words='the stream given'):
+                return isinstance(x, list) and x[0] == 'GpuError' and x[1] is False and x[2].startswith('GPU: ') and words in x[2]
+
+            for k in ('race_cupy_reversed', 'race_cupy_big_endian', 'race_torch_expanded'):
+                if not (r[k]['call'] == 'ok' and r[k]['filled']):
+                    good = False
+                    print(f"  a write given stream= another stream than its copy's ({k}): {r[k]}")
+            t = r['torch_graph_copy']
+            c = t['calls'] or [[None, None]] * 2
+            if not (t['capture'] == 'ok' and refused(c[0][0]) and c[0][1] == 0 and isinstance(c[1][0], list) and c[1][0][0] == 'GpuError'
+                    and c[1][0][1] is False and t['not_written']):
+                good = False
+                print(f'  inside torch.cuda.graph, writes of CuPy data given the capturing stream: {t}')
+            t = r['torch_graph_convert']
+            if not (t['capture'] == 'ok' and refused(t['call']) and t['conv_kept']):
+                good = False
+                print(f'  inside torch.cuda.graph, a converted write given the capturing stream: {t}')
+            t = r['cupy_capture_torch']
+            if not (t['capture'] == 'ok' and t['call'] and refused(t['call'][0]) and t['call'][1] == 0 and t['not_written']):
+                good = False
+                print(f'  inside a CuPy capture, an expanded PyTorch tensor written given the capturing stream: {t}')
+            t = r['gpu_true_captured']
+            if not (t['capture'] == 'ok' and t['call'] and refused(t['call'][0]) and t['call'][1] == 0):
+                good = False
+                print(f'  gpu=True given stream= a stream being captured, with MemoryAsyncPool: {t}')
+            t = r['gpu_true_handle']
+            if not (t['call'] == 'ok' and t['right'] and not t['warnings']):
+                good = False
+                print(f'  gpu=True given stream= a handle: {t}')
+            t = r['convert_handle']
+            if not (t['call'] == 'ok' and t['filled']):
+                good = False
+                print(f'  a converted write given stream= a handle, its data filled late there: {t}')
+            t = r['legacy_given']
+            c = t['calls'] or []
+            if not (t['capture'] == 'ok' and len(c) == 2 and all(refused(x[0], 'legacy default stream') and x[1] == 0 for x in c)
+                    and t['not_written']):
+                good = False
+                print(f'  beside a capture on a CuPy Stream(), a write and gpu=True given the legacy default stream: {t}')
+    else:
+        print('  (no CuPy or no PyTorch: the cases of given streams beside captures and of the copy before a write skipped)')
+    # (d) neither CuPy nor PyTorch: memory and streams of the driver's own, through ctypes
+    code = r"""
+import ctypes, json, sys
+sys.modules['cupy'] = None
+sys.modules['torch'] = None
+import numpy as np, cppzarr
+path = sys.argv[1]
+cu = ctypes.CDLL('libcuda.so.1')
+def ok(r, what):
+    if r != 0:
+        raise SystemExit(f'{what}: CUDA error {r}')
+ok(cu.cuInit(0), 'cuInit')
+dev, ctx = ctypes.c_int(), ctypes.c_void_p()
+ok(cu.cuDeviceGet(ctypes.byref(dev), 0), 'cuDeviceGet')
+ok(cu.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev), 'cuDevicePrimaryCtxRetain')
+ok(cu.cuCtxSetCurrent(ctx), 'cuCtxSetCurrent')
+want = cppzarr.read_zarr(path, order='C')
+n = want.nbytes
+class CAI:
+    def __init__(self, ptr, st):
+        self.shape, self.ndim, self.dtype = want.shape, want.ndim, want.dtype
+        self.__cuda_array_interface__ = dict(shape=want.shape, typestr=want.dtype.str, data=(ptr, False), version=3,
+                                             strides=None, stream=st)
+outs = []
+for i in range(2):
+    p, s = ctypes.c_uint64(), ctypes.c_void_p()
+    ok(cu.cuMemAlloc_v2(ctypes.byref(p), ctypes.c_size_t(n)), 'cuMemAlloc')
+    ok(cu.cuMemsetD8_v2(p, ctypes.c_ubyte(7), ctypes.c_size_t(n)), 'cuMemsetD8')
+    ok(cu.cuStreamCreate(ctypes.byref(s), 1), 'cuStreamCreate')
+    outs.append((p, s))
+ok(cu.cuCtxSynchronize(), 'cuCtxSynchronize')
+try:
+    cppzarr.read_zarr_batch([(path, None, None, CAI(p.value, s.value)) for p, s in outs], order='C')
+    r = 'no error'
+except cppzarr.GpuError as e:
+    r = 'GpuError ' + str(e)[:300]
+except Exception as e:
+    r = f'{type(e).__name__} {str(e)[:300]}'
+ok(cu.cuCtxSynchronize(), 'cuCtxSynchronize')
+untouched = True
+for p, _ in outs:
+    h = np.empty(n, np.uint8)
+    ok(cu.cuMemcpyDtoH_v2(h.ctypes.data_as(ctypes.c_void_p), p, ctypes.c_size_t(n)), 'cuMemcpyDtoH')
+    untouched = untouched and bool((h == 7).all())
+print('RESULT', json.dumps([r, untouched]))
+"""
+    try:
+        child = subprocess.run([sys.executable, '-c', code, path], capture_output=True, text=True, timeout=600)
+        line = [l for l in child.stdout.splitlines() if l.startswith('RESULT ')]
+        got = json.loads(line[0][len('RESULT '):]) if len(line) == 1 else None
+        if not (got is not None and got[0].startswith('GpuError GPU: ') and 'CuPy or PyTorch' in got[0] and got[1] is True):
+            good = False
+            print(f'  a batch of outs on two streams without CuPy or PyTorch: {line or child.stderr[-600:]}')
+    except subprocess.TimeoutExpired:
+        good = False
+        print('  a batch of outs on two streams without CuPy or PyTorch: no answer in 600 s')
+    if 'torch' in libs:
+        code = r"""
+import os, sys
+sys.modules['cupy'] = None
+import numpy as np, torch, cppzarr
+tmp = sys.argv[1]
+shape = (64, 64, 64)
+for i in range(2):
+    cppzarr.write_zarr(os.path.join(tmp, f'gpu_given_p{i}.zarr'), torch.full((1, 64, 64), 9, dtype=torch.int16, device='cuda').expand(shape),
+                       chunks=[32, 32, 32], stream=2)
+torch.cuda.synchronize()
+ts = torch.cuda.Stream()
+with torch.cuda.stream(ts):
+    one = torch.zeros((1, 64, 64), dtype=torch.int16, device='cuda')
+    junk = torch.full(shape, 3, dtype=torch.int16, device='cuda')
+    ts.synchronize()
+    del junk
+    torch.cuda._sleep(1_200_000_000)
+    one.fill_(19)
+    p = os.path.join(tmp, 'gpu_given_ptds.zarr')
+    cppzarr.write_zarr(p, one.expand(shape), chunks=[32, 32, 32], stream=2)
+torch.cuda.synchronize()
+print('RESULT', bool((cppzarr.read_zarr(p) == 19).all()))
+"""
+        try:
+            child = subprocess.run([sys.executable, '-c', code, tmp], capture_output=True, text=True, timeout=600)
+            line = [l for l in child.stdout.splitlines() if l.startswith('RESULT ')]
+            if line != ['RESULT True']:
+                good = False
+                print(f'  without CuPy, a write given the per-thread default stream of a copied PyTorch tensor: '
+                      f'{line or child.stderr[-600:]}')
+        except subprocess.TimeoutExpired:
+            good = False
+            print('  without CuPy, a write given the per-thread default stream: no answer in 600 s')
+    print(f"GPU calls given stream= (a write waits there for its copy; streams checked before the wrapper's work; no CuPy or PyTorch)  "
+          f"{'OK' if good else 'FAIL'}")
     return good
 
 

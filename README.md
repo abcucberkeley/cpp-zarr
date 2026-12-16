@@ -368,7 +368,9 @@ library's current stream is being captured (inside `torch.cuda.graph` on the cal
 it copies, waits for or queues anything, whatever stream it is given ("the current stream of the data's library ...
 is being captured into a CUDA graph ..."): such a copy would be recorded into the caller's graph instead of run. A
 write that needs such a copy while its current stream is the legacy default stream and a blocking stream is being
-captured raises `GpuError` in the same way. `gpu=True`'s CuPy array is allocated with the thread's capture mode relaxed
+captured raises `GpuError` in the same way. A write given `stream=` another stream waits there, on the GPU, for
+such a copy (given the per-thread default stream without CuPy, on the host), and checks that stream first; `gpu=True` given `stream=` checks it before CuPy makes the array: one
+being captured (or the legacy default stream beside a blocking capture) raises `GpuError`, nothing queued. `gpu=True`'s CuPy array is allocated with the thread's capture mode relaxed
 too: should CuPy's memory pool free its cached blocks to retry after running out of memory while another thread
 captures, CUDA no longer refuses that. Memory the caller allocates itself beside a capture (a tensor for `out=`) is its
 own library's business.
