@@ -1972,6 +1972,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_errors(tmp, rng, libs)
         ok = ok and test_gpu_capture(tmp, libs)
         ok = ok and test_gpu_read_streams(tmp, libs)
+        ok = ok and test_gpu_byte_order(tmp, libs)
 
     if not ok:
         sys.exit("cppzarr Python round-trip test FAILED")
@@ -2923,6 +2924,218 @@ print('RESULT', bool(np.array_equal(t1.cpu().numpy(), want)), bool(np.array_equa
         except subprocess.TimeoutExpired:
             check(False, 'a batch given no stream of PyTorch outs on two streams, without CuPy (no answer in 600 s)')
     print(f"GPU reads given no stream, on out's current stream (and batches of outs on different streams)  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_byte_order(tmp, libs):
+    """GPU data in the other byte order (big-endian: CuPy holds it only as a view, cupy.asarray(bytes).view('>i2')), in
+    processes of their own. CuPy 14.2 was seen to report the native type's string ('<i2') in the __cuda_array_interface__
+    of such a '>i2' view, whose bytes stay big-endian, once the interface of a native CuPy array of that type had been read
+    in the process (by a GPU read or write of one, or by anything else, a bare read of the attribute among them); through
+    1.9.0 the wrapper then wrote such views unswapped ([0 256 512 768] for [0 1 2 3]) and read native values into them,
+    with no error. Three children: fresh (reads into big-endian outs first, then int16 writes), bare (the flip made by a
+    bare read of a native int16 array's interface, then a write and the reads), and after a native GPU write and read
+    (writes of int16, int32, float32, float64, complex64, contiguous and strided, int16 and float64 also reversed,
+    F-contiguous and 2D, given no stream and a blocking stream; uint16, float16, complex128; 0-d, size-0 and broadcast
+    views, which must do what the native data does; converted writes into an int32 array, contiguous and strided; memory
+    known only by its __cuda_array_interface__, big-endian or with a dtype of another type than its typestr, refused).
+    Writes must store their values; reads into a big-endian out (read_zarr, read_zarr_batch with it after and before a
+    native out, and with gpu=True, no array made) must be refused before any GPU work, the outs untouched. Needs CuPy:
+    skipped, with a note, without"""
+    if 'cupy' not in libs:
+        print('GPU data in the other byte order  skipped (no CuPy)')
+        return True
+    code = r"""
+import json, os, sys
+import numpy as np, cupy, cppzarr
+tmp, phase = sys.argv[1], sys.argv[2]
+shape = (16, 16, 16)
+def values(dt):
+    i = np.arange(np.prod(shape)).reshape(shape)
+    if dt.kind == 'c':
+        return (i * 0.5 - 7 + 1j * (i % 13 + 0.25)).astype(dt)
+    if dt.kind == 'f':
+        return (i * 0.5 - 7).astype(dt)
+    if dt.kind == 'u':
+        return (i % 3000 + 1).astype(dt)
+    return (i % 3000 - 1000).astype(dt)
+def bigview(x):
+    # (x's values stored big-endian, held by CuPy as a view of their bytes)
+    be = x.dtype.newbyteorder('>')
+    return cupy.asarray(np.ascontiguousarray(x.astype(be)).view(np.uint8)).view(be)
+res = {}
+def attempt(call):
+    try:
+        call()
+        return 'ok'
+    except Exception as e:
+        return [type(e).__name__, str(e)[:300]]
+native = os.path.join(tmp, f'gpu_be_native_{phase}.zarr')
+x16 = values(np.dtype('<i2'))
+cppzarr.write_zarr(native, x16, chunks=[16, 16, 16])
+def read_into_big():
+    # (read_zarr; read_zarr_batch with the big-endian out after a native one and before it; gpu=True's batch with a
+    # big-endian out given, under a counting allocator: refused before CuPy makes its array)
+    o = bigview(np.full(shape, 7, np.int16))
+    before = o.get()
+    r = attempt(lambda: cppzarr.read_zarr(native, out=o, order='C'))
+    cupy.cuda.Device().synchronize()
+    after = o.get()
+    batches = []
+    for first in (False, True):
+        ob, on = bigview(np.full(shape, 7, np.int16)), cupy.full(shape, 7, dtype=np.int16)
+        outs = [ob, on] if first else [on, ob]
+        rb = attempt(lambda: cppzarr.read_zarr_batch([(native, None, None, x) for x in outs], order='C'))
+        cupy.cuda.Device().synchronize()
+        batches.append([rb, bool((ob.get() == 7).all()) and bool((on == 7).all())])
+    ob = bigview(np.full(shape, 7, np.int16))
+    pool, asked = cupy.get_default_memory_pool(), []
+    def counted(n):
+        asked.append(n)
+        return pool.malloc(n)
+    cupy.cuda.set_allocator(counted)
+    try:
+        rg = attempt(lambda: cppzarr.read_zarr_batch([(native, None, None), (native, None, None, ob)], order='C', gpu=True))
+    finally:
+        cupy.cuda.set_allocator(pool.malloc)
+    cupy.cuda.Device().synchronize()
+    batches.append([rg, bool((ob.get() == 7).all()) and not asked])
+    return dict(call=r, cai=o.__cuda_array_interface__['typestr'], untouched=bool(np.array_equal(after, before)),
+                values=[int(v) for v in after.ravel()[:4]], batches=batches)
+def write_case(name, v, want, kw, chunks=None):
+    p = os.path.join(tmp, f'gpu_be_{phase}_{len(writes)}.zarr')
+    r = attempt(lambda: cppzarr.write_zarr(p, v, chunks=chunks or [8, 8, 8][:v.ndim], **kw))
+    got = cppzarr.read_zarr(p, order='C') if r == 'ok' else None
+    if got is not None and got.shape != want.shape and got.size == want.size:
+        got = got.reshape(want.shape)
+    writes.append(dict(case=name, call=r, right=got is not None and bool(np.array_equal(got, want)),
+                       got=None if got is None else [str(g) for g in got.ravel()[:3]]))
+writes = []
+if phase == 'fresh':
+    res['read_big_out'] = read_into_big()
+elif phase == 'bare':
+    # (no cppzarr GPU call: the interface of a native int16 CuPy array read, nothing else)
+    v = bigview(x16)
+    res['cai_before'] = v.__cuda_array_interface__['typestr']
+    cupy.zeros(4, np.int16).__cuda_array_interface__
+    res['cai_after_bare'] = v.__cuda_array_interface__['typestr']
+    write_case('i2 contiguous no stream, after a bare interface read', v, x16, {})
+    res['read_big_out'] = read_into_big()
+else:
+    # (a native GPU write and read)
+    cppzarr.write_zarr(os.path.join(tmp, 'gpu_be_trigger.zarr'), cupy.asarray(x16), chunks=[16, 16, 16])
+    t = cupy.empty(shape, np.int16)
+    cppzarr.read_zarr(os.path.join(tmp, 'gpu_be_trigger.zarr'), out=t, order='C')
+    res['native'] = bool(np.array_equal(t.get(), x16))
+    res['cai_after_native'] = bigview(x16).__cuda_array_interface__['typestr']
+if phase != 'bare':
+    for dt in ('<i2', '<i4', '<f4', '<f8', '<c8'):
+        x = values(np.dtype(dt))
+        for layout in ('contiguous', 'strided', 'reversed', 'F order', '2D'):
+            if layout in ('reversed', 'F order', '2D') and dt not in ('<i2', '<f8'):
+                continue
+            sl = {'contiguous': np.s_[:], 'strided': np.s_[:, ::2], 'reversed': np.s_[::-1, :, 1::3], 'F order': np.s_[:],
+                  '2D': np.s_[:, :, 3]}[layout]
+            for how in ('no stream', 'stream='):
+                # ('F order': an F-contiguous view, the transpose of x.T's bytes)
+                base = bigview(np.ascontiguousarray(x.T)).T if layout == 'F order' else bigview(x)
+                write_case(f'{dt[1:]} {layout} {how}', base[sl], x[sl], {} if how == 'no stream' else dict(stream=cupy.cuda.Stream()))
+        if phase == 'fresh':
+            break
+if phase == 'after':
+    for dt in ('<u2', '<f2', '<c16'):
+        x = values(np.dtype(dt))
+        write_case(f'{dt[1:]} contiguous no stream', bigview(x), x, {})
+    # (0-d, size-0 and broadcast views: whatever the native data does, the same values or the same kind of error)
+    same = []
+    for name, cut in (('0-d', lambda a: a[1, 2, 3]), ('size-0', lambda a: a[:, :0]),
+                      ('broadcast', lambda a: cupy.broadcast_to(a[0:1], shape))):
+        out = []
+        for v in (cut(cupy.asarray(x16)), cut(bigview(x16))):
+            p = os.path.join(tmp, f'gpu_be_odd_{len(same)}_{len(out)}.zarr')
+            r = attempt(lambda: cppzarr.write_zarr(p, v, chunks=[8] * max(v.ndim, 1)))
+            out.append([r if r == 'ok' else r[0], cppzarr.read_zarr(p, order='C').tolist() if r == 'ok' else None])
+        same.append([name, out, out[0] == out[1]])
+    res['odd'] = same
+    # (converted writes: an int16 big-endian view into an existing int32 array, copied to host memory and converted there)
+    conv = []
+    for name, sl in (('contiguous', np.s_[:]), ('strided', np.s_[:, :, ::2])):
+        p = os.path.join(tmp, f'gpu_be_conv_{name}.zarr')
+        cppzarr.write_zarr(p, np.zeros(shape, np.int32), chunks=[8, 8, 8])
+        part = x16[sl]
+        r = attempt(lambda: cppzarr.write_zarr(p, bigview(x16)[sl], start_coords=[0, 0, 0], end_coords=list(part.shape)))
+        want = np.zeros(shape, np.int32)
+        want[tuple(slice(0, n) for n in part.shape)] = part
+        conv.append([name, r, bool(np.array_equal(cppzarr.read_zarr(p, order='C'), want))])
+    res['conv'] = conv
+    # (memory known only by its __cuda_array_interface__: big-endian with no dtype, or a dtype of another type than its
+    # typestr: writes and reads refused, nothing written, the memory untouched)
+    class CAI:
+        def __init__(self, arr, typestr, dtype=None):
+            self.arr, self.shape, self.ndim = arr, arr.shape, arr.ndim
+            self.__cuda_array_interface__ = dict(arr.__cuda_array_interface__, typestr=typestr)
+            if dtype is not None:
+                self.dtype = np.dtype(dtype)
+    cai = []
+    for name, ts, dt in (('big-endian, no dtype', '>i2', None), ('dtype int32, typestr <i2', '<i2', np.int32)):
+        mem = cupy.full(shape, 7, dtype=np.int16)
+        pw = os.path.join(tmp, f'gpu_be_cai_{len(cai)}.zarr')
+        rw = attempt(lambda: cppzarr.write_zarr(pw, CAI(mem, ts, dt), chunks=[8, 8, 8]))
+        rr = attempt(lambda: cppzarr.read_zarr(native, out=CAI(mem, ts, dt), order='C'))
+        cupy.cuda.Device().synchronize()
+        cai.append([name, rw, rr, not os.path.exists(pw), bool((mem == 7).all())])
+    res['cai'] = cai
+    res['read_big_out'] = read_into_big()
+res['writes'] = writes
+print(json.dumps(res))
+"""
+    good = True
+    for phase in ('fresh', 'bare', 'after'):
+        try:
+            child = subprocess.run([sys.executable, '-c', code, tmp, phase], capture_output=True, text=True, timeout=600)
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except subprocess.TimeoutExpired as e:
+            print(f'  {phase}: the child gave no answer in 600 s: {str(e.stderr or "")[-800:]}')
+            good = False
+            continue
+        except (ValueError, IndexError):
+            print(f'  {phase}: the child failed ({child.returncode}): {child.stderr[-800:]}')
+            good = False
+            continue
+        if phase == 'bare':
+            # (CuPy's flip, which the case is for: said, not required)
+            print(f"  (a '>i2' view's interface said {r.get('cai_before')!r}, and {r.get('cai_after_bare')!r} after a bare read of "
+                  "a native int16 array's interface)")
+        if phase == 'after':
+            print(f"  (after a native GPU write and read: native right {r.get('native')}, a '>i2' view's interface says "
+                  f"{r.get('cai_after_native')!r})")
+            if not r.get('native'):
+                good = False
+                print('  after: the native write and read: FAIL')
+            for x in r.get('odd') or [None]:
+                if not (isinstance(x, list) and x[2]):
+                    good = False
+                    print(f'  after: a 0-d, size-0 or broadcast big-endian view, against the native data: {x}')
+            for x in r.get('conv') or [None]:
+                if not (isinstance(x, list) and x[1] == 'ok' and x[2]):
+                    good = False
+                    print(f'  after: a converted write of a big-endian view: {x}')
+            for x in r.get('cai') or [None]:
+                if not (isinstance(x, list) and isinstance(x[1], list) and x[1][0] == 'Exception' and isinstance(x[2], list)
+                        and x[2][0] == 'Exception' and x[3] and x[4]):
+                    good = False
+                    print(f'  after: memory known only by its __cuda_array_interface__: {x}')
+        for w in r.get('writes') or [None]:
+            if not (isinstance(w, dict) and w['call'] == 'ok' and w['right']):
+                good = False
+                print(f'  {phase}: a write of a big-endian CuPy view: {w}')
+        b = r.get('read_big_out') or {}
+        if not (isinstance(b.get('call'), list) and b['call'][0] == 'Exception' and 'byte order' in b['call'][1]
+                and b.get('untouched') and len(b.get('batches') or []) == 3
+                and all(isinstance(c, list) and c[0] == 'Exception' and 'byte order' in c[1] and u for c, u in b['batches'])):
+            good = False
+            print(f'  {phase}: a read into a big-endian CuPy out: {b}')
+    print(f"GPU data in the other byte order (big-endian CuPy views written swapped, read into refused)  {'OK' if good else 'FAIL'}")
     return good
 
 

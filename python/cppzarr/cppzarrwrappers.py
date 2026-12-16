@@ -53,7 +53,8 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # any layout of positive strides, such as a plane for each channel or a region of a bigger
     # array, of which only its own elements are written); it is returned. Or GPU
     # memory: a CuPy array, a PyTorch tensor on a CUDA device, or another array with
-    # __cuda_array_interface__ (C- or F-contiguous): the chunks are then decompressed on
+    # __cuda_array_interface__ (C- or F-contiguous, in this machine's byte order: a big-endian CuPy view is refused
+    # before any GPU work, as through 1.9.0 it could be filled with native values): the chunks are then decompressed on
     # the GPU (see read_zarr_batch), with the GPU work after the work on stream (a PyTorch or CuPy
     # stream, or a CUDA stream handle), done when this returns. By default stream is the current stream of
     # out's library: PyTorch's on the tensor's device, CuPy's on the array's device (and for gpu=True, on
@@ -125,6 +126,28 @@ def _contiguous(shape, strides):
     return ok(range(n - 1, -1, -1)), ok(range(n))
 
 
+def _gpu_dtype(a, typestr):
+    # The data type of GPU memory a whose __cuda_array_interface__ says typestr (of kind i, u, f, c or b): a's own dtype
+    # when it has one NumPy can describe (CuPy's), else typestr's. Its byte order comes from the dtype: CuPy 14.2 was
+    # seen to report the native type's string ('<i2') in the __cuda_array_interface__ of a '>i2' view (a CuPy array that
+    # holds big-endian values, whose bytes stay big-endian) once the interface of any native CuPy array of that type had
+    # been read in the process (by a GPU read or write of one, or any other consumer). A dtype of another type than
+    # typestr's is refused
+    iface = np.dtype(typestr)
+    own = getattr(a, 'dtype', None)
+    if own is None:
+        return iface
+    try:
+        own = np.dtype(own)
+    except TypeError:
+        return iface
+    if own.kind not in 'iufcb':
+        return iface
+    if own.newbyteorder('=') != iface.newbyteorder('='):
+        raise Exception(f'The GPU memory has the data type {own}, but its __cuda_array_interface__ says {typestr}')
+    return own
+
+
 def _cuda_interface(a, what):
     # a's __cuda_array_interface__, or None when a has none. Reading it can call into CUDA (CuPy asks for its current
     # stream), which fails in a child made by fork() after the parent used CUDA: such failures of the GPU library are
@@ -158,7 +181,12 @@ def _cuda_array(a):
             raise Exception('out must be C- or F-contiguous')
         c, f = _contiguous(shape, tuple(st // itemsize for st in strides))
     if typestr[1] in 'iufcb':
-        typestr = np.dtype(typestr).str if np.dtype(typestr).itemsize > 1 else '|' + typestr[1:]
+        dt = _gpu_dtype(a, typestr)
+        if not dt.isnative:
+            # (the library writes values in this machine's byte order; refused before any GPU work, out untouched)
+            raise Exception(f"out has the data type {dt.str}, which is not in this machine's byte order: read into an "
+                            f"array of the data type {dt.newbyteorder('=').str} (and swap its bytes after, if need be)")
+        typestr = dt.str if dt.itemsize > 1 else '|' + dt.str[1:]
     if cai.get('readonly', False) or (len(cai['data']) > 1 and cai['data'][1]):
         raise Exception('out must be writeable')
     return int(cai['data'][0]), typestr, shape, c, f
@@ -180,9 +208,8 @@ def _cuda_data(a):
     typestr = cai['typestr']
     if typestr[1] not in 'iufcb':
         raise Exception(f'The data has the data type {typestr}, which cpp-zarr does not write from GPU memory')
-    dt = np.dtype(typestr)
-    if not dt.isnative:
-        raise Exception('The GPU data is not in this machine\'s byte order')
+    # (data in the other byte order is given as it is: _gpu_ready swaps CuPy's into a copy, and refuses other memory)
+    dt = _gpu_dtype(a, typestr)
     strides = cai.get('strides')
     if strides is None:
         strides, acc = [0] * len(shape), 1
@@ -205,13 +232,17 @@ def _gpu_dtype_name(a):
 
 def _gpu_ready(a, refused=None):
     # GPU data the writer takes: in this machine's byte order, with positive strides (others are
-    # copied on the GPU first: reversed or repeated axes). refused: a GpuError raised before such a copy
-    # (_check_current_stream)
-    if type(a).__module__.split('.')[0] != 'torch' and hasattr(a, 'dtype') and not np.dtype(a.dtype).isnative:
+    # copied on the GPU first: CuPy arrays in the other byte order swapped into a native copy, reversed or repeated
+    # axes). refused: a GpuError raised before such a copy (_check_current_stream)
+    _, typestr, shape, strides = _cuda_data(a)
+    if not np.dtype(typestr).isnative:
+        if type(a).__module__.split('.')[0] != 'cupy':
+            raise Exception("The GPU data is not in this machine's byte order: give a CuPy array (swapped on the GPU) or "
+                            "data in this machine's byte order")
         if refused is not None:
             raise refused
-        a = a.astype(np.dtype(a.dtype).newbyteorder('='))
-    _, _, shape, strides = _cuda_data(a)
+        a = _cupy_swapped(a)
+        _, _, shape, strides = _cuda_data(a)
     if any(n > 1 and s <= 0 for s, n in zip(strides, shape)):
         if refused is not None:
             raise refused
@@ -223,6 +254,26 @@ def _gpu_ready(a, refused=None):
         else:
             raise Exception('Unsupported memory layout: GPU data with reversed or repeated axes (strides of 0 or less)')
     return a
+
+
+def _cupy_swapped(a):
+    # A native C-contiguous copy of CuPy array a in the other byte order, its bytes swapped on the GPU (on CuPy's current
+    # stream of a's device): the bytes of each element (of each component of a complex one) reversed through a uint8 view.
+    # (CuPy's astype to the native type copies the bytes unswapped)
+    import cupy
+    dt = np.dtype(a.dtype)
+    native = dt.newbyteorder('=')
+    parts = 2 if dt.kind == 'c' else 1
+    size = dt.itemsize // parts
+    with a.device:
+        if a.size == 0:
+            return cupy.empty(a.shape, dtype=native)
+        # (a's own memory, any strides, as bytes: the element's components along the last but one axis, its bytes along
+        # the last)
+        raw = cupy.ndarray(tuple(a.shape) + (parts, size), dtype=cupy.uint8, memptr=a.data,
+                           strides=tuple(a.strides) + (size, 1))
+        swapped = cupy.ascontiguousarray(raw[..., ::-1])
+        return swapped.reshape(tuple(a.shape) + (dt.itemsize,)).view(native).reshape(a.shape)
 
 
 def _current_stream(a):
@@ -1028,6 +1079,10 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
     if not requests:
         return []
     if gpu:
+        # (the outs given checked first, one in the other byte order refused, before CuPy makes any array)
+        for r in requests:
+            if r[3] is not None:
+                _cuda_array(r[3])
         new = [i for i, r in enumerate(requests) if r[3] is None]
         for i, a in zip(new, _new_gpu_arrays([requests[i][:3] for i in new], order, stream is None, stream) if new else []):
             requests[i] = requests[i][:3] + (a,)
@@ -1324,6 +1379,9 @@ def _gpu_to_host(a):
         if t.dtype == torch.bfloat16:
             t = t.float()
         return t.cpu().numpy()
+    if type(a).__module__.split('.')[0] == 'cupy' and not np.dtype(a.dtype).isnative:
+        # (CuPy copies a big-endian view only when contiguous: swapped on the GPU first)
+        a = _cupy_swapped(a)
     if hasattr(a, 'get'):
         return a.get()
     import cupy
@@ -1422,7 +1480,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # waits for or queues anything, whatever stream is given (the wrapper's own copies of the data go on that stream):
     # write once the capture has ended. When it is the legacy default stream while a stream that is not non-blocking
     # is being captured, a write that needs such a copy (data of another type than the array's, or with reversed or
-    # repeated axes, or not in this machine's byte order) raises it in the same way.
+    # repeated axes, or a CuPy array not in this machine's byte order, whose bytes are swapped into a native copy on the
+    # GPU; through 1.9.0 such an array could be written unswapped) raises it in the same way.
     # A region written into an existing array of another data type is converted to it as the MATLAB writer
     # converts data (see _convert_values: integers rounded, halves away from zero, and saturated, NaN to 0),
     # in host memory, and written from there (GPU data too: waited for on its stream and copied to host memory with
@@ -1481,10 +1540,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                                                               lambda: _gpu_to_host(data), relaxed=True), dtype, num_threads), False
         elif dtype is not None and np.asarray(data).dtype != dtype:
             data = _convert_values(data, dtype, num_threads)
-    # (the writer takes data in this machine's byte order)
-    if gpu:
-        data = _gpu_library_call('the data could not be prepared on the GPU', lambda: _gpu_ready(data, legacy), relaxed=True)
-    elif not data.dtype.isnative:
+    # (the writer takes data in this machine's byte order; GPU data is copied, if need be, once the arguments are checked)
+    if not gpu and not data.dtype.isnative:
         data = data.astype(data.dtype.newbyteorder('='))
     if data.ndim > ndim:
         raise Exception(f'The data has {data.ndim} dimensions but the array has {ndim}')
@@ -1514,7 +1571,12 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     if [e - s for s, e in zip(start_coords, end_coords)] != data_shape:
         raise Exception(f'The region from start_coords to end_coords does not match the data shape {tuple(data.shape)}')
     if gpu:
+        # (the arguments checked, the data copied on the GPU if need be: swapped into this machine's byte order, or
+        # with reversed or repeated axes; the copy has the data's shape)
+        data = _gpu_library_call('the data could not be prepared on the GPU', lambda: _gpu_ready(data, legacy), relaxed=True)
         ptr, typestr, shape, strides = _cuda_data(data)
+        if not np.dtype(typestr).isnative:
+            raise Exception("The GPU data is not in this machine's byte order")
         handle = _gpu_library_call("the stream to write on could not be found",
                                    lambda: _stream_handle(stream if stream is not None else _stream_of(data, 'the data')))
         try:

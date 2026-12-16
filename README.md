@@ -253,7 +253,8 @@ import cppzarr
 im = cppzarr.read_zarr('filename.zarr', [0, 0, 0], [128, 128, 128], gpu=True)
 
 # Or read into GPU memory you have (a CuPy array, a PyTorch CUDA tensor, or anything with
-# __cuda_array_interface__); bfloat16 arrays need a PyTorch tensor, since CuPy has no bfloat16
+# __cuda_array_interface__); bfloat16 arrays need a PyTorch tensor, since CuPy has no bfloat16.
+# It must be in this machine's byte order: a big-endian CuPy view (.view('>u2')) is refused
 out = cupy.empty((128, 128, 128), dtype=cupy.uint16)
 cppzarr.read_zarr('filename.zarr', [0, 0, 0], [128, 128, 128], out=out)
 
@@ -377,7 +378,9 @@ Data in GPU memory (a CuPy array, a PyTorch CUDA tensor, or anything with
 `__cuda_array_interface__`, in any memory layout) is written from there, on Linux as GPU reads
 are: the chunks are put together and compressed on the GPU with nvCOMP, and only the compressed
 chunks come back to host memory, where the call's threads write their files as for data in host
-memory (shards, writes into existing arrays, all-zero chunks left out). For data on the GPU anyway,
+memory (shards, writes into existing arrays, all-zero chunks left out). A CuPy array in the other
+byte order (a view such as `.view('>u2')`) is swapped into a native copy on the GPU first (through
+1.9.0 it could be written with its bytes unswapped). For data on the GPU anyway,
 that is much faster than copying it to host memory and writing it from there, and takes less of
 the CPU.
 ````
