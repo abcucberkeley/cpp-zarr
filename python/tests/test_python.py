@@ -2321,6 +2321,33 @@ for how, lend0 in [(h, False) for h in want_outs] + [('interrupt-lost', True), (
     os.environ.pop('CPPZARR_GPU_LEND', None)
 wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp = _rb, _wb, _nv
 res['outs kept'] = {'got': outs, 'ok': all(v[1] == want_outs[k.split(' ')[1]] for k, v in outs.items())}
+# 11b. without the NVIDIA driver (ctypes asked for a name that does not exist in place of libcuda.so.1, as on a machine
+# with none): 200 calls on memory known only by its interface leave nothing for the collector (each ctypes.CDLL that
+# fails leaves a class in a reference cycle; the driver is tried once a process, here by a first call before the count),
+# the collector off meanwhile
+import ctypes
+_cdll0 = ctypes.CDLL.__init__
+def _no_driver(self, name, *a, **k):
+    _cdll0(self, 'libcuda_not_here.so.1' if name == 'libcuda.so.1' else name, *a, **k)
+saved = (list(wr._lend_cuda), list(wr._lend_gpus), dict(wr._lend_lenders))
+wr._lend_cuda.clear(); wr._lend_gpus.clear()
+reset(10 * NEED)
+wr._lend_lenders[0] = ('torch',)
+gc.collect()
+ctypes.CDLL.__init__ = _no_driver
+try:
+    first = lent('no driver, first', Cai(), hold=0)
+    gc.collect()
+    gc.disable()
+    nd = [first] + [lent('no driver', Cai(), hold=0) for _ in range(199)]
+    unreachable_nd = gc.collect()
+finally:
+    gc.enable()
+    ctypes.CDLL.__init__ = _cdll0
+    wr._lend_cuda[:], wr._lend_gpus[:] = saved[0], saved[1]
+    wr._lend_lenders.clear(); wr._lend_lenders.update(saved[2])
+res['no driver'] = {'calls': len(nd), 'errors': sorted(set(e for _, e in nd if e))[:3], 'unreachable': unreachable_nd,
+                    'ok': len(nd) == 200 and not any(e for _, e in nd) and unreachable_nd == 0}
 # 11. 16 threads x 200 calls, random sizes and holds, both allocators: all end, never over budget, nothing left after
 reset(3 * NEED, 2 * NEED)
 wr._lend_lenders[0] = ('torch', 'cupy')

@@ -949,6 +949,20 @@ def _lend_refused_still(m, device, want, room):
     return room is not None and any(room <= had + (1 << 20) for _, had in _lend_refusals(m, device, want))
 
 
+def _lend_driver():
+    # The NVIDIA driver's library (libcuda.so.1) for the lookups below, loaded once a process; None when it cannot be
+    # (no driver, or a system that names it otherwise), and then not tried again: each ctypes.CDLL that fails leaves a
+    # class it made in a reference cycle, garbage for the collector on every call of memory known only by its interface
+    if not _lend_cuda:
+        import ctypes
+        try:
+            lib = ctypes.CDLL('libcuda.so.1')
+        except OSError:
+            lib = None
+        _lend_cuda.append(lib)
+    return _lend_cuda[0]
+
+
 def _lend_one_gpu():
     # Whether the process sees one GPU (then memory known only by its interface is on device 0, with nothing asked); asked
     # once, of CuPy or PyTorch when loaded, else of the driver
@@ -962,10 +976,9 @@ def _lend_one_gpu():
                 n = torch.cuda.device_count()
             else:
                 import ctypes
-                if not _lend_cuda:
-                    _lend_cuda.append(ctypes.CDLL('libcuda.so.1'))
+                lib = _lend_driver()
                 count = ctypes.c_int(0)
-                if _lend_cuda[0].cuDeviceGetCount(ctypes.byref(count)) == 0:
+                if lib is not None and lib.cuDeviceGetCount(ctypes.byref(count)) == 0:
                     n = count.value
         except Exception:
             n = None
@@ -987,11 +1000,12 @@ def _lend_device_of(mem):
         if cupy is not None:
             return int(cupy.cuda.runtime.pointerGetAttributes(ptr).device)
         import ctypes
-        if not _lend_cuda:
-            _lend_cuda.append(ctypes.CDLL('libcuda.so.1'))
+        lib = _lend_driver()
+        if lib is None:
+            return None
         ordinal = ctypes.c_int(-1)
         # (CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, 9)
-        if _lend_cuda[0].cuPointerGetAttribute(ctypes.byref(ordinal), 9, ctypes.c_uint64(ptr)) != 0 or ordinal.value < 0:
+        if lib.cuPointerGetAttribute(ctypes.byref(ordinal), 9, ctypes.c_uint64(ptr)) != 0 or ordinal.value < 0:
             return None
         return ordinal.value
     except Exception:
