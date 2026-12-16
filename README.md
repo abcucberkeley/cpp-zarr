@@ -300,7 +300,9 @@ call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). An er
 still write into out" (after "the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (n s)" or, when
 waiting ended in a CUDA error, "could not confirm that the GPU finished this read (error)") returns while
 the read's GPU work may still write into the outputs: they must be kept alive and not reused (the Python
-wrapper and the MATLAB GPU functions keep the arrays they were given or made for the life of the process).
+wrapper and the MATLAB GPU functions keep the arrays they were given or made for the life of the process; the wrapper
+keeps any GPU memory it lent the read too, and does the same when an interrupt (KeyboardInterrupt) comes as a read
+begins, before it can say how it ended; an interrupt once a read has ended cleanly keeps nothing).
 That work runs on the library's own streams: a call queues nothing on the caller's stream but an event,
 so the caller's other work there goes on. (Measured on an A100: the driver runs the legacy default stream's
 work on one of its hardware channels, and after some sequences of first uses of streams, the caller's and the
@@ -411,44 +413,90 @@ the data by default); an error that says "its work may still read the data" retu
 still read the data, which must then be kept alive and not changed or reused (the Python wrapper keeps
 it, and any copy it made, for the life of the process).
 
-GPU reads and writes keep their GPU buffers (and pinned host memory) for the next call: after big
-ones, GB of GPU memory (on an A100 with nvCOMP 6.1, uint16 data in blosc zstd chunks of 128^3: 0.3 GiB
-after a read of 64 MiB and 1.1 GiB after one of 1 GiB, 0.9 and 3.1 GiB after such writes; two thirds
-of it is nvCOMP's own work memory, which grows with the number of compressed blocks in a part).
-CPPZARR_KEEP_MB does not limit them (it is about host memory); a lower CPPZARR_GPU_PART_MAX_MB or
-CPPZARR_GPU_WRITE_PART_MB makes them smaller.
-`cppzarr.gpu_release_buffers()` frees them (in C++ gpuReleaseBuffers(), in
+GPU reads into PyTorch tensors and CuPy arrays (`gpu=True`'s among them), and GPU writes from them, borrow
+their GPU buffers for the length of the call from that library's allocator (PyTorch's caching allocator, CuPy's
+memory pool) and give them back before they return: cpp-zarr keeps no big GPU buffer of its own between such
+calls. Memory known only by its `__cuda_array_interface__` (or under another allocator) borrows from PyTorch's or
+CuPy's allocator when the process already uses one on that GPU (the ones that have lent there, the last first, else
+PyTorch's, then CuPy's; nothing is imported for it), and keeps the library's own buffers otherwise. The memory stays in that allocator's cache, where your own allocations reuse it, which the allocator
+empties before it raises an out-of-memory error, and which `torch.cuda.empty_cache()` or
+`cupy.get_default_memory_pool().free_all_blocks()` gives back to the device; PyTorch's and CuPy's memory
+statistics count it (reserved between calls, allocated during one). (Right after GBs go back to the device, the
+driver clears them, and copies from host memory, a GPU read's first step, run at half speed meanwhile: on an A100
+for about 2 s after 76 GB were freed, which made reads of 64 MiB take 1.3 times as long.) It is about what such a call kept through
+1.9.0: on an A100 with nvCOMP 6.1, uint16 data in blosc zstd chunks of 128^3, 0.3 GiB for a read of 64 MiB and
+1.1 GiB for one of 1 GiB, 0.9 and 3.1 GiB for such writes (two thirds of it nvCOMP's own work memory, which grows
+with the number of compressed blocks in a part); a lower CPPZARR_GPU_PART_MAX_MB or CPPZARR_GPU_WRITE_PART_MB
+makes it smaller. A call borrows what the last calls of its kind (read or write) and size needed, on the stream
+it runs on: the first call of a new kind or size borrows nothing and makes and frees its buffers itself (once
+slower), and so does the part of a call that needs more than it was lent. It is taken as the call starts and
+given back as it ends, also while another thread captures a CUDA graph (the allocator is asked with the thread's
+capture mode relaxed); a call whose own thread's current stream is being captured borrows nothing. When the GPU is
+short of memory, calls that borrow wait for one another in the order they came, each up to its time limit, so that
+every call gets the memory in its turn: a call whose allocator cannot give it what it needs waits in the Python
+wrapper, one line per GPU, and calls that start while one waits take nothing and wait behind it; the first in line
+asks again (its own allocator, then the GPU's other one that has lent) as the others give their memory back. A call
+that cannot have it even alone takes half of it, a quarter, ..., down to 16 MiB, or nothing, keeps its place at the
+head of the line to its end, and works in smaller parts that fit what it got (below). The wait has a limit:
+CPPZARR_GPU_TIMEOUT if set above 0, else (also where it is 0) 30 s for a read and 30 s plus 1 s per 50 MB for a write;
+then the call goes on as it would have. For a second after the allocator refused a block (it empties
+its cache first) it is not asked for as much again unless more memory has come back; under an artificial cap
+(`torch.cuda.set_per_process_memory_fraction`) calls can so be slower: set CPPZARR_GPU_LEND=0 there. A request
+of the wrapper's that PyTorch's allocator refuses counts there as an out-of-memory event: it adds to
+`torch.cuda.memory_stats()['num_ooms']`, runs the OOM observers registered with PyTorch, and PyTorch empties its own
+cache before it refuses (CuPy's pool frees its free blocks). The line is
+cpp-zarr's own: the calls of its sibling library cpp-tiff in the same process wait in a line of their own, so a call
+of one can be refused memory a call of the other holds (it then runs once more, below).
+
+The library keeps the GPU buffers (and pinned host memory) of other calls for the next call: calls that need
+less than 64 MiB (a few chunks), calls on other GPU memory where the process uses neither allocator on that GPU or
+whose memory is in a CUDA context of its own, every call with CPPZARR_GPU_LEND=0, C++ calls that lend it no memory
+(`GpuZarrScratch` in `gpureadzarr.h`), and the MATLAB functions; pinned host memory is kept in every case. C++
+callers and the MATLAB functions keep the library's own buffers; in a process whose Python calls borrow, they cannot
+use what those calls leave in PyTorch's or CuPy's cache and can fail for want of GPU memory sooner than before. Set
+CPPZARR_GPU_LEND=0 in such a process, or lend the C++ calls memory of the same allocator (`GpuZarrScratch`). CPPZARR_KEEP_MB does not limit them (it is about
+host memory). `cppzarr.gpu_release_buffers()` frees them (in C++ gpuReleaseBuffers(), in
 MATLAB clearing parallelReadZarrGPU and parallelWriteZarrGPU), and the next call makes new ones;
 while the work of a call that timed out still runs, or when another GPU read or write is under way in
 another thread as it is called, it frees nothing and returns at once (its frees wait for the GPU's other
 work; a call that starts while it frees waits for it).
 After a reset of the GPU's context (MATLAB's reset(gpuDevice), cudaDeviceReset, CuPy's
 cupy.cuda.runtime.deviceReset()), which frees them itself, the next call makes new ones too.
-A warm call, whose kept buffers are big enough, does not ask the driver for its free memory, a query that
-waits behind other processes' driver calls. A process's first calls, calls whose buffers grow, calls that
+A warm call, whose kept buffers are big enough or whose borrowed memory holds its buffers, does not ask the
+driver for its free memory, a query that waits behind other processes' driver calls, nor allocates or frees
+GPU memory. A process's first calls, calls whose buffers grow, calls that
 run short of GPU memory (below) and calls after `gpu_release_buffers()` do: beside a process that frees and allocates tens of GB of GPU memory, on
 any GPU of the machine, they can wait for seconds. Warm up with the largest region first, and
 don't release the buffers in a loop.
 
 When the GPU is short of memory, a read or a write does not fail at once. A call whose next part has
 no room for its GPU buffers first lets its GPU work so far end, then goes on with one part in flight
-instead of two, frees the library's own kept buffers that no
+instead of two (in the memory it borrowed, when the part fits it), frees the library's own kept buffers that no
 call is using (when no other GPU read or write is under way: a free waits for the GPU's work), and
-cuts its parts down to what the free memory holds: for a read down to a quarter of CPPZARR_GPU_PART_MB
+cuts its parts down to what the free (or borrowed) memory holds: for a read down to a quarter of CPPZARR_GPU_PART_MB
 (8 MB of stored bytes), for a write down to 8 MB of chunk data, and never below one chunk (one shard,
 in a write into part of a sharded array). The values and the files are the same, more slowly
 (CPPZARR_GPU_PROFILE=1 says when a call did so). If its smallest part still has no room while other
 GPU reads or writes are under way, it waits for them to end, up to its time limit (CPPZARR_GPU_TIMEOUT), and
-tries once more (calls that other threads start meanwhile can keep it from freeing the library's idle buffers). Then it fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
+tries once more (calls that other threads start meanwhile can keep it from freeing the library's idle kept buffers;
+borrowing calls leave none). A call that borrows and fails so, a small call kept on the library's buffers among them,
+is run once more in its turn: it waits at the head of the line until no other borrowing call is under way on that
+GPU, asks the allocators it borrows from for as much memory as it needed, and runs with it, or with none, the line
+held: the allocator hands over what it caches (other calls' borrowed memory among it), and gives back to the device
+what it caches when it must refuse.
+Then it fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
 (57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
 (`work_may_still_run` False) and none of its GPU buffers kept (while other GPU reads or writes are under way,
 they are freed later). A read of 1 GiB that takes 1.1 GiB at
 ease so worked with 64 MiB free; a write needs more, because nvCOMP's compressor takes about 0.65 GiB
 however small the part (the same write worked with 1 GiB free). The library cannot free what other code
-holds: memory that PyTorch's or CuPy's allocator caches counts as used until `torch.cuda.empty_cache()`
-or `cupy.get_default_memory_pool().free_all_blocks()` gives it back (in MATLAB, clearing gpuArrays that
-are no longer needed), which the error says; `gpu=True` reads also need the output array's memory,
-which CuPy makes before the read.
+holds. For a call of PyTorch or CuPy memory the error says what the Python wrapper asked that library's allocator for,
+and what it got, when it ran the call once more; for others, memory that PyTorch's or CuPy's allocator caches counts as used until
+`torch.cuda.empty_cache()` or `cupy.get_default_memory_pool().free_all_blocks()` gives it back (in MATLAB, clearing
+gpuArrays that are no longer needed), which the error says; `gpu=True` reads also need the output array's memory,
+which CuPy makes before the read. Two failures on a nearly full device in a process whose GPU calls have not yet run
+(nothing warmed) come before these steps: nvCOMP's own start-up allocation ("nvCOMP could not start decompressing
+(status 1000, ...)") and "cuLaunchKernel: out of memory"; make a process's first GPU calls with memory to spare.
 
 #### Write a region to an existing Zarr file
 ````

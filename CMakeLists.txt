@@ -721,6 +721,15 @@ if(CPPZARR_BUILD_TESTS)
     # GPU reads and writes beside CUDA graph captures, in a process of their own (tests/gputest.cpp's captureChecks;
     # skipped without an NVIDIA GPU and driver)
     add_test(NAME gpucapture COMMAND gpuTest --capture ${CMAKE_CURRENT_BINARY_DIR})
+    # GPU reads and writes given GPU memory lent for their buffers (GpuZarrScratch: tests/gpulendtest.cpp; skipped without
+    # an NVIDIA GPU and driver): the values, what they needed and used, the device's free memory, the slots' buffers left
+    # as they were, blocks refused, a timeout, and warm lent calls making no allocation, free or free-memory call of the
+    # driver (counted by the test's own ioctl, which the executable exports, as cpp-tiff's tests/gpuwarm.cpp counts them)
+    add_executable(gpuLendTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpulendtest.cpp)
+    set_target_properties(gpuLendTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON ENABLE_EXPORTS ON)
+    target_include_directories(gpuLendTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
+    target_link_libraries(gpuLendTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+    add_test(NAME gpulend COMMAND gpuLendTest ${CMAKE_CURRENT_BINARY_DIR})
     # GPU writes against CPU writes (skipped without an NVIDIA GPU and driver; with CPPZARR_NVCOMP=0, without nvCOMP)
     add_executable(gpuWriteTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuwritetest.cpp)
     set_target_properties(gpuWriteTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

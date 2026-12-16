@@ -47,6 +47,10 @@ for api in 'zarr::zarr(' 'zarr::get_shape(' 'parallelReadZarr(' 'parallelWriteZa
            'cppzarrCallThreads(' 'cppzarrSetCallThreads(' 'cppzarrExpandTilde('; do
     printf '%s\n' "$names" | cut -c1-${#api} | grep -qxF -- "$api" || { echo "$lib does not export $api"; bad=1; }
 done
+# (and the overloads of the GPU read and write that take GPU memory lent for the call, GpuZarrScratch in gpureadzarr.h)
+for api in 'gpuReadZarr(' 'gpuWriteZarr('; do
+    printf '%s\n' "$names" | grep -F -- "$api" | grep -qF -- 'GpuZarrScratch*)' || { echo "$lib does not export $api...GpuZarrScratch*)"; bad=1; }
+done
 # Nor the helpers whose names cpp-tiff's library exports too (cpp-tiff keeps them): cpp-zarr 1.9.0 renamed three (with
 # a cppzarr in front), keeps mkdirRecursive out of its exports and removed folderExists, which had no caller, so that a
 # program calling one of these names in a process with both libraries loaded is not bound to cpp-zarr's copy

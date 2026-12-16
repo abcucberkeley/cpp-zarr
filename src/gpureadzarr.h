@@ -49,7 +49,8 @@
 //
 // GPU memory: a read keeps the GPU buffers of its two parts in flight for the next call (the stored bytes, the
 // decoded blocks and nvCOMP's own work memory, which is most of it: 1.1 GiB after a read of 1 GiB of uint16 in
-// blosc zstd chunks on an A100; gpuReleaseBuffers frees them). A read whose next part the GPU lacks the memory for
+// blosc zstd chunks on an A100; gpuReleaseBuffers frees them), unless the caller lends it GPU memory for them
+// (GpuZarrScratch, below: the Python wrapper lends PyTorch's and CuPy's memory). A read whose next part the GPU lacks the memory for
 // lets its GPU work so far end, and goes on with one part in flight, the
 // library's own idle buffers freed (when no other GPU read or write is under way) and parts cut down to what the
 // free memory holds, to a quarter of CPPZARR_GPU_PART_MB or one chunk at the least: the same values, more
@@ -97,7 +98,8 @@ void gpuSetCufileLibrary(const std::string &path);
 
 // Frees the GPU memory and pinned host memory that GPU reads and writes (gpuwritezarr.h) keep for
 // the next call: the buffers of the parts a read or write has in flight (their stored and their
-// decompressed or uncompressed chunks: GB of GPU memory after big ones). The next call makes new
+// decompressed or uncompressed chunks: GB of GPU memory after big ones). Calls lent GPU memory for their buffers
+// (GpuZarrScratch, keep false) keep none: the lent memory is the caller's, and buffers they make are freed at their end. The next call makes new
 // ones. When a GPU read or write is under way in another thread as it is called, it frees nothing
 // (a free waits for the GPU's work, theirs too) and returns at once; a call that starts while it
 // frees waits for it. After a context is
@@ -185,5 +187,52 @@ struct GpuRegion {
 // other GPUs do not).
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream,
                     const int threads, std::string &errString, const bool float16AsFloat32 = false);
+
+// GPU memory lent to one GPU read or write (gpuWriteZarr, gpuwritezarr.h) for its GPU buffers, and what the call
+// needed. A caller whose allocator keeps freed GPU memory for its own later use (the Python wrapper lends from
+// PyTorch's caching allocator and CuPy's memory pool) lends a block for the length of the call, so that the library
+// keeps no large GPU buffer between calls: the memory stays in the caller's cache, where its own allocations reuse it.
+//  base, bytes (in): device memory in the CUDA context of the call's outputs (a write: its data); nullptr or 0: none.
+//  keep (in): whether GPU buffers the call makes itself stay in the library's slots for the next call (as a call
+//    with no scratch keeps them), or are freed at its end.
+//  needed (out): the most GPU buffer memory the call wanted at one time, laid out as in a block, padding included:
+//    a block of this size would have held all of it (with GPUDirect Storage, less the stored bytes' buffer, below).
+//  used (out): the most of the block the call had in use at one time (0: none of it).
+// The contract:
+// 1. No scratch (nullptr): as through 1.9; the library's own buffers, kept in its slots.
+// 2. With a scratch, a part's GPU buffers, its tables among them, are laid out in the block when they fit it,
+//    whatever the library's slots hold; two parts in flight, one from the block's start and one from its end. A part
+//    the block cannot hold: with keep false, uses the slot's own buffers when they already hold it, and otherwise
+//    buffers the call makes and frees at its end (later, while another call is under way or work is set aside), the
+//    slots' own buffers as they were (but that a call short of GPU memory frees the library's idle buffers, as
+//    without a scratch, before it works in smaller parts, the block counted as room it has); with keep true, uses the
+//    slot's own buffers, grown and kept as with no scratch. The library never frees or registers any part of the
+//    block, and no pointer into it, nor any buffer made for one call, enters a slot. One exception: with GPUDirect
+//    Storage a read's stored bytes go to the slot's own buffer, registered with cuFile, grown and kept in every mode.
+// 3. The block is one range of device memory in the outputs' context, of any alignment (the library aligns inside
+//    it; needed counts that). Its contents are ignored and left undefined. Nothing else reads or writes it during the
+//    call. It may still be in use by work queued on stream before the call, which the library's work starts after;
+//    work on any other stream must have ended.
+// 4. The library touches the block only between the call's start and its return, on its own streams. After a return
+//    of 0, or of 1 with an error that does not say that work may still run, nothing of the library uses it. After an
+//    error that says "its work may still write into out" (a write: "read the data"), that work may still use the
+//    block too: keep it alive and do not reuse it, as out.
+// 5. needed and used are set on every return, errors included. {nullptr, 0, keep = true} is a call that behaves as
+//    with no scratch and reports needed.
+// 6. A block that is not device memory of the outputs' context fails the call before anything is queued (its context
+//    found as the outputs' is: memory of PyTorch's expandable segments or CuPy's async pool counts as the device's
+//    primary context).
+// 7. One block serves one call at a time. The layout inside it is the library's own and can change.
+// 8. Pinned host memory, streams and events stay the library's.
+struct GpuZarrScratch {
+    void* base = nullptr;
+    uint64_t bytes = 0;
+    bool keep = false;
+    uint64_t needed = 0;
+    uint64_t used = 0;
+};
+// gpuReadZarr with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
+uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream, const int threads,
+                    std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch);
 
 #endif

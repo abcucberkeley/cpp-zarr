@@ -12,7 +12,10 @@
 # (iv)  two threads on one stream (S, then stream 0), the second's call started 0.5 s after the first's, before the
 #       first times out: the second, already under way, ends on its own clock (its own limit of 3 s), never waiting
 #       for the first's work; for reads and for writes;
-# (v)   pinned buffers of reads decoded on the host from overlapping threads stay one per slot (see below).
+# (v)   pinned buffers of reads decoded on the host from overlapping threads stay one per slot (see below);
+# (vi)  with lending (CPPZARR_GPU_LEND not 0): the GPU memory CuPy's pool lent the read of (i) is kept with its out, and
+#       the pool gives another block for that size on S; nothing is lent until a GPU call has worked again, and after
+#       read 3 the next read on S is lent again.
 # (iii) and (iv) run on slots that the phases before made: the caller's copy on the legacy default stream can wait
 # behind the kernels of a slot's stream that the driver runs on that stream's hardware channel, as it did on an A100
 # for a slot first used while another was in use (see README).
@@ -117,6 +120,20 @@ timeout(3)
 dt, m = attempt(lambda: cppzarr.read_zarr(pb, out=o1, stream=S))
 timeout(None)
 check(2.5 < dt < 6 and 'its work may still write into out' in m, f"(i) read 1 on S, timeout 3 s: {dt:.2f} s, {m[:100]}")
+from cppzarr import cppzarrwrappers as _w
+lending = os.environ.get('CPPZARR_GPU_LEND', '') != '0'
+if lending:
+    # (vi) the block lent to read 1: kept for the life of the process; the pool gives another for its size on S
+    lent = [b for b in _w._kept_after_lost_work if isinstance(b, cupy.cuda.MemoryPointer)]
+    other = None
+    if lent:
+        with S:
+            other = cupy.cuda.alloc(lent[-1].mem.size)
+    check(len(lent) == 1 and other is not None and other.ptr != lent[-1].ptr and o1.device.id in _w._lend_lost,
+          f"(vi) read 1's lent block kept ({len(lent)} kept, {lent[-1].mem.size >> 20 if lent else 0} MiB); the pool gives "
+          f"another for its size on S: {other is not None and bool(lent) and other.ptr != lent[-1].ptr}; no lending until a call "
+          f"works: {o1.device.id in _w._lend_lost}")
+    del other
 t = time.perf_counter()
 o4.set(host_bytes, stream=S)
 S.synchronize()
@@ -137,6 +154,23 @@ spin_stream.synchronize()
 dt, m = until_free(lambda: cppzarr.read_zarr(pg, out=o3, stream=S))
 S.synchronize()
 check(m == '' and np.array_equal(o3.get(order='A'), bigger), f"(i) read 3 once the kernel and the lost work ended: {dt:.2f} s, {m[:100] or 'the data'}")
+if lending:
+    # (vi) lending again after read 3 worked: the next read of read 1's kind on S is lent a block
+    takes = []
+    _take = _w._Lend.take
+
+    def _counted(self, n):
+        r = _take(self, n)
+        takes.append((n, r))
+        return r
+    _w._Lend.take = _counted
+    try:
+        cppzarr.read_zarr(pb, out=o1, stream=S)
+    finally:
+        _w._Lend.take = _take
+    S.synchronize()
+    check(o1.device.id not in _w._lend_lost and len(takes) == 1 and takes[0][1] and np.array_equal(o1.get(order='A'), big),
+          f"(vi) after read 3, a read of read 1's kind on S is lent {takes[0][0] >> 20 if takes else 0} MiB again: {takes}")
 
 # (ii) writes
 start_spinner()

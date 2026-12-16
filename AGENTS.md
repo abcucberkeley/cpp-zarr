@@ -67,7 +67,7 @@ convertZarrToV3('a.zarr');                                       % rewrites the 
 Headers `zarr.h`, `parallelreadzarr.h`, `parallelwritezarr.h`, `helperfunctions.h`, `gpureadzarr.h`, `gpuwritezarr.h`
 (in `src/`, installed with nlohmann/json under the prefix's `include`). Reads and writes return 0 on success, else
 the reason is in `get_errString()` (`gpuReadZarr`: its `errString` argument); `zarr(path)` and `write_zarray()` throw
-`std::string`. GPU: `gpuReadZarr`, `gpuWriteZarr` (their headers document them). Build against "Build"'s `install`:
+`std::string`. GPU: `gpuReadZarr`, `gpuWriteZarr`, `GpuZarrScratch` (headers). Build against "Build"'s `install`:
 `g++ -std=c++17 <file>.cpp -Iinstall/include -Linstall/lib -lcppZarr -Wl,-rpath,$PWD/install/lib` (no `-fopenmp`).
 
 ```cpp
@@ -90,16 +90,17 @@ int main(){
 
 | Name | Effect |
 |---|---|
-| `CPPZARR_KEEP_MB` | host buffers kept between calls (default 1024, or 1/8 of the memory the process may use; `0`: none); `release_buffers()` frees them, `gpu_release_buffers()` the GPU's, which it does not cap |
+| `CPPZARR_KEEP_MB` | host buffers kept between calls (default 1024, or 1/8 of the process's memory; `0`: none); `release_buffers()` frees them, `gpu_release_buffers()` the GPU's (not capped) |
 | `CPPZARR_MADVISE_HUGEPAGE`, `CPPZARR_OUTPUTS`, `CPPZARR_OUTPUT_MIN_MB`, `CPPZARR_OUTPUT_KEEP` | huge pages for, and mapping and keeping of, new read outputs (Linux; `README.md`) |
 | `CPPZARR_READ_AHEAD_MB`, `CPPZARR_READS`, `CPPZARR_READ_AHEAD_THREADS`, `CPPZARR_BATCH_READS_PER_THREAD` | read-ahead on network storage (Linux; `README.md`) |
 | `CPPZARR_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
 | `CPPZARR_NVCOMP_LIBRARY`, `CPPZARR_NVCOMP` | the libnvcomp file to load (else the `gpu` extra's); `CPPZARR_NVCOMP=0`: never load nvCOMP |
-| `CPPZARR_GPU_STRICT` | `1`: GPU reads and writes fail instead of going to the CPU for want of nvCOMP |
+| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its own GPU work (default 30 + 1 per 50 MB; `0`: no limit) |
 | `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | a GPU read's parts: at least 32 MB, about 64 MB; a GPU write's (256); smaller when GPU memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU reads' file threads (128); GPUDirect Storage (`src/gpureadzarr.h`) |
-| `CPPZARR_GPU_PROFILE` | `1`: print where each GPU read's or write's time went, and its GPU buffers' sizes (stderr) |
+| `CPPZARR_GPU_LEND` | `0`: no GPU call borrows from PyTorch or CuPy |
+| `CPPZARR_GPU_PROFILE` | `1`: print each GPU call's times and GPU buffer sizes (stderr) |
 
 For measurements (comments in `src/parallelreadzarr.cpp`): `CPPZARR_OUTPUT_HUGE`, `CPPZARR_OUTPUT_JUDGE`,
 `CPPZARR_OUTPUT_MALLOC_FIRST`, `CPPZARR_READ_PIECE_MB`, `CPPZARR_READ_COLD`.
@@ -113,14 +114,15 @@ Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZA
 - Check it: `python -c "import cppzarr; print(cppzarr.gpu_available(), cppzarr.gpu_nvcomp_version())"`: `(True, '')`
   or `(False, why)`, then `(version, '')` or `(None, why)`. Without a usable GPU, GPU reads and writes raise
   `cppzarr.GpuError`; `gpu=True` without CuPy raises a plain `Exception`.
-- The device is the memory's (`out=`: CuPy, PyTorch; the data), or CuPy's current one for `gpu=True`. A `GpuError`
+- The device is the memory's (`out=`, the data), or CuPy's current one for `gpu=True`. A `GpuError`
   ("GPU: ...") whose `work_may_still_run` is true: never reuse `out` or the data. A child forked after its parent
   used CUDA (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
 - GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread and leave them valid; one given the
   capturing stream, or the legacy stream while a blocking stream is captured (CuPy's `Stream()`), raises `GpuError`.
-  The default stream is out's or the data's library's current one: a call given none inside `torch.cuda.graph` on its own thread fails (`README.md`).
-- GPU buffers are kept between calls (1.1 GiB after a 1 GiB read). Short of GPU memory, a call frees idle ones and works
-  in smaller parts before it raises `GpuError` ("GPU: Not enough GPU memory ...").
+  Given no stream, a call uses out's or the data's library's current one: in `torch.cuda.graph` on its thread it fails.
+- A call borrows GPU buffers from PyTorch's or CuPy's allocator (its memory's, or one the process uses on its GPU);
+  else, or `CPPZARR_GPU_LEND=0`, it keeps its own (1.1 GiB after 1 GiB read). Short of memory, calls wait their turn
+  and work in smaller parts, then raise `GpuError`.
 
 ### Threads and memory
 
@@ -187,7 +189,7 @@ PYTHONPATH=python python python/tests/test_python.py    # ~35 s on 24 cores; end
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `gpu`, `gpucapture`, `gpuwrite`, `nvcomp_*` (Linux; without a GPU they pass as skipped),
+- CTest: `roundtrip`, `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, `nvcomp_*` (Linux; without a GPU they pass as skipped),
   `winhandles`, `winextended` (Windows). MATLAB (a licence; CI: R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests
   PASSED".
 - No linter or formatter. Before a commit: the C++ and Python tests pass, and the MATLAB tests for changes under `mexSrc/`.
@@ -206,7 +208,7 @@ export CPPZARR_TEST_NVCOMP_VERSION=6.1 CPPZARR_GPU_STRICT=1   # 6.1: the major.m
 | Tests | Need | Run |
 |---|---|---|
 | C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~5 min, with build/ on network storage) |
-| Python GPU part of the suite | CuPy; PyTorch with CUDA for its PyTorch calls and the short-memory checks (skipped, with a note, without it) | the Python test line above |
+| Python GPU part of the suite | CuPy; PyTorch with CUDA for its PyTorch, memory and lending checks (else skipped) | the Python test line above |
 | GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | MATLAB GPU sections of test_matlab.m | Parallel Computing Toolbox | the MATLAB line under "Test" |
 | release archives: build paths, symbol versions, names shared with cpp-tiff | the archives | `python3 .github/scripts/check_release_paths.py <archive>`; `python3 .github/scripts/check_release_abi.py --max GLIBCXX_3.4.28 --max CXXABI_1.3.12 <archive>`; `bash .github/scripts/check_shared_exports.sh <libcppZarr> <cpp-tiff's library or wheel>` |

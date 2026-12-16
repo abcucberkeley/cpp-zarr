@@ -2,7 +2,9 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <algorithm>
+#include <cstring>
 #include <exception>
+#include <typeinfo>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -454,18 +456,79 @@ void pybind11_write_zarr(const std::string &fileName, const pybind11::array &dat
     if(err) throw std::runtime_error(Zarr.get_errString());
 }
 
+// Text for Python, bytes that are not UTF-8 replaced (an error naming a path that is not UTF-8): never a
+// UnicodeDecodeError in place of the error
+static pybind11::str pyText(const std::string &s) {
+    PyObject *o = PyUnicode_DecodeUTF8(s.data(), (Py_ssize_t)s.size(), "replace");
+    if (!o) throw pybind11::error_already_set();
+    return pybind11::reinterpret_steal<pybind11::str>(o);
+}
+
+// The end of a GPU read's or write's binding, with the GIL held, right after the library returned (error e, "" when it
+// worked): first what cannot wait for Python. An interrupt (Ctrl-C) that came while the GIL was let go is raised at the
+// first check of the interpreter after this binding returns or raises; when it raises, that check comes at the start of
+// the first function the caller's handler calls, before the handler's own bookkeeping. So, before anything that can
+// fail: when e says the call's work may still run (the phrases of src/gpu/gpucommon.h's saysWorkMayRun), keep's objects
+// (the outs, or the data) go into kept (the wrapper's list of memory kept for the life of the process); then that
+// outcome goes into holder as a bool after the marker; then the result (e as text, needed, used), also into holder.
+// holder, keep, kept: None for none
+static pybind11::tuple endGpuCall(const std::string &e, const uint64_t needed, const uint64_t used, const pybind11::object &holder,
+                                  const pybind11::object &keep, const pybind11::object &kept) {
+    const bool mayRun = e.find("its work may still write into out") != std::string::npos ||
+                        e.find("its work may still read the data") != std::string::npos;
+    // (PyList_Append under the GIL: this module does not declare Py_mod_gil_not_used, so a free-threaded Python turns
+    // the GIL on when it imports it, and the list is not changed by another thread meanwhile. Without the GIL this would
+    // need one call that appends all of keep at once, PyList_SetSlice(kept, PY_SSIZE_T_MAX, PY_SSIZE_T_MAX, keep), as the
+    // sibling library cpp-tiff does for its free-threaded builds)
+    if (mayRun && !keep.is_none() && !kept.is_none()) {
+        for (pybind11::handle o : keep) {
+            if (PyList_Append(kept.ptr(), o.ptr())) throw pybind11::error_already_set();
+        }
+    }
+    if (!holder.is_none() && PyList_Append(holder.ptr(), mayRun ? Py_True : Py_False)) throw pybind11::error_already_set();
+    pybind11::tuple result = pybind11::make_tuple(pyText(e), needed, used);
+    if (!holder.is_none() && PyList_Append(holder.ptr(), result.ptr())) throw pybind11::error_already_set();
+    return result;
+}
+
+// An exception escaping gpuReadZarr or gpuWriteZarr (not its own error handling's result): the outcome is not known, so
+// keep's objects go into kept here, under the GIL, before it goes on (an interrupt pending since the call began would be
+// raised before the wrapper's own handler could keep them)
+static void keepOnEscape(const pybind11::object &keep, const pybind11::object &kept) {
+    // (PyList_Append under the GIL: see endGpuCall)
+    pybind11::gil_scoped_acquire gil;
+    if (keep.is_none() || kept.is_none()) return;
+    PyObject *it = PyObject_GetIter(keep.ptr());
+    if (!it) { PyErr_Clear(); return; }
+    while (PyObject *o = PyIter_Next(it)) {
+        if (PyList_Append(kept.ptr(), o)) PyErr_Clear();
+        Py_DECREF(o);
+    }
+    Py_DECREF(it);
+    PyErr_Clear();
+}
+
 // Writing from GPU memory: the data at the device pointer ptr, of the data type dtype (a typestr in
 // this machine's byte order, or "bfloat16"), shape and element strides, compressed on the GPU (see
 // gpuwritezarr.h) with the GPU work on stream (a CUDA stream handle, 0 for the default stream);
 // otherwise as pybind11_write_zarr. The GIL is released for the file system work and the write.
-void pybind11_write_zarr_gpu(const std::string &fileName, const uint64_t ptr, const std::string &dtype, const std::vector<uint64_t> &shape,
+// lend: -1 no GpuZarrScratch; 0 or 1 one, with keep false or true, and the GPU memory lent (scratchPtr, scratchBytes; 0
+// for none). Returns (the write's error, "" when it worked; its scratch's needed and used): the wrapper raises the error,
+// after it has noted what the call needed
+pybind11::tuple pybind11_write_zarr_gpu(const std::string &fileName, const uint64_t ptr, const std::string &dtype, const std::vector<uint64_t> &shape,
                              const std::vector<int64_t> &strides, const std::vector<uint64_t> &startCoords,
                              const std::vector<uint64_t> &endCoords, const std::string &cname, const uint64_t clevel, const std::string &order,
                              const std::vector<uint64_t> &chunks, const std::string &dimension_separator, const bool crop,
                              const uint64_t zarr_format, const std::vector<uint64_t> &shards, const int64_t numThreads, const uint64_t stream,
-                             const bool useUuid, const bool sparse){
+                             const bool useUuid, const bool sparse, const int lend, const uint64_t scratchPtr,
+                             const uint64_t scratchBytes, const pybind11::object &holder, const pybind11::object &keep,
+                             const pybind11::object &kept){
     if (numThreads < 0) throw std::runtime_error("num_threads must be at least 1");
     const CallThreads threads(numThreads);
+    GpuZarrScratch scratch;
+    scratch.base = reinterpret_cast<void*>(static_cast<uintptr_t>(scratchPtr));
+    scratch.bytes = scratchBytes;
+    scratch.keep = lend > 0;
     zarr Zarr;
     configureWrite(Zarr, fileName, cname, clevel, order, chunks, dimension_separator, zarr_format, shards);
     const DtypeInfo t = dtypeInfo(dtype);
@@ -482,16 +545,30 @@ void pybind11_write_zarr_gpu(const std::string &fileName, const uint64_t ptr, co
     std::vector<uint64_t> writeShape(endCoords.size());
     for (size_t d = 0; d < endCoords.size(); d++) writeShape[d] = endCoords[d]-startCoords[d];
     uint8_t err = 0;
+    // (holder: a marker (None) put in it before the library is entered, then the outcome and the result (endGpuCall): the
+    // caller tells "not entered" (empty), "entered, outcome not known" (the marker alone) and the outcome)
+    // (no Python code runs from here to the library: the arguments were converted on entry (Python ints, str and lists,
+    // converted in C), and what follows is C++ alone, so an interrupt pending since before the marker is not raised in
+    // between)
+    if (!holder.is_none()) holder.attr("append")(pybind11::none());
     {
         pybind11::gil_scoped_release release;
-        err = gpuWriteZarr(Zarr, reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr)), startCoords, endCoords, writeShape, inStrides,
-                           t.bytes*8, useUuid, crop, sparse, reinterpret_cast<void*>(static_cast<uintptr_t>(stream)));
+        try {
+            err = gpuWriteZarr(Zarr, reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr)), startCoords, endCoords, writeShape,
+                               inStrides, t.bytes*8, useUuid, crop, sparse, reinterpret_cast<void*>(static_cast<uintptr_t>(stream)),
+                               lend >= 0 ? &scratch : nullptr);
+        } catch (...) {
+            keepOnEscape(keep, kept);
+            throw;
+        }
     }
+    std::string e;
     if (err) {
-        std::string e = Zarr.get_errString();
+        e = Zarr.get_errString();
         while (!e.empty() && e.back() == '\n') e.pop_back();
-        throw std::runtime_error(e);
+        if (e.empty()) e = "The GPU write failed";
     }
+    return endGpuCall(e, scratch.needed, scratch.used, holder, keep, kept);
 }
 
 // A new array's metadata alone (.zarray or zarr.json), with no chunks, as a write of data of the data type dtype
@@ -634,13 +711,21 @@ std::vector<std::tuple<std::vector<uint64_t>, std::string, std::string>> pybind1
     return info;
 }
 
-void pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<uint64_t>, uint64_t,
+// Reads regions into GPU memory (gpureadzarr.h): lend, scratchPtr, scratchBytes and what it returns as for
+// pybind11_write_zarr_gpu
+pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<uint64_t>, uint64_t,
                                                          std::string, std::vector<uint64_t>>> &requests,
-                            const std::string &order, const int64_t numThreads, const uint64_t stream) {
+                            const std::string &order, const int64_t numThreads, const uint64_t stream, const int lend,
+                            const uint64_t scratchPtr, const uint64_t scratchBytes, const pybind11::object &holder,
+                            const pybind11::object &keep, const pybind11::object &kept) {
     if (order != "C" && order != "F") throw std::runtime_error("order must be 'C' or 'F', not '" + order + "'");
     if (numThreads < 0) throw std::runtime_error("num_threads must be at least 1");
     std::string err;
     uint8_t r = 0;
+    GpuZarrScratch scratch;
+    scratch.base = reinterpret_cast<void*>(static_cast<uintptr_t>(scratchPtr));
+    scratch.bytes = scratchBytes;
+    scratch.keep = lend > 0;
     {
         pybind11::gil_scoped_release release;
         std::vector<std::string> names;
@@ -669,13 +754,45 @@ void pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string, std::vecto
             }
             regions.push_back({&Z, start, end, reinterpret_cast<void*>(static_cast<uintptr_t>(std::get<3>(q)))});
         }
-        r = gpuReadZarr(regions, order == "C", reinterpret_cast<void*>(static_cast<uintptr_t>(stream)), (int)numThreads, err);
+        // (holder: the marker, as for pybind11_write_zarr_gpu, once the arguments are checked and before the library is
+        // entered)
+        // (no Python code runs from here to the library, as for pybind11_write_zarr_gpu)
+        if (!holder.is_none()) {
+            pybind11::gil_scoped_acquire gil;
+            holder.attr("append")(pybind11::none());
+        }
+        try {
+            r = gpuReadZarr(regions, order == "C", reinterpret_cast<void*>(static_cast<uintptr_t>(stream)), (int)numThreads, err, false,
+                            lend >= 0 ? &scratch : nullptr);
+        } catch (...) {
+            keepOnEscape(keep, kept);
+            throw;
+        }
     }
-    if (r) throw std::runtime_error(err);
+    if (r && err.empty()) err = "The GPU read failed";
+    return endGpuCall(r ? err : std::string(), scratch.needed, scratch.used, holder, keep, kept);
 }
 
 PYBIND11_MODULE(cppzarr, m) {
 	pybind11::module::import("numpy");
+
+	// (std::runtime_error, which the bindings throw with the library's errors, as RuntimeError as before, its text decoded
+	// with bytes that are not UTF-8 replaced: pybind11's own translation decodes it strictly, which raises
+	// UnicodeDecodeError in place of an error naming a path that is not UTF-8. Its subclasses and pybind11's own exceptions
+	// go on to pybind11's translation. Local: for this module's functions only, not another module's in the process (such
+	// as the sibling library cpp-tiff's, with its own C++ runtime))
+	pybind11::register_local_exception_translator([](std::exception_ptr p) {
+	    try {
+	        if (p) std::rethrow_exception(p);
+	    } catch (const std::runtime_error &e) {
+	        if (typeid(e) != typeid(std::runtime_error)) throw;
+	        const char *w = e.what();
+	        PyObject *t = PyUnicode_DecodeUTF8(w, (Py_ssize_t)std::strlen(w), "replace");
+	        if (!t) return;
+	        PyErr_SetObject(PyExc_RuntimeError, t);
+	        Py_DECREF(t);
+	    }
+	});
 
     m.doc() = "cpp-zarr python bindings";
 
@@ -722,7 +839,12 @@ PYBIND11_MODULE(cppzarr, m) {
 	      pybind11::arg("shape"), pybind11::arg("strides"), pybind11::arg("startCoords"), pybind11::arg("endCoords"), pybind11::arg("cname"),
 	      pybind11::arg("clevel"), pybind11::arg("order"), pybind11::arg("chunks"), pybind11::arg("dimension_separator"),
 	      pybind11::arg("crop"), pybind11::arg("zarr_format"), pybind11::arg("shards"), pybind11::arg("numThreads") = 0,
-	      pybind11::arg("stream") = 0, pybind11::arg("useUuid") = true, pybind11::arg("sparse") = true, "Write a zarr file from GPU memory");
+	      pybind11::arg("stream") = 0, pybind11::arg("useUuid") = true, pybind11::arg("sparse") = true, pybind11::arg("lend") = -1,
+	      pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, pybind11::arg("holder") = pybind11::none(),
+	      pybind11::arg("keep") = pybind11::none(), pybind11::arg("kept") = pybind11::none(),
+	      "Write a zarr file from GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used), also "
+	      "appended to holder (a list) before it returns, after whether the write's work may still run; then keep's objects "
+	      "are appended to kept (a list)");
 
 	m.def("pybind11_create_zarr", &pybind11_create_zarr, pybind11::arg("fileName"), pybind11::arg("shape"), pybind11::arg("dtype"),
 	      pybind11::arg("cname"), pybind11::arg("clevel"), pybind11::arg("order"), pybind11::arg("chunks"), pybind11::arg("dimension_separator"),
@@ -743,7 +865,12 @@ PYBIND11_MODULE(cppzarr, m) {
 	      "The bytes of the buffers reads and writes keep between calls, those of the reads, and the most kept");
 
 	m.def("pybind11_read_zarr_gpu", &pybind11_read_zarr_gpu, pybind11::arg("requests"), pybind11::arg("order"),
-	      pybind11::arg("numThreads") = 0, pybind11::arg("stream") = 0, "Read regions of zarr files into GPU memory");
+	      pybind11::arg("numThreads") = 0, pybind11::arg("stream") = 0, pybind11::arg("lend") = -1, pybind11::arg("scratchPtr") = 0,
+	      pybind11::arg("scratchBytes") = 0, pybind11::arg("holder") = pybind11::none(),
+	      pybind11::arg("keep") = pybind11::none(), pybind11::arg("kept") = pybind11::none(),
+	      "Read regions of zarr files into GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used), "
+	      "also appended to holder (a list) before it returns, after whether the read's work may still run; then keep's objects "
+	      "are appended to kept (a list)");
 
 	m.def("pybind11_region_info", &pybind11_region_info, pybind11::arg("requests"),
 	      "Shapes, data types and storage orders of regions of zarr files, for arrays to read into");

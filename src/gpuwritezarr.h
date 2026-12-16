@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include "zarr.h"
+#include "gpureadzarr.h"
 
 // Writing regions of Zarr arrays from GPU memory (NVIDIA GPUs, CUDA): parallelWriteZarr's write,
 // with the chunks put together and compressed on the GPU and stored on the host as
@@ -64,4 +65,12 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                      const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
                      const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
                      const bool crop, const bool sparse = true, void* stream = nullptr);
+
+// gpuWriteZarr with GPU memory lent for its GPU buffers (scratch, of the data's context; nullptr: none, as the call
+// above): see GpuZarrScratch (gpureadzarr.h) for the contract. A write's parts in flight are its two slots' (one in
+// each); a write through host memory (other codecs, or without nvCOMP) lays its slabs' buffers out in the block too.
+uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
+                     const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
+                     const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
+                     const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch);
 #endif
