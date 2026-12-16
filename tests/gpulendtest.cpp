@@ -36,7 +36,19 @@
 //      with the free memory set from the measured need: no more than the call's own buffers freed would leave; right in 6
 //      of 6 timings. It passes without the fix too: on an A100 the timings did not reproduce the failure the sibling
 //      library cpp-tiff saw on a TITAN V (its first form here was sized below the part's need and failed with the fix as
-//      well); it checks that the calls work with it
+//      well); it checks that the calls work with it. The write's events: as many destroyed as made in each call (a write
+//      that plans its parts again after its turn let two leak)
+//   S1 (no GPU, a stand-in driver table) a call's setup short of GPU memory (setupWithRoom, a stand-in cuStreamCreate):
+//      out of memory once, alone: room made (the call's own and the idle slots' GPU buffers freed), the setup done; beside
+//      another call: it waits for that call's end first; out of memory twice: the sized error ("... (N MiB of GPU memory
+//      free, for its setup): ..."), noMemory set; another error: thrown as it is, not tried again
+//   S2 a read whose setup gets no pinned host memory (its check buffer's cuMemHostAlloc refused through the driver table):
+//      the error names pinned host memory, not GPU memory
+//   L13 4 reads at once without nvCOMP (CPPZARR_NVCOMP=0) with about 21 MiB free, each run a process of its own (slots
+//      keep their streams for the life of a process), 12 runs: no "cuStreamCreate: out of memory" or other setup error;
+//      the reads right or failed with the sized error (CZ_L13_FREE_MB changes the free memory). It passes without the
+//      setup ladder too: on an A100 cuStreamCreate did not run out of memory before a part's buffers did (the sibling
+//      library cpp-tiff saw it on a TITAN V); it checks that nothing fails with the ladder
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -196,6 +208,28 @@ void countTable(const bool on){
     }
     allocs = frees = infos = 0;
 }
+// (the library's events made and destroyed, counted through its table: on for a check, see L12)
+std::atomic<long> evMade{0}, evGone{0};
+std::thread::id evThread;   // (only the events of calls on this thread: other calls under way meanwhile make and end theirs)
+CUresult (*realEventCreate)(CUevent*, unsigned int) = nullptr;
+CUresult (*realEventDestroy)(CUevent) = nullptr;
+void countEvents(const bool on){
+    Api* t = const_cast<Api*>(A);
+    if(on){
+        if(!realEventCreate){ realEventCreate = t->cuEventCreate; realEventDestroy = t->cuEventDestroy; }
+        evThread = std::this_thread::get_id();
+        t->cuEventCreate = [](CUevent* e, unsigned int f){
+            const CUresult r = realEventCreate(e, f);
+            if(!r && std::this_thread::get_id() == evThread) evMade++;
+            return r;
+        };
+        t->cuEventDestroy = [](CUevent e){ if(std::this_thread::get_id() == evThread) evGone++; return realEventDestroy(e); };
+    }
+    else if(realEventCreate){
+        t->cuEventCreate = realEventCreate;
+        t->cuEventDestroy = realEventDestroy;
+    }
+}
 // (an environment variable set, or removed with an empty value)
 void setEnv(const char* name, const char* value){
 #ifdef _WIN32
@@ -247,7 +281,146 @@ std::vector<CUdeviceptr> slotPointers(){
 }
 }  // namespace
 
+// S1: setupWithRoom with a stand-in driver table
+int setupUnit(){
+    static std::string log;
+    static std::vector<CUresult> answers;
+    static Api t{};
+    t.cuMemFree = +[](CUdeviceptr) -> CUresult { log += 'f'; return 0; };
+    t.cuMemFreeHost = +[](void*) -> CUresult { log += 'h'; return 0; };
+    t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)3 << 20; *tot = (size_t)1 << 30; return 0; };
+    t.cuGetErrorString = +[](CUresult, const char** s) -> CUresult { *s = "a stand-in error"; return 0; };
+    t.cuStreamCreate = +[](CUstream* s, unsigned int) -> CUresult {
+        const CUresult r = answers.empty() ? (CUresult)0 : answers.front();
+        if(!answers.empty()) answers.erase(answers.begin());
+        log += r ? 'X' : 'S';
+        if(!r) *s = (CUstream)(uintptr_t)0x4321;
+        return r;
+    };
+    auto run = [&](std::vector<CUresult> a, const bool otherCall, std::string &err, bool &noMemory, double &secs){
+        Ctx c;
+        c.slots.emplace_back(new Slot());
+        c.slots.back()->comp = 0x100; c.slots.back()->compBytes = 1;   // (an idle slot's GPU buffer)
+        Slot own;
+        own.busy = true;
+        own.dec = 0x200; own.decBytes = 1;
+        answers = a;
+        log.clear();
+        err.clear();
+        noMemory = false;
+        bool freedIdle = false;
+        std::vector<uint64_t> dev, host;
+        CtxCall self; self.enter(c);
+        std::thread other;
+        std::atomic<bool> started{false};
+        if(otherCall) other = std::thread([&](){ CtxCall cf; cf.enter(c); started = true; std::this_thread::sleep_for(std::chrono::milliseconds(60)); });
+        while(otherCall && !started.load()) std::this_thread::yield();
+        RoomTurn turn(&t);
+        const auto t0 = std::chrono::steady_clock::now();
+        try{
+            setupWithRoom(&t, c, [&](){ CUstream s = nullptr; ckSetup(&t, t.cuStreamCreate(&s, 1), "cuStreamCreate"); },
+                          [&](std::vector<uint64_t> &d){ dropDevice(own, d); }, turn, 5, "read", false, dev, host, freedIdle, noMemory);
+        }
+        catch(const std::exception &e){ err = e.what(); }
+        secs = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        if(other.joinable()) other.join();
+        return !c.slots.back()->comp && !own.dec;
+    };
+    std::string err;
+    bool noMemory = false;
+    double secs = 0;
+    const bool freed1 = run({(CUresult)2}, false, err, noMemory, secs);
+    check(err.empty() && log.find('X') == 0 && log.rfind('S') == log.size()-1 && log.find('f') != std::string::npos && log.find('f') < log.find('S') &&
+          freed1 && !noMemory, "S1 a setup out of memory once, alone: room made (the call's and the idle slots' GPU buffers freed), then the setup tried "
+          "again and done ("+log+")");
+    const bool freed2 = run({(CUresult)2}, true, err, noMemory, secs);
+    check(err.empty() && log.rfind('S') == log.size()-1 && secs >= 0.04 && freed2 && !noMemory,
+          "S1 the same beside another call: it waits for that call's end ("+std::to_string(secs)+" s), frees, and the setup is done ("+log+")");
+    run({(CUresult)2, (CUresult)2}, false, err, noMemory, secs);
+    check(log.size() >= 2 && log.front() == 'X' && log.back() == 'X' && noMemory &&
+          err.find("Not enough GPU memory for this read (3 MiB of GPU memory free, for its setup): cpp-zarr freed its own kept GPU buffers first") != std::string::npos,
+          "S1 out of memory twice: the sized error, noMemory set: \""+err.substr(0, 120)+"...\" ("+log+")");
+    run({(CUresult)1}, false, err, noMemory, secs);
+    check(log == "X" && !noMemory && err.find("cuStreamCreate") != std::string::npos && err.find("Not enough") == std::string::npos,
+          "S1 another error of the setup is thrown as it is, not tried again: \""+err+"\"");
+    return 0;
+}
+
+#ifdef __linux__
+// L13's child (gpuLendTest --setup-once <dir>, CPPZARR_NVCOMP=0): a read at ease, its buffers released (the slots it made
+// keep their streams), the device filled to CZ_L13_FREE_MB (21) MiB free, then 4 reads at once, each of its own array of
+// one chunk, so that new slots and their streams are made short of memory; prints a line for each read
+int setupOnce(const std::string &dir){
+    std::string why;
+    if(!gpuReadAvailable(why)){ std::printf("SKIP %s\n", why.c_str()); return 0; }
+    A = api(&why);
+    CUdevice dev = 0;
+    CUcontext ctx = nullptr;
+    ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
+    ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
+    ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+    const std::vector<uint64_t> sh = {128, 128, 64}, zero = {0, 0, 0};
+    const uint64_t el = 128*128*64;
+    std::vector<uint16_t> v(el);
+    for(uint64_t i = 0; i < el; i++) v[i] = (uint16_t)(i % 3001);
+    std::vector<std::string> paths;
+    std::error_code ec;
+    for(int k = 0; k < 4; k++){
+        paths.push_back(dir+"/setup_"+std::to_string(getpid())+"_"+std::to_string(k)+".zarr");
+        fs::remove_all(paths.back(), ec);
+        zarr Z(paths.back(), {128, 128, 64}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        Z.write_zarray();
+        Z.set_chunkInfo(zero, sh);
+        if(parallelWriteZarr(Z, v.data(), zero, sh, sh, 16, false, false, false)){ std::printf("SETUP-ERROR the arrays\n"); return 1; }
+    }
+    std::vector<CUdeviceptr> outs(4);
+    for(auto &o : outs) ck(A->cuMemAlloc(&o, el*2), "cuMemAlloc");
+    auto readOne = [&](int k, std::string &e){
+        zarr Z(paths[k]);
+        Z.set_chunkInfo(zero, sh);
+        std::vector<GpuRegion> regions{{&Z, zero, sh, (void*)(uintptr_t)outs[k]}};
+        return gpuReadZarr(regions, false, nullptr, 2, e);
+    };
+    std::string e0;
+    if(readOne(0, e0)){ std::printf("SETUP-ERROR the read at ease: %s\n", e0.c_str()); return 1; }
+    gpuReleaseBuffers();
+    const uint64_t leave = std::strtoull(std::getenv("CZ_L13_FREE_MB") ? std::getenv("CZ_L13_FREE_MB") : "21", nullptr, 10)*MiB;
+    std::vector<CUdeviceptr> fill;
+    for(uint64_t step = uint64_t(1) << 30; step >= MiB; ){
+        size_t f = 0, tt = 0;
+        A->cuMemGetInfo(&f, &tt);
+        CUdeviceptr q = 0;
+        if(f < leave+step || A->cuMemAlloc(&q, step)){ step /= 2; continue; }
+        fill.push_back(q);
+    }
+    size_t f0 = 0, tt = 0;
+    A->cuMemGetInfo(&f0, &tt);
+    std::vector<std::string> errs(4);
+    std::vector<uint8_t> rs(4, 1);
+    std::vector<std::thread> th;
+    for(int k = 0; k < 4; k++) th.emplace_back([&, k]{ ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent"); rs[k] = readOne(k, errs[k]); });
+    for(auto &x : th) x.join();
+    for(CUdeviceptr q : fill) A->cuMemFree(q);
+    for(int k = 0; k < 4; k++){
+        bool right = false;
+        if(!rs[k]){
+            std::vector<uint16_t> back(el);
+            ck(A->cuMemcpyDtoHAsync(back.data(), outs[k], el*2, nullptr), "cuMemcpyDtoHAsync");
+            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+            right = back == v;
+        }
+        std::printf("SETUP %d free=%llu %s %s\n", k, (unsigned long long)(f0 >> 20), rs[k] ? "FAILED" : right ? "RIGHT" : "WRONG", errs[k].substr(0, 300).c_str());
+        fs::remove_all(paths[k], ec);
+    }
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv){
+#ifdef __linux__
+    if(argc > 2 && std::string(argv[1]) == "--setup-once") return setupOnce(argv[2]);
+#endif
+    setupUnit();
     const std::string dir = argc > 1 ? argv[1] : ".";
     std::string why;
     if(!gpuReadAvailable(why)){
@@ -1010,7 +1183,7 @@ int main(int argc, char** argv){
                     if(readFile(pMr, shMr, oM, em, &need)) made = false;
                 }
                 const uint64_t partNeed = need.needed/2;
-                int good = 0;
+                int good = 0, evenEvents = 0;
                 std::string seen;
                 const double at[] = {0.005, 0.01, 0.02, 0.05, 0.1, 0.25};
                 uint64_t big = 0, own = 0, other = 0, leave = 0;
@@ -1052,6 +1225,9 @@ int main(int argc, char** argv){
                     ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
                     auto tStart = std::chrono::steady_clock::now();
                     double t2End = 0;
+                    // (the driver table's event functions swapped to counting ones before the other call's thread starts,
+                    // and back after it has ended: only the calling thread's events are counted)
+                    countEvents(true);
                     std::thread oth([&]{
                         ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
                         hold(s2, g2);
@@ -1063,10 +1239,17 @@ int main(int argc, char** argv){
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     tStart = std::chrono::steady_clock::now();
                     std::thread opener([&]{ std::this_thread::sleep_for(std::chrono::duration<double>(releaseAt)); g2.open = true; });
+                    // (the main call's events counted: as many destroyed as made, a write's parts planned again after its
+                    // turn among them)
+                    evMade = 0;
+                    evGone = 0;
                     const uint8_t rm = writing ? writeFile(pMw, shMw, dM, nullptr, em) : readFile(pMr, shMr, oM, em);
+                    const long netEvents = evMade.load()-evGone.load();
+                    evenEvents += netEvents == 0;
                     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now()-tStart).count();
                     opener.join();
                     oth.join();
+                    countEvents(false);
                     for(CUdeviceptr q : fill) realFree(q);
                     setEnv("CPPZARR_GPU_PART_MB", "");
                     setEnv("CPPZARR_GPU_PART_MAX_MB", "");
@@ -1075,7 +1258,8 @@ int main(int argc, char** argv){
                     const bool ok = made && !w0 && !x0 && !rm && rightM && !r2 && !g2.gaveUp;
                     good += ok;
                     char b[700];
-                    std::snprintf(b, sizeof b, " [let go at %.3f s, ended at %.3f s; the %s %.2f s: %s]", releaseAt, t2End, writing ? "write" : "read", dt,
+                    std::snprintf(b, sizeof b, " [let go at %.3f s, ended at %.3f s; the %s %.2f s, %ld events left: %s]", releaseAt, t2End, writing ? "write" : "read", dt,
+                                  netEvents,
                                   !made ? "the arrays could not be made" : w0 ? ("warm-up: "+ew).substr(0, 120).c_str() : x0 ? ("the other's warm-up: "+ex).substr(0, 120).c_str() :
                                   rm ? em.substr(0, 170).c_str() : !rightM ? "DIFFERENT values" : r2 ? ("the other call: "+e2).substr(0, 120).c_str() : g2.gaveUp ? "held 30 s" : "OK");
                     seen += b;
@@ -1084,7 +1268,7 @@ int main(int argc, char** argv){
                 std::snprintf(t, sizeof t, "L12 a %s whose slot%s hold%s an earlier call's buffers (%s), short beside another call and again after it, a part "
                               "of one chunk needing %s (parts of %s MB), %s free: right in %d of 6 timings:", writing ? "write" : "read", writing ? "s" : "", writing ? "" : "s",
                               mib(big).c_str(), mib(partNeed).c_str(), writing ? "768" : partMr.c_str(), mib(leave).c_str(), good);
-                check(good == 6, std::string(t)+seen);
+                check(good == 6 && evenEvents == 6, std::string(t)+seen);
             }
             for(CUdeviceptr q : {oI, oM, dI, dM, oX}) A->cuMemFree(q);
             for(const std::string &pp : {pNr, pNw, pMr, pMw, pX}) fs::remove_all(pp, ec);
@@ -1092,6 +1276,67 @@ int main(int argc, char** argv){
     }
 #endif
 
+    // ---- S2: a read whose setup gets no pinned host memory (cuMemHostAlloc of its 4 KiB check buffer refused through the
+    // driver table): its error names pinned host memory, not GPU memory, so the Python wrapper does not run it again
+    if(want("S2"))
+    {
+        static CUresult (*realHostAlloc)(void**, size_t, unsigned int) = nullptr;
+        Api* tb = const_cast<Api*>(A);
+        gpuReleaseBuffers();
+        realHostAlloc = tb->cuMemHostAlloc;
+        tb->cuMemHostAlloc = [](void** p, size_t n, unsigned int f) -> CUresult { return n == 4096 ? (CUresult)2 : realHostAlloc(p, n, f); };
+        std::string e;
+        const uint8_t r = read(nullptr, e);
+        tb->cuMemHostAlloc = realHostAlloc;
+        check(r && e.find("Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)") != std::string::npos &&
+              e.rfind("GPU: Not enough GPU memory", 0) == std::string::npos,
+              "S2 a read whose setup gets no pinned host memory: \""+e.substr(0, 160)+"\"");
+        gpuReleaseBuffers();
+    }
+
+    // ---- L13: setup short of memory, 12 processes of 4 reads at once without nvCOMP
+#ifdef __linux__
+    if(want("L13"))
+    {
+        int setupErrors = 0, sized = 0, right = 0, other = 0, runs = 0, reads = 0;
+        std::string first;
+        setEnv("CPPZARR_NVCOMP", "0");
+        // (without nvCOMP on purpose: not CPPZARR_GPU_STRICT's case)
+        const char* strict = std::getenv("CPPZARR_GPU_STRICT");
+        const std::string strictWas = strict ? strict : "";
+        setEnv("CPPZARR_GPU_STRICT", "");
+        for(int run = 0; run < 12; run++){
+            const std::string cmd = std::string(argv[0])+" --setup-once '"+dir+"' 2>&1";
+            FILE* pf = popen(cmd.c_str(), "r");
+            if(!pf) break;
+            char line[1024];
+            bool any = false;
+            while(std::fgets(line, sizeof line, pf)){
+                const std::string l(line);
+                if(l.rfind("SETUP ", 0) != 0){
+                    if(l.find("SETUP-ERROR") != std::string::npos && first.empty()) first = l;
+                    continue;
+                }
+                any = true;
+                reads++;
+                const bool setupErr = l.find("cuStreamCreate") != std::string::npos || l.find("cuEventCreate") != std::string::npos ||
+                                      l.find("cuMemHostAlloc") != std::string::npos;
+                if(setupErr){ setupErrors++; if(first.empty()) first = l; }
+                else if(l.find(" RIGHT ") != std::string::npos) right++;
+                else if(l.find("Not enough GPU memory") != std::string::npos) sized++;
+                else{ other++; if(first.empty()) first = l; }
+            }
+            pclose(pf);
+            runs += any;
+        }
+        setEnv("CPPZARR_NVCOMP", "");
+        setEnv("CPPZARR_GPU_STRICT", strictWas.c_str());
+        std::snprintf(t, sizeof t, "L13 4 reads at once without nvCOMP with about 21 MiB free, 12 processes (%d ran): %d of %d reads right, %d failed with the "
+                      "sized error, %d with a setup error (cuStreamCreate, cuEventCreate, cuMemHostAlloc), %d otherwise%s%s", runs, right, reads, sized,
+                      setupErrors, other, first.empty() ? "" : "; ", first.substr(0, 300).c_str());
+        check(runs == 12 && reads == 48 && setupErrors == 0 && other == 0, t);
+    }
+#endif
 
     A->cuMemFree(blockR);
     A->cuMemFree(blockW);

@@ -478,7 +478,10 @@ context), and
 cuts its parts down to what the free (or borrowed) memory holds: for a read down to a quarter of CPPZARR_GPU_PART_MB
 (8 MB of stored bytes), for a write down to 8 MB of chunk data, and never below one chunk (one shard,
 in a write into part of a sharded array). The values and the files are the same, more slowly
-(CPPZARR_GPU_PROFILE=1 says when a call did so). If its smallest part still has no room while other
+(CPPZARR_GPU_PROFILE=1 says when a call did so). A call's setup (the streams and events of its slots, made the first time) short of
+memory makes room in the same way, its own buffers and the idle ones freed or, beside other calls, once after a wait
+for them, and is tried once more; then the call fails "GPU: Not enough GPU memory for this read (N MiB of GPU memory
+free, for its setup): ..." (or "Not enough pinned host memory ...", for a read's small pinned buffer). If its smallest part still has no room while other
 GPU reads or writes are under way on that GPU, it waits for them to end, up to its time limit (CPPZARR_GPU_TIMEOUT), and
 tries once more, the rest of it in parts of their planned size again (GPU reads and writes that other threads start
 on that GPU meanwhile wait at their start until it has made the buffers of a part after its turn, so that it is left alone to free

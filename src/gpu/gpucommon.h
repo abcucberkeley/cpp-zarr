@@ -369,10 +369,17 @@ CPPZARR_NOINLINE static void checkCallerStream(const Api* a, CUstream stream, co
 // copies then wait while this stream has two or more kernels or memsets queued that cannot start: see README.md),
 // waiting for after (the event a call records on its caller's stream as it starts) before the
 // work queued on it next: a call's GPU work goes on its slots' streams, never on the caller's, so that work of a call
-// that timed out never holds up the caller's other work on that stream
+// that timed out never holds up the caller's other work on that stream. The stream is part of the call's setup: short of
+// GPU memory, it throws NoGpuMemory (ckSetup), which the call takes as it takes a part's shortfall (see setupWithRoom)
+static inline void ckSetup(const Api* a, CUresult r, const char* what);
 template <typename S>
 static inline CUstream slotStream(const Api* a, S &sl, CUevent after){
-    if(!sl.stream) ck(a, a->cuStreamCreate(&sl.stream, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+    if(!sl.stream){
+        // (kept only once made: a call that failed is tried again)
+        CUstream st = nullptr;
+        ckSetup(a, a->cuStreamCreate(&st, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+        sl.stream = st;
+    }
     if(after) ck(a, a->cuStreamWaitEvent(sl.stream, after, 0), "cuStreamWaitEvent");
     return sl.stream;
 }
@@ -433,14 +440,31 @@ static inline std::string lostWorkText(){
 
 // Thrown where a part of a read or a write cannot have its GPU buffers: need more bytes of GPU memory, with freeB free.
 // The call then makes room and works in smaller parts (see RoomTurn, freeOrKeep's idle, and the calls' "again"), and
-// fails with noMemoryText when that is not enough either. (In an unnamed namespace, as RoomTurn is: thrown and caught
-// within one source file, on the calling thread, and so no name of it is among the library's exports.)
+// fails with noMemoryText when that is not enough either. setup: what had no room was the call's setup (its streams and
+// events, see ckSetup), which smaller parts do not help: need and freeB 0. (In an unnamed namespace, as RoomTurn is:
+// thrown and caught within one source file, on the calling thread, and so no name of it is among the library's exports.)
 namespace {
 struct NoGpuMemory : Fail {
     uint64_t need, freeB;
-    NoGpuMemory(const uint64_t n, const uint64_t f) : Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory"), need(n), freeB(f) {}
+    bool setup, host;   // (host: what had no room was pinned host memory of the setup, see ckSetupHost)
+    NoGpuMemory(const uint64_t n, const uint64_t f, const bool s = false, const bool h = false)
+        : Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory"), need(n), freeB(f), setup(s), host(h) {}
 };
 }  // namespace
+
+// For a call's setup (its slots' streams, its events, a read's pinned check buffer): ck, but CUDA_ERROR_OUT_OF_MEMORY
+// throws NoGpuMemory(0, 0, true), which the call takes as a shortage (see setupWithRoom), not as an error of its own:
+// with 21 MiB free, 4 reads at once failed "cuStreamCreate: out of memory" in the sibling library cpp-tiff
+static inline void ckSetup(const Api* a, const CUresult r, const char* what){
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(0, 0, true);
+    ck(a, r, what);
+}
+// ckSetup for pinned host memory of the setup (cuMemHostAlloc): a shortage the same way (the library's kept pinned
+// buffers are freed with its GPU buffers), whose error names pinned host memory
+static inline void ckSetupHost(const Api* a, const CUresult r, const char* what){
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(0, 0, true, true);
+    ck(a, r, what);
+}
 
 // The device's free memory, as the driver gives it (0 when it does not say)
 static inline uint64_t freeGpuMemory(const Api* a){
@@ -857,16 +881,21 @@ struct CtxCall {
 // memory for something other than a part): what the part needs more, what is free, and what gives memory back.
 // several: a read of several regions. lent: the call had a GpuZarrScratch with keep false (in Python, a read into or a
 // write from PyTorch or CuPy memory, which the wrapper may run once more with memory from that library's allocator), and
-// lentBytes bytes lent (0: none).
+// lentBytes bytes lent (0: none). e.setup: the call's setup had no room (see setupWithRoom): "(M MiB of GPU memory free, for
+// its setup)"; e.host, its pinned host memory: "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)".
 static inline std::string noMemoryText(const char* what, const NoGpuMemory &e, const bool freed, const bool smallest, const bool several,
                                        const bool lent = false, const uint64_t lentBytes = 0){
     const bool read = !std::strcmp(what, "read");
-    std::string t = std::string(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this ")+what+" ("+std::to_string((e.need+((1 << 20)-1)) >> 20)+
-                    " MiB more needed, "+std::to_string(e.freeB >> 20)+" MiB free"+(smallest ? std::string(", for its smallest part") : std::string())+
+    std::string t = std::string(CPPZARR_GPU_ERROR_PREFIX)+(e.host ? "Not enough pinned host memory for this " : "Not enough GPU memory for this ")+what+" ("+
+                    (e.host ? std::string("cuMemHostAlloc, for its setup") : e.setup ? std::to_string(e.freeB >> 20)+" MiB of GPU memory free, for its setup"
+                             : std::to_string((e.need+((1 << 20)-1)) >> 20)+" MiB more needed, "+std::to_string(e.freeB >> 20)+" MiB free"+
+                               (smallest ? std::string(", for its smallest part") : std::string()))+
                     (lent && lentBytes ? ", "+std::to_string(lentBytes >> 20)+" MiB lent to it" : std::string())+"): ";
     t += freed ? "cpp-zarr freed its own kept GPU buffers first"
                : "cpp-zarr could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() "
                  "frees them between calls)";
+    if(e.host) return t+"; free host memory that other code holds or pins (pinned memory is also limited by the system's limit on "
+                        "locked memory)";
     if(lent) t += "; free GPU memory that other code holds (a caller that lends GPU memory to its calls, as the Python wrapper does from "
                   "PyTorch's or CuPy's allocator, can ask that allocator again for what this call needed)";
     else t += "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
@@ -874,6 +903,38 @@ static inline std::string noMemoryText(const char* what, const NoGpuMemory &e, c
     if(read && several) t += ", or read fewer regions at a time";
     if(!read) t += ", or write on the CPU from a copy of the data in host memory";
     return t;
+}
+
+// A call's setup (setup: making its streams and events with ckSetup, nothing of its own GPU work queued), short of GPU
+// memory as a part's buffers are, as the sibling library cpp-tiff's: when setup runs out of memory, what it made stays
+// (slots keep their streams for later calls), and room is made as for a part: the buffers of the call's own slots
+// (dropOwn) and the context's idle ones freed when no other call is under way there, else, once, a wait for the other
+// calls (turn, up to timeout) and then the frees; then setup runs once more, and if it still has no room the call fails
+// (noMemory set: it keeps no GPU buffer) with noMemoryText's setup text. Other errors of setup are thrown as they are.
+// what: "read" or "write"; several: a read of several regions; lent, lentBytes: as for noMemoryText.
+template <typename Setup, typename Drop>
+static void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &turn, const double timeout, const char* what,
+                          const bool several, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, bool &noMemory,
+                          const bool lent = false, const uint64_t lentBytes = 0){
+    try{ setup(); return; }
+    catch(const NoGpuMemory &e){ if(!e.setup) throw; }
+    if(freesNow(a, c)) dropOwn(dev);
+    freedIdle = freeOrKeep(a, c, dev, host, nullptr, nullptr, true);
+    if(!freedIdle && turn.wait(c, timeout)){
+        dropOwn(dev);
+        freedIdle = freeOrKeep(a, c, dev, host, nullptr, nullptr, true);
+    }
+    try{
+        setup();
+        turn.lowerGate();
+        return;
+    }
+    catch(const NoGpuMemory &e){
+        turn.lowerGate();
+        if(!e.setup) throw;
+    }
+    noMemory = true;
+    throw Fail(noMemoryText(what, NoGpuMemory(0, freeGpuMemory(a), true), freedIdle, false, several, lent, lentBytes));
 }
 
 // The seconds a GPU read or write waits for its own GPU work before it fails: CPPZARR_GPU_TIMEOUT (0: no limit), or

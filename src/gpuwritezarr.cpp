@@ -548,12 +548,13 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     // freeOrKeep)
     bool tookSlots = false;
     // The stream of slot i, which the write's work in that slot goes on (never on the caller's stream): the first time,
-    // it waits for the caller's work before the call (callerDone)
+    // it waits for the caller's work before the call (callerDone). Made as setup: short of GPU memory, NoGpuMemory (a
+    // part's, see beginPart; the slabs', see setupWithRoom)
     auto streamOf = [&](const size_t i){
         if(!slotUsed[i]){
-            slotUsed[i] = 1;
             queued = true;
             slotStream(a, *slots[i], callerDone);
+            slotUsed[i] = 1;
         }
         return slots[i]->stream;
     };
@@ -636,7 +637,12 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         ctxCall.enter(*cx);
         // (before anything else on the caller's stream, the only thing the write queues there: its slots' streams wait
         // for it, see timeout)
-        ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+        // (made as setup, short of GPU memory as a part is: see setupWithRoom)
+        setupWithRoom(a, *cx, [&](){
+            CUevent e = nullptr;
+            ckSetup(a, a->cuEventCreate(&e, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+            callerDone = e;
+        }, [](std::vector<uint64_t>&){}, turn, timeout, "write", false, laterDev, laterHost, freedIdle, noMemory, lending, lent.room());
         ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
         slots.push_back(&takeWriteSlot(*cx));
         slots.push_back(&takeWriteSlot(*cx));
@@ -772,6 +778,9 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                                  " MiB, through host memory: "+notOnGpu+")");
             uint64_t per = std::max<uint64_t>(1, std::min<uint64_t>(depth, (uint64_t(256) << 20)/std::max<uint64_t>(plane*ts, 1)));
             WriteSlot &sl = *slots[0];
+            // (its stream made as setup: see setupWithRoom)
+            setupWithRoom(a, *cx, [&](){ streamOf(0); }, [&](std::vector<uint64_t> &dev){ dropDevice(*slots[0], dev); dropDevice(*slots[1], dev); },
+                          turn, timeout, "write", false, laterDev, laterHost, freedIdle, noMemory, lending, lent.room());
             const CUstream s = streamOf(0);
             // (a slab is one chunk of the region's shape, k deep, with F order's storage order)
             std::vector<int64_t> g(geo);
@@ -986,7 +995,12 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         auto stageA = [&](Part &p, WriteSlot &sl){
             const double h0 = now();
             p.slot = &sl;
+            // (its stream and the events the host waits for, made as setup: short of GPU memory, NoGpuMemory before any of
+            // the part's work is queued, see beginPart)
             const CUstream s = streamOf(&sl == slots[0] ? 0 : 1);
+            for(int k = 0; k < 2; k++)
+                if(!p.ev[k]) ckSetup(a, a->cuEventCreate(&p.ev[k], prof ? 0x1 /* CU_EVENT_BLOCKING_SYNC */ : 0x1 | 0x2 /* and CU_EVENT_DISABLE_TIMING */),
+                                     "cuEventCreate");
             p.chunks.clear();
             for(int64_t f = p.f0; f < p.f1; f++) if(touched[(size_t)f] == 1) p.chunks.push_back(f);
             p.local.assign((size_t)(p.f1-p.f0), -1);
@@ -1536,6 +1550,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         // cut down before it would keep the write slow; see RoomTurn). None of them is begun.
         auto replan = [&](const size_t k){
             const int64_t f0 = parts[k].f0;
+            // (the events stage A made for the parts let go, none of whose work is queued: made again as they begin)
+            for(size_t i = k; i < parts.size(); i++) for(CUevent &e : parts[i].ev) if(e){ a->cuEventDestroy(e); e = nullptr; }
             parts.erase(parts.begin()+(std::ptrdiff_t)k, parts.end());
             int64_t s0 = f0;
             uint64_t acc = 0;
@@ -1621,7 +1637,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                     if(lent.room() > room && parts[k].lentNeed){ room = lent.room(); want = parts[k].lentNeed; }
                     if(want > 0 && room > 0 && room < want) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)room/(double)want*0.9));
                     cap = std::max<uint64_t>(cap, minPart);
-                    if(all > minPart && cutPart(k, cap)){
+                    // (not for its setup: a smaller part does not help it)
+                    if(!e.setup && all > minPart && cutPart(k, cap)){
                         partCap = cap;
                         continue;
                     }
@@ -1644,7 +1661,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                         }
                     }
                     noMemory = true;
-                    throw Fail(noMemoryText("write", NoGpuMemory(need, freeB), freedIdle, true, false, lending, lent.room()));
+                    throw Fail(noMemoryText("write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host), freedIdle, !e.setup, false, lending,
+                                             lent.room()));
                 }
             }
         };

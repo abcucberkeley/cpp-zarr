@@ -1194,7 +1194,13 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         ctxCall.enter(*cx);
         // (before anything else on the caller's stream, the only thing the read queues there: its slots' streams wait
         // for it, see timeout)
-        ck(a, a->cuEventCreate(&callerDone, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+        // (made as setup, short of GPU memory as a part is: see setupWithRoom)
+        setupWithRoom(a, *cx, [&](){
+            CUevent e = nullptr;
+            ckSetup(a, a->cuEventCreate(&e, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+            callerDone = e;
+        }, [](std::vector<uint64_t>&){}, turn, gpuTimeout(a, 30.0), "read", regionsIn.size() > 1, laterDev, laterHost, freedIdle, noMemory,
+           lending, lent.room());
         ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
         after = callerDone;
         // (the codecs the chunks are planned for: every one until nvCOMP has been asked for, then the
@@ -1269,7 +1275,10 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             }
             timeout = gpuTimeout(a, 30.0+(double)outAll/50e6);
         }
-        // A part's slot, taken for the read: its stream waits for after (the caller's work, or the fills) first
+        // A part's slot, taken for the read: its stream waits for after (the caller's work, or the fills) first. Its stream
+        // is made the first time, as setup: short of GPU memory with no part of the read in flight, room is made for it
+        // (setupWithRoom); with one in flight, the stream is left unmade and the read goes on tight in that part's slot
+        // (see the parts below)
         auto takePart = [&](Slot* prefer = nullptr){
             pending.emplace_back();
             Pending &q = pending.back();
@@ -1277,7 +1286,14 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             q.slot = prefer ? &takeSlotAgain(*cx, prefer) : &takeSlot(*cx);
             tookSlot = true;
             queued = true;
-            slotStream(a, *q.slot, after);
+            if(pending.size() > 1){
+                try{ slotStream(a, *q.slot, after); }
+                catch(const NoGpuMemory &e){ if(!e.setup) throw; }
+                return;
+            }
+            Slot* sl = q.slot;
+            setupWithRoom(a, *cx, [&](){ slotStream(a, *sl, after); }, [&](std::vector<uint64_t> &dev){ dropDevice(*sl, dev); }, turn, timeout,
+                          "read", nr > 1, laterDev, laterHost, freedIdle, noMemory, lending, lent.room());
         };
         // regions with chunks that were not found start as the fill value: on the stream of the first part's slot,
         // taken for them, and every part's slot's stream waits for them (a part places its chunks over a fill)
@@ -1440,6 +1456,33 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     pending.pop_front();
                 }
                 takePart(tight ? last : nullptr);
+                if(!pending.back().slot->stream){
+                    // (its slot's stream could not be made for want of GPU memory, beside a part in flight: as after a
+                    // part's first shortfall, the part before it ends and this one goes on in its slot, which has its
+                    // stream, one part in flight from now on; if another call took that slot meanwhile, room is made
+                    // for the stream as for a read's first, see takePart)
+                    Slot* prev = nullptr;
+                    while(pending.size() > 1){
+                        prev = pending.front().slot;
+                        finishPart(pending.front());
+                        pending.pop_front();
+                    }
+                    tight = true;
+                    bool swapped = false;
+                    if(prev){
+                        std::lock_guard<std::mutex> g(cx->m);
+                        if(!prev->busy && !prev->lost && !prev->dead){
+                            prev->busy = true;
+                            pending.back().slot->busy = false;
+                            pending.back().slot = prev;
+                            swapped = true;
+                        }
+                    }
+                    Slot* sl = pending.back().slot;
+                    if(swapped) slotStream(a, *sl, after);
+                    else setupWithRoom(a, *cx, [&](){ slotStream(a, *sl, after); }, [&](std::vector<uint64_t> &dev){ dropDevice(*sl, dev); }, turn,
+                                       timeout, "read", nr > 1, laterDev, laterHost, freedIdle, noMemory, lending, lent.room());
+                }
             }
             Pending &q = pending.back();
             Slot &slot = *q.slot;
@@ -1543,7 +1586,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                 if(lent.room() > room && pending.back().lentNeed){ room = lent.room(); want = pending.back().lentNeed; }
                 if(want > 0 && room > 0 && room < want) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)room/(double)want*0.9));
                 cap = std::max<uint64_t>(cap, minPart);
-                if(nc > 1 && all > minPart && cutPart(pi, cap)){
+                // (not for its setup: a smaller part does not help it)
+                if(!e.setup && nc > 1 && all > minPart && cutPart(pi, cap)){
                     partCap = cap;
                     return;
                 }
@@ -1565,7 +1609,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     }
                 }
                 noMemory = true;
-                throw Fail(noMemoryText("read", NoGpuMemory(need, freeB), freedIdle, true, nr > 1, lending, lent.room()));
+                throw Fail(noMemoryText("read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host), freedIdle, !e.setup, nr > 1, lending,
+                                         lent.room()));
             };
             // runs of the part's chunks in each file (gaps up to 64 KiB read too), laid out in the
             // staging buffer; a chunk's at becomes its place there
@@ -1877,6 +1922,12 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             // (where the part's buffers are: lent memory when they fit it, else the slot's own (kept), or the read's own;
             // see GpuZarrScratch)
             try{
+                // (the slot's pinned buffer for the part's checks, made the first time as setup: see ckSetup)
+                if(!slot.small){
+                    void* p = nullptr;
+                    ckSetupHost(a, a->cuMemHostAlloc(&p, 4096, 0), "cuMemHostAlloc");
+                    slot.small = static_cast<uint8_t*>(p);
+                }
                 const size_t decB = std::max<uint64_t>(decTotal, 16), workB = perCodec*NCodecs+16*NCodecs+64;
                 // (with GPUDirect Storage the stored bytes and tables stay in the slot's buffer, registered with cuFile)
                 const size_t lendNeed[4] = {cf ? 0 : (size_t)total, decB, workB, tempBytes};
@@ -1919,7 +1970,6 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             // (after a wait for its turn: its frees made and its part tried again, the gate let down)
             turn.lowerGate();
             queued = true;
-            if(!slot.small) ck(a, a->cuMemHostAlloc((void**)&slot.small, 4096, 0), "cuMemHostAlloc");
             const CUdeviceptr comp = q.bufs.p[0], dec = q.bufs.p[1], work = q.bufs.p[2];
             const CUdeviceptr checks = work+perCodec*NCodecs;
             if(prof) for(CUevent &e : q.ev) ck(a, a->cuEventCreate(&e, 0), "cuEventCreate");
