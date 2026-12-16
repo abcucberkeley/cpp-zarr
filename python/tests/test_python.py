@@ -2589,8 +2589,9 @@ wr._find_nvcomp = _nv
 lines = [(len(t.queue), len(t.flying)) for t in list(wr._lend_turns.values())]
 res['(a) refused, interrupt pending'] = {'got': g, 'kept': len(wr._kept_after_lost_work) - k0, 'lines': lines,
                                         'ok': g in ('KeyboardInterrupt',) and len(wr._kept_after_lost_work) == k0 and all(l == (0, 0) for l in lines)}
-# (d) errors naming a path that is not UTF-8 (bytes given to the bindings, which take them as std::string)
-bad = os.path.join(os.fsencode(tmp), b'no\xffne.zarr')
+# (d) errors naming a path that is not UTF-8 (bytes given to the bindings, which take them as std::string; joined by
+# hand: on Windows os.path.join decodes a bytes path as UTF-8 and raises UnicodeDecodeError itself)
+bad = os.fsencode(tmp) + os.sep.encode() + b'no\xffne.zarr'
 g1 = outcome(lambda: real_read([(bad, [0, 0, 0], [1, 1, 1], 1 << 30, '<u2', [1, 1, 1])], 'F'))
 g2 = outcome(lambda: wr.pybind11_convert_to_v3(bad))
 res['(d) not UTF-8'] = {'GPU binding': g1, 'CPU binding': g2,
