@@ -5886,18 +5886,20 @@ if mode == 'press':
            'errors': errs[:2]}
 elif mode == 'writes':
     # (8 threads, 3 writes of 32 MiB each from PyTorch tensors, with room for about two at once: its need measured by one
-    # write first, lent; FREE given: that room)
+    # write first, lent; FREE given, in bytes here: that room, so that both arms run at one level. Never below 64 MiB free:
+    # without nvCOMP a write needs about 24 KiB, and a fill to 2.5 times that is not a level the driver keeps)
     NT, N = 8, 3
     xs = [torch.as_tensor(x[:, :, 64 * (i % 4):64 * (i % 4) + 256].astype(np.int16), device='cuda') for i in range(NT)]
     q = os.path.join(tmp, f'press_w_{os.getpid()}')
     for _ in range(2):
         cppzarr.write_zarr(q + '_warm.zarr', xs[0], chunks=[64, 64, 64], cname='zstd', clevel=1)
     need = max([v[1] for k, v in wr._lend_hints.items() if k[0] == 'w'] or [0])
-    room = FREE * MiB if FREE else int(2.5 * need) if need else 2048 * MiB
+    room = FREE if FREE else max(int(2.5 * need), 64 * MiB) if need else 2048 * MiB
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
     cppzarr.gpu_release_buffers()
     blocks = raw_fill(room)
+    level = free()
     counts, errs, lock = [0, 0], [], threading.Lock()
     def writer(i):
         for k in range(N):
@@ -5923,7 +5925,7 @@ elif mode == 'writes':
                 right += np.array_equal(cppzarr.read_zarr(f'{q}_{i}_{k}.zarr'), xs[i].cpu().numpy())
             except Exception:
                 pass
-    res = {'ok': right, 'total': NT * N, 'room': room >> 20, 'need': need >> 20, 'secs': round(secs, 1), 'errors': errs[:2]}
+    res = {'ok': right, 'total': NT * N, 'room': room, 'free': level >> 20, 'need': need >> 10, 'secs': round(secs, 1), 'errors': errs[:2]}
 elif mode == 'small':
     # small reads (2 MiB out), their kind seen, with PyTorch's cache holding the room
     o = tout((128, 128, 64))
@@ -6032,7 +6034,8 @@ print(json.dumps(res))
                       f'{bk.get("ok")} {bk.get("by", "")} in {bk.get("secs")} s {bl.get("errors", "")}{bl.get("failed", "")}{bk.get("failed", "")}')
     rows['writes, room for about two'] = ('total' in wl and 'total' in wk and wl['ok'] >= wk['ok'] and wl['ok'] == wl['total'],
                                           f'lent {wl.get("ok")} of {wl.get("total")} in {wl.get("secs")} s, with CPPZARR_GPU_LEND=0 {wk.get("ok")} in '
-                                          f'{wk.get("secs")} s ({wl.get("room")} MiB free, a write needed {wl.get("need")}) {wl.get("errors", "")}'
+                                          f'{wk.get("secs")} s (lent at {wl.get("free")} MiB free, CPPZARR_GPU_LEND=0 at {wk.get("free")}; a write needed '
+                                          f'{wl.get("need")} KiB) {wl.get("errors", "")}'
                                           f'{wk.get("errors", "")}{wl.get("failed", "")}{wk.get("failed", "")}')
     good = True
     for name, (ok, why) in rows.items():
