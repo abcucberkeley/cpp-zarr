@@ -596,7 +596,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         }
         slots.clear();
         // (the buffers the write made for itself go with the ones it outgrew: while work that may still use them may run, a
-        // slot is set aside, and freeOrKeep keeps them in the context's list until no slot is)
+        // slot of the context is set aside, and freeOrKeep keeps them in the context's list until no slot is)
         dropMine(0);
         dropMine(1);
         // (after a failure for want of GPU memory, with the idle slots' GPU buffers when they are freed now)
@@ -621,7 +621,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         // (a stream that is being captured into a CUDA graph, or the legacy default stream beside such a capture of a
         // stream that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
         checkCallerStream(a, (CUstream)stream, "write");
-        // (fails at once while the work of an earlier call that timed out may still run: see lostWorkPendingLocked)
+        // (fails at once while the work of an earlier call that timed out may still run in this context: see
+        // lostWorkPendingLocked)
         cx = &context(a, ctx);
         // (while another call in the context waits for its turn for want of GPU memory, this one waits for it first, up to
         // its own time limit, that of its GPU work: CPPZARR_GPU_TIMEOUT, by default 30 s and 1 s per 50 MB of its data; see
@@ -844,7 +845,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                         }
                     }
                     noMemory = true;
-                    throw Fail(noMemoryText("write", e, freedIdle, true, false, lending, lent.room()));
+                    throw Fail(noMemoryText(a, cx, "write", e, freedIdle, true, false, lending, lent.room()));
                 }
             }
             const CUdeviceptr din = v.p[0], unc = v.p[1], work = v.p[2];
@@ -1661,7 +1662,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                         }
                     }
                     noMemory = true;
-                    throw Fail(noMemoryText("write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host), freedIdle, !e.setup, false, lending,
+                    throw Fail(noMemoryText(a, cx, "write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host), freedIdle, !e.setup, false, lending,
                                              lent.room()));
                 }
             }
@@ -1716,7 +1717,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     catch(const NoGpuMemory &e){
         // (GPU memory for something other than a part's buffers, which smaller parts do not help)
         noMemory = true;
-        std::string err = noMemoryText("write", e, freedIdle, false, false, lending, lent.room());
+        std::string err = noMemoryText(a, cx, "write", e, freedIdle, false, false, lending, lent.room());
         release();
         err = gpuCallError(err, lostWhy);
         if(!lostWhy.empty()) err += " (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAsideCount)+" of its 2 sets of GPU buffers set aside)";

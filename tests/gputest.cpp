@@ -1116,8 +1116,8 @@ int main(int argc, char** argv){
         }
         // A set-aside slot whose stream cannot be queried (a sticky CUDA error of its context, or a stream captured
         // into a graph: here a stand-in driver table whose cuStreamQuery fails with CUDA_ERROR_ILLEGAL_ADDRESS) is no
-        // longer counted as set aside, so that it holds up no free elsewhere, and is never used again; a slot set aside
-        // in a context found reset is not counted either
+        // longer counted as set aside, so that it holds up no free in its context, and is never used again; a slot set
+        // aside in a context found reset is not counted either
         {
             total++;
             Api fake;
@@ -1128,7 +1128,7 @@ int main(int argc, char** argv){
             sl.stream = (CUstream)(uintptr_t)0x1000;
             sl.busy = true;
             setAside(&fake, c, sl);
-            const int counted = fake.lostSlots.load();
+            const int counted = c.lostCount.load();
             const bool pending = lostWorkPendingLocked(&fake, c);
             const bool taken = &takeSlot(c) == &sl;
             Ctx stale;
@@ -1136,10 +1136,10 @@ int main(int argc, char** argv){
             stale.writeSlots.emplace_back(new WriteSlot());
             stale.writeSlots.back()->busy = true;
             setAside(&fake, stale, *stale.writeSlots.back());
-            const bool ok = counted == 1 && !pending && sl.dead && !sl.lost && fake.lostSlots.load() == 0 && !taken &&
-                            stale.writeSlots.back()->dead && !stale.writeSlots.back()->lost && fake.lostSlots.load() == 0;
+            const bool ok = counted == 1 && !pending && sl.dead && !sl.lost && c.lostCount.load() == 0 && !taken &&
+                            stale.writeSlots.back()->dead && !stale.writeSlots.back()->lost && stale.lostCount.load() == 0;
             if(!ok){ printf("FAIL  a set-aside slot whose stream query fails: counted %d, pending %d, dead %d, lost %d, now %d, taken again %d\n",
-                            counted, (int)pending, (int)sl.dead, (int)sl.lost, fake.lostSlots.load(), (int)taken); failures++; }
+                            counted, (int)pending, (int)sl.dead, (int)sl.lost, c.lostCount.load(), (int)taken); failures++; }
             else printf("ok    a set-aside slot whose stream query fails is dead, not counted, and not taken again; one of a reset context is not counted\n");
         }
         // After an error, a call waits for its slots' streams; when that wait fails (here a stand-in driver table whose
@@ -1171,9 +1171,9 @@ int main(int argc, char** argv){
         }
         // A context's lock held by another call's frees at its end (freeOrKeep holds it through cuMemFree and
         // cuMemFreeHost, which wait for the GPU's work; here a thread that holds it, standing in for them) holds up no
-        // call's start on any GPU: with a slot set aside elsewhere (here counted by hand: the frees' context has none,
-        // as setting one aside needs its lock), the check of set-aside work passes over contexts with none, where it
-        // waited for each one's lock holding the contexts' lock (every call's context() then waited for those frees);
+        // call's start in it: the check of set-aside work passes over a context with none (the frees' context has none,
+        // as setting one aside needs its lock), where through 78127cc it waited for each one's lock holding the
+        // contexts' lock (every call's context() then waited for those frees);
         // and an end-of-call free in that context only tries its lock: with nothing of its own to free it returns at
         // once, and with a buffer of its own it lets the contexts' lock go before waiting for that context's lock, so
         // that a call's start meanwhile does not wait. (Through 78127cc each of these waited until the lock was let go.)
@@ -1197,19 +1197,17 @@ int main(int argc, char** argv){
             };
             auto letGo = [&](){ state = 2; holder.join(); };
             auto since = [](std::chrono::steady_clock::time_point t0){ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
-            // (a slot set aside in another context)
+            // (a call's start in that context)
             total++;
             hold();
-            A->lostSlots++;
             auto t0 = std::chrono::steady_clock::now();
             std::string err;
             try{ context(A, cur); }
             catch(const std::exception &e){ err = e.what(); }
             double sec = since(t0);
-            A->lostSlots--;
             letGo();
-            if(sec > 0.1 || !err.empty()){ printf("FAIL  a call's start with a slot set aside elsewhere, while a context's frees hold its lock: %.3f s %s\n", sec, err.c_str()); failures++; }
-            else printf("ok    a call's start with a slot set aside elsewhere does not wait for a context whose frees hold its lock (%.4f s)\n", sec);
+            if(sec > 0.1 || !err.empty()){ printf("FAIL  a call's start in a context whose frees hold its lock: %.3f s %s\n", sec, err.c_str()); failures++; }
+            else printf("ok    a call's start in a context whose frees hold its lock does not wait for them (%.4f s)\n", sec);
             // (an end-of-call free with nothing of its own)
             total++;
             hold();
@@ -1441,12 +1439,13 @@ int main(int argc, char** argv){
                 total++;
                 CUcontext cur = nullptr;
                 ck(A->cuCtxGetCurrent(&cur), "cuCtxGetCurrent");
-                int lost = 0;
+                int lost = 0, counted = 0;
                 {
                     Ctx &cx = context(A, cur);
                     std::lock_guard<std::mutex> g(cx.m);
                     for(auto &sl : cx.slots) lost += sl->lost;
                     for(auto &sl : cx.writeSlots) lost += sl->lost;
+                    counted = cx.lostCount.load();
                 }
                 gpuReleaseBuffers();
                 size_t kept = 0;
@@ -1457,7 +1456,7 @@ int main(int argc, char** argv){
                     for(auto &sl : cx.writeSlots) kept += sl->dinBytes+sl->uncBytes;
                     kept += cx.laterDev.size()+cx.laterHost.size();
                 }
-                if(lost || kept || A->lostSlots.load()){ printf("FAIL  after the kernel: %d slots aside, %zu bytes kept after gpuReleaseBuffers\n", lost, kept); failures++; }
+                if(lost || kept || counted){ printf("FAIL  after the kernel: %d slots aside, %zu bytes kept after gpuReleaseBuffers\n", lost, kept); failures++; }
                 else printf("ok    after the kernel no slot is set aside, and gpuReleaseBuffers frees every buffer\n");
             }
             for(CUdeviceptr p : keptOuts) A->cuMemFree(p);

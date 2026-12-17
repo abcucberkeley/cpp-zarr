@@ -114,9 +114,6 @@ struct Api {
     int nvcompMajor = 0;
     // (whether the warning about a CPPZARR_GPU_TIMEOUT that is not a number was given: once a process)
     mutable std::atomic<bool> timeoutWarned{false};
-    // (the slots set aside in every context, whose GPU work may still run: see lostWorkPendingLocked; changed under
-    // their context's lock)
-    mutable std::atomic<int> lostSlots{0};
     // (the GPU reads and writes under way in the process: gpuReleaseBuffers frees nothing while there is one. Each
     // context counts its own for the frees a call makes, see Ctx's inFlight)
     mutable std::atomic<int> callsInFlight{0};

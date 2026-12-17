@@ -73,8 +73,10 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # still write into out: out (or the array made for gpu=True) is then kept for the life of the
     # process, and must not be reused; so is any GPU memory the read borrowed. An interrupt (KeyboardInterrupt) as a GPU
     # read returns keeps nothing more when the read had ended; it keeps out and the memory borrowed when the read said
-    # its work may still run, or when the interrupt came as the read began, before it could say how it ended. Until that work ends, GPU reads and writes begun after it fail at
-    # once (see GpuError); the work is on the library's own streams, so other work on stream goes on.
+    # its work may still run, or when the interrupt came as the read began, before it could say how it ended. Until that work ends, GPU reads and writes on that GPU begun after it
+    # fail at once (see GpuError), and those on other GPUs go on; the work is on the library's own streams, so other
+    # work on stream goes on. Read such a file on the CPU, not on another GPU: data that made one GPU hang would hang
+    # the next one as well.
     # A GPU read into a PyTorch tensor or a CuPy array borrows its GPU buffers from that library's allocator for the
     # length of the call (CPPZARR_GPU_LEND=0: the library's own, kept between calls; see _Lend and README.md).
     # GPU reads run beside CUDA graph captures (torch.cuda.graph, CuPy's begin_capture) in any thread and leave
@@ -1825,9 +1827,10 @@ class GpuError(RuntimeError):
     path could not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork()
     after the parent used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU
     work not finished within CPPZARR_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier
-    call that timed out still running ("the GPU is still running the work of an earlier call that timed out, so GPU
-    reads and writes cannot run until it ends": such calls fail at once, touching no GPU memory, until it ends; if it
-    never does, only a new process frees the GPU path), CPPZARR_GPU_STRICT=1 with nvCOMP not usable (a CUDA 13 build on an unsupported GPU
+    call that timed out still running on that GPU ("the GPU is still running the work of an earlier call that timed
+    out, so GPU reads and writes cannot run until it ends": such calls on that GPU fail at once, touching no GPU
+    memory, until it ends, while those on other GPUs go on; if it never does, only a new process frees that GPU's
+    path), CPPZARR_GPU_STRICT=1 with nvCOMP not usable (a CUDA 13 build on an unsupported GPU
     or driver among them), a stream that cannot be followed beside a CUDA graph capture (the stream being captured, or
     the legacy default stream while a stream that is not non-blocking is being captured, a read's default stream, out's
     library's current one, among them; for a write, also the data's library's current stream being captured, as inside
@@ -2739,9 +2742,9 @@ def gpu_release_buffers():
     # cupy.cuda.runtime.deviceReset() resets it, the next call makes new ones by itself.) The buffers of a
     # call whose GPU work may still run (an error that says "its work may still write into out" or "read
     # the data") are not freed until that work has ended, and the outputs and data such a call used are
-    # kept for the life of the process; while that work may run, or when another GPU read or write is under way in
-    # another thread as this is called, this frees nothing and returns at once (a GPU read or write that starts while
-    # this frees waits for it).
+    # kept for the life of the process; while that work may run this leaves that GPU's buffers as they are and frees
+    # the other GPUs'; when another GPU read or write is under way in another thread as this is called, it frees
+    # nothing and returns at once (a GPU read or write that starts while this frees waits for it).
     pybind11_gpu_release_buffers()
 
 

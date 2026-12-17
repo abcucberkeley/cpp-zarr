@@ -313,10 +313,22 @@ with one such kernel queued, as for a read without nvCOMP, they did not wait, no
 Afterwards the driver ran that stream's work on another channel, and later calls did not hold the legacy default
 stream up. A program that makes only CUDA driver calls behaves the same; the CUDA driver API (12.9) has no call to
 see or choose the channel, and which sequences lead to it is not established.) After such an error, GPU reads and
-writes on any GPU of the process begun after the failed call returned fail at once, touching no GPU memory,
+writes on that GPU (in its CUDA context: PyTorch, CuPy and MATLAB use one for each GPU) begun after the failed call
+returned fail at once, touching no GPU memory,
 with a message containing "the GPU is still running the work of an earlier call that timed out, so GPU reads
 and writes cannot run until it ends" until that work ends, and then work again (and `gpu_release_buffers()`
-frees nothing meanwhile); if that work never ends (a hung kernel) only restarting the process (in MATLAB, `reset(gpuDevice)`) frees the GPU path again. The time
+frees nothing on that GPU meanwhile); if that work never ends (a hung kernel) only restarting the process frees that
+GPU's path again: a reset of the GPU's context waits for that work as well (so MATLAB's `reset(gpuDevice)` does not
+return while a kernel hangs; the sibling library cpp-tiff measured it returning 0.2 s after kernels of 8, 25 and 60 s
+ended). Reads and writes on the process's other GPUs go on meanwhile: they set their GPU up, free their buffers and
+take their usual time; so do calls in another CUDA context of the same GPU, about half as fast, as the two share it
+(measured on two A100s with NVIDIA's driver 580.95: no CUDA call of a read or write waited there). Through 1.9.0 they
+failed too. What does wait for that work, whoever asks, is a free of that GPU's own memory (memory PyTorch's or CuPy's
+pools give back to the driver included) and the tearing down of a CUDA context, on any GPU; cpp-zarr does neither.
+So `torch.cuda.empty_cache()`, which gives back every GPU's cache, waits as well (cpp-tiff measured 96 s, until a
+kernel on the other GPU ended, and `torch.cuda.memory_reserved()` waited behind it): while a GPU is stuck, use
+`cupy.get_default_memory_pool().free_all_blocks()` with the device you need current, or free nothing. A file whose
+data made the GPU hang would hang the next GPU as well: read it on the CPU. The time
 limit bounds the wait for the call's own GPU work, not the caller's work queued on the stream before the
 call, CUDA's setup on a process's first GPU call (first allocations, and loading the kernels, which waits for
 any kernel then running in that CUDA context: on an A100, CUDA calls of the process's other threads, copies on any
@@ -325,13 +337,13 @@ GPUDirect Storage (nvidia-fs, or CPPZARR_GDS=1), the library's own copies, which
 fills the GPU, nor freeing, at a call's end, the buffers it outgrew, which waits for the other GPU work in its
 CUDA context (for PyTorch's, CuPy's and MATLAB's memory: on its GPU), the caller's own on other streams included
 (it is not done while another call is under way on that GPU, or the work of a call that timed out may run on
-any: the buffers are then kept for later; calls on that GPU that start meanwhile wait for it, those on other
+it: the buffers are then kept for later; calls on that GPU that start meanwhile wait for it, those on other
 GPUs do not). Each of a call's waits for its GPU work has a limit
 of its own, the host's work between them is not timed, and after an error the call waits for its GPU work
 once more, up to the limit.
 A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
 than compute capability 7.0, a CUDA error, too little GPU memory, a timeout, the work of an earlier call
-that timed out still running, CPPZARR_GPU_STRICT=1 without a usable nvCOMP, a child made by fork() after the parent used CUDA,
+that timed out still running on that GPU, CPPZARR_GPU_STRICT=1 without a usable nvCOMP, a child made by fork() after the parent used CUDA,
 a stream that cannot be followed beside a CUDA graph capture (below), a region beyond the GPU path's own size
 limits) raises `cppzarr.GpuError`, a RuntimeError whose message
 starts with "GPU: " (in MATLAB, the identifier zarr:gpuError): the same data may well read or write on the
@@ -458,9 +470,10 @@ use what those calls leave in PyTorch's or CuPy's cache and can fail for want of
 CPPZARR_GPU_LEND=0 in such a process, or lend the C++ calls memory of the same allocator (`GpuZarrScratch`). CPPZARR_KEEP_MB does not limit them (it is about
 host memory). `cppzarr.gpu_release_buffers()` frees them (in C++ gpuReleaseBuffers(), in
 MATLAB clearing parallelReadZarrGPU and parallelWriteZarrGPU), and the next call makes new ones;
-while the work of a call that timed out still runs, or when another GPU read or write is under way in
-another thread as it is called, it frees nothing and returns at once (its frees wait for the GPU's other
-work; a call that starts while it frees waits for it).
+when another GPU read or write is under way in another thread as it is called, it frees nothing and returns at
+once, and it leaves the buffers of a GPU on which the work of a call that timed out may still run as they are,
+freeing those of the other GPUs (its frees wait for the other GPU work in their own CUDA context; a call that
+starts while it frees waits for it).
 After a reset of the GPU's context (MATLAB's reset(gpuDevice), cudaDeviceReset, CuPy's
 cupy.cuda.runtime.deviceReset()), which frees them itself, the next call makes new ones too.
 A warm call, whose kept buffers are big enough or whose borrowed memory holds its buffers, does not ask the
@@ -505,7 +518,9 @@ however small the part (the same write worked with 1 GiB free). The library cann
 holds. For a call of PyTorch or CuPy memory the error says what the Python wrapper asked that library's allocator for,
 and what it got, when it ran the call once more; for others, memory that PyTorch's or CuPy's allocator caches counts as used until
 `torch.cuda.empty_cache()` or `cupy.get_default_memory_pool().free_all_blocks()` gives it back (in MATLAB, clearing
-gpuArrays that are no longer needed), which the error says; `gpu=True` reads also need the output array's memory,
+gpuArrays that are no longer needed), which the error says (while the work of a call that timed out may still run it
+leaves torch.cuda.empty_cache() out, and on that work's own GPU both: see "its work may still write into out" above);
+`gpu=True` reads also need the output array's memory,
 which CuPy makes before the read. Two failures on a nearly full device in a process whose GPU calls have not yet run
 (nothing warmed) come before these steps: nvCOMP's own start-up allocation ("nvCOMP could not start decompressing
 (status 1000, ...)") and "cuLaunchKernel: out of memory"; make a process's first GPU calls with memory to spare.

@@ -15,8 +15,8 @@ C order, NumPy's data types and bfloat16; GPU memory reads and writes on Linux. 
 - Ships: the PyPI package `cpp-zarr` (import `cppzarr`); the C++ library `libcppZarr` with its headers; the MATLAB MEX
   functions `parallelReadZarr`, `parallelWriteZarr`, `createZarrFile`, `convertZarrToV3` (release archives), and
   `parallelReadZarrGPU`, `parallelWriteZarrGPU` (built from source only).
-- Runs on: Python 3.9 to 3.15; Linux x86-64 (glibc 2.26 or newer), macOS 13 or newer on Apple silicon, Windows 10
-  or newer. Needs: nothing; MATLAB for the MEX files; a GPU is optional.
+- Runs on: Python 3.9 to 3.15; Linux x86-64 (glibc 2.26+), macOS 13+ on Apple silicon, Windows 10+. Needs: nothing;
+  MATLAB for the MEX files; a GPU is optional.
 - Status: maintained. License: BSD-3-Clause (`LICENSE`; bundled code: `THIRD_PARTY_NOTICES.md`, `licenses/`).
   Docs: `README.md`. Its sibling for TIFF is `cpp-tiff`.
 
@@ -90,7 +90,7 @@ int main(){
 
 | Name | Effect |
 |---|---|
-| `CPPZARR_KEEP_MB` | host buffers kept between calls (default 1024, or 1/8 of the process's memory; `0`: none); `release_buffers()` frees them, `gpu_release_buffers()` the GPU's (not capped) |
+| `CPPZARR_KEEP_MB` | host buffers kept between calls (default 1024, or 1/8 of the process's memory; `0`: none), freed by `release_buffers()`; `gpu_release_buffers()` frees the GPU's (not capped) |
 | `CPPZARR_MADVISE_HUGEPAGE`, `CPPZARR_OUTPUTS`, `CPPZARR_OUTPUT_MIN_MB`, `CPPZARR_OUTPUT_KEEP` | huge pages, mapping and keeping of new read outputs (Linux; `README.md`) |
 | `CPPZARR_READ_AHEAD_MB`, `CPPZARR_READS`, `CPPZARR_READ_AHEAD_THREADS`, `CPPZARR_BATCH_READS_PER_THREAD` | read-ahead on network storage (Linux; `README.md`) |
 | `CPPZARR_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
@@ -100,7 +100,7 @@ int main(){
 | `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | a GPU read's parts: at least 32 MB, about 64 MB; a GPU write's (256); smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU reads' file threads (128); GPUDirect Storage (`src/gpureadzarr.h`) |
 | `CPPZARR_GPU_LEND` | `0`: no GPU call borrows from PyTorch or CuPy |
-| `CPPZARR_GPU_PROFILE` | `1`: print each GPU call's times and GPU buffer sizes (stderr) |
+| `CPPZARR_GPU_PROFILE` | `1`: each GPU call's times and GPU buffer sizes (stderr) |
 
 For measurements (comments in `src/parallelreadzarr.cpp`): `CPPZARR_OUTPUT_HUGE`, `CPPZARR_OUTPUT_JUDGE`,
 `CPPZARR_OUTPUT_MALLOC_FIRST`, `CPPZARR_READ_PIECE_MB`, `CPPZARR_READ_COLD`.
@@ -108,18 +108,18 @@ Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZA
 
 ### GPU
 
-- Optional, Linux only (Python, C++, MATLAB's `*GPU` functions). Needs an NVIDIA GPU of compute capability 7.0
-  (Volta) or newer and its driver; no CUDA toolkit. nvCOMP 5 or 6 (`gpu` extra) (de)compresses on the GPU; without
-  it the CPU does, and the first such call says so on stderr (MATLAB: `zarr:noNvcomp`). CuPy for `gpu=True`.
+- Optional, Linux only (Python, C++, MATLAB's `*GPU` functions). Needs an NVIDIA GPU (compute capability 7.0,
+  Volta, or newer) and its driver; no CUDA toolkit. nvCOMP 5 or 6 (`gpu` extra) (de)compresses on the GPU; without
+  it the CPU does; the first such call says so on stderr (MATLAB: `zarr:noNvcomp`). CuPy for `gpu=True`.
 - Check it: `python -c "import cppzarr; print(cppzarr.gpu_available(), cppzarr.gpu_nvcomp_version())"`: `(True, '')`
   or `(False, why)`, then `(version, '')` or `(None, why)`. Without a usable GPU, GPU reads and writes raise
   `cppzarr.GpuError`; `gpu=True` without CuPy raises a plain `Exception`.
-- The device is the memory's (`out=`, the data), or CuPy's current one for `gpu=True`. A `GpuError`
-  ("GPU: ...") whose `work_may_still_run` is true: never reuse `out` or the data. A child forked after its parent
-  used CUDA (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
-- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread and leave them valid; one given the
-  capturing stream, or the legacy stream while a blocking stream is captured (CuPy's `Stream()`), raises `GpuError`.
-  Given no stream, a call uses out's or the data's library's current one: in `torch.cuda.graph` on its thread it fails.
+- The device is the memory's (`out=`, the data), or CuPy's current one for `gpu=True`. After a `GpuError` ("GPU: ...")
+  whose `work_may_still_run` is true, never reuse `out` or the data. A child forked after its parent used CUDA
+  (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
+- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread, leaving them valid; given the capturing
+  stream, or the legacy one while a blocking stream (CuPy's `Stream()`) is captured, a call raises `GpuError`. Its
+  default stream is out's or the data's library's current one: in `torch.cuda.graph` on its thread it fails.
 - A call borrows GPU buffers from PyTorch's or CuPy's allocator (its memory's, or one the process uses on its GPU);
   else, or `CPPZARR_GPU_LEND=0`, it keeps its own (1.1 GiB after 1 GiB read). Short of memory, calls wait their turn
   and work in smaller parts, then raise `GpuError`.
@@ -164,8 +164,8 @@ cmake --build build --parallel 8                     # ~45 s on 8 cores, 0.6 GB 
 cmake --install build --prefix install               # the library in install's lib, headers in its include
 ```
 
-`pip install python/` from a clone fails on Linux (its setup.py runs CMake in `python/`, which has no
-CMakeLists.txt). Build the module as CI does, against the `install` folder (Linux; macOS and Windows: tests.yml):
+`pip install python/` fails in a clone on Linux (its setup.py runs CMake in `python/`, which has no CMakeLists.txt).
+Build the module as CI does, against `install` (Linux; macOS and Windows: tests.yml):
 
 ```sh
 python -m pip install numpy pybind11 ml_dtypes
@@ -181,7 +181,7 @@ need an install with `lib64` at the path their first lines name (and patchelf on
 ### Test
 
 ```sh
-# the arrays of other writers the tests read, with CI's pins (Python 3.11 or newer; network; seconds)
+# the arrays of other writers the tests read, with CI's pins (Python 3.11+; network; seconds)
 python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"') && python tests/make_test_arrays.py
 export CPPZARR_REQUIRE_TEST_ARRAYS=1                    # as CI: fail, not skip, without them
 ctest --test-dir build --output-on-failure              # ~25 s on 24 cores, 1 GB; writes in build/ (~6 min on network storage)
@@ -189,14 +189,14 @@ PYTHONPATH=python python python/tests/test_python.py    # ~35 s on 24 cores; end
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, `nvcomp_*` (Linux; without a GPU they pass as skipped),
-  `winhandles`, `winextended` (Windows). MATLAB (a licence; CI: R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests
-  PASSED".
+- CTest: `roundtrip`, `gpuslots` (every system); `gpu`, `gpucapture`, `gpulend`, `gpulost`, `gpuwrite`, `nvcomp_*`
+  (Linux; with no GPU they pass as skipped); `winhandles`, `winextended` (Windows). MATLAB (a licence; CI: R2024b):
+  ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
 - No linter or formatter. Before a commit: the C++ and Python tests pass, and the MATLAB tests for changes under `mexSrc/`.
 
 ### Tests that CI does not run
 
-CI has no GPU, so these skip there. They need Linux, an NVIDIA GPU (7.0 or newer), its driver, and in a clone:
+CI has no GPU: these skip there. They need Linux, an NVIDIA GPU (7.0+), its driver, and in a clone:
 
 ```sh
 python -m pip install "nvidia-libnvcomp-cu12>=5,<7" "cupy-cuda12x[ctk]" torch   # torch: PyPI's Linux wheels have CUDA
@@ -207,7 +207,7 @@ export CPPZARR_TEST_NVCOMP_VERSION=6.1 CPPZARR_GPU_STRICT=1   # 6.1: the major.m
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~8 min, with build/ on network storage) |
+| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~9 min; build/ on network storage) |
 | Python GPU part of the suite | CuPy; PyTorch with CUDA for its PyTorch, memory and lending checks (else skipped) | the Python test line above |
 | GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | MATLAB GPU sections of test_matlab.m | Parallel Computing Toolbox | the MATLAB line under "Test" |

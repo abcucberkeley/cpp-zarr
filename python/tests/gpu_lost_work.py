@@ -16,6 +16,15 @@
 # (vi)  with lending (CPPZARR_GPU_LEND not 0): the GPU memory CuPy's pool lent the read of (i) is kept with its out, and
 #       the pool gives another block for that size on S; nothing is lent until a GPU call has worked again, and after
 #       read 3 the next read on S is lent again.
+# (vii) with two GPUs visible (skipped with one), twice: as the process lends, then with CPPZARR_GPU_LEND=0: while a
+#       read's work is set aside on GPU 0 (CPPZARR_GPU_TIMEOUT=3), reads and writes there fail at once, and those on
+#       GPU 1 (zstd 4 MiB, 128 MiB and 192 MiB reads, an lz4 128 MiB read and a zstd 128 MiB write, into CuPy arrays,
+#       and a zstd read into a PyTorch tensor where PyTorch is there) give the right data with the kernel still
+#       running; GPU 1 is still lent to (its second 128 MiB read takes a block) while GPU 0 is not;
+#       gpu_release_buffers() frees GPU 1's kept buffers (with CPPZARR_GPU_LEND=0: all but 100 MiB, under 2 s) and
+#       leaves GPU 0's free memory as it was (within 2 MiB); the refused reads wrote nothing; once the kernel has ended
+#       GPU 0 works again; GPU 1's warm calls take 0.7 to 1.3 times their time after the kernel. Every call runs on a
+#       thread with its device current and 120 s to return. Work set aside holds up its own GPU (CUDA context) only.
 # (iii) and (iv) run on slots that the phases before made: the caller's copy on the legacy default stream can wait
 # behind the kernels of a slot's stream that the driver runs on that stream's hardware channel, as it did on an A100
 # for a slot first used while another was in use (see README).
@@ -293,6 +302,171 @@ for nth in (1, 2):
     r5, r20, right = (int(v) for v in line[0].split()[1:])
     check(r20 - r5 < 256 and right == 1, f"(v) reads decoded on the host from {nth} thread(s), CPPZARR_KEEP_MB=64: resident memory "
                                          f"{r5} MiB after the 5th read, {r20} MiB after the 20th, the data {'right' if right else 'wrong'}")
+
+# (vii) two GPUs: work set aside on GPU 0 holds up GPU 0 only
+if cupy.cuda.runtime.getDeviceCount() < 2:
+    print('note  (vii) skipped: it needs two GPUs', flush=True)
+else:
+    import statistics
+    try:
+        import torch
+        torch_on = torch.cuda.is_available() and torch.cuda.device_count() > 1
+    except ImportError:
+        torch_on = False
+    MiB = 1 << 20
+    D0, D1 = cupy.cuda.Device(0), cupy.cuda.Device(1)
+    p4 = os.path.join(d, 'big_lz4.zarr')
+    cppzarr.write_zarr(p4, big, cname='lz4', chunks=[64, 64, 64])
+
+    def on(dev, f, limit=120):
+        # f() on a thread with dev current: (seconds, error or ''); a call that does not return in limit s ends the test
+        box = {}
+
+        def run():
+            with dev:
+                box['dt'], box['m'] = attempt(f)
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(limit)
+        if th.is_alive():
+            check(False, f"(vii) a call did not return within {limit} s")
+            os._exit(1)
+        return box['dt'], box['m']
+
+    def free_on(dev):
+        with dev:
+            return cupy.cuda.runtime.memGetInfo()[0]
+
+    def gpu1_calls(tag, lend):
+        # GPU 1's reads and writes: whether all were right, whether its second 128 MiB read was lent a block, the warm
+        # calls' medians, and what a release gave back
+        with D1:
+            o_small = cupy.zeros(small.shape, small.dtype, order='F')
+            o_big = cupy.zeros(big.shape, big.dtype, order='F')
+            o_bigger = cupy.zeros(bigger.shape, bigger.dtype, order='F')
+            g1 = cupy.asarray(np.asfortranarray(big))
+            t1 = torch.empty(big.shape, dtype=torch.uint16, device='cuda:1') if torch_on else None
+            D1.synchronize()
+        pw = os.path.join(d, f'vii_{tag}.zarr')
+
+        def same(o, a):
+            return np.array_equal(o.get(order='A'), a)
+        ok = True
+        steps = [('zstd 4 MiB read', lambda: cppzarr.read_zarr(ps, out=o_small), lambda: same(o_small, small)),
+                 ('zstd 128 MiB read', lambda: cppzarr.read_zarr(pb, out=o_big), lambda: same(o_big, big)),
+                 ('lz4 128 MiB read', lambda: cppzarr.read_zarr(p4, out=o_big), lambda: same(o_big, big)),
+                 ('zstd 128 MiB write', lambda: cppzarr.write_zarr(pw, g1, cname='zstd', chunks=[64, 64, 64]),
+                  lambda: np.array_equal(cppzarr.read_zarr(pw), big)),
+                 ('zstd 192 MiB read', lambda: cppzarr.read_zarr(pg, out=o_bigger), lambda: same(o_bigger, bigger))]
+        if torch_on:
+            steps.append(('zstd 128 MiB read into a tensor', lambda: cppzarr.read_zarr(pb, out=t1, order='C'),
+                          lambda: np.array_equal(t1.cpu().numpy(), big)))
+        for name, f, right in steps:
+            dt, m = on(D1, f)
+            with D1:
+                D1.synchronize()
+                good = m == '' and right()
+            ok = ok and good
+            print(f"      (vii) {tag}: GPU 1 {name}: {dt:.4f} s, {'right' if good else m[:100] or 'WRONG'}", flush=True)
+        # (its second 128 MiB read: lent a block, when the process lends)
+        takes = []
+        _take = _w._Lend.take
+
+        def _counted(self, n):
+            r = _take(self, n)
+            takes.append((n, r))
+            return r
+        _w._Lend.take = _counted
+        try:
+            dt, m = on(D1, lambda: cppzarr.read_zarr(pb, out=o_big))
+        finally:
+            _w._Lend.take = _take
+        lent = m == '' and len(takes) >= 1 and all(r for _, r in takes)
+        warm = []
+        for f, n in ((lambda: cppzarr.read_zarr(ps, out=o_small), 20), (lambda: cppzarr.read_zarr(pb, out=o_big), 5),
+                     (lambda: cppzarr.read_zarr(p4, out=o_big), 5),
+                     (lambda: cppzarr.write_zarr(pw, g1, cname='zstd', chunks=[64, 64, 64]), 3)):
+            runs = [on(D1, f) for _ in range(n)]
+            ok = ok and all(m == '' for _, m in runs)
+            warm.append(statistics.median(dt for dt, _ in runs))
+        with D1:
+            D1.synchronize()
+        f_kept = free_on(D1)
+        with D1:
+            used = cupy.get_default_memory_pool().total_bytes()
+        dt_rel, _ = on(D1, cppzarr.gpu_release_buffers)
+        f_rel = free_on(D1)
+        del o_small, o_big, o_bigger, g1, t1
+        with D1:
+            cupy.get_default_memory_pool().free_all_blocks()
+        if torch_on:
+            torch.cuda.empty_cache()
+        return ok, lent, warm, (f_rel - f_kept, dt_rel, used)
+
+    for lend in (lending, False):
+        tag = 'lending' if lend else 'CPPZARR_GPU_LEND=0'
+        if lend:
+            os.environ.pop('CPPZARR_GPU_LEND', None)
+        else:
+            os.environ['CPPZARR_GPU_LEND'] = '0'
+        # (GPU 1 at ease first, with GPU 0 working: what a release gives back with nothing stuck, and the warm times)
+        with D0:
+            o1 = cupy.empty(big.shape, big.dtype, order='F')
+            o2 = cupy.zeros(small.shape, small.dtype, order='F')
+            g0 = cupy.asarray(np.asfortranarray(small))
+            D0.synchronize()
+        with D0:
+            start_spinner()
+        timeout(3)
+        dt, m = on(D0, lambda: cppzarr.read_zarr(pb, out=o1))
+        timeout(None)
+        check(2.5 < dt < 6 and 'may still write into out' in m, f"(vii) {tag}: GPU 0: read 1, timeout 3 s: {dt:.2f} s, {m[:100]}")
+        dt, m = on(D0, lambda: cppzarr.read_zarr(ps, out=o2))
+        check(dt < 0.1 and m.startswith(LOST) and 'may still' not in m, f"(vii) {tag}: GPU 0: read 2 right after: {dt:.3f} s, {m[:100]}")
+        f0 = free_on(D0)
+        ok1, lent1, warm1, (back1, rel1, used1) = gpu1_calls('stuck', lend)
+        with D0:
+            still = not spin_stream.done
+        check(ok1 and still, f"(vii) {tag}: GPU 1: its reads and writes, beside GPU 0's set-aside work, all gave the right data "
+                             f"(the kernel still running after: {still})")
+        if lend:
+            check(lent1 and 1 not in _w._lend_lost and 0 in _w._lend_lost,
+                  f"(vii) {tag}: GPU 1 is still lent to (its 128 MiB read took a block: {lent1}); GPU 0 is not: {sorted(_w._lend_lost)}")
+        dt, m = on(D0, lambda: cppzarr.read_zarr(ps, out=o2))
+        check(dt < 0.1 and m.startswith(LOST), f"(vii) {tag}: GPU 0: a read after GPU 1's calls still fails at once: {dt:.3f} s, {m[:100]}")
+        dt, m = on(D0, lambda: cppzarr.write_zarr(os.path.join(d, 'vii_w0.zarr'), g0, cname='zstd', chunks=[64, 64, 64]))
+        check(dt < 0.1 and m.startswith(LOST) and 'may still' not in m, f"(vii) {tag}: GPU 0: a write fails at once: {dt:.3f} s, {m[:120]}")
+        f0_now = free_on(D0)
+        check(abs(f0_now - f0) <= 2 * MiB, f"(vii) {tag}: GPU 0: GPU 1's calls and release left its memory alone ({f0 / MiB:.0f} MiB free "
+                                           f"before, {f0_now / MiB:.0f} now)")
+        with D0:
+            spin_stream.synchronize()
+        check(not bool(o2.any()), f"(vii) {tag}: GPU 0: the refused reads wrote nothing")
+        # (retried while the lost work runs, at most 2 minutes)
+        dt, m = on(D0, lambda: cppzarr.read_zarr(ps, out=o2))
+        t = time.perf_counter()
+        while m.startswith(LOST) and time.perf_counter() - t < 120:
+            time.sleep(0.5)
+            dt, m = on(D0, lambda: cppzarr.read_zarr(ps, out=o2))
+        with D0:
+            D0.synchronize()
+            right0 = np.array_equal(o2.get(order='A'), small)
+        check(m == '' and right0, f"(vii) {tag}: GPU 0: a read once the kernel and the lost work ended: {m[:100] or 'the data'}")
+        ok2, lent2, warm2, (back2, rel2, used2) = gpu1_calls('after', lend)
+        check(ok2, f"(vii) {tag}: GPU 1: the same calls with nothing stuck worked")
+        check(all(0.7 < a / b < 1.3 for a, b in zip(warm1, warm2)),
+              f"(vii) {tag}: GPU 1: its warm calls took their usual time beside the set-aside work (ms: " +
+              ', '.join(f'{a * 1e3:.2f}/{b * 1e3:.2f}' for a, b in zip(warm1, warm2)) + ")")
+        if not lend:
+            check(back1 >= back2 - 100 * MiB and back2 > 100 * MiB and rel1 < 2,
+                  f"(vii) {tag}: GPU 1: gpu_release_buffers() beside the set-aside work gave back {back1 / MiB:.0f} MiB in {rel1:.3f} s "
+                  f"(after it: {back2 / MiB:.0f} MiB)")
+        del o1, o2, g0
+        with D0:
+            cupy.get_default_memory_pool().free_all_blocks()
+    os.environ.pop('CPPZARR_GPU_LEND', None)
+    if not lending:
+        os.environ['CPPZARR_GPU_LEND'] = '0'
 
 print('GPU LOST WORK TESTS ' + ('PASSED' if not failures else f'FAILED ({failures})'), flush=True)
 sys.stdout.flush()

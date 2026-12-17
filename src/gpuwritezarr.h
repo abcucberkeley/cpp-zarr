@@ -42,8 +42,8 @@ bool gpuWriteAvailable(std::string &why);
 // (its GPU work did not finish within CPPZARR_GPU_TIMEOUT, "the GPU did not finish this write within
 // ...", or the wait for it ended in a CUDA error, "could not confirm that the GPU finished this write
 // ...") returns while that work may still read data: keep it alive and do not change or reuse it (the
-// write's GPU buffers in use are set aside until it has ended; until then GPU reads and writes fail
-// at once, as after a read's, see gpureadzarr.h). After any other error the write's GPU work has
+// write's GPU buffers in use are set aside until it has ended; until then GPU reads and writes in that
+// CUDA context fail at once, as after a read's, see gpureadzarr.h). After any other error the write's GPU work has
 // finished (each wait for it has a limit of its own, and after an error the write waits for it once
 // more, up to the limit).
 // CUDA graphs: as for reads (gpureadzarr.h). A write runs beside a stream capture in any thread and leaves it valid;

@@ -1148,7 +1148,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         }
         pending.clear();
         // (the buffers the read made for itself go with the ones it outgrew: while work that may still use them may run, a
-        // slot is set aside, and freeOrKeep keeps them in the context's list until no slot is)
+        // slot of the context is set aside, and freeOrKeep keeps them in the context's list until no slot is)
         dropMine(nullptr);
         // (after a failure for want of GPU memory, with the idle slots' GPU buffers when they are freed now)
         if(cx && tookSlot) freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, noMemory && lostWhy.empty());
@@ -1178,7 +1178,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
         // (a stream that is being captured into a CUDA graph, or the legacy default stream beside such a capture of a
         // stream that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
         checkCallerStream(a, (CUstream)stream, "read");
-        // (fails at once while the work of an earlier call that timed out may still run: see lostWorkPendingLocked)
+        // (fails at once while the work of an earlier call that timed out may still run in this context: see
+        // lostWorkPendingLocked)
         cx = &context(a, ctx);
         // (while another call in the context waits for its turn for want of GPU memory, this one waits for it first, up to
         // CPPZARR_GPU_TIMEOUT if set, else 30 s: its outputs, by which its own limit goes, are not looked at yet; see
@@ -1609,7 +1610,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     }
                 }
                 noMemory = true;
-                throw Fail(noMemoryText("read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host), freedIdle, !e.setup, nr > 1, lending,
+                throw Fail(noMemoryText(a, cx, "read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host), freedIdle, !e.setup, nr > 1, lending,
                                          lent.room()));
             };
             // runs of the part's chunks in each file (gaps up to 64 KiB read too), laid out in the
@@ -2089,7 +2090,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     catch(const NoGpuMemory &e){
         // (GPU memory for something other than a part's buffers, which smaller parts do not help)
         noMemory = true;
-        errString = noMemoryText("read", e, freedIdle, false, regionsIn.size() > 1, lending, lent.room());
+        errString = noMemoryText(a, cx, "read", e, freedIdle, false, regionsIn.size() > 1, lending, lent.room());
         fail();
         errString = gpuCallError(errString, lostWhy);
         if(callerDone) a->cuEventDestroy(callerDone);

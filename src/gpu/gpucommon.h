@@ -99,14 +99,15 @@ struct Ctx {
     int cc = 0;                      // (its device's compute capability, major * 10 + minor)
     CUstream copyStream = nullptr;   // (GDS reads: the stored bytes' copies to the host, on their own)
     std::mutex m;
-    // (its slots set aside, counted in Api's lostSlots too; changed under m alone, and read without it by every call's
-    // check, which so never waits for the lock of a context with none: such as one whose frees, which hold m, wait for
-    // its GPU work, see freeOrKeep; a context inside its frees has none, as setting a slot aside needs m)
+    // (its slots set aside, the only count of them: changed under m alone, and read without it by its own calls' check
+    // (context) and by freesNow, which so never wait for the lock of a context with none: such as one whose frees, which
+    // hold m, wait for its GPU work, see freeOrKeep; a context inside its frees has none, as setting a slot aside needs
+    // m. What holds this context's calls and frees back while that work may still run, and no other context's)
     std::atomic<int> lostCount{0};
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::unique_ptr<WriteSlot>> writeSlots;
-    // (buffers calls outgrew while a slot was set aside somewhere, GPU and pinned host memory: freed once none is; see
-    // freeOrKeep)
+    // (buffers calls outgrew while a slot of this context was set aside or another call was under way in it, GPU and
+    // pinned host memory: freed once neither is; see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
     // (the GPU reads and writes under way in the context (counted once they have passed its entry gate: CtxCall); those
     // of them that wait for the others to end, for want of GPU memory, with none of their own GPU work queued and their
@@ -114,7 +115,9 @@ struct Ctx {
     // held to its end; and the calls that hold the entry gate up: see freesNow, RoomTurn, roomGate. Per context: a free
     // waits for the GPU work of its own context alone, not of its device: measured on a V100 and a TITAN V, cuMemFree of
     // 64 MiB took 0.40 ms beside a kernel on another GPU, 0.37 ms beside one in another context of the same GPU, and 905
-    // and 1,620 ms beside one in its own; cuMemFreeHost alike; each made with its own context current)
+    // and 1,620 ms beside one in its own; cuMemFreeHost alike; each made with its own context current. Work set aside in
+    // a context holds up that context alone for the same reason (see context in gpucommon.cpp): on two A100s with driver
+    // 580.95 no call of a read or write waited in another context, of that GPU or another, for a kernel that did not end)
     std::atomic<int> inFlight{0}, waiting{0}, roomWanted{0};
     std::mutex roomTurn;
 };
@@ -125,10 +128,24 @@ struct Fail : std::runtime_error { using std::runtime_error::runtime_error; };
 void ck(const Api* a, CUresult r, const char* what);
 
 // The context's kernels and buffers (loading its kernels the first time, and again after the
-// context was reset or destroyed); c must be current
+// context was reset or destroyed); c must be current. First, under the contexts' lock, it fails (Fail with
+// lostWorkText) while the work of a slot set aside in c may still run (lostWorkPendingLocked): every GPU read and write
+// calls it before any allocation, free or queued work, since a free (cuMemFree, cuMemFreeHost) waits for the GPU work of
+// the context its memory was made in, whichever context is current, and that work may never end. Work set aside in
+// another context, on the same GPU or another, is not asked about and holds up nothing here: beside a kernel that did
+// not end in one context, the setup of another context, its kernels' load, its streams, events, allocations, copies,
+// kernels and frees took their usual time, in the primary context of another GPU and in a second context of the same
+// GPU, whose GPU work shared the GPU with the kernel and took about twice as long (two A100s, NVIDIA's driver 580.95).
+// What does wait for that kernel is a free of its own context's memory and the tearing down of a context: the library
+// frees a context's buffers only in that context's own calls and in releaseGpuBuffers, which leaves such a context
+// alone, and it never destroys or resets a context.
 Ctx& context(const Api* a, CUcontext c);
 
-// Frees the buffers of every context's slots that no read or write is using (gpuReleaseBuffers)
+// Frees the buffers of every context's slots that no read or write is using, and those calls outgrew
+// (gpuReleaseBuffers); frees nothing, and returns at once, while another GPU read or write is under way in the process
+// (before taking any lock). A context in which the work of a slot set aside may still run is left as it is, nothing of
+// it freed (a free there would wait for that work), and the other contexts are freed all the same; once that work has
+// ended, a later call frees that context too.
 void releaseGpuBuffers(const Api* a);
 
 // A read's or a write's slot of the context, free until it is given back (busy = false, under c.m)
@@ -385,15 +402,15 @@ static inline CUstream slotStream(const Api* a, S &sl, CUevent after){
 }
 
 // Sets a slot aside whose GPU work, on its own stream, may still run (under its context's lock): no call takes it, and
-// every GPU read and write fails at once until that work has ended (lostWorkPendingLocked), however long it runs
+// every GPU read and write in its context fails at once until that work has ended (lostWorkPendingLocked), however long
+// it runs; calls in other contexts go on
 template <typename S>
-static inline void setAside(const Api* a, Ctx &c, S &sl){
+static inline void setAside(const Api*, Ctx &c, S &sl){
     // (a slot of a context found reset meanwhile: its work went with the reset, and the slot is never used again)
     if(c.stale) sl.dead = true;
     else if(!sl.lost){
         sl.lost = true;
         c.lostCount++;
-        a->lostSlots++;
     }
     sl.busy = false;
 }
@@ -401,7 +418,7 @@ static inline void setAside(const Api* a, Ctx &c, S &sl){
 // Whether a set-aside slot's work may still run (its stream not idle); a slot whose work has ended goes back to use,
 // its buffers kept: never freed while the work may run, as a free waits for the GPU's work. A query that fails (a
 // sticky CUDA error of the context, or the stream captured into a graph) makes the slot dead: no longer set aside nor
-// counted, so that it holds up no free in other contexts, and never used again (every call in a context with a sticky
+// counted, so that it holds up no free in its context, and never used again (every call in a context with a sticky
 // error fails anyway). Under its context's lock.
 template <typename S>
 static inline bool stillLost(const Api* a, Ctx &c, S &sl){
@@ -416,15 +433,14 @@ static inline bool stillLost(const Api* a, Ctx &c, S &sl){
     }
     sl.lost = false;
     c.lostCount--;
-    a->lostSlots--;
     return false;
 }
 
 // Whether GPU work of an earlier call that timed out (a slot set aside) is still queued or running in c, under c's lock
 // (c's context current): its slots whose work has ended are put back to use first. Waits for nothing (cuStreamQuery).
-// Every GPU read and write asks it of every context first (context), before any allocation, free or queued work, and
+// Every GPU read and write asks it of its own context first (context), before any allocation, free or queued work, and
 // fails at once while it is: a free (cuMemFree, cuMemFreeHost) waits for the GPU work of its own context, which may
-// never end. (Process-wide for now, though a free waits for its own context's work alone: see Ctx's inFlight.)
+// never end.
 static inline bool lostWorkPendingLocked(const Api* a, Ctx &c){
     bool pending = false;
     for(auto &sl : c.slots) if(stillLost(a, c, *sl)) pending = true;
@@ -437,6 +453,10 @@ static inline std::string lostWorkText(){
     return "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes cannot run until "
            "it ends (see CPPZARR_GPU_TIMEOUT)";
 }
+
+// Whether a slot of c is set aside (its work may still run, or has ended and no call has looked since): one atomic
+// load, a hint unless made under c's lock
+static inline bool setAsideIn(const Ctx &c){ return c.lostCount.load() > 0; }
 
 // Thrown where a part of a read or a write cannot have its GPU buffers: need more bytes of GPU memory, with freeB free.
 // The call then makes room and works in smaller parts (see RoomTurn, freeOrKeep's idle, and the calls' "again"), and
@@ -556,17 +576,19 @@ static inline void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
     s.dinBytes = s.uncBytes = s.compBytes = s.workBytes = s.tempBytes = s.dopsBytes = s.packedBytes = 0;
 }
 
-// Whether freeOrKeep would free now in context c: no slot is set aside anywhere and no other call is under way in c
+// Whether freeOrKeep would free now in context c: no slot of c is set aside and no other call is under way in c
 // (calls that wait for the others' end for want of GPU memory do not count: see RoomTurn; calls in other contexts do
-// not either: c's frees wait for c's own GPU work alone, see Ctx's inFlight). (Only a hint, unless made under ctxMutex.)
-static inline bool freesNow(const Api* a, const Ctx &c){
-    return a->lostSlots.load() <= 0 && c.inFlight.load()-c.waiting.load() <= 1;
+// not either: c's frees wait for c's own GPU work alone, see Ctx's inFlight; nor does a slot set aside in another
+// context, for the same reason). (Only a hint, unless made under ctxMutex.)
+static inline bool freesNow(const Api*, const Ctx &c){
+    return !setAsideIn(c) && c.inFlight.load()-c.waiting.load() <= 1;
 }
 
 // At a call's end, once its GPU work has ended or its slots are set aside: the buffers it let go (dev, host) freed,
-// with those c kept before, unless a slot is set aside anywhere or another call is under way in c (a free waits for
+// with those c kept before, unless a slot of c is set aside or another call is under way in c (a free waits for
 // the GPU work of c, theirs too, which may be stuck: then they are kept in c, and freed by a later call in c that ends alone
-// with none set aside, or by gpuReleaseBuffers). The check is made under the contexts' lock (Api's ctxMutex), which
+// with none set aside there, or by gpuReleaseBuffers). Slots set aside in other contexts do not matter: their work is
+// not waited for here. The check is made under the contexts' lock (Api's ctxMutex), which
 // every call takes in context() before any of its GPU work, and c's lock, which is held through the frees: a call in
 // c that starts meanwhile waits for a slot (takeSlot, takeWriteSlot) until the frees are done, before it queues work
 // on one, while calls on other GPUs go on (ctxMutex is let go before the frees, which wait for c's work alone). (A
@@ -858,7 +880,8 @@ static inline double gateSeconds(const double own, const double dflt){
 }
 
 // A GPU read or write counted as under way in its context (Ctx's inFlight), from enter to its end. Order at a call's
-// entry: its context made current, its stream checked, context() (which fails while set-aside work may run anywhere),
+// entry: its context made current, its stream checked, context() (which fails while set-aside work may run in that
+// context),
 // the context's entry gate (roomGate; after a wait there the context is looked up again, as it may have been reset),
 // then enter, before the call takes a slot or queues any work in it. Counting after context() is safe: a free in c is
 // decided under c's lock (freeOrKeep), and a call has GPU work in c only once it has taken a slot, under that lock: a
@@ -876,15 +899,25 @@ struct CtxCall {
 };
 }  // namespace
 
+// Where the work of a slot set aside may still run, asked of each valid context with one as context() asks of its own
+// (under the contexts' lock and that context's, with it current: not to be called with either held; contexts found reset
+// or destroyed passed over): 2 in own (the call's context; null: none), else 1 in another context, else 0. For
+// noMemoryText's advice only, on the out-of-memory error path: work set aside holds up its own context alone.
+int setAsideWhere(const Api* a, const Ctx* own);
+
 // The error of a read or write ("read", "write") that the GPU lacks the memory for, after the library freed its own
 // idle buffers (freed) and tried parts down to its smallest (smallest; false: a part that cannot be made smaller, or
-// memory for something other than a part): what the part needs more, what is free, and what gives memory back.
+// memory for something other than a part): what the part needs more, what is free, and what gives memory back
+// (torch.cuda.empty_cache() left out while work is set aside in any context of the process (setAsideWhere): it gives
+// back every GPU's cache, a stuck GPU's too, and so waits for that work, which may never end; the sibling library
+// cpp-tiff measured it returning only when a kernel on the other GPU ended, 96 s later; and when that work is in c, the
+// call's own context (null: not known yet), no free is advised: every free of that GPU's memory waits for it).
 // several: a read of several regions. lent: the call had a GpuZarrScratch with keep false (in Python, a read into or a
 // write from PyTorch or CuPy memory, which the wrapper may run once more with memory from that library's allocator), and
 // lentBytes bytes lent (0: none). e.setup: the call's setup had no room (see setupWithRoom): "(M MiB of GPU memory free, for
 // its setup)"; e.host, its pinned host memory: "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)".
-static inline std::string noMemoryText(const char* what, const NoGpuMemory &e, const bool freed, const bool smallest, const bool several,
-                                       const bool lent = false, const uint64_t lentBytes = 0){
+static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* what, const NoGpuMemory &e, const bool freed,
+                                       const bool smallest, const bool several, const bool lent = false, const uint64_t lentBytes = 0){
     const bool read = !std::strcmp(what, "read");
     std::string t = std::string(CPPZARR_GPU_ERROR_PREFIX)+(e.host ? "Not enough pinned host memory for this " : "Not enough GPU memory for this ")+what+" ("+
                     (e.host ? std::string("cuMemHostAlloc, for its setup") : e.setup ? std::to_string(e.freeB >> 20)+" MiB of GPU memory free, for its setup"
@@ -898,6 +931,16 @@ static inline std::string noMemoryText(const char* what, const NoGpuMemory &e, c
                         "locked memory)";
     if(lent) t += "; free GPU memory that other code holds (a caller that lends GPU memory to its calls, as the Python wrapper does from "
                   "PyTorch's or CuPy's allocator, can ask that allocator again for what this call needed)";
+    else if(const int where = setAsideWhere(a, c)){
+        // (in the call's own context: every free of that GPU's memory waits for that work; in another: CuPy's free with
+        // this GPU current does not, PyTorch's empty_cache, which gives back every GPU's cache, does)
+        if(where == 2) t += "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there "
+                            "waits for it)";
+        else t += "; free GPU memory that other code holds: memory cached by CuPy counts as used until "
+                  "cupy.get_default_memory_pool().free_all_blocks(), made with this GPU current, gives it back (PyTorch's cache cannot "
+                  "be given back while another CUDA context's work is stuck: torch.cuda.empty_cache() would wait for it) (in MATLAB, "
+                  "clear gpuArrays that are no longer needed)";
+    }
     else t += "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
               "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
     if(read && several) t += ", or read fewer regions at a time";
@@ -934,7 +977,7 @@ static void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomT
         if(!e.setup) throw;
     }
     noMemory = true;
-    throw Fail(noMemoryText(what, NoGpuMemory(0, freeGpuMemory(a), true), freedIdle, false, several, lent, lentBytes));
+    throw Fail(noMemoryText(a, &c, what, NoGpuMemory(0, freeGpuMemory(a), true), freedIdle, false, several, lent, lentBytes));
 }
 
 // The seconds a GPU read or write waits for its own GPU work before it fails: CPPZARR_GPU_TIMEOUT (0: no limit), or
