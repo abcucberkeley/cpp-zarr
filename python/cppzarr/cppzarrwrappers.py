@@ -1652,7 +1652,10 @@ def gpu_nvcomp_version():
     are decompressed and compressed on the CPU: GPU reads and writes still work, often much more
     slowly, and the first one in the process that does so prints one line saying so to stderr
     ("cpp-zarr: nvCOMP is not available (why), ..."); CPPZARR_GPU_STRICT=1 makes such reads and writes
-    fail instead."""
+    fail instead. With a version, a GPU's first read or write that finds too little GPU memory for nvCOMP's start
+    there (16 MiB free beyond its buffers, 70 MiB on an A100 for zstd decompression; what PyTorch's or CuPy's cache
+    holds does not count) does those chunks' work on the CPU and says so the same way, and nvCOMP starts at a
+    later call that finds the room (see README.md, "nvCOMP's start")."""
     _find_nvcomp()
     return pybind11_gpu_nvcomp_version()
 

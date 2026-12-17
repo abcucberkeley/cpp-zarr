@@ -718,8 +718,9 @@ if(CPPZARR_BUILD_TESTS)
     target_compile_definitions(gpuTest PRIVATE CPPZARR_TEST_ARRAYS="${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arrays")
     target_link_libraries(gpuTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX)
     add_test(NAME gpu COMMAND gpuTest ${CMAKE_CURRENT_BINARY_DIR})
-    # Work set aside after a timeout holds up its own CUDA context only, against a stand-in driver table
-    # (tests/gpuslots.cpp; no GPU, every system; a process of its own: the contexts' table is the process's)
+    # Work set aside after a timeout holds up its own CUDA context only, and nvCOMP's start in a context (its reserve,
+    # the retry of a failed start, the guard), against a stand-in driver table (tests/gpuslots.cpp; no GPU, every system;
+    # a process of its own: the contexts' table is the process's)
     add_executable(gpuSlotTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuslots.cpp)
     set_target_properties(gpuSlotTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(gpuSlotTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)

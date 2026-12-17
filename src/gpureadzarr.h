@@ -7,7 +7,7 @@
 
 // The start of the error (errString) of a GPU read or write (gpuwritezarr.h) that failed because the GPU path could
 // not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork() after the parent
-// used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU work not finished
+// used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run or to start on that GPU, its GPU work not finished
 // within CPPZARR_GPU_TIMEOUT or a wait for it that ended in a CUDA error, the work of an earlier call that timed out
 // still running in the call's CUDA context, CPPZARR_GPU_STRICT with nvCOMP not usable, a stream that cannot be followed beside a CUDA graph capture
 // (see gpuReadZarr), or a region beyond the GPU path's own size limits: the same data may well read or write on the
@@ -30,13 +30,22 @@
 // 5 or 6) those streams are decompressed on the host too, into the same copy: the read gives the
 // same values, often much more slowly, and the first read or write of a process that does so says
 // it once on stderr ("cpp-zarr: nvCOMP is not available (why), ..."); gpuZarrNvcompVersion tells which
-// nvCOMP is in use. Supported on Linux for now: Windows builds include it, untested on a Windows
+// nvCOMP is in use. nvCOMP's start in a CUDA context, at its first decompression or compression there, takes GPU memory
+// that the driver never gives back (2 MiB, and for zstd decompression about 0.45 MiB a multiprocessor more): it is
+// made only with 16 MiB free beyond the call's buffers (16 MiB and 0.5 MiB a multiprocessor for zstd decompression, 70
+// MiB on an A100, 90 on a B200), one call at a time for each codec and context; a call whose buffers fit, once it has
+// freed the library's idle buffers, and the start beside them does not, does those chunks' work on the CPU (said once on
+// stderr, as without nvCOMP; a write: all of it, through host memory), and nvCOMP starts at a later call that finds the
+// room (for a second after such a call where the start alone had no room, calls ask the free memory but make no room
+// for it); a call whose buffers alone
+// do not fit is short of GPU memory as below; a start that fails all the same is tried once more, then that call fails and
+// that codec's work in that context goes to the CPU for the life of the process (see README.md, "nvCOMP's start"). Supported on Linux for now: Windows builds include it, untested on a Windows
 // GPU, and macOS has no NVIDIA GPUs (gpuReadAvailable says why a machine cannot read).
 //
 // Environment variables: CPPZARR_NVCOMP_LIBRARY (nvCOMP's library file); CPPZARR_NVCOMP (0: nvCOMP
 // is not loaded, and its codecs are decompressed and compressed on the host); CPPZARR_GPU_STRICT (1:
 // a read or write that would decompress or compress on the host for want of nvCOMP fails instead,
-// with the reason); CPPZARR_GPU_TIMEOUT
+// with the reason, also while GPU memory is too short for its start on a GPU or once it could not start there); CPPZARR_GPU_TIMEOUT
 // (seconds a read waits for its own GPU work before it fails, timed from when the work queued on its
 // stream before the call is done; 0 for no limit; by default 30 plus 1 per 50 MB of the read's outputs:
 // nvCOMP can hang on damaged data); CPPZARR_GPU_PROFILE (each read prints where its
@@ -89,7 +98,8 @@ bool gpuReadAvailable(std::string &why);
 // their memory is on. The load is tried once: the answer stays the same for the process.
 // With load false, nothing is loaded and no device is checked, and the answer is what the process's
 // GPU reads and writes have found so far: false with why once one of them has decompressed or
-// compressed on the CPU for want of nvCOMP (the reason the stderr line gave), true with the version
+// compressed on the CPU for want of nvCOMP (the reason the stderr line gave, which can be its start: GPU memory too
+// short for it, or a start that failed), true with the version
 // when nvCOMP is loaded and that has not happened, false with why empty otherwise (for callers such as
 // the MATLAB GPU functions, which warn after a call that went to the CPU).
 bool gpuZarrNvcompVersion(std::string &version, std::string &why, bool load = true);
@@ -187,7 +197,8 @@ struct GpuRegion {
 // is being captured, before it copies or converts the data on that stream, and a read given no stream whose out's
 // library's current stream, its default, is being captured, before it asks or queues anything there: see README.md.)
 // Waits with no limit that remain: the caller's own work queued on the stream before the call, which
-// the time limit does not count; CUDA's setup on the process's first GPU call (first allocations, and
+// the time limit does not count; a context's first use of nvCOMP, which waits for the GPU work under way in that
+// context (5.7 s behind a kernel of 6 s on an A100); CUDA's setup on the process's first GPU call (first allocations, and
 // loading the kernels, which waits for any kernel then running in the context: on an A100 the CUDA
 // calls of other threads, copies on any stream, did not return until it had); with GPUDirect Storage, a read's copies on the library's stream; and freeing,
 // at the call's end, the buffers it outgrew, which waits for the device's other GPU work, the

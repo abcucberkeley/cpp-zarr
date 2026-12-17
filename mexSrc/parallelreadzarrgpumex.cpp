@@ -5,7 +5,7 @@
 // decompress on the GPU nvCOMP 5 or 6 (see gpureadzarr.h; setenv('CPPZARR_NVCOMP_LIBRARY', <libnvcomp
 // file>) before the first read tells it where nvCOMP is): without nvCOMP the chunks are decompressed
 // on the CPU and copied to the GPU, which the first such read or write of a MATLAB session says once
-// with the warning zarr:noNvcomp (and on stderr), and with
+// with the warning zarr:noNvcomp (and on stderr; also when GPU memory is too short for its start), and with
 // setenv('CPPZARR_GPU_STRICT', '1') such a read is an error instead.
 #include <cstring>
 #include <string>

@@ -16,6 +16,31 @@
 //   G9 P once the kernel has ended: a read is right; no slot is set aside; gpuReleaseBuffers frees P's buffers; the reads
 //      refused before wrote nothing into their outputs
 // X is not destroyed while the kernel runs (a teardown waits for it); the test ends with _exit.
+// Then nvCOMP's start (see Ctx's nvDec in src/gpu/gpucommon.h), each case a process of its own (gpuLostTest --start
+// <case> <strict> <dir>: nvCOMP's state and the stderr note are the process's), in a context made with cuCtxCreate where
+// nothing has run, the GPU filled with raw allocations so that the start alone meets the full device: the calls are lent
+// a block made before the fill that holds their parts (GpuZarrScratch, keep false). need: nvStartNeed of the GPU (16 MiB
+// and 0.5 MiB a multiprocessor for zstd's decompressor). Each case not strict and with CPPZARR_GPU_STRICT=1.
+//   N1 a context's first zstd read with need/2 free (lent a block; and with none, a small array): right data decoded on
+//      the host, the decompressor not started, the reason "too short for nvCOMP's start" (gpuZarrNvcompVersion); the fill
+//      freed, 1.1 s later: right, and started. Strict: the strict text, out untouched, no slot set aside; then right
+//   N2 the same with no block, the context's slots keeping an uncompressed read's buffers of more than need: those are
+//      freed for the start, and the read is nvCOMP's (started), strict or not
+//   N3 first lz4, zlib and gzip reads with 6 MiB free: as N1, each codec
+//   N4 first zstd and lz4 writes with 6 MiB free: written through host memory, right; the fill freed, 1.1 s later:
+//      compressed by nvCOMP (started), right. Strict: the strict text ("would be compressed on the CPU")
+//   N5 a start that fails all the same (the driver table's cuMemGetInfo made to report 1 GiB more): the read fails with
+//      "nvCOMP's zstd decompressor could not start on this GPU (status 1000 ...", the decompressor kept as one that
+//      cannot start; the table put back and the fill freed: the next read is right, decoded on the host (strict: it fails,
+//      "nvCOMP is not available (its zstd decompressor could not start ..."); reads in another context are nvCOMP's
+//   N6 an lz4 read (nvCOMP's), a zstd decompressor start that fails (as N5), then the lz4 read again and a first zlib
+//      read: both right and nvCOMP's (a 1000 nvCOMP may hand on from the failed start is tried once more). (A zstd
+//      compressor start, which the sibling library saw hand its error on to the next decompression, could not be made to
+//      fail here: on an A100 it started with 4 MiB counted free, the least the driver left)
+//   N7 a first lz4 write lent nothing, of one chunk (a part that cannot be cut), with free memory its buffers and 8 MiB
+//      (measured by the same write in a third context): lz4's start, its first compression, comes after the part's
+//      buffers, which fit while they and the start's 16 MiB do not: the write goes through host memory and is right, the
+//      compressor not started, said once (strict: the strict text); the fill freed, 1.1 s later: compressed by nvCOMP
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -179,13 +204,396 @@ uint64_t freeNow(){
 }
 }  // namespace
 
+// ---------------------------------------------------------------- nvCOMP's start
+namespace {
+const std::vector<uint64_t> sBig{256, 256, 256}, sSmall{64, 64, 64}, sNone{512, 512, 512};
+// The start cases' arrays (written by the parent): uint16, F order
+std::string startPath(const std::string &dir, const char* kind){ return dir+"/st_"+kind+".zarr"; }
+bool makeStartArrays(const std::string &dir){
+    struct K { const char* kind; const char* cname; std::vector<uint64_t> shape, chunks; };
+    const K ks[] = {{"zstd", "zstd", sBig, {128, 128, 128}}, {"small", "zstd", sSmall, {32, 32, 32}}, {"lz4", "lz4", sBig, {128, 128, 128}},
+                    {"zlib", "zlib", sBig, {128, 128, 128}}, {"gzip", "gzip", sBig, {128, 128, 128}}, {"none", "none", sNone, {128, 128, 128}}};
+    for(const K &k : ks){
+        const uint64_t n = k.shape[0]*k.shape[1]*k.shape[2];
+        std::vector<uint16_t> v(n);
+        for(uint64_t i = 0; i < n; i++) v[i] = (uint16_t)((i/7) % 3000+((i*2654435761u) >> 28));
+        const std::string path = startPath(dir, k.kind);
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        try{
+            zarr Zw(path, k.chunks, 0, 1, k.cname, "blosc", 1, ".", "<u2", "0", {}, "F", k.shape, 2, {0, 0, 0}, false, {1, 1, 1});
+            Zw.write_zarray();
+            const std::vector<uint64_t> zero{0, 0, 0};
+            Zw.set_chunkInfo(zero, k.shape);
+            if(parallelWriteZarr(Zw, v.data(), zero, k.shape, k.shape, 16, false, false, false)) return false;
+        }
+        catch(const std::string &e){ std::printf("could not write %s: %s\n", path.c_str(), e.c_str()); return false; }
+    }
+    return true;
+}
+std::vector<uint16_t> valuesOf(const std::vector<uint64_t> &sh){
+    const uint64_t n = sh[0]*sh[1]*sh[2];
+    std::vector<uint16_t> v(n);
+    for(uint64_t i = 0; i < n; i++) v[i] = (uint16_t)((i/7) % 3000+((i*2654435761u) >> 28));
+    return v;
+}
+// (the start case's state: its context X, current on the main thread; the fill; the lent block)
+CUcontext SX = nullptr;
+std::vector<CUdeviceptr> fillBlocks;
+// The device filled with raw allocations in X until about target bytes are free; the free memory then
+uint64_t fillTo(const uint64_t target){
+    uint64_t step = (uint64_t)1 << 30;
+    for(int guard = 0; guard < 100000; guard++){
+        const uint64_t f = freeNow();
+        if(f <= target) break;
+        const uint64_t want = f-target;
+        while(step > want && step > ((uint64_t)64 << 10)) step /= 2;
+        if(step > want) break;
+        CUdeviceptr p = 0;
+        if(A->cuMemAlloc(&p, step)){
+            if(step <= ((uint64_t)64 << 10)) break;
+            step /= 2;
+            continue;
+        }
+        fillBlocks.push_back(p);
+    }
+    return freeNow();
+}
+void freeFill(){
+    for(const CUdeviceptr p : fillBlocks) A->cuMemFree(p);
+    fillBlocks.clear();
+}
+// A read of a whole array into out, lent block (bytes; 0: none), in the calling thread (X's memory: the call makes X current)
+uint8_t startRead(const std::string &path, const std::vector<uint64_t> &sh, const CUdeviceptr out, const CUdeviceptr block,
+                  const uint64_t bytes, std::string &err){
+    zarr Z(path);
+    const std::vector<uint64_t> zero{0, 0, 0};
+    Z.set_chunkInfo(zero, sh);
+    std::vector<GpuRegion> regions{{&Z, zero, sh, (void*)(uintptr_t)out}};
+    GpuZarrScratch sc;
+    sc.base = (void*)(uintptr_t)block;
+    sc.bytes = bytes;
+    sc.keep = false;
+    const uint8_t r = gpuReadZarr(regions, false, nullptr, 4, err, false, block ? &sc : nullptr);
+    A->cuCtxSetCurrent(SX);
+    return r;
+}
+uint8_t startWrite(const std::string &path, const char* cname, const std::vector<uint64_t> &sh, const CUdeviceptr data, const CUdeviceptr block,
+                   const uint64_t bytes, std::string &err){
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    try{
+        zarr Zw(path, {128, 128, 128}, 0, 1, cname, "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        Zw.write_zarray();
+        zarr Z(path);
+        const std::vector<uint64_t> zero{0, 0, 0};
+        Z.set_chunkInfo(zero, sh);
+        GpuZarrScratch sc;
+        sc.base = (void*)(uintptr_t)block;
+        sc.bytes = bytes;
+        sc.keep = false;
+        const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, sh, sh, {1, sh[0], sh[0]*sh[1]}, 16, false, false, true, nullptr,
+                                       block ? &sc : nullptr);
+        err = Z.get_errString();
+        A->cuCtxSetCurrent(SX);
+        return r;
+    }
+    catch(const std::string &e){ err = e; A->cuCtxSetCurrent(SX); return 1; }
+}
+// X's states: its decompressor's or compressor's for codec k, and its slots set aside
+int decState(const int k){ A->cuCtxSetCurrent(SX); return context(A, SX).nvDec[k].load(); }
+int compState(const int k){ A->cuCtxSetCurrent(SX); return context(A, SX).nvComp[k].load(); }
+std::string reason(){
+    std::string v, w;
+    gpuZarrNvcompVersion(v, w, false);
+    return w;
+}
+bool holdsX(const CUdeviceptr out, const std::vector<uint16_t> &v, const int fill = -1){ return holds(SX, out, v, fill); }
+// The driver table's cuMemGetInfo, made to report 1 GiB more than is free (so that the library tries a start that fails)
+CUresult (*realInfo)(size_t*, size_t*) = nullptr;
+CUresult moreInfo(size_t* f, size_t* t){
+    const CUresult r = realInfo(f, t);
+    if(!r) *f += (size_t)1 << 30;
+    return r;
+}
+void lieAboutFree(const bool on){
+    Api* w = const_cast<Api*>(A);
+    if(on){ realInfo = w->cuMemGetInfo; w->cuMemGetInfo = &moreInfo; }
+    else if(realInfo) w->cuMemGetInfo = realInfo;
+}
+std::string mib(const uint64_t b){ return std::to_string(b >> 20)+" MiB"; }
+
+int startCase(const std::string &name, const bool strict, const std::string &dir){
+    if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
+    else unsetenv("CPPZARR_GPU_STRICT");
+    unsetenv("CPPZARR_GPU_TIMEOUT");
+    const std::string tag = name+(strict ? " strict" : "");
+    // (run alone, a case writes the arrays itself)
+    if(!fs::exists(startPath(dir, "none")+"/.zarray") && !makeStartArrays(dir)){ std::printf("FAIL  %s: the arrays could not be written\n", tag.c_str()); return 1; }
+    CUdevice dev = 0;
+    ckd(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
+    ckd(A->cuDevicePrimaryCtxRetain(&P, dev), "cuDevicePrimaryCtxRetain");
+    void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+    auto create = lib ? (CUresult (*)(CUcontext*, unsigned, CUdevice))dlsym(lib, "cuCtxCreate_v2") : nullptr;
+    if(!create){ std::printf("FAIL  %s: no cuCtxCreate_v2\n", tag.c_str()); return 1; }
+    ckd(create(&SX, 0, dev), "cuCtxCreate");
+    int sms = 1;
+    A->cuDeviceGetAttribute(&sms, 16, dev);
+    const uint64_t mbB = (uint64_t)1 << 20, needZ = 16*mbB+(mbB/2)*(uint64_t)sms, need16 = 16*mbB;
+    const std::vector<uint16_t> vBig = valuesOf(sBig), vSmall = valuesOf(sSmall), vNone = valuesOf(sNone);
+    const uint64_t bBig = vBig.size()*2, bSmall = vSmall.size()*2, bNone = vNone.size()*2;
+    // (made before the fill: the outputs, the data of writes and the lent block)
+    CUdeviceptr out = 0, outS = 0, outN = 0, src = 0, block = 0;
+    const uint64_t blockBytes = (uint64_t)1536 << 20;
+    ckd(A->cuMemAlloc(&out, bBig), "cuMemAlloc");
+    ckd(A->cuMemAlloc(&outS, bSmall), "cuMemAlloc");
+    ckd(A->cuMemAlloc(&outN, bNone), "cuMemAlloc");
+    ckd(A->cuMemAlloc(&src, bBig), "cuMemAlloc");
+    ckd(A->cuMemAlloc(&block, blockBytes), "cuMemAlloc");
+    toDevice(SX, src, vBig.data(), bBig);
+    {
+        const std::vector<uint8_t> ab(bBig, 0xab);
+        toDevice(SX, out, ab.data(), bBig);
+    }
+    ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+    std::string err;
+    uint8_t r = 0;
+    const std::string strictWords = "CPPZARR_GPU_STRICT is set", shortWords = "too short for nvCOMP's start";
+    auto again = [&](const std::string &path, const std::vector<uint64_t> &sh, const CUdeviceptr o, const CUdeviceptr b){
+        freeFill();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        return startRead(path, sh, o, b, b ? blockBytes : 0, err);
+    };
+    if(name == "N1" || name == "N1small"){
+        const bool small = name == "N1small";
+        const std::string path = startPath(dir, small ? "small" : "zstd");
+        const std::vector<uint64_t> &sh = small ? sSmall : sBig;
+        const std::vector<uint16_t> &v = small ? vSmall : vBig;
+        const CUdeviceptr o = small ? outS : out, b = small ? 0 : block;
+        const uint64_t f = fillTo(needZ/2);
+        r = startRead(path, sh, o, b, b ? blockBytes : 0, err);
+        if(!strict){
+            const bool ok = !r && holdsX(o, v) && decState(Zstd) == NvNotUsed && reason().find(shortWords) != std::string::npos;
+            check(ok, tag+": the first zstd read with "+mib(f)+" free (need "+mib(needZ)+") is right, decoded on the host, the decompressor not "
+                  "started, the reason: "+(r ? err.substr(0, 120) : reason().substr(0, 120)));
+        }
+        else{
+            const bool ok = r && err.find(strictWords) != std::string::npos && err.find(shortWords) != std::string::npos &&
+                            (small || holdsX(o, v, 0xab)) && context(A, SX).lostCount.load() == 0;
+            check(ok, tag+": the first zstd read with "+mib(f)+" free fails with the strict text, out untouched: "+err.substr(0, 160));
+        }
+        r = again(path, sh, o, b);
+        check(!r && holdsX(o, v) && decState(Zstd) == NvStarted, tag+": the fill freed, 1.1 s later: right, decoded by nvCOMP"+
+              (r ? ": "+err.substr(0, 120) : std::string()));
+    }
+    else if(name == "N2"){
+        // (the slots keep an uncompressed read's buffers, nvCOMP not used; then the small zstd array, whose one part needs
+        // a few MiB of buffers: what the slots kept holds the start and those. With the 32 MiB array a part of one 128^3
+        // chunk needs about 130 MiB of buffers on an A100, nvCOMP's work memory most of it, and the read then decodes on
+        // the host as it should, buffers and start not fitting together)
+        r = startRead(startPath(dir, "none"), sNone, outN, 0, 0, err);
+        const bool first = !r && holdsX(outN, vNone);
+        const uint64_t kept = slotBytes(context(A, SX));
+        const uint64_t f = fillTo(needZ/2);
+        r = startRead(startPath(dir, "small"), sSmall, outS, 0, 0, err);
+        check(first && kept > needZ && !r && holdsX(outS, vSmall) && decState(Zstd) == NvStarted,
+              tag+": with "+mib(f)+" free and the slots keeping "+mib(kept)+", the first zstd read frees them for the start and is nvCOMP's"+
+              (r ? ": "+err.substr(0, 120) : std::string()));
+        freeFill();
+    }
+    else if(name == "N3"){
+        const struct { const char* kind; int codec; } ks[] = {{"lz4", LZ4}, {"zlib", Deflate}, {"gzip", Gzip}};
+        for(const auto &k : ks){
+            const uint64_t f = fillTo(6*mbB);
+            r = startRead(startPath(dir, k.kind), sBig, out, block, blockBytes, err);
+            // (gzip's chunks can also be zlib streams: the gzip codec's are gzip streams here)
+            if(!strict) check(!r && holdsX(out, vBig) && decState(k.codec) == NvNotUsed && reason().find(shortWords) != std::string::npos,
+                              tag+": the first "+k.kind+" read with "+mib(f)+" free is right, decoded on the host"+(r ? ": "+err.substr(0, 120) : std::string()));
+            else check(r && err.find(strictWords) != std::string::npos && err.find(shortWords) != std::string::npos,
+                       tag+": the first "+k.kind+" read with "+mib(f)+" free fails with the strict text: "+err.substr(0, 120));
+            r = again(startPath(dir, k.kind), sBig, out, block);
+            check(!r && holdsX(out, vBig) && decState(k.codec) == NvStarted, tag+": "+k.kind+", the fill freed: right, decoded by nvCOMP"+
+                  (r ? ": "+err.substr(0, 120) : std::string()));
+        }
+    }
+    else if(name == "N4"){
+        const struct { const char* cname; int codec; } ks[] = {{"zstd", Zstd}, {"lz4", LZ4}};
+        for(const auto &k : ks){
+            const std::string wp = dir+"/st_w_"+k.cname+(strict ? "_s" : "")+".zarr";
+            const uint64_t f = fillTo(6*mbB);
+            r = startWrite(wp, k.cname, sBig, src, block, blockBytes, err);
+            if(!strict) check(!r && cpuReadsAs(wp, sBig, vBig) && compState(k.codec) == NvNotUsed && reason().find(shortWords) != std::string::npos,
+                              tag+": the first "+k.cname+" write with "+mib(f)+" free is written through host memory, right"+(r ? ": "+err.substr(0, 120) : std::string()));
+            else check(r && err.find(strictWords) != std::string::npos && err.find("would be compressed on the CPU") != std::string::npos,
+                       tag+": the first "+k.cname+" write with "+mib(f)+" free fails with the strict text: "+err.substr(0, 120));
+            freeFill();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            r = startWrite(wp, k.cname, sBig, src, block, blockBytes, err);
+            check(!r && cpuReadsAs(wp, sBig, vBig) && compState(k.codec) == NvStarted, tag+": "+k.cname+", the fill freed: compressed by nvCOMP, right"+
+                  (r ? ": "+err.substr(0, 120) : std::string()));
+            std::error_code ec;
+            fs::remove_all(wp, ec);
+        }
+    }
+    else if(name == "N5"){
+        const uint64_t f = fillTo(needZ/2);
+        lieAboutFree(true);
+        r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
+        // (the fill freed before anything else is launched: a failed start leaves the context's kernel memory to be taken)
+        freeFill();
+        lieAboutFree(false);
+        check(r && err.find("nvCOMP's zstd decompressor could not start on this GPU (status 1000 at its first use there") != std::string::npos &&
+              decState(Zstd) == NvCannotStart, tag+": a start with "+mib(f)+" free, the free memory misreported, fails and is kept: "+err.substr(0, 150));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
+        if(!strict) check(!r && holdsX(out, vBig) && reason().find("could not start on this GPU") != std::string::npos,
+                          tag+": the next read is right, decoded on the host"+(r ? ": "+err.substr(0, 120) : ": "+reason().substr(0, 100)));
+        else check(r && err.find(strictWords) != std::string::npos && err.find("its zstd decompressor could not start on this GPU") != std::string::npos,
+                   tag+": the next read fails with the strict text: "+err.substr(0, 160));
+        // (the primary context's reads are nvCOMP's)
+        CUdeviceptr po = 0;
+        ckd(A->cuCtxSetCurrent(P), "cuCtxSetCurrent");
+        ckd(A->cuMemAlloc(&po, bBig), "cuMemAlloc");
+        std::string e2;
+        const uint8_t r2 = startRead(startPath(dir, "zstd"), sBig, po, 0, 0, e2);
+        ckd(A->cuCtxSetCurrent(P), "cuCtxSetCurrent");
+        const int pst = context(A, P).nvDec[Zstd].load();
+        check(!r2 && holds(P, po, vBig) && pst == NvStarted, tag+": a read in the primary context is right and nvCOMP's"+(r2 ? ": "+e2.substr(0, 120) : std::string()));
+    }
+    else if(name == "N6"){
+        r = startRead(startPath(dir, "lz4"), sBig, out, block, blockBytes, err);
+        const bool lz4First = !r && holdsX(out, vBig) && decState(LZ4) == NvStarted;
+        const uint64_t f = fillTo(needZ/2);
+        lieAboutFree(true);
+        std::string we;
+        const uint8_t w = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, we);
+        freeFill();
+        lieAboutFree(false);
+        const bool compFailed = w && we.find("zstd decompressor could not start on this GPU") != std::string::npos && decState(Zstd) == NvCannotStart;
+        r = startRead(startPath(dir, "lz4"), sBig, out, block, blockBytes, err);
+        const bool lz4Again = !r && holdsX(out, vBig);
+        const std::string e1 = err;
+        r = startRead(startPath(dir, "zlib"), sBig, out, block, blockBytes, err);
+        const bool zlibFirst = !r && holdsX(out, vBig) && decState(Deflate) == NvStarted;
+        check(lz4First && compFailed, tag+": an lz4 read, then a zstd decompressor start with "+mib(f)+" free that fails: "+we.substr(0, 120));
+        check(lz4Again && zlibFirst, tag+": then the lz4 read again and a first zlib read are right and nvCOMP's"+
+              (lz4Again ? std::string() : ": "+e1.substr(0, 120))+(zlibFirst ? std::string() : ": "+err.substr(0, 120)));
+    }
+    else if(name == "N7"){
+        // (a 128^3 uint16 array of one chunk: its write's buffers, measured in a context of their own)
+        const std::vector<uint64_t> s1{128, 128, 128};
+        const std::vector<uint16_t> v1 = valuesOf(s1);
+        const uint64_t b1 = v1.size()*2;
+        CUcontext Y = nullptr;
+        ckd(create(&Y, 0, dev), "cuCtxCreate");
+        CUdeviceptr srcY = 0;
+        ckd(A->cuMemAlloc(&srcY, b1), "cuMemAlloc");
+        toDevice(Y, srcY, v1.data(), b1);
+        auto write1 = [&](const std::string &wp, const CUdeviceptr data, std::string &e){
+            std::error_code ec;
+            fs::remove_all(wp, ec);
+            try{
+                zarr Zw(wp, s1, 0, 1, "lz4", "blosc", 1, ".", "<u2", "0", {}, "F", s1, 2, {0, 0, 0}, false, {1, 1, 1});
+                Zw.write_zarray();
+                zarr Z(wp);
+                const std::vector<uint64_t> zero{0, 0, 0};
+                Z.set_chunkInfo(zero, s1);
+                const uint8_t w = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, s1, s1, {1, s1[0], s1[0]*s1[1]}, 16, false, false, true, nullptr);
+                e = Z.get_errString();
+                return w;
+            }
+            catch(const std::string &x){ e = x; return (uint8_t)1; }
+        };
+        const std::string wy = dir+"/st_w7y"+(strict ? "_s" : "")+".zarr", wx = dir+"/st_w7x"+(strict ? "_s" : "")+".zarr";
+        std::string ey;
+        const uint8_t ry = write1(wy, srcY, ey);
+        ckd(A->cuCtxSetCurrent(Y), "cuCtxSetCurrent");
+        uint64_t bufs = 0;
+        {
+            Ctx &cy = context(A, Y);
+            std::lock_guard<std::mutex> g(cy.m);
+            for(auto &w : cy.writeSlots) bufs += w->dinBytes+w->uncBytes+w->compBytes+w->workBytes+w->tempBytes+w->dopsBytes+w->packedBytes;
+        }
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        CUdeviceptr srcX = 0;
+        ckd(A->cuMemAlloc(&srcX, b1), "cuMemAlloc");
+        toDevice(SX, srcX, v1.data(), b1);
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        if(ry || !bufs){ check(false, tag+": the measuring write failed: "+ey.substr(0, 120)); return 1; }
+        const uint64_t f = fillTo(bufs+8*mbB);
+        r = write1(wx, srcX, err);
+        if(!strict) check(!r && cpuReadsAs(wx, s1, v1) && compState(LZ4) == NvNotUsed && reason().find(shortWords) != std::string::npos,
+                          tag+": a first lz4 write lent nothing, of one chunk, with "+mib(f)+" free (its buffers "+mib(bufs)+") goes through host "
+                          "memory, right"+(r ? ": "+err.substr(0, 160) : ": "+reason().substr(0, 100)));
+        else check(r && err.find(strictWords) != std::string::npos && err.find("would be compressed on the CPU") != std::string::npos,
+                   tag+": the same write with "+mib(f)+" free fails with the strict text: "+err.substr(0, 160));
+        freeFill();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        r = write1(wx, srcX, err);
+        check(!r && cpuReadsAs(wx, s1, v1) && compState(LZ4) == NvStarted, tag+": the fill freed: compressed by nvCOMP, right"+
+              (r ? ": "+err.substr(0, 120) : std::string()));
+        std::error_code ec;
+        fs::remove_all(wy, ec);
+        fs::remove_all(wx, ec);
+    }
+    else{ std::printf("FAIL  no start case %s\n", name.c_str()); return 1; }
+    (void)need16;
+    return failures ? 1 : 0;
+}
+// Each start case in a process of its own, 300 s at most: their lines, counted
+void startCases(const std::string &dir){
+    // (they are about nvCOMP's start: without nvCOMP, as with CPPZARR_NVCOMP=0, nothing to check)
+    {
+        std::string v, w;
+        if(!gpuZarrNvcompVersion(v, w)){ std::printf("note  the start cases skipped: no nvCOMP (%s)\n", w.c_str()); return; }
+    }
+    if(!makeStartArrays(dir)){ check(false, "the start cases' arrays could not be written"); return; }
+    char self[4096] = {0};
+    const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
+    if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
+    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7"}){
+        for(const bool strict : {false, true}){
+            const std::string cmd = "timeout 300 '"+std::string(self)+"' --start "+name+" "+(strict ? "1" : "0")+" '"+dir+"' 2>/dev/null";
+            FILE* p = popen(cmd.c_str(), "r");
+            if(!p){ check(false, std::string("could not start case ")+name); continue; }
+            char line[4096];
+            int seen = 0;
+            while(std::fgets(line, sizeof line, p)){
+                std::fputs(line, stdout);
+                if(!std::strncmp(line, "ok  ", 4)){ total++; seen++; }
+                else if(!std::strncmp(line, "FAIL", 4)){ total++; failures++; seen++; }
+            }
+            const int rc = pclose(p);
+            std::fflush(stdout);
+            if(!seen || (rc && WEXITSTATUS(rc) != 1)) check(false, std::string("start case ")+name+(strict ? " strict" : "")+" ended with "+std::to_string(WEXITSTATUS(rc)));
+        }
+    }
+    std::error_code ec;
+    for(const char* k : {"zstd", "small", "lz4", "zlib", "gzip", "none"}) fs::remove_all(startPath(dir, k), ec);
+}
+}  // namespace
+
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[argc-1] : ".";
     std::string why;
     if(!gpuReadAvailable(why)){ std::printf("GPU lost-work tests skipped: %s\n", why.c_str()); return 0; }
+    if(argc >= 5 && !std::strcmp(argv[1], "--start")){
+        A = api(&why);
+        const int rc = startCase(argv[2], !std::strcmp(argv[3], "1"), argv[4]);
+        std::fflush(stdout);
+        _exit(rc);
+    }
+    // (gpuLostTest --starts <dir>: the start cases alone)
+    const bool onlyStart = argc >= 3 && !std::strcmp(argv[1], "--starts");
     A = api(&why);
     unsetenv("CPPZARR_GPU_TIMEOUT");
     fs::create_directories(dir);
+    if(onlyStart){
+        startCases(dir);
+        std::printf("%d of %d lost-work checks passed\n", total-failures, total);
+        std::fflush(stdout);
+        _exit(failures ? 1 : 0);
+    }
     CUdevice dev0 = 0, dev1 = 0;
     ckd(A->cuDeviceGet(&dev0, 0), "cuDeviceGet");
     ckd(A->cuDevicePrimaryCtxRetain(&P, dev0), "cuDevicePrimaryCtxRetain");
@@ -409,6 +817,7 @@ int main(int argc, char** argv){
     std::error_code ec;
     for(const char* n : {"/gl_64.zarr", "/gl_128.zarr", "/gl_w.zarr", "/gl_wp.zarr", "/gl_wq.zarr"}) fs::remove_all(dir+n, ec);
     (void)oP4;
+    startCases(dir);
     std::printf("%d of %d lost-work checks passed\n", total-failures, total);
     std::fflush(stdout);
     _exit(failures ? 1 : 0);

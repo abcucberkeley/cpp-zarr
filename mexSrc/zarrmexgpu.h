@@ -2,7 +2,7 @@
 #define CPPZARR_ZARRMEXGPU_H
 // For the GPU mex files (parallelReadZarrGPU, parallelWriteZarrGPU): after a call, a MATLAB warning
 // (zarr:noNvcomp) when the process's GPU reads and writes have decompressed or compressed chunks on
-// the CPU for want of nvCOMP, once in a MATLAB session (the library's own line goes to stderr, which the
+// the CPU for want of nvCOMP (or of GPU memory for its start), once in a MATLAB session (the library's own line goes to stderr, which the
 // MATLAB desktop does not show). Asks the library without loading anything (gpuZarrNvcompVersion with
 // load false); the session's flag is kept in the root object's application data, which clear mex keeps.
 #include <string>

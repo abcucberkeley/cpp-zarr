@@ -14,9 +14,29 @@
 //   C8 the out-of-memory error advises torch.cuda.empty_cache() only while no context has set-aside work that may still run,
 //      which it asks of each context, as context() asks of its own (it gives back
 //      every GPU's cache and would wait for that work)
+// And nvCOMP's start in a context (Ctx's nvDec and nvComp):
+//   V1 checkGpuMemory and reserveDevice with extra: the driver is asked also when no buffer grows; with less free than
+//      the buffers and extra: NoGpuMemory(their least + extra, free) with extra set, no buffer made; with enough: made
+//   V2 nvStartNeed: 16 MiB, and for zstd's decompressor 56 MiB on 80 multiprocessors, 70 on 108; nvStartExtra: one
+//      reserve for a part whatever its codecs not started, 0 once they have; nvStartRoom
+//   V3 nvStartRetry: another status is the caller's; 1000 at a first use: once more, then started; 1000 twice: cannot
+//      start, and the error's text; once started a 1000 is the caller's, but once more right after another start failed
+//      in the process (Api's nvStale, then taken)
+//   V4 the texts hold the words callers and other tests match; noMemoryText names the start's share
+//   V5 NvStartGuard: holds the lock of a part not started (a second taker waits until it is let go), and none once the
+//      part has started
+//   V6 lz4's decompressor and compressor are kept as cannot start together
+//   V7 a call that waited at the guard for a start that failed holds nothing and finds the codec cannot start
+//   V8 nvStaleRetry: a 1000 right after a failed start is tried once more by calls that are no start
+//   V9 a codec marked cannot-start after a call routed it to the GPU, before its part: it has no reserve (nvStartExtra 0),
+//      and nvCannotNow, which the part asks whenever its codecs have not started, finds it with no guard taken; a guard
+//      never taken can be released
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <functional>
+#include <thread>
 #include <map>
 #include <set>
 #include <string>
@@ -284,6 +304,189 @@ int main(){
         check(counted && e.empty() && fresh && fresh != &ca && ca.stale && s.dead && !s.lost && ca.lostCount.load() == 0,
               "C6 a context found reset with a slot set aside: marked stale, its slot dead and not counted, the handle set up anew"+
               (e.empty() ? std::string() : ": "+e.substr(0, 60)));
+    }
+    // V1
+    {
+        static int infos = 0, allocs = 0;
+        static Api t2{};
+        t2.cuGetErrorString = +[](CUresult, const char** s2) -> CUresult { *s2 = "a stand-in error"; return 0; };
+        t2.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { infos++; *f = freeBytes; *tot = (size_t)80 << 30; return 0; };
+        t2.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult { allocs++; *p = nextPtr; nextPtr += 0x1000; return 0; };
+        t2.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
+        t2.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        const size_t mb = (size_t)1 << 20;
+        const size_t need[2] = {8*mb, 4*mb}, have[2] = {8*mb, 4*mb}, small[2] = {0, 0};
+        auto thrown2 = [&](const std::function<void()> &f, uint64_t &n, uint64_t &fb, uint64_t &x){
+            try{ f(); }
+            catch(const NoGpuMemory &e){ n = e.need; fb = e.freeB; x = e.extra; return true; }
+            return false;
+        };
+        uint64_t n = 0, fb = 0, x = 0;
+        infos = 0;
+        checkGpuMemory(&t2, need, have, 2, false);
+        const bool quiet = infos == 0;
+        freeBytes = 10*mb;
+        const bool t1 = thrown2([&](){ checkGpuMemory(&t2, need, have, 2, false, 16*mb); }, n, fb, x);
+        const bool ok1 = quiet && t1 && infos == 1 && n == 16*mb && fb == 10*mb && x == 16*mb;
+        freeBytes = 20*mb;
+        const bool t2b = thrown2([&](){ checkGpuMemory(&t2, need, small, 2, true, 16*mb); }, n, fb, x);
+        const bool ok2 = t2b && n == 12*mb+16*mb && fb == 20*mb && x == 16*mb;
+        Ctx c2;
+        CUdeviceptr p0 = 0, p1 = 0;
+        size_t h0 = 0, h1 = 0;
+        CUdeviceptr* const pp[2] = {&p0, &p1};
+        size_t* const hh[2] = {&h0, &h1};
+        std::vector<uint64_t> dev, host;
+        bool freedR = false;
+        allocs = 0;
+        const bool t3 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, false, dev, host, freedR, 16*mb); }, n, fb, x);
+        const bool ok3 = t3 && allocs == 0 && !p0 && !p1 && x == 16*mb;
+        freeBytes = 40*mb;
+        const bool t4 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, false, dev, host, freedR, 16*mb); }, n, fb, x);
+        const bool ok4 = !t4 && allocs == 2 && p0 && p1;
+        infos = 0;
+        freeBytes = 10*mb;
+        const bool t5 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, true, dev, host, freedR, 16*mb); }, n, fb, x);
+        const bool ok5 = t5 && infos == 1 && n == 16*mb && x == 16*mb && allocs == 2 && dev.empty();
+        check(ok1 && ok2 && ok3 && ok4 && ok5, "V1 checkGpuMemory and reserveDevice with extra: asked also when nothing grows ("+std::to_string(ok1)+
+              "), the sized shortfall with extra ("+std::to_string(ok2)+std::to_string(ok3)+"), made with room ("+std::to_string(ok4)+
+              "), the reserve alone frees nothing ("+std::to_string(ok5)+")");
+        freeBytes = (size_t)1 << 30;
+    }
+    // V2
+    {
+        Ctx c80, c108;
+        c80.sms = 80;
+        c108.sms = 108;
+        const uint64_t mb = 1 << 20;
+        const bool need = nvStartNeed(c108, false) == 16*mb && nvStartNeed(c80, true) == 56*mb && nvStartNeed(c108, true) == 70*mb;
+        const bool zl[NCodecs] = {true, true, false, false, false}, l[NCodecs] = {false, true, false, false, false};
+        const bool e1 = nvStartExtra(c108, zl, -1) == 70*mb && nvStartExtra(c108, l, -1) == 16*mb && nvStartExtra(c108, nullptr, LZ4) == 16*mb &&
+                        nvStartExtra(c108, nullptr, -1) == 0;
+        c108.nvDec[Zstd] = NvStarted;
+        const bool e2 = nvStartExtra(c108, zl, -1) == 16*mb;
+        c108.nvDec[LZ4] = NvCannotStart;
+        const bool e3 = nvStartExtra(c108, zl, -1) == 0 && nvStartExtra(c108, nullptr, Zstd) == 16*mb;
+        c108.nvComp[Zstd] = NvStarted;
+        const bool e4 = nvStartExtra(c108, nullptr, Zstd) == 0;
+        freeBytes = 10*mb;
+        bool room = false;
+        try{ nvStartRoom(&table(), 16*mb); } catch(const NoGpuMemory &e){ room = e.need == 16*mb && e.extra == 16*mb && e.freeB == 10*mb; }
+        bool quiet = true;
+        try{ nvStartRoom(&table(), 0); nvStartRoom(&table(), 8*mb); } catch(const NoGpuMemory&){ quiet = false; }
+        freeBytes = (size_t)1 << 30;
+        check(need && e1 && e2 && e3 && e4 && room && quiet, "V2 nvStartNeed 16 MiB, 56 and 70 MiB for zstd's decompressor on 80 and 108 multiprocessors; "
+              "nvStartExtra by the states; nvStartRoom ("+std::to_string(need)+std::to_string(e1)+std::to_string(e2)+std::to_string(e3)+
+              std::to_string(e4)+std::to_string(room)+std::to_string(quiet)+")");
+    }
+    // V3
+    {
+        static Api t3{};
+        Ctx c;
+        std::atomic<int> &z = c.nvDec[Zstd];
+        std::string err;
+        const bool other = !nvStartRetry(&t3, z, 3, false, "zstd decompressor") && z.load() == NvNotUsed;
+        const bool once = nvStartRetry(&t3, z, 1000, false, "zstd decompressor");
+        const bool then = !nvStartRetry(&t3, z, 0, true, "zstd decompressor") && z.load() == NvStarted;
+        std::atomic<int> &l = c.nvDec[LZ4];
+        bool twice = nvStartRetry(&t3, l, 1000, false, "lz4 decompressor");
+        try{ nvStartRetry(&t3, l, 1000, true, "lz4 decompressor", nvPartner(c, LZ4, true)); twice = false; }
+        catch(const Fail &e){ err = e.what(); }
+        const bool kept = twice && l.load() == NvCannotStart && t3.nvStale.load() &&
+                          err.rfind("GPU: nvCOMP's lz4 decompressor could not start on this GPU (status 1000 at its first use there, as when GPU "
+                                    "memory is short), and nvCOMP does not let it start there again in this process", 0) == 0;
+        // (lz4's compressor marked with its decompressor: they fail together)
+        const bool partner = c.nvComp[LZ4].load() == NvCannotStart && c.nvComp[Zstd].load() == NvNotUsed && !nvPartner(c, Zstd, true);
+        const bool stale = nvStartRetry(&t3, z, 1000, false, "zstd decompressor") && !t3.nvStale.load() &&
+                           !nvStartRetry(&t3, z, 1000, false, "zstd decompressor") && !nvStartRetry(&t3, z, 1000, true, "zstd decompressor") &&
+                           z.load() == NvStarted;
+        const bool stays = !nvStartRetry(&t3, l, 0, false, "lz4 decompressor") && l.load() == NvCannotStart;
+        check(other && once && then && kept && stale && stays, "V3 nvStartRetry: other statuses the caller's; a first use's 1000 once more, then "
+              "started; twice kept as cannot start, with its text; once started, once more only right after another start failed ("+
+              std::to_string(other)+std::to_string(once)+std::to_string(then)+std::to_string(kept)+std::to_string(stale)+std::to_string(stays)+
+              "): "+err.substr(0, 80));
+        check(partner, "V6 lz4's decompressor and compressor are kept as cannot start together (and no other codec's)");
+        // V8: a call that is no start, given 1000 right after a start failed, once more; else not
+        t3.nvStale = true;
+        const bool s1 = nvStaleRetry(&t3, 1000) && !t3.nvStale.load() && !nvStaleRetry(&t3, 1000);
+        t3.nvStale = true;
+        const bool s2 = !nvStaleRetry(&t3, 3) && t3.nvStale.load() && !nvStaleRetry(&t3, 0);
+        t3.nvStale = false;
+        check(s1 && s2, "V8 nvStaleRetry: a 1000 right after a failed start once more, then not; other statuses left alone");
+    }
+    // V4
+    {
+        const std::string sw = nvStartShortWhy((uint64_t)70 << 20, (uint64_t)70 << 20, (uint64_t)10 << 20), cw = nvCannotStartWhy("zstd decompressor");
+        // (the start fits alone, not beside the call's buffers: the combined need, never "100 MiB free of the 70 MiB")
+        const std::string both = nvStartShortWhy((uint64_t)136 << 20, (uint64_t)70 << 20, (uint64_t)100 << 20);
+        const NoGpuMemory e((uint64_t)90 << 20, (uint64_t)10 << 20, false, false, (uint64_t)70 << 20);
+        const std::string nm = noMemoryText(&table(), nullptr, "read", e, true, true, false);
+        check(sw.rfind("GPU memory is too short for nvCOMP's start on this GPU (10 MiB free of the 70 MiB its first use there needs once", 0) == 0 &&
+              both.rfind("GPU memory is too short for nvCOMP's start on this GPU beside this call's buffers (100 MiB free of the 136 MiB they "
+                         "need together, 70 MiB of it for nvCOMP's first use there", 0) == 0 && both.find("of the 70 MiB its") == std::string::npos &&
+              cw == "its zstd decompressor could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), and "
+                    "nvCOMP does not let it start there again in this process" &&
+              nm.find("(90 MiB more needed (70 MiB of it for nvCOMP's start on this GPU), 10 MiB free, for its smallest part)") != std::string::npos,
+              "V4 the start's texts: \""+sw.substr(0, 60)+"...\", \""+cw.substr(0, 40)+"...\", and the share in the sized error");
+    }
+    // V5
+    {
+        Ctx c;
+        const bool dec[NCodecs] = {true, false, false, false, false};
+        std::atomic<int> took{0};
+        bool held1 = false, none = false;
+        {
+            NvStartGuard g1;
+            g1.take(c, dec, LZ4);
+            held1 = g1.holds();
+            std::thread other([&](){ NvStartGuard g2; g2.take(c, dec, -1); took = g2.holds() ? 1 : 2; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const bool waited = took.load() == 0;
+            c.nvDec[Zstd] = NvStarted;
+            g1.release();
+            other.join();
+            held1 = held1 && waited && took.load() == 2 && !g1.holds();
+        }
+        {
+            NvStartGuard g3;
+            g3.take(c, dec, -1);
+            none = !g3.holds();
+        }
+        check(held1 && none, "V5 NvStartGuard holds a part not started (a second taker waits, and holds nothing once it has started), none of a "
+              "started one");
+    }
+    // V7: a call that waited at the guard for another's start that failed holds nothing and finds the codec cannot start
+    {
+        Ctx c;
+        const bool dec[NCodecs] = {true, false, false, false, false};
+        std::atomic<int> got{-2};
+        std::atomic<bool> held2{true};
+        {
+            NvStartGuard g1;
+            g1.take(c, dec, -1);
+            std::thread other([&](){ NvStartGuard g2; g2.take(c, dec, -1); held2 = g2.holds(); got = nvCannotNow(c, dec, -1); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            c.nvDec[Zstd] = NvCannotStart;
+            g1.release();
+            other.join();
+        }
+        bool isComp = true;
+        const bool comp = (c.nvComp[LZ4] = NvCannotStart, nvCannotNow(c, nullptr, LZ4, &isComp) == LZ4 && isComp) && nvCannotNow(c, nullptr, Zstd) == -1;
+        check(!held2.load() && got.load() == Zstd && comp, "V7 after waiting at the guard for a start that failed, a call holds nothing and finds "
+              "that codec cannot start (nvCannotNow), its decompressor's and a compressor's");
+    }
+    // V9
+    {
+        Ctx c;
+        const bool dec[NCodecs] = {false, false, true, false, false};
+        c.nvDec[Deflate] = NvCannotStart;
+        c.nvComp[Zstd] = NvCannotStart;
+        NvStartGuard g;
+        g.release();
+        bool isComp = false;
+        const bool ok = nvStartExtra(c, dec, -1) == 0 && nvStartExtra(c, nullptr, Zstd) == 0 && nvCannotNow(c, dec, -1) == Deflate &&
+                        nvCannotNow(c, nullptr, Zstd, &isComp) == Zstd && isComp && !g.holds();
+        check(ok, "V9 a codec turned cannot-start after the route has no reserve, and nvCannotNow finds it with no guard taken");
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;

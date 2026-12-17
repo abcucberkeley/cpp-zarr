@@ -1972,6 +1972,7 @@ print(json.dumps(res))
         ok = ok and test_gpu(tmp, rng, libs)
         ok = ok and test_gpu_write(tmp, rng, libs)
         ok = ok and test_gpu_nvcomp(tmp, rng, libs)
+        ok = ok and test_gpu_nvcomp_start(tmp, libs)
         ok = ok and test_gpu_memory(tmp, libs)
         ok = ok and test_gpu_lending(tmp, libs)
         ok = ok and test_gpu_lending_pressure(tmp, libs)
@@ -4771,6 +4772,107 @@ print(json.dumps(r))
     return good
 
 
+def test_gpu_nvcomp_start(tmp, libs):
+    """nvCOMP's start in a GPU's CUDA context when the caller's allocator caches nearly all of the GPU (Linux, nvCOMP;
+    each case a child process: nvCOMP's state and the stderr note are the process's). out is made with torch.empty
+    (or cupy.empty), and nothing else runs on the GPU first, so that nvCOMP's start needs its memory: 2 MiB, and for zstd
+    decompression about 0.45 MiB a multiprocessor more, which the driver takes beside the caches. The allocator's cache
+    is then filled until 10 or 40 MiB stay free on the device, and the process's first GPU read of a blosc zstd array
+    goes to out (lent, as the wrapper lends by default). Through 1.9.0 and the commit before this test, that read failed
+    with "nvCOMP could not start decompressing (status 1000, ...)", and so did every zstd read after it in the process,
+    memory freed or not. Now: the read is right, decoded on the CPU, and stderr says why once ("too short for nvCOMP's
+    start"); the caller empties its cache (torch.cuda.empty_cache(), or CuPy's free_all_blocks()), and 1.1 s later a
+    read is right and decoded by nvCOMP (its CPPZARR_GPU_PROFILE line does not say the host decoded it). With
+    CPPZARR_GPU_STRICT=1 the first read raises GpuError with the reason, work_may_still_run False, after the wrapper ran
+    it once more (a first call of its kind is lent nothing, and its own buffers do not fit: it fails short of memory for
+    them first, and the wrapper runs it once more with a lent block, where only the start lacks room); the read after the
+    cache was emptied is right and nvCOMP's."""
+    if not sys.platform.startswith('linux') or cppzarr.gpu_nvcomp_version()[0] is None:
+        print(f'nvCOMP start beside full caches  skipped ({"not Linux" if not sys.platform.startswith("linux") else "no nvCOMP"})')
+        return True
+    good = True
+    shape = (256, 256, 256)
+    want = ((np.arange(int(np.prod(shape)), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
+    path = os.path.join(tmp, 'gpu_nvstart.zarr')
+    cppzarr.write_zarr(path, want, chunks=[128, 128, 128], cname='zstd', clevel=1)
+    code = r"""
+import json, os, sys, time
+import numpy as np, cppzarr
+lib, path, free_mib = sys.argv[1], sys.argv[2], int(sys.argv[3])
+shape = (256, 256, 256)
+want = ((np.arange(int(np.prod(shape)), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
+MiB = 1 << 20
+if lib == 'torch':
+    import torch
+    out = torch.empty(shape, dtype=torch.uint16, device='cuda')
+    torch.cuda.synchronize()
+    f = torch.cuda.mem_get_info()[0]
+    if f > free_mib * MiB:
+        big = torch.empty(f - free_mib * MiB, dtype=torch.uint8, device='cuda')
+        del big
+    info = lambda: torch.cuda.mem_get_info()[0]
+    empty = torch.cuda.empty_cache
+    back = lambda: out.cpu().numpy()
+else:
+    import cupy
+    out = cupy.empty(shape, dtype=cupy.uint16)
+    cupy.cuda.Stream.null.synchronize()
+    f = cupy.cuda.Device().mem_info[0]
+    if f > free_mib * MiB:
+        big = cupy.empty(f - free_mib * MiB, dtype=cupy.uint8)
+        del big
+    info = lambda: cupy.cuda.Device().mem_info[0]
+    empty = cupy.get_default_memory_pool().free_all_blocks
+    back = lambda: cupy.asnumpy(out)
+res = {'free': info() >> 20}
+def read(k):
+    try:
+        cppzarr.read_zarr(path, out=out, order='C')
+        res[k] = 'ok' if np.array_equal(back(), want) else 'WRONG DATA'
+    except cppzarr.GpuError as e:
+        res[k] = 'GpuError: ' + str(e)
+        res[k + '_may_run'] = e.work_may_still_run
+    except Exception as e:
+        res[k] = type(e).__name__ + ': ' + str(e)
+read('first')
+empty()
+time.sleep(1.1)
+read('then')
+print(json.dumps(res), flush=True)
+"""
+    cases = [('torch', 10, False), ('torch', 40, False), ('torch', 10, True), ('cupy', 10, False)]
+    for lib, free_mib, strict in cases:
+        if lib not in libs:
+            print(f'  (no {lib}: its case skipped)')
+            continue
+        env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_STRICT', 'CPPZARR_GPU_LEND')}
+        env['CPPZARR_GPU_PROFILE'] = '1'
+        if strict:
+            env['CPPZARR_GPU_STRICT'] = '1'
+        r = subprocess.run([sys.executable, '-c', code, lib, path, str(free_mib)], env=env, capture_output=True, text=True, timeout=600)
+        lines = [l for l in r.stdout.splitlines() if l.startswith('{')]
+        if r.returncode or not lines:
+            print(f'  {lib}, {free_mib} MiB free{" strict" if strict else ""}: the child failed: {r.stderr[-400:]}')
+            good = False
+            continue
+        res = json.loads(lines[-1])
+        prof = [l for l in r.stderr.splitlines() if l.startswith('cppzarr GPU read:') and 'regions' in l]
+        notes = [l for l in r.stderr.splitlines() if l.startswith('cpp-zarr: nvCOMP is not available')]
+        then_gpu = res.get('then') == 'ok' and bool(prof) and '(0 decoded on the host)' in prof[-1] and 'chunks decoded on the host' not in prof[-1]
+        if not strict:
+            ok = (res.get('first') == 'ok' and len(notes) == 1 and "too short for nvCOMP's start" in notes[0] and
+                  len(prof) >= 2 and any("nvCOMP's start short of GPU memory" in l for l in prof[:-1]) and then_gpu)
+        else:
+            first = res.get('first', '')
+            ok = (first.startswith('GpuError: GPU: CPPZARR_GPU_STRICT is set') and "too short for nvCOMP's start" in first and
+                  res.get('first_may_run') is False and 'ran it once more' in first and then_gpu)
+        print(f"  {lib}, {res.get('free')} MiB free{' strict' if strict else ''}: first read {res.get('first', '')[:160]}; "
+              f"after the cache was emptied {res.get('then', '')[:120]}{'' if then_gpu else ' (not decoded by nvCOMP)'}  {'OK' if ok else 'FAIL'}")
+        good = good and ok
+    print(f"nvCOMP start beside full caches  {'OK' if good else 'FAIL'}")
+    return good
+
+
 def test_gpu_memory(tmp, libs):
     """GPU reads and writes with too little free GPU memory (a child process fills the GPU with PyTorch tensors, on a
     256 MiB array): a read with half of what it takes at ease, or less, works and gives the same values, in smaller
@@ -5839,9 +5941,20 @@ elif mode == 'small':
     raw_free(blocks)
     res['right'] = good
 elif mode == 'refused':
-    # a first 64 MiB read with the device full and PyTorch's cache holding less than it needs, in 16 MiB pieces
+    # a 64 MiB read with the device full and PyTorch's cache holding less than it needs, in 16 MiB pieces: the wrapper's
+    # request for the part's buffers is refused (PyTorch empties its cache first) and the read runs once more. A read
+    # with room comes first, so that zstd's decompressor has started in the context and the read tests that retry, not
+    # nvCOMP's first start (a start short of memory goes to the CPU, or fails with CPPZARR_GPU_STRICT: see
+    # test_gpu_nvcomp_start); its block given back and the cache emptied before the device is filled
     o = tout(SHAPE)
+    cppzarr.read_zarr(p, out=o)
     torch.cuda.synchronize()
+    res['warm'] = bool(np.array_equal(o.cpu().numpy(), x))
+    # (with nvCOMP its work memory makes the part need more than the cache's pieces and the device hold: the wrapper's
+    # request is refused. Without, the part needs about 31 MiB, which PyTorch's allocator gives after emptying its cache)
+    res['nvcomp'] = cppzarr.gpu_nvcomp_version()[0] is not None
+    taken.clear()
+    torch.cuda.empty_cache()
     held = [torch.empty(16 * MiB, dtype=torch.uint8, device='cuda') for _ in range(12)]
     blocks = raw_fill(2 * MiB)
     del held
@@ -5904,7 +6017,8 @@ print(json.dumps(res))
                                          f'{kept.get("ok")} of {kept.get("total")} {lent.get("failed", "")}{kept.get("failed", "")}'),
             'small reads, the room in the cache': (small.get('right') == 4, f'{small.get("right")} of 4 right {small.get("error", "")}'
                                                    f'{small.get("failed", "")}'),
-            'a refused retry': (refused.get('right') is True, f'{refused}'),
+            'a refused retry': (refused.get('right') is True and refused.get('warm') is True and
+                                (not refused.get('nvcomp') or any(not given for _, given in refused.get('taken', []))), f'{refused}'),
             'expandable segments': (expandable.get('right') is True and any(ok for _, ok in expandable.get('taken', [])),
                                     f'{expandable}')}
     for name, (bl, bk) in bars.items():

@@ -114,6 +114,9 @@ struct Api {
     int nvcompMajor = 0;
     // (whether the warning about a CPPZARR_GPU_TIMEOUT that is not a number was given: once a process)
     mutable std::atomic<bool> timeoutWarned{false};
+    // (a start of nvCOMP failed with its CUDA error in the process: nvCOMP returns such an error once more at its next
+    // call, of any codec and in any context, which is then made again; see nvStartRetry in gpucommon.h)
+    mutable std::atomic<bool> nvStale{false};
     // (the GPU reads and writes under way in the process: gpuReleaseBuffers frees nothing while there is one. Each
     // context counts its own for the frees a call makes, see Ctx's inFlight)
     mutable std::atomic<int> callsInFlight{0};

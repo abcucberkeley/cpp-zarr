@@ -16,7 +16,9 @@
 // in host memory by parallelWriteZarr, and so is every compressed array without nvCOMP (not found,
 // or a version other than 5 or 6: see gpureadzarr.h), with the bytes parallelWriteZarr writes: the
 // first read or write of a process to go to the host for want of nvCOMP says so once on stderr, and
-// with CPPZARR_GPU_STRICT=1 such a write fails instead.
+// with CPPZARR_GPU_STRICT=1 such a write fails instead. So does a write whose compressor has not started
+// in the data's CUDA context while the GPU lacks the room for its start (16 MiB free, after the library's
+// idle buffers were freed), and one whose compressor could not start there (see gpureadzarr.h).
 //
 // Needs, at run time only, what GPU reads need (gpureadzarr.h): an NVIDIA GPU and its driver, and
 // to compress on the GPU nvCOMP 5 or 6, loaded when a write would first compress with it. Linux for
