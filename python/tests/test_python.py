@@ -5659,7 +5659,12 @@ t.zero_()
 cppzarr.read_zarr(p, out=Cai(t))
 torch.cuda.synchronize()
 ok = bool(np.array_equal(t.cpu().numpy(), x))
-lines.append(['X4 interface-only memory of the primary context, lent', ok and any(g for _, g, _ in taken), f'asked of the allocators {taken}'])
+# (lent as the GPU's tensors of its kind are: a block when calls of that kind needed _LEND_MIN or more, as reads with
+# nvCOMP do; else the library's slots, the wrapper asking the allocators nothing, as for the tensors (without nvCOMP the
+# reads above needed 61 MiB on an A100))
+small = not taken and any(k[0] == 'r' and k[1] is Cai for k in wr._lend_small)
+lines.append(['X4 interface-only memory of the primary context, lent', ok and (any(g for _, g, _ in taken) or small),
+              f'asked of the allocators {taken}' + ('; a small call, kept on the library\'s slots, as tensors of its kind' if small else '')])
 refused = sum(1 for l in lines[:4] for _ in re.findall(r'True', l[2]))
 lines.append(['at most one block taken for memory of the other context', refused <= 1, f'{refused}'])
 print(json.dumps(lines), flush=True)
