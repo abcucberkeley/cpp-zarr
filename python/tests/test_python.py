@@ -2408,6 +2408,9 @@ wr.pybind11_read_zarr_gpu = wr.pybind11_write_zarr_gpu = lean_bind
 wr._find_nvcomp = lambda: None
 wr._check_current_stream = lambda a, what: None
 wr._stream_of = lambda a, what='out': None
+# (the library's stream check of out's library, asked directly for tensors since the trims; put back after block 19)
+_check_library_stream0 = wr._check_library_stream
+wr._check_library_stream = lambda module, device, what: None
 wr._Lend.__init__, wr._lend_learn, wr._cuda_data = init_counted, learn_counted, cd_counted
 ldir = __import__('tempfile').mkdtemp()
 def rd(mem):
@@ -2947,6 +2950,7 @@ for lend0 in (False, True):
         if hasattr(wr, '_lend_kept'):
             del wr._lend_kept[:]
 (wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of) = saved19
+wr._check_library_stream = _check_library_stream0
 res['outs let go'] = {'got': {k: v[:-1] for k, v in eres.items()}, 'ok': all(v[-1] for v in eres.values())}
 # 20. work lost on a GPU while a call waits in its line (stand-ins, no GPU). F1: a lent call B under way on a GPU, then
 # failing with an error that says its work may still run; meanwhile a call A on that GPU got (a) the library's give-back

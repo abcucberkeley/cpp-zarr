@@ -93,8 +93,8 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
         raise Exception(f"order must be 'F', 'C' or None, not {order!r}")
     if gpu and out is None:
         out = _new_gpu_arrays([(file_name, start_coords, end_coords)], order, stream is None, stream)[0]
-    if out is not None and _cuda_array(out) is not None:
-        # (a missing array is reported when its metadata is read)
+    if out is not None and _is_gpu_memory(out):
+        # (a missing array is reported when its metadata is read; _read_gpu looks at out whole, and raises its refusals)
         _read_gpu([(file_name, start_coords, end_coords, out)], order, num_threads, stream)
         return out
     if gpu:
@@ -204,6 +204,15 @@ def _cuda_array(a):
     if cai.get('readonly', False) or (len(cai['data']) > 1 and cai['data'][1]):
         raise Exception('out must be writeable')
     return int(cai['data'][0]), typestr, shape, c, f
+
+
+def _is_gpu_memory(a):
+    # Whether a is GPU memory as _cuda_array takes it (a PyTorch CUDA tensor, or anything with __cuda_array_interface__),
+    # without its work: its refusals (a data type cpp-zarr does not read, strides, the byte order) are raised where
+    # _cuda_array is called; reading the interface turns a forked child's CUDA failure into GpuError, as there
+    if type(a).__module__.split('.')[0] == 'torch' and getattr(a, 'is_cuda', False):
+        return True
+    return _cuda_interface(a, 'out') is not None
 
 
 def _cuda_data(a):
@@ -357,8 +366,14 @@ def _check_library_stream(module, device, what):
             import torch
             # (False with a PyTorch that cannot say, as for a CuPy without is_capturing)
             query = getattr(torch.cuda, 'is_current_stream_capturing', None)
-            with torch.cuda.device(device):
-                capturing = query() if query is not None else False
+            if query is None:
+                capturing = False
+            elif getattr(device, 'index', None) == torch.cuda.current_device():
+                # (the device is the current one already: asked without the switch)
+                capturing = query()
+            else:
+                with torch.cuda.device(device):
+                    capturing = query()
         else:
             import cupy
             with device:
@@ -630,24 +645,25 @@ def _wait_on_gpu(waiter, waited, device):
         _torch_stream(waiter, device).wait_event(event)
 
 
-def _default_read_stream(outs):
+def _default_read_stream(outs, keys=None):
     # The stream a GPU read given no stream goes on (a handle): the first out's (_stream_of), after the work queued on the
     # other outs' streams, waited for on the GPU. The outs' current streams must have been checked first
     # (_check_current_stream): this asks and queues on them. Outs on different GPUs: no waits, the first out's stream,
-    # and the library refuses the read ("All outputs of one GPU read must be on the same GPU")
+    # and the library refuses the read ("All outputs of one GPU read must be on the same GPU"). keys: the outs'
+    # _library_key, when the caller has them
     seen = {}
 
-    def handle(out):
-        key = _library_key(out)
+    def handle(i, out):
+        key = keys[i] if keys is not None else _library_key(out)
         if key is None:
             return _stream_handle(_stream_of(out))
         if key not in seen:
             seen[key] = _stream_handle(_stream_of(out))
         return seen[key]
-    first = handle(outs[0])
+    first = handle(0, outs[0])
     others = []
-    for out in outs[1:]:
-        h = handle(out)
+    for i, out in enumerate(outs[1:], 1):
+        h = handle(i, out)
         if not _same_stream(h, first) and not any(_same_stream(h, o) for o, _ in others):
             others.append((h, out))
     if others:
@@ -1144,7 +1160,12 @@ def _lend_rooms(chain, device):
                 import torch
                 if free is None:
                     free = torch.cuda.mem_get_info(device)[0]
-                rooms[m] = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                # (the allocator's statistics asked once: memory_reserved and memory_allocated each build and sort all of
+                # them; on an A100 the two took 169 us together against 14 us for this; cpp-tiff measured about 227 us
+                # each)
+                st = torch.cuda.memory_stats_as_nested_dict(device)
+                rooms[m] = (free + st.get('reserved_bytes', {}).get('all', {}).get('current', 0) -
+                            st.get('allocated_bytes', {}).get('all', {}).get('current', 0))
             else:
                 import cupy
                 with cupy.cuda.Device(device) as d:
@@ -2105,16 +2126,29 @@ def _read_gpu(requests, order, num_threads, stream):
         # work waited for first, on the GPU. None of the outs' current streams may be being captured, nor be the legacy
         # default stream beside a capture that forbids it: checked before anything asks or queues on them; _check_outs,
         # written out here as it runs at every call)
+        # (keys: each out's _library_key, asked once for the checks and the streams)
+        keys = [_library_key(out) for out in outs]
         checked = set()
-        for out in outs:
-            key = _library_key(out)
-            if key is not None and key in checked:
+        for out, key in zip(outs, keys):
+            if key is None or key in checked:
                 continue
             checked.add(key)
-            refused = _check_current_stream(out, 'read')
+            refused = _check_library_stream(key[0], out.device, 'read')
             if refused is not None:
                 raise refused
-        handle = _gpu_library_call('the stream to read on could not be found', lambda: _default_read_stream(outs), relaxed=True)
+        if len(outs) == 1:
+            # (one out: its stream is only looked up, nothing is queued or allocated, so the thread's capture mode stays)
+            try:
+                handle = _stream_handle(_stream_of(outs[0]))
+            except GpuError:
+                raise
+            except Exception as e:
+                if _from_gpu_library(e):
+                    raise GpuError(f'{_GPU_ERROR_PREFIX}the stream to read on could not be found ({type(e).__name__}: {e})') from e
+                raise
+        else:
+            handle = _gpu_library_call('the stream to read on could not be found', lambda: _default_read_stream(outs, keys),
+                                       relaxed=True)
     else:
         handle = _stream_handle(stream)
         if not off:
@@ -2547,7 +2581,7 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
         new = [i for i, r in enumerate(requests) if r[3] is None]
         for i, a in zip(new, _new_gpu_arrays([requests[i][:3] for i in new], order, stream is None, stream) if new else []):
             requests[i] = requests[i][:3] + (a,)
-    on_gpu = [r[3] is not None and _cuda_array(r[3]) is not None for r in requests]
+    on_gpu = [r[3] is not None and _is_gpu_memory(r[3]) for r in requests]
     if gpu or any(on_gpu):
         if not all(on_gpu):
             raise Exception('A batch reads into GPU memory or into host memory, not both: give every request a GPU out '
