@@ -58,7 +58,8 @@ bool gpuWriteAvailable(std::string &why);
 // own streams (on an A100 the caller's copies on the legacy default stream at times waited behind a
 // write's kernels that could not start, as behind a read's: gpureadzarr.h, README.md). Freeing the
 // buffers a write outgrew, at its end, waits for the device's other GPU work, as for reads
-// (gpureadzarr.h).
+// (gpureadzarr.h); in a CUDA context marked "cannot tell" (gpureadzarr.h, gpuReleaseBuffers) nothing is freed, and
+// its slots keep their buffers, short of GPU memory or not.
 // A write short of GPU memory goes on as a read does (gpureadzarr.h, "GPU memory"): one part in flight,
 // the library's idle buffers freed, parts cut down to 8 MB of chunk data (a quarter of
 // CPPZARR_GPU_WRITE_PART_MB when that is less) or one chunk, or one shard in a crop write of a sharded array;

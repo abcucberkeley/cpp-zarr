@@ -17,6 +17,10 @@
 // And nvCOMP's start in a context (Ctx's nvDec and nvComp):
 //   V1 checkGpuMemory and reserveDevice with extra: the driver is asked also when no buffer grows; with less free than
 //      the buffers and extra: NoGpuMemory(their least + extra, free) with extra set, no buffer made; with enough: made
+//   E1 a context marked "cannot tell" keeps its slots' buffers (reserveDevice, growDeviceLater): a buffer of 8 MiB grown
+//      for 9 MiB is made of 16 and the old one let go after it; with the allocation refused, tight or not, the slot keeps
+//      its 8 MiB buffer and nothing is let go; unmarked, as before: made of 9 MiB, and tight and refused the old one let go
+//      first; and the out-of-memory error there says that the context keeps its buffers, not gpu_release_buffers()
 //   V2 nvStartNeed: 16 MiB, and for zstd's decompressor 56 MiB on 80 multiprocessors, 70 on 108; nvStartExtra: one
 //      reserve for a part whatever its codecs not started, 0 once they have; nvStartRoom
 //   V3 nvStartRetry: another status is the caller's; 1000 at a first use: once more, then started; 1000 twice: cannot
@@ -388,6 +392,67 @@ int main(){
               "), the sized shortfall with extra ("+std::to_string(ok2)+std::to_string(ok3)+"), made with room ("+std::to_string(ok4)+
               "), the reserve alone frees nothing ("+std::to_string(ok5)+")");
         freeBytes = (size_t)1 << 30;
+    }
+    // E1
+    {
+        static bool refuse = false;
+        static std::vector<size_t> sizes;
+        static Api t3{};
+        t3.cuGetErrorString = +[](CUresult, const char** s3) -> CUresult { *s3 = "a stand-in error"; return 0; };
+        t3.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)1 << 30; *tot = (size_t)80 << 30; return 0; };
+        t3.cuMemAlloc = +[](CUdeviceptr* p, size_t n) -> CUresult {
+            if(refuse) return (CUresult)2;
+            sizes.push_back(n);
+            *p = nextPtr;
+            nextPtr += 0x1000;
+            return 0;
+        };
+        t3.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
+        t3.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        const size_t mb = (size_t)1 << 20;
+        const CUdeviceptr old = 0xE100;
+        struct Out { bool threw; CUdeviceptr p; size_t h; std::vector<uint64_t> dev, later; };
+        auto grow = [&](const bool marked, const bool tight, const bool fail){
+            Ctx c;
+            if(marked) markCannotTell(&t3, c);
+            Out o{false, old, 8*mb, {}, {}};
+            CUdeviceptr* const pp[1] = {&o.p};
+            size_t* const hh[1] = {&o.h};
+            const size_t need[1] = {9*mb};
+            std::vector<uint64_t> host;
+            bool freed = false;
+            refuse = fail;
+            sizes.clear();
+            try{ reserveDevice(&t3, c, pp, hh, need, 1, tight, o.dev, host, freed); }
+            catch(const NoGpuMemory &){ o.threw = true; }
+            refuse = false;
+            o.later = c.laterDev;
+            if(c.cannotTell.exchange(false)) t3.cannotTellCtxs--;
+            return o;
+        };
+        const Out ma = grow(true, false, false), mb2 = grow(true, true, true), mc = grow(true, false, true);
+        const Out ud = grow(false, false, false), ue = grow(false, true, true);
+        auto none = [&](const Out &o){ return o.dev.empty() && o.later.empty(); };
+        const bool okA = !ma.threw && ma.h == 16*mb && ma.p != old && ma.dev == std::vector<uint64_t>{old};
+        const bool okB = mb2.threw && mb2.p == old && mb2.h == 8*mb && none(mb2);
+        const bool okC = mc.threw && mc.p == old && mc.h == 8*mb && none(mc);
+        const bool okD = !ud.threw && ud.h == 9*mb && ud.p != old && ud.dev == std::vector<uint64_t>{old};
+        const bool okE = ue.threw && ue.p == 0 && ue.h == 0;
+        Ctx cm;
+        markCannotTell(a, cm);
+        const std::string wm = noMemoryText(a, &cm, "read", NoGpuMemory(64 << 20, 10 << 20), false, true, false);
+        if(cm.cannotTell.exchange(false)) table().cannotTellCtxs--;
+        Ctx cu;
+        const std::string wu = noMemoryText(a, &cu, "read", NoGpuMemory(64 << 20, 10 << 20), false, true, false);
+        const bool okF = wm.find("cpp-zarr keeps its own GPU buffers in this CUDA context, where work it cannot ask about may still run (a free "
+                                 "there would wait for it), until the context is reset or destroyed") != std::string::npos &&
+                         wm.find("gpu_release_buffers") == std::string::npos && wm.find("other GPU reads or writes") == std::string::npos &&
+                         wu.find("gpu_release_buffers") != std::string::npos;
+        auto st = [](const Out &o){ return " ("+std::to_string(o.threw)+" "+std::to_string(o.h >> 20)+" MiB, "+std::to_string(o.dev.size())+" let go, "+
+                                    std::to_string(o.later.size())+" kept in the list)"; };
+        check(okA && okB && okC && okD && okE && okF, "E1 a marked context keeps its slots' buffers: grown to twice "+std::to_string(okA)+st(ma)+
+              ", tight and refused kept "+std::to_string(okB)+st(mb2)+", refused kept "+std::to_string(okC)+st(mc)+"; unmarked as before "+
+              std::to_string(okD)+st(ud)+std::to_string(okE)+st(ue)+"; the words "+std::to_string(okF)+": "+wm.substr(wm.find("): ")+3, 160));
     }
     // V2
     {

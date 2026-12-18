@@ -307,7 +307,8 @@ it lent the read, until the library reports that no CUDA context of that GPU has
 still run (asked after each later call on that GPU, of any memory, and before lending there; a call whose error said so
 with none of its work set aside where the library can ask, which it does not expect, or from which an exception escaped
 once it had its context, keeps that GPU's answer "cannot tell", and that context's buffers, until that context is reset
-or destroyed; its later calls lent no room then grow and keep the library's own buffers there, as unlent calls do), for PyTorch tensors and CuPy
+or destroyed; its later calls lent no room then grow and keep the library's own buffers there, as unlent calls do, and
+no call there lets them go, short of GPU memory or not: its error then says so), for PyTorch tensors and CuPy
 arrays (other GPU memory: for the life of the process), and keeps them for the life of the process when an interrupt
 (KeyboardInterrupt) comes as a read begins, before it can say how it ended; an interrupt once a read has ended cleanly
 keeps nothing).

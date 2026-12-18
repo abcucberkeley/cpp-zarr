@@ -139,10 +139,12 @@ std::string lentProfile(const GpuZarrScratch* scratch, const Lent &lent, const u
 // A slot's buffer for stored bytes of at least need bytes, keeping its first keep bytes (copied on
 // stream s, the GDS reads' own, which then finishes); registered with cuFile when cf is given, so
 // that GDS reads go straight into it. The buffer it outgrew goes to dev (see growDeviceLater, as for exact and
-// NoGpuMemory).
+// NoGpuMemory, and for a context c marked "cannot tell": then let go only once the new one is made, of at least twice
+// its size).
 void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const size_t keep, CUstream s,
-              std::vector<uint64_t> &dev, const bool exact = false){
+              std::vector<uint64_t> &dev, const bool exact = false, const Ctx* c = nullptr){
     if(need <= sl.compBytes) return;
+    const bool marked = sl.comp && c && keepsBuffers(*c);
     auto release = [&](){
         if(sl.compRegistered){
             if(const Cufile* c = cufile(nullptr)) c->bufDeregister((const void*)(uintptr_t)sl.comp);
@@ -153,15 +155,17 @@ void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const
         sl.compBytes = 0;
         sl.compRegistered = false;
     };
-    if(sl.comp && !keep) release();
-    const size_t n = grownBytes(need, exact);
+    if(sl.comp && !keep && !marked) release();
+    const size_t n = marked ? std::max<size_t>(grownBytes(need, exact), 2*sl.compBytes) : grownBytes(need, exact);
     CUdeviceptr p = 0;
     const CUresult r = a->cuMemAlloc(&p, n);
     if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(n, freeGpuMemory(a));
     ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
     if(sl.comp){
-        ck(a, a->cuMemcpyDtoDAsync(p, sl.comp, keep, s), "cuMemcpyDtoDAsync");
-        ck(a, a->cuStreamSynchronize(s), "cuStreamSynchronize");
+        if(keep){
+            ck(a, a->cuMemcpyDtoDAsync(p, sl.comp, keep, s), "cuMemcpyDtoDAsync");
+            ck(a, a->cuStreamSynchronize(s), "cuStreamSynchronize");
+        }
         release();
     }
     sl.comp = p;
@@ -177,7 +181,8 @@ void growHost(const Api* a, Slot &s, const size_t need, const size_t keep, std::
 // A part's GPU buffers, made together before any of its GPU work is queued: the stored bytes and tables (total, the
 // first keep of them there already: GDS), the decoded blocks, the streams' pointers and results (work) and nvCOMP's
 // own (temp; 0: none). Throws NoGpuMemory when the GPU lacks the memory, before it makes any when the driver's count
-// of free memory says so. tight (a read short of GPU memory, with none of its GPU work queued): the buffers that are
+// of free memory says so (in a context marked "cannot tell", growing as growDeviceLater says, and with nothing let go
+// first). tight (a read short of GPU memory, with none of its GPU work queued): the buffers that are
 // too small are let go first and freed, with the buffers of the context's idle slots,
 // when no other call is under way (freeOrKeep; freed: whether they were). Nothing is asked of the driver when every
 // buffer is big enough, as for every part of a read after the first of its size, and extra is 0. extra: what nvCOMP's
@@ -190,7 +195,7 @@ void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size
         nvStartRoom(a, extra);
         return;
     }
-    if(tight){
+    if(tight && !keepsBuffers(cx)){
         if(total > slot.compBytes && !keep && slot.comp){
             if(slot.compRegistered){
                 if(const Cufile* c = cufile(nullptr)) c->bufDeregister((const void*)(uintptr_t)slot.comp);
@@ -212,10 +217,10 @@ void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size
     }
     const size_t have[4] = {slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes};
     checkGpuMemory(a, need, have, 4, tight, extra);
-    growComp(a, cf, slot, total, keep, cx.copyStream, dev, tight);
-    growDeviceLater(a, slot.dec, slot.decBytes, dec, dev, tight);
-    growDeviceLater(a, slot.work, slot.workBytes, work, dev, tight);
-    if(temp) growDeviceLater(a, slot.temp, slot.tempBytes, temp, dev, tight);
+    growComp(a, cf, slot, total, keep, cx.copyStream, dev, tight, &cx);
+    growDeviceLater(a, slot.dec, slot.decBytes, dec, dev, tight, &cx);
+    growDeviceLater(a, slot.work, slot.workBytes, work, dev, tight, &cx);
+    if(temp) growDeviceLater(a, slot.temp, slot.tempBytes, temp, dev, tight, &cx);
 }
 
 // A slot of the context for a read's next part: prefer, the slot its last part used, whose buffers fit, when no other
@@ -827,9 +832,10 @@ struct Piece { size_t run; uint64_t off, bytes; };
 // does not read is read as other reads are, into host memory, and copied to the GPU buffer.
 void readGds(const Api* a, const Cufile* cf, CUcontext ctx, CUstream copyStream, Slot &slot,
              const std::vector<Run> &runs, const std::vector<Piece> &pieces, const uint64_t stored, const int readers,
-             std::vector<uint64_t> &dev, const bool exact){
+             std::vector<uint64_t> &dev, const bool exact, const Ctx* cx){
     // (with room for the tables after the stored bytes; exact: a read short of GPU memory, see reservePart)
-    growComp(a, cf, slot, stored+(exact ? std::max<uint64_t>(stored/16, 1 << 20) : std::max<uint64_t>(stored/4, 64 << 20)), 0, nullptr, dev, exact);
+    growComp(a, cf, slot, stored+(exact ? std::max<uint64_t>(stored/16, 1 << 20) : std::max<uint64_t>(stored/4, 64 << 20)), 0, nullptr, dev, exact,
+             cx);
     // the part's files, opened without the page cache (as GDS reads them) and registered
     std::vector<const std::string*> paths;
     std::map<const std::string*, size_t> fileOf;
@@ -1191,8 +1197,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 }
                 else{
                     // (a read that failed for want of GPU memory keeps none: its slots' GPU buffers go with the ones
-                    // it outgrew)
-                    if(noMemory) dropDevice(*q.slot, laterDev);
+                    // it outgrew; but in a context marked "cannot tell", which frees nothing, its slots keep them, see
+                    // keepsBuffers)
+                    if(noMemory && !keepsBuffers(*cx)) dropDevice(*q.slot, laterDev);
                     q.slot->busy = false;
                 }
             }
@@ -1697,10 +1704,13 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(!waited && !(startShortOnly && !strict) && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
                     waited = true;
                     // (with none of its GPU work queued, and its slot's GPU buffers let go: into the context's list
-                    // while others are under way, for whichever call next frees alone)
-                    dropDevice(*pending.back().slot, laterDev);
+                    // while others are under way, for whichever call next frees alone; kept in a context marked "cannot
+                    // tell", see keepsBuffers)
+                    if(!keepsBuffers(*cx)){
+                        dropDevice(*pending.back().slot, laterDev);
+                        droppedOwn = true;
+                    }
                     dropMine(pending.back().slot);
-                    droppedOwn = true;
                     freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
                     if(turn.wait(*cx, timeout)){
                         // (its turn: the rest of the read in parts of their planned size again, one in flight)
@@ -1789,7 +1799,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             const double r0 = now();
             if(cf){
                 // (its GPU buffer for the stored bytes is made first: when the GPU lacks the memory, the part again)
-                try{ readGds(a, cf, ctx, cx->copyStream, slot, runs, pieces, stored, readers, laterDev, tight); }
+                try{ readGds(a, cf, ctx, cx->copyStream, slot, runs, pieces, stored, readers, laterDev, tight, cx); }
                 catch(const NoGpuMemory &e){
                     again(e);
                     continue;
@@ -2087,7 +2097,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     v.from = 0;
                 };
                 CUdeviceptr at = 0;
-                if(scratch && cf) growComp(a, cf, slot, total, stored, cx->copyStream, laterDev, tight);
+                if(scratch && cf) growComp(a, cf, slot, total, stored, cx->copyStream, laterDev, tight, cx);
                 if(scratch) at = lent.take(q.id, q.lentNeed);
                 if(at){
                     layOut(v, at, lendNeed, 4);

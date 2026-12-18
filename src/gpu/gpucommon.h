@@ -105,7 +105,9 @@ struct Ctx {
     // destroyed. Atomic, read and changed without any lock (counted in Api's cannotTellCtxs): no question or free
     // decision waits for this context's lock for it. While it is marked, a call lent no room for a part (a GpuZarrScratch
     // with keep false) uses and grows the slot's own buffers, as with keep true, so that buffers made for one call are
-    // not kept for the context's life call after call)
+    // not kept for the context's life call after call; no call lets a slot's buffers go there, short of GPU memory or
+    // not (keepsBuffers), and a buffer a slot outgrows there is let go only once the bigger one is made, at least twice
+    // its size (growDeviceLater))
     std::atomic<bool> cannotTell{false};
     CUstream copyStream = nullptr;   // (GDS reads: the stored bytes' copies to the host, on their own)
     std::mutex m;
@@ -572,13 +574,37 @@ static inline size_t grownBytes(const size_t need, const bool exact){
     return std::max<size_t>(need, exact ? 16 : 1 << 20);
 }
 
+// Whether c is marked "cannot tell" (see Ctx's cannotTell): a slot's GPU buffers are then never let go, by a call short
+// of GPU memory or at its end: a buffer let go there could not be freed (a free waits for the context's work, which no
+// slot can be asked about) and would stay in the context's list for its life, while the slot, emptied, would need new
+// buffers at its next call, which a device short of memory may not have. Kept in the slot, they serve its later calls.
+// (One relaxed load, made only where a call lets buffers go or grows one)
+static inline bool keepsBuffers(const Ctx &c){
+    return c.cannotTell.load(std::memory_order_relaxed);
+}
+
 // A buffer of a call's slot grown to at least need bytes: the one it outgrew is not freed now but put in dev (GPU
 // memory) or host (pinned host memory), which freeOrKeep frees once the call's GPU work has ended: a free waits for
 // the GPU's work, an earlier part's of the same call too, which may never end. Throws NoGpuMemory when the GPU lacks
-// the memory.
+// the memory. In a context c marked "cannot tell" (keepsBuffers), where what goes to dev stays for the context's life:
+// the buffer outgrown is put in dev only once the new one is made (on NoGpuMemory the slot keeps it), and the new one is
+// made of twice its size when that is more than the need (never of the need alone), so that each buffer outgrown there
+// is at most half the one that replaced it: those one buffer of a slot outgrew come to less than its size, which is less
+// than twice the largest need it grew for.
 static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &dev,
-                                   const bool exact = false){
+                                   const bool exact = false, const Ctx* c = nullptr){
     if(need <= have) return;
+    if(p && c && keepsBuffers(*c)){
+        const size_t n = std::max<size_t>(grownBytes(need, exact), 2*have);
+        CUdeviceptr q = 0;
+        const CUresult r = a->cuMemAlloc(&q, n);
+        if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(n, freeGpuMemory(a));
+        ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
+        dev.push_back((uint64_t)p);
+        p = q;
+        have = n;
+        return;
+    }
     if(p){
         const uint64_t old = (uint64_t)p;
         dev.push_back(old);
@@ -732,7 +758,8 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
 // *have[i] bytes that need[i] are asked of (0: not needed). Throws NoGpuMemory when the GPU lacks the memory, before
 // it makes any when the driver's count of free memory says so. tight (a call short of GPU memory, with none of its
 // GPU work queued): the buffers that are too small are let go first and freed, with the
-// buffers of the context's idle slots, when no other call is under way (freeOrKeep; freed: whether they were).
+// buffers of the context's idle slots, when no other call is under way (freeOrKeep; freed: whether they were); not in
+// a context marked "cannot tell" (keepsBuffers: they stay, and grow as growDeviceLater says).
 // Nothing is asked of the driver when every buffer is big enough, as in every call after the first of its size, and
 // extra is 0. extra: as checkGpuMemory's (the tight frees only when a buffer must grow: the reserve alone is made room
 // for by the call's ladder).
@@ -743,7 +770,7 @@ static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, si
     for(size_t i = 0; i < n; i++) grows = grows || need[i] > *have[i];
     if(!grows && !extra) return;
     if(tight && grows){
-        for(size_t i = 0; i < n; i++){
+        for(size_t i = 0; i < n && !keepsBuffers(c); i++){
             if(need[i] <= *have[i] || !*p[i]) continue;
             dev.push_back((uint64_t)*p[i]);
             *p[i] = 0;
@@ -754,7 +781,7 @@ static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, si
     size_t has[16];
     for(size_t i = 0; i < n && i < 16; i++) has[i] = *have[i];
     checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra);
-    for(size_t i = 0; i < n; i++) if(need[i]) growDeviceLater(a, *p[i], *have[i], need[i], dev, tight);
+    for(size_t i = 0; i < n; i++) if(need[i]) growDeviceLater(a, *p[i], *have[i], need[i], dev, tight, &c);
 }
 
 // ---------------------------------------------------------------- nvCOMP's start in a context (see Ctx's nvDec)
@@ -1205,7 +1232,14 @@ static inline std::string setupGiveBack(const Api* a, const Ctx &c, const bool s
 // lentBytes bytes lent (0: none). e.setup: the call's setup had no room (see setupWithRoom): "(M MiB of GPU memory free, for
 // its setup)"; e.host, its pinned host memory: "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)".
 // scratched: the call passed lent memory (a GpuZarrScratch, keep or not): a setup's error then ends with setupGiveBack's
-// words, at most once a second in c.
+// words, at most once a second in c. In a context marked "cannot tell", which frees nothing whatever other calls do,
+// keptWordsMarked in place of the words on other calls and gpu_release_buffers().
+// (noMemoryText's words for a context marked "cannot tell": its buffers kept, see keepsBuffers; agreed with the sibling
+// library cpp-tiff, whose text says the same)
+static inline const char* keptWordsMarked(){
+    return "cpp-zarr keeps its own GPU buffers in this CUDA context, where work it cannot ask about may still run (a free there "
+           "would wait for it), until the context is reset or destroyed";
+}
 static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* what, const NoGpuMemory &e, const bool freed,
                                        const bool smallest, const bool several, const bool lent = false, const uint64_t lentBytes = 0,
                                        const bool scratched = false){
@@ -1218,6 +1252,7 @@ static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* w
                                (smallest ? std::string(", for its smallest part") : std::string()))+
                     (lent && lentBytes ? ", "+std::to_string(lentBytes >> 20)+" MiB lent to it" : std::string())+"): ";
     t += freed ? "cpp-zarr freed its own kept GPU buffers first"
+               : c && keepsBuffers(*c) ? keptWordsMarked()
                : "cpp-zarr could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() "
                  "frees them between calls)";
     if(e.host) return t+"; free host memory that other code holds or pins (pinned memory is also limited by the system's limit on "
@@ -1259,7 +1294,7 @@ static void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomT
     if(freesNow(a, c)) dropOwn(dev);
     freedIdle = freeOrKeep(a, c, dev, host, nullptr, nullptr, true);
     if(!freedIdle && turn.wait(c, timeout)){
-        dropOwn(dev);
+        if(!keepsBuffers(c)) dropOwn(dev);
         freedIdle = freeOrKeep(a, c, dev, host, nullptr, nullptr, true);
     }
     try{

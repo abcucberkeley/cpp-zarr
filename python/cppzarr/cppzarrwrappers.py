@@ -1834,7 +1834,7 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
                 # nvCOMP's start lacks room, that codec's work on the CPU (with CPPZARR_GPU_STRICT=1 the strict error),
                 # the sized error where the buffers do not fit alone. The library then keeps its own buffers after the
                 # call, as with CPPZARR_GPU_LEND=0. Any other shortfall runs once more lent as before, with no block:
-                # its buffers freed at its end)
+                # its buffers freed at its end (kept in a context marked "cannot tell"))
                 lend.give()
                 lend.mode = -1
             err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)

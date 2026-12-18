@@ -631,8 +631,9 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 }
                 else{
                     // (a write that failed for want of GPU memory keeps none: its slots' GPU buffers go with the
-                    // ones it outgrew)
-                    if(noMemory) dropDevice(*slots[i], laterDev);
+                    // ones it outgrew; but in a context marked "cannot tell", which frees nothing, its slots keep them,
+                    // see keepsBuffers)
+                    if(noMemory && !keepsBuffers(*cx)) dropDevice(*slots[i], laterDev);
                     slots[i]->busy = false;
                 }
             }
@@ -784,9 +785,12 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 if(freeB && freeB < need && (!nvShortNow(*cx) || giveBackOpen(a, *cx, scratch != nullptr, nullptr, L.codec))){
                     // (room, with nothing of the write queued: its own slots' GPU buffers let go (into the context's list
                     // while other calls are under way) and the idle ones freed; then a strict write waits once for the other
-                    // calls, as RoomTurn wants, holding none of its buffers)
-                    dropDevice(*slots[0], laterDev);
-                    dropDevice(*slots[1], laterDev);
+                    // calls, as RoomTurn wants, holding none of its buffers; kept in a context marked "cannot tell", see
+                    // keepsBuffers)
+                    if(!keepsBuffers(*cx)){
+                        dropDevice(*slots[0], laterDev);
+                        dropDevice(*slots[1], laterDev);
+                    }
                     freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
                     freeB = freeGpuMemory(a);
                     if(freeB && freeB < need && envOn("CPPZARR_GPU_STRICT") && !waited){
@@ -928,10 +932,13 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     }
                     if(!waited && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
                         waited = true;
-                        droppedOwn = true;
-                        // (its slots' GPU buffers let go: into the context's list while others are under way)
-                        dropDevice(*slots[0], laterDev);
-                        dropDevice(*slots[1], laterDev);
+                        // (its slots' GPU buffers let go: into the context's list while others are under way; kept in a
+                        // context marked "cannot tell", see keepsBuffers)
+                        if(!keepsBuffers(*cx)){
+                            droppedOwn = true;
+                            dropDevice(*slots[0], laterDev);
+                            dropDevice(*slots[1], laterDev);
+                        }
                         dropMine(0);
                         dropMine(1);
                         freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
@@ -1481,7 +1488,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     const bool own = v.from == 0 || cx->cannotTell.load();
                     CUdeviceptr &q = own ? *ptr[j] : mine[si].p[k];
                     size_t &h = own ? *have[j] : mine[si].b[k];
-                    growDeviceLater(a, q, h, want[j], laterDev, tight);
+                    growDeviceLater(a, q, h, want[j], laterDev, tight, cx);
                     v.p[k] = q;
                     v.b[k] = h;
                 }
@@ -1739,9 +1746,10 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     if(k > 0 && !parts[k-1].filed){
                         stageC(parts[k-1]);
                         if(first){
-                            // (in the slot of the part before it: its buffers fit; the other slot's are let go)
+                            // (in the slot of the part before it: its buffers fit; the other slot's are let go, but in a
+                            // context marked "cannot tell", see keepsBuffers)
                             one = parts[k-1].slot == slots[0] ? 0 : 1;
-                            dropDevice(*slots[1-one], laterDev);
+                            if(!keepsBuffers(*cx)) dropDevice(*slots[1-one], laterDev);
                             dropMine(1-one);
                             continue;
                         }
@@ -1755,8 +1763,9 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                         // others are, its slots keep their buffers: they could only wait in the context's list, and the
                         // part tried again uses those that fit)
                         one = k%2;
-                        // (the other slot's buffers are let go in any case: tight, no part uses them again)
-                        dropDevice(*slots[1-one], laterDev);
+                        // (the other slot's buffers are let go in any case: tight, no part uses them again; but in a
+                        // context marked "cannot tell", where they would stay in its list, see keepsBuffers)
+                        if(!keepsBuffers(*cx)) dropDevice(*slots[1-one], laterDev);
                         dropMine(1-one);
                         if(freesNow(a, *cx)){
                             dropDevice(*slots[one], laterDev);
@@ -1807,10 +1816,13 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     // For nvCOMP's start alone a write that is not strict does not wait: it goes through host memory, below)
                     if(!waited && !(startShortOnly && !strictW) && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
                         waited = true;
-                        droppedOwn = true;
-                        // (its slots' GPU buffers let go: into the context's list while others are under way)
-                        dropDevice(*slots[0], laterDev);
-                        dropDevice(*slots[1], laterDev);
+                        // (its slots' GPU buffers let go: into the context's list while others are under way; kept in a
+                        // context marked "cannot tell", see keepsBuffers)
+                        if(!keepsBuffers(*cx)){
+                            droppedOwn = true;
+                            dropDevice(*slots[0], laterDev);
+                            dropDevice(*slots[1], laterDev);
+                        }
                         dropMine(0);
                         dropMine(1);
                         freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);

@@ -60,7 +60,15 @@
 //      all right, and the device's free memory after the third read (write) stays within 16 MiB of it at every later
 //      one, the calls using and growing the slots' own buffers as with keep true (through the L6 fixup each such call
 //      made buffers of its own, which went to the context's list and stayed there: the free memory fell by about a
-//      call's need each time). The mark lasts until X is destroyed: the case's process ends instead
+//      call's need each time), and the slots' bytes the same from the third call on
+//   M2 X marked: a zstd read warms a slot, the device is filled to 4 MiB free, a read of one 320^3 chunk (which cannot
+//      be cut) fails with the sized error, whose words say that X keeps its buffers (not other calls, not
+//      gpu_release_buffers()), and the warm read is right again, the slots' bytes and the free memory as they were; the
+//      same for writes (before marked contexts kept them, the failed call let the slots' buffers go into X's list for good, and the next
+//      call found no room for new ones)
+//   M3 X marked: 6 reads of rising size (12 to 32 MiB decoded): the buffers the slots outgrew, kept in X's list, come to
+//      no more than the slots' bytes at the end (the grows doubling, see growDeviceLater)
+// M1 to M3 also run without nvCOMP (not strict). The mark lasts until X is destroyed: each case's process ends instead
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -226,13 +234,14 @@ uint64_t freeNow(){
 
 // ---------------------------------------------------------------- nvCOMP's start
 namespace {
-const std::vector<uint64_t> sBig{256, 256, 256}, sSmall{64, 64, 64}, sNone{512, 512, 512};
+const std::vector<uint64_t> sBig{256, 256, 256}, sSmall{64, 64, 64}, sNone{512, 512, 512}, sOne{320, 320, 320}, sRise{128, 128, 1280};
 // The start cases' arrays (written by the parent): uint16, F order
 std::string startPath(const std::string &dir, const char* kind){ return dir+"/st_"+kind+".zarr"; }
 bool makeStartArrays(const std::string &dir){
     struct K { const char* kind; const char* cname; std::vector<uint64_t> shape, chunks; };
     const K ks[] = {{"zstd", "zstd", sBig, {128, 128, 128}}, {"small", "zstd", sSmall, {32, 32, 32}}, {"lz4", "lz4", sBig, {128, 128, 128}},
-                    {"zlib", "zlib", sBig, {128, 128, 128}}, {"gzip", "gzip", sBig, {128, 128, 128}}, {"none", "none", sNone, {128, 128, 128}}};
+                    {"zlib", "zlib", sBig, {128, 128, 128}}, {"gzip", "gzip", sBig, {128, 128, 128}}, {"none", "none", sNone, {128, 128, 128}},
+                    {"one", "zstd", sOne, sOne}, {"rise", "zstd", sRise, {128, 128, 128}}};
     for(const K &k : ks){
         const uint64_t n = k.shape[0]*k.shape[1]*k.shape[2];
         std::vector<uint16_t> v(n);
@@ -363,6 +372,45 @@ std::string reason(){
     return w;
 }
 bool holdsX(const CUdeviceptr out, const std::vector<uint16_t> &v, const int fill = -1){ return holds(SX, out, v, fill); }
+// bytes of out (X's memory) set to 0xab
+void clearX(const CUdeviceptr out, const uint64_t bytes){
+    const CUstream st = copyStream(SX);
+    ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+    ckd(A->cuMemsetD8Async(out, 0xab, bytes, st), "cuMemsetD8Async");
+    ckd(A->cuStreamSynchronize(st), "cuStreamSynchronize");
+}
+// A read of [0, end) of the array at path into out (X's memory), no scratch
+uint8_t readPart(const std::string &path, const std::vector<uint64_t> &end, const CUdeviceptr out, std::string &err){
+    zarr Z(path);
+    const std::vector<uint64_t> zero{0, 0, 0};
+    Z.set_chunkInfo(zero, end);
+    std::vector<GpuRegion> regions{{&Z, zero, end, (void*)(uintptr_t)out}};
+    const uint8_t r = gpuReadZarr(regions, false, nullptr, 4, err);
+    A->cuCtxSetCurrent(SX);
+    return r;
+}
+// A zstd write of GPU data (sh, F order) to a new array at path of chunks ch, no scratch
+uint8_t writeChunks(const std::string &path, const std::vector<uint64_t> &sh, const std::vector<uint64_t> &ch, const CUdeviceptr data,
+                    std::string &err){
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    try{
+        zarr Zw(path, ch, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        Zw.write_zarray();
+        zarr Z(path);
+        const std::vector<uint64_t> zero{0, 0, 0};
+        Z.set_chunkInfo(zero, sh);
+        const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, sh, sh, {1, sh[0], sh[0]*sh[1]}, 16, false, false, true, nullptr);
+        err = Z.get_errString();
+        A->cuCtxSetCurrent(SX);
+        return r;
+    }
+    catch(const std::string &e){ err = e; A->cuCtxSetCurrent(SX); return 1; }
+}
+bool haveNvcomp(){
+    std::string v, w;
+    return gpuZarrNvcompVersion(v, w, false);
+}
 // The driver table's cuMemGetInfo, made to report 1 GiB more than is free (so that the library tries a start that fails)
 CUresult (*realInfo)(size_t*, size_t*) = nullptr;
 CUresult moreInfo(size_t* f, size_t* t){
@@ -652,7 +700,7 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
     else if(name == "M1"){
         markCannotTell(A, context(A, SX));
         const std::string wp = dir+"/st_m1"+(strict ? "_s" : "")+".zarr";
-        std::vector<uint64_t> fr, fw;
+        std::vector<uint64_t> fr, fw, sr, sw;
         bool rightR = true, rightW = true;
         std::string firstErr;
         for(int i = 0; i < 8; i++){
@@ -660,24 +708,125 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
             rightR = rightR && !r && holdsX(out, vBig);
             if(r && firstErr.empty()) firstErr = err;
             fr.push_back(freeNow());
+            sr.push_back(slotBytes(context(A, SX)));
         }
         for(int i = 0; i < 8; i++){
             r = startWriteK(wp, "zstd", sBig, src, err);
             rightW = rightW && !r && cpuReadsAs(wp, sBig, vBig);
             if(r && firstErr.empty()) firstErr = err;
             fw.push_back(freeNow());
+            sw.push_back(slotBytes(context(A, SX)));
         }
         auto steady = [&](const std::vector<uint64_t> &v){
             for(size_t k = 3; k < v.size(); k++) if(v[k]+16*mbB < v[2]) return false;
             return true;
         };
+        // (the slots' bytes from the third call on: the same at every later one, the calls using the slots' buffers)
+        auto same = [&](const std::vector<uint64_t> &v){
+            for(size_t k = 3; k < v.size(); k++) if(v[k] != v[2]) return false;
+            return v[2] > 0;
+        };
         auto list = [&](const std::vector<uint64_t> &v){ std::string t; for(const uint64_t f : v) t += (t.empty() ? "" : " ")+std::to_string(f >> 20); return t; };
-        check(context(A, SX).cannotTell.load() && rightR && steady(fr), tag+": X marked \"cannot tell\", 8 reads lent no room: right "+std::to_string(rightR)+
-              ", free MiB after each: "+list(fr)+(firstErr.empty() ? std::string() : "; "+firstErr.substr(0, 120)));
-        check(context(A, SX).cannotTell.load() && rightW && steady(fw), tag+": X marked, 8 writes lent no room: right "+std::to_string(rightW)+
-              ", free MiB after each: "+list(fw));
+        check(context(A, SX).cannotTell.load() && rightR && steady(fr) && same(sr), tag+": X marked \"cannot tell\", 8 reads lent no room: right "+
+              std::to_string(rightR)+", free MiB after each: "+list(fr)+", slots' MiB: "+list(sr)+(firstErr.empty() ? std::string() : "; "+firstErr.substr(0, 120)));
+        check(context(A, SX).cannotTell.load() && rightW && steady(fw) && same(sw), tag+": X marked, 8 writes lent no room: right "+std::to_string(rightW)+
+              ", free MiB after each: "+list(fw)+", slots' MiB: "+list(sw));
         std::error_code ec;
         fs::remove_all(wp, ec);
+    }
+    else if(name == "M2"){
+        // (an array of one 320^3 chunk: a read or a write of it cannot be cut; its out and data made before the fill)
+        const std::vector<uint16_t> vOne = valuesOf(sOne);
+        const uint64_t bOne = vOne.size()*2;
+        CUdeviceptr outOne = 0, srcOne = 0;
+        ckd(A->cuMemAlloc(&outOne, bOne), "cuMemAlloc");
+        ckd(A->cuMemAlloc(&srcOne, bOne), "cuMemAlloc");
+        toDevice(SX, srcOne, vOne.data(), bOne);
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        markCannotTell(A, context(A, SX));
+        const bool nv = haveNvcomp();
+        auto sized = [&](const uint8_t rr, const std::string &e, const char* what){
+            return rr && e.rfind(std::string("GPU: Not enough GPU memory for this ")+what+" (", 0) == 0;
+        };
+        // (the words of a marked context: neither other calls nor gpu_release_buffers(), which frees nothing there; as
+        // keptWordsMarked in src/gpu/gpucommon.h says them)
+        const std::string keptWords = "cpp-zarr keeps its own GPU buffers in this CUDA context, where work it cannot ask about may still "
+                                      "run (a free there would wait for it), until the context is reset or destroyed";
+        auto marked = [&](const std::string &e){
+            return e.find(keptWords) != std::string::npos && e.find("gpu_release_buffers") == std::string::npos &&
+                   e.find("other GPU reads or writes were under way") == std::string::npos;
+        };
+        // A read: one of the zstd array (8 chunks of 128^3) warms the slot; the device filled; the one-chunk read fails
+        // with the sized error (with nvCOMP; without, its chunk decoded on the host may fit); the first read again is
+        // right, the slots' buffers as they were and no more GPU memory taken
+        r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+        const bool warmR = !r && holdsX(out, vBig);
+        const uint64_t s0 = slotBytes(context(A, SX));
+        const uint64_t f0 = fillTo(4*mbB);
+        std::string eb;
+        const uint8_t rb = startRead(startPath(dir, "one"), sOne, outOne, 0, 0, eb);
+        const uint64_t s1 = slotBytes(context(A, SX)), f1 = freeNow();
+        clearX(out, bBig);
+        r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+        const bool againR = !r && holdsX(out, vBig);
+        const uint64_t s2 = slotBytes(context(A, SX)), f2 = freeNow();
+        const bool bigR = nv ? sized(rb, eb, "read") && marked(eb) : true;
+        check(warmR && bigR && againR && s1 == s0 && s2 == s0 && f2+2*mbB >= f0,
+              tag+": X marked, filled to "+mib(f0)+" free: a one-chunk read "+(rb ? "failed" : "worked")+(bigR ? "" : " (not the marked sized error)")+
+              ", then the warm read "+(againR ? "right" : "FAILED: "+err.substr(0, 160))+"; slots' MiB "+mib(s0)+" / "+mib(s1)+" / "+mib(s2)+
+              ", free "+mib(f0)+" / "+mib(f1)+" / "+mib(f2)+(rb ? "; "+eb.substr(0, 400) : std::string()));
+        freeFill();
+        // A write: the same, a zstd write of the 256^3 data (128^3 chunks) warming the write slots, then a write of the
+        // one-chunk data
+        const std::string wp = dir+"/st_m2w"+(strict ? "_s" : "")+".zarr", wq = dir+"/st_m2q"+(strict ? "_s" : "")+".zarr";
+        r = writeChunks(wp, sBig, {128, 128, 128}, src, err);
+        const bool warmW = !r && cpuReadsAs(wp, sBig, vBig);
+        const uint64_t t0 = slotBytes(context(A, SX));
+        const uint64_t g0 = fillTo(4*mbB);
+        std::string ew;
+        const uint8_t rw = writeChunks(wq, sOne, sOne, srcOne, ew);
+        const uint64_t t1 = slotBytes(context(A, SX)), g1 = freeNow();
+        r = writeChunks(wp, sBig, {128, 128, 128}, src, err);
+        const uint64_t t2 = slotBytes(context(A, SX)), g2 = freeNow();
+        freeFill();
+        const bool againW = !r && cpuReadsAs(wp, sBig, vBig);
+        const bool bigW = nv ? sized(rw, ew, "write") && marked(ew) : true;
+        check(warmW && bigW && againW && t1 == t0 && t2 == t0 && g2+2*mbB >= g0,
+              tag+": X marked, filled to "+mib(g0)+" free: a one-chunk write "+(rw ? "failed" : "worked")+(bigW ? "" : " (not the marked sized error)")+
+              ", then the warm write "+(againW ? "right" : "FAILED: "+err.substr(0, 160))+"; slots' MiB "+mib(t0)+" / "+mib(t1)+" / "+mib(t2)+
+              ", free "+mib(g0)+" / "+mib(g1)+" / "+mib(g2)+(rw ? "; "+ew.substr(0, 400) : std::string()));
+        std::error_code ec;
+        fs::remove_all(wp, ec);
+        fs::remove_all(wq, ec);
+    }
+    else if(name == "M3"){
+        // Reads of rising size in X, marked: [0, 128k) of a 128x128x1280 zstd array of 128^3 chunks along its last axis,
+        // k = 3 to 8 (12 to 32 MiB decoded). The buffers the slots outgrow stay in X's list: after the first read, the
+        // GPU memory taken beyond the slots' own growth must stay within the slots' bytes at the end (each buffer
+        // outgrown at most half the one that replaced it, see growDeviceLater; before, each grew to the
+        // bare need, and what was outgrown came to the sum of the earlier sizes)
+        const std::vector<uint16_t> vRise = valuesOf(sRise);
+        CUdeviceptr outR = 0;
+        ckd(A->cuMemAlloc(&outR, vRise.size()*2), "cuMemAlloc");
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        markCannotTell(A, context(A, SX));
+        bool right = true;
+        std::vector<uint64_t> fs_, ss;
+        for(uint64_t k = 3; k <= 8; k++){
+            const std::vector<uint64_t> end{128, 128, 128*k};
+            const std::vector<uint16_t> want(vRise.begin(), vRise.begin()+(ptrdiff_t)(128*128*128*k));
+            r = readPart(startPath(dir, "rise"), end, outR, err);
+            right = right && !r && holds(SX, outR, want);
+            if(r) std::printf("note  %s: read %llu: %s\n", tag.c_str(), (unsigned long long)k, err.substr(0, 160).c_str());
+            fs_.push_back(freeNow());
+            ss.push_back(slotBytes(context(A, SX)));
+        }
+        const int64_t taken = (int64_t)fs_[0]-(int64_t)fs_.back(), grown = (int64_t)ss.back()-(int64_t)ss[0];
+        const int64_t outgrown = taken-grown;
+        auto list = [&](const std::vector<uint64_t> &v){ std::string t; for(const uint64_t f : v) t += (t.empty() ? "" : " ")+std::to_string(f >> 20); return t; };
+        check(right && outgrown <= (int64_t)ss.back()+(int64_t)mbB, tag+": X marked, 6 reads of rising size: right "+std::to_string(right)+
+              ", the buffers outgrown "+std::to_string(outgrown >> 20)+" MiB, the slots' "+mib(ss.back())+" (free MiB "+list(fs_)+
+              "; slots' MiB "+list(ss)+")");
     }
     else if(name == "N7" || name == "N7b"){
         const bool scratched = name == "N7b";
@@ -752,17 +901,21 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
 }
 // Each start case in a process of its own, 300 s at most: their lines, counted
 void startCases(const std::string &dir){
-    // (they are about nvCOMP's start: without nvCOMP, as with CPPZARR_NVCOMP=0, nothing to check)
+    // (they are about nvCOMP's start: without nvCOMP, as with CPPZARR_NVCOMP=0, only the marked context's M1 to M3, not
+    // strict: the strict mode fails what goes to the CPU)
+    bool nv = true;
     {
         std::string v, w;
-        if(!gpuZarrNvcompVersion(v, w)){ std::printf("note  the start cases skipped: no nvCOMP (%s)\n", w.c_str()); return; }
+        if(!gpuZarrNvcompVersion(v, w)){ std::printf("note  the start cases but M1 to M3 skipped: no nvCOMP (%s)\n", w.c_str()); nv = false; }
     }
     if(!makeStartArrays(dir)){ check(false, "the start cases' arrays could not be written"); return; }
     char self[4096] = {0};
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
-    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1"}){
+    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1", "M2", "M3"}){
+        if(!nv && name[0] != 'M') continue;
         for(const bool strict : {false, true}){
+            if(!nv && strict) continue;
             const std::string cmd = "timeout 300 '"+std::string(self)+"' --start "+name+" "+(strict ? "1" : "0")+" '"+dir+"' 2>/dev/null";
             FILE* p = popen(cmd.c_str(), "r");
             if(!p){ check(false, std::string("could not start case ")+name); continue; }
@@ -779,7 +932,7 @@ void startCases(const std::string &dir){
         }
     }
     std::error_code ec;
-    for(const char* k : {"zstd", "small", "lz4", "zlib", "gzip", "none"}) fs::remove_all(startPath(dir, k), ec);
+    for(const char* k : {"zstd", "small", "lz4", "zlib", "gzip", "none", "one", "rise"}) fs::remove_all(startPath(dir, k), ec);
 }
 }  // namespace
 

@@ -124,7 +124,9 @@ void gpuSetCufileLibrary(const std::string &path);
 // kernels and buffers went with it and makes new ones: nothing is to be freed then. Python's gpu_release_buffers() and MATLAB's clear of the GPU mex files (or clear mex) call
 // it; releaseBuffers (parallelwritezarr.h) frees the host buffers of CPU reads and writes. While the
 // work of a call that timed out may still run in a CUDA context, that context's buffers are left as they are (a free
-// there would wait for that work); the other contexts' are freed.
+// there would wait for that work); the other contexts' are freed. So is a context marked "cannot tell" (a call there
+// ended saying its work may still run with none of it set aside, or an exception escaped it), until it is reset or
+// destroyed.
 void gpuReleaseBuffers();
 
 // For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's
@@ -231,6 +233,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    slot's own buffers, grown and kept as with no scratch. The library never frees or registers any part of the
 //    block, and no pointer into it, nor any buffer made for one call, enters a slot. One exception: with GPUDirect
 //    Storage a read's stored bytes go to the slot's own buffer, registered with cuFile, grown and kept in every mode.
+//    And in a context marked "cannot tell" (see gpuReleaseBuffers), which frees nothing, a part the block cannot hold
+//    uses the slot's own buffers whatever keep says, and no call there lets a slot's buffers go, short of memory or not.
 // 3. The block is one range of device memory in the outputs' context, of any alignment (the library aligns inside
 //    it; needed counts that). Its contents are ignored and left undefined. Nothing else reads or writes it during the
 //    call. It may still be in use by work queued on stream before the call, which the library's work starts after;
