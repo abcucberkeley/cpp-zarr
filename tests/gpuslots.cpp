@@ -41,6 +41,24 @@
 //      none; a pinned host memory setup error has none
 //   G4 giveBackOpen: false without a scratch, for a part that has started, for a part asked before, and while set-aside
 //      work may run; true otherwise, marking nothing
+// And setAsideOnDevice, whether any context of a device still has set-aside work (the Python wrapper's question before it
+// ends a pause), with contexts on stand-in devices 0 and 1:
+//   D1 nothing set aside in the process: 0, with no driver call and no lock (the contexts' lock held by another thread)
+//   D2 a context of device 0 with a slot whose stream is not ready: 1 for device 0, also asked while another context of
+//      it has nothing; 0 once that stream is ready (the slot back to use)
+//   D3 work set aside on device 1 does not count for device 0
+//   D4 a context found reset or destroyed with a slot set aside is passed over (0), marked stale, its slot not counted
+//   D5 a context marked "cannot tell": -1 for its device (another device: 0) until it is found reset, then 0
+//   D6 Api's count of set-aside slots matches the contexts' lostCount after each step
+//   D7 a context's lock held by a slow free (freeOrKeep, its cuMemFree waiting for that context's GPU work) while
+//      another context of the device has a slot set aside, then is marked "cannot tell": setAsideOnDevice answers at
+//      once (1, then -1), and a call's context() on another device meanwhile goes on at once
+//   D8 a context marked "cannot tell" frees nothing: freeOrKeep keeps the buffers in its list (freesNow false), and
+//      releaseGpuBuffers frees none of its buffers, while an unmarked context still frees its own
+//   D9 with work set aside, setAsideOnDevice's first driver call relaxes the thread's capture mode
+//      (cuThreadExchangeStreamCaptureMode, relaxed), before cuDeviceGet and every other, and its last sets it back
+//   D10 (not Windows) in a child made by fork() while the parent has work set aside: 0 for the device, and for -1 (the
+//      counts alone)
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -51,6 +69,10 @@
 #include <set>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
 
@@ -73,6 +95,9 @@ struct Freed { uint64_t p; CUcontext ctx; bool host; };
 std::vector<Freed> freed;
 size_t freeBytes = (size_t)1 << 30;
 const CUcontext A = (CUcontext)(uintptr_t)0xA000, B = (CUcontext)(uintptr_t)0xB000, C = (CUcontext)(uintptr_t)0xC000;
+// (each context's stand-in device, 0 when not listed; and the driver calls the D cases count)
+std::map<CUcontext, int> ctxDevice;
+std::atomic<int> driverCalls{0};
 
 Api& table(){
     static Api t{};
@@ -81,8 +106,9 @@ Api& table(){
     made = true;
     t.cuGetErrorString = +[](CUresult, const char** s) -> CUresult { *s = "a stand-in error"; return 0; };
     t.cuCtxGetCurrent = +[](CUcontext* c) -> CUresult { *c = current; return 0; };
-    t.cuCtxSetCurrent = +[](CUcontext c) -> CUresult { current = c; return 0; };
-    t.cuCtxGetDevice = +[](CUdevice* d) -> CUresult { *d = 0; return 0; };
+    t.cuCtxSetCurrent = +[](CUcontext c) -> CUresult { driverCalls++; current = c; return 0; };
+    t.cuCtxGetDevice = +[](CUdevice* d) -> CUresult { auto it = ctxDevice.find(current); *d = it == ctxDevice.end() ? 0 : it->second; return 0; };
+    t.cuDeviceGet = +[](CUdevice* d, int ordinal) -> CUresult { driverCalls++; *d = ordinal; return 0; };
     t.cuDeviceGetAttribute = +[](int* v, int what, CUdevice) -> CUresult {
         *v = what == 75 ? 8 : what == 76 ? 0 : what == 16 ? 108 : 0;
         return 0;
@@ -105,7 +131,7 @@ Api& table(){
     t.cuMemFree = +[](CUdeviceptr p) -> CUresult { freed.push_back({(uint64_t)p, current, false}); ids.erase(p); return 0; };
     t.cuMemFreeHost = +[](void* p) -> CUresult { freed.push_back({(uint64_t)(uintptr_t)p, current, true}); return 0; };
     t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = freeBytes; *tot = (size_t)80 << 30; return 0; };
-    t.cuStreamQuery = +[](CUstream s) -> CUresult { return busy.count(s) ? 600 : 0; };
+    t.cuStreamQuery = +[](CUstream s) -> CUresult { driverCalls++; return busy.count(s) ? 600 : 0; };
     return t;
 }
 bool wasFreed(const uint64_t p, const CUcontext in){
@@ -610,6 +636,256 @@ int main(){
         check(none && open2 && beside && comp && asked && started, "G4 giveBackOpen: false without a scratch ("+std::to_string(none)+"), true twice "
               "marking nothing ("+std::to_string(open2)+"), false beside set-aside work ("+std::to_string(beside)+"), a compressor ("+
               std::to_string(comp)+"), false once asked ("+std::to_string(asked)+") and once started ("+std::to_string(started)+")");
+    }
+    // D1 to D6
+    {
+        const CUcontext D0a = (CUcontext)(uintptr_t)0xD100, D0b = (CUcontext)(uintptr_t)0xD200, D1a = (CUcontext)(uintptr_t)0xD300,
+                        Z = (CUcontext)(uintptr_t)0xD400, M = (CUcontext)(uintptr_t)0xD500;
+        ctxDevice[D1a] = 1;
+        Ctx *p0a = nullptr, *p0b = nullptr, *p1a = nullptr, *pz = nullptr, *pm = nullptr;
+        const bool made = thrown(a, D0a, &p0a).empty() && thrown(a, D0b, &p0b).empty() && thrown(a, D1a, &p1a).empty() &&
+                          thrown(a, Z, &pz).empty() && thrown(a, M, &pm).empty() && p0a && p0b && p1a && pz && pm;
+        if(!made){
+            check(false, "D the stand-in contexts could not be set up");
+        }
+        else{
+            std::vector<Ctx*> all{&ca, &cb, p0a, p0b, p1a, pz, pm};
+            auto counted = [&](){
+                int sum = 0;
+                for(Ctx* x : all) sum += x->lostCount.load();
+                return a->setAsideSlots.load() == sum;
+            };
+            std::string d6;
+            auto step = [&](const char* name){ if(!counted()) d6 += std::string(" ")+name+" (count "+std::to_string(a->setAsideSlots.load())+")"; };
+            step("start");
+            // D1
+            int r1 = -9;
+            double held = 0;
+            {
+                std::atomic<bool> locked{false};
+                std::thread holder([&](){
+                    std::lock_guard<std::mutex> g(a->ctxMutex);
+                    locked = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                });
+                while(!locked) std::this_thread::yield();
+                driverCalls = 0;
+                const auto t0 = std::chrono::steady_clock::now();
+                r1 = setAsideOnDevice(a, 0);
+                held = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+                holder.join();
+            }
+            check(r1 == 0 && driverCalls.load() == 0 && held < 0.2, "D1 nothing set aside: "+std::to_string(r1)+", "+
+                  std::to_string(driverCalls.load())+" driver calls, "+std::to_string(held)+" s beside the held lock");
+            // D2
+            Slot &s0 = takeSlot(*p0a);
+            s0.stream = (CUstream)(uintptr_t)0x61;
+            busy.insert(s0.stream);
+            {
+                std::lock_guard<std::mutex> g(p0a->m);
+                setAside(a, *p0a, s0);
+            }
+            step("D2 set aside");
+            const int busy0 = setAsideOnDevice(a, 0);
+            busy.erase(s0.stream);
+            const int idle0 = setAsideOnDevice(a, 0);
+            step("D2 ended");
+            check(busy0 == 1 && idle0 == 0 && !s0.lost && p0a->lostCount.load() == 0,
+                  "D2 a slot of device 0 not ready: "+std::to_string(busy0)+"; once ready: "+std::to_string(idle0));
+            // D3
+            Slot &s1 = takeSlot(*p1a);
+            s1.stream = (CUstream)(uintptr_t)0x62;
+            busy.insert(s1.stream);
+            {
+                std::lock_guard<std::mutex> g(p1a->m);
+                setAside(a, *p1a, s1);
+            }
+            step("D3 set aside");
+            const int on0 = setAsideOnDevice(a, 0), on1 = setAsideOnDevice(a, 1);
+            busy.erase(s1.stream);
+            const int on1after = setAsideOnDevice(a, 1);
+            step("D3 ended");
+            check(on0 == 0 && on1 == 1 && on1after == 0, "D3 work on device 1: device 0 "+std::to_string(on0)+", device 1 "+
+                  std::to_string(on1)+", then "+std::to_string(on1after));
+            // D4
+            Slot &sz = takeSlot(*pz);
+            sz.stream = (CUstream)(uintptr_t)0x63;
+            busy.insert(sz.stream);
+            {
+                std::lock_guard<std::mutex> g(pz->m);
+                setAside(a, *pz, sz);
+            }
+            step("D4 set aside");
+            const int before = setAsideOnDevice(a, 0);
+            ids.erase(pz->sentinel);   // (reset or destroyed: its sentinel's buffer is gone)
+            const int after = setAsideOnDevice(a, 0);
+            step("D4 reset");
+            check(before == 1 && after == 0 && pz->stale && sz.dead && !sz.lost && pz->lostCount.load() == 0,
+                  "D4 a context found reset with a slot set aside: "+std::to_string(before)+", then "+std::to_string(after)+
+                  " (stale "+std::to_string(pz->stale)+")");
+            busy.erase(sz.stream);
+            // D5
+            markCannotTell(a, *pm);
+            const int marked = setAsideOnDevice(a, 0), other = setAsideOnDevice(a, 1);
+            const int again = setAsideOnDevice(a, 0);
+            const int marks = a->cannotTellCtxs.load();
+            ids.erase(pm->sentinel);
+            const int reset = setAsideOnDevice(a, 0);
+            check(marked == -1 && other == 0 && again == -1 && marks == 1 && reset == 0 && a->cannotTellCtxs.load() == 0,
+                  "D5 a context marked \"cannot tell\": "+std::to_string(marked)+" (device 1: "+std::to_string(other)+"), still "+
+                  std::to_string(again)+"; once found reset: "+std::to_string(reset)+", marks "+std::to_string(a->cannotTellCtxs.load()));
+            step("D5");
+            // D7
+            {
+                static std::atomic<int> inFree{0};
+                static std::atomic<uint64_t> slowPtr{0};
+                Api &tt = table();
+                auto free0 = tt.cuMemFree;
+                tt.cuMemFree = +[](CUdeviceptr p) -> CUresult {
+                    if((uint64_t)p == slowPtr.load()){
+                        inFree = 1;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                        inFree = 2;
+                    }
+                    return 0;
+                };
+                const CUcontext P7 = (CUcontext)(uintptr_t)0xD600, X7 = (CUcontext)(uintptr_t)0xD700, Q7 = (CUcontext)(uintptr_t)0xD800;
+                ctxDevice[Q7] = 1;
+                Ctx *pp = nullptr, *px = nullptr;
+                const bool ok7 = thrown(a, P7, &pp).empty() && thrown(a, X7, &px).empty() && pp && px;
+                Slot &s7 = takeSlot(*px);
+                s7.stream = (CUstream)(uintptr_t)0x64;
+                busy.insert(s7.stream);
+                {
+                    std::lock_guard<std::mutex> g(px->m);
+                    setAside(a, *px, s7);
+                }
+                std::string got7;
+                bool fast7 = ok7;
+                for(int arm = 0; arm < 2 && ok7; arm++){
+                    if(arm == 1){
+                        // (X7's work ended and the slot back to use; X7 marked instead)
+                        busy.erase(s7.stream);
+                        setAsideOnDevice(a, 0);
+                        markCannotTell(a, *px);
+                    }
+                    inFree = 0;
+                    slowPtr = 0xDEAD000 + (uint64_t)arm;
+                    current = P7;
+                    std::thread f([&]{
+                        std::vector<uint64_t> dev{0xDEAD000 + (uint64_t)arm}, host;
+                        freeOrKeep(a, *pp, dev, host);
+                    });
+                    while(inFree.load() != 1) std::this_thread::yield();
+                    double tg = -1;
+                    std::thread g([&]{
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        const auto t1 = std::chrono::steady_clock::now();
+                        thrown(a, Q7);
+                        tg = std::chrono::duration<double>(std::chrono::steady_clock::now()-t1).count();
+                    });
+                    const auto tq0 = std::chrono::steady_clock::now();
+                    const int r = setAsideOnDevice(a, 0);
+                    const double tq = std::chrono::duration<double>(std::chrono::steady_clock::now()-tq0).count();
+                    g.join();
+                    f.join();
+                    got7 += " "+std::string(arm ? "marked" : "set aside")+": "+std::to_string(r)+" in "+std::to_string(tq)+" s, context() on device 1 "+
+                            std::to_string(tg)+" s;";
+                    fast7 = fast7 && r == (arm ? -1 : 1) && tq < 0.5 && tg >= 0 && tg < 0.5;
+                }
+                tt.cuMemFree = free0;
+                check(fast7, "D7 a context's lock held by a slow free beside set-aside or marked work of the device:"+got7);
+                // D8
+                freed.clear();
+                current = X7;
+                std::vector<uint64_t> dm{0xE8E8}, hm{0xE9E9};
+                const bool nowM = freesNow(a, *px);
+                const bool madeM = freeOrKeep(a, *px, dm, hm);
+                const bool keptM = !madeM && !freedAny(0xE8E8) && !freedAny(0xE9E9) && std::find(px->laterDev.begin(), px->laterDev.end(), 0xE8E8) != px->laterDev.end();
+                Slot &idleM = idleSlot(*px);
+                const uint64_t idleMDec = idleM.dec;
+                current = P7;
+                Slot &idleP = idleSlot(*pp);
+                const uint64_t idlePDec = idleP.dec;
+                current = nullptr;
+                releaseGpuBuffers(a);
+                const bool relM = !freedAny(idleMDec) && !freedAny(0xE8E8);
+                const bool relP = wasFreed(idlePDec, P7);
+                check(ok7 && !nowM && keptM && relM && relP, "D8 a marked context frees nothing: freesNow "+std::to_string(nowM)+", freeOrKeep kept "+
+                      std::to_string(keptM)+", releaseGpuBuffers left it alone "+std::to_string(relM)+", and freed an unmarked one's "+
+                      std::to_string(relP));
+                ids.erase(px->sentinel);
+                setAsideOnDevice(a, 0);
+            }
+            // D9
+            {
+                static std::vector<std::string> calls;
+                Api &tt = table();
+                auto ex0 = tt.cuThreadExchangeStreamCaptureMode;
+                auto dg0 = tt.cuDeviceGet;
+                auto sq0 = tt.cuStreamQuery;
+                auto sc0 = tt.cuCtxSetCurrent;
+                auto pa0 = tt.cuPointerGetAttribute;
+                static auto pa = pa0;
+                static int mode = 0;   // (the thread's mode in the stand-in: 0 global, 2 relaxed)
+                tt.cuThreadExchangeStreamCaptureMode = +[](int* m) -> CUresult {
+                    const int was = mode;
+                    mode = *m;
+                    *m = was;
+                    calls.push_back("exchange "+std::to_string(mode));
+                    return 0;
+                };
+                tt.cuDeviceGet = +[](CUdevice* d, int o) -> CUresult { calls.push_back("cuDeviceGet in "+std::to_string(mode)); *d = o; return 0; };
+                tt.cuStreamQuery = +[](CUstream s) -> CUresult { calls.push_back("cuStreamQuery in "+std::to_string(mode)); return busy.count(s) ? 600 : 0; };
+                tt.cuCtxSetCurrent = +[](CUcontext c) -> CUresult { calls.push_back("cuCtxSetCurrent in "+std::to_string(mode)); current = c; return 0; };
+                tt.cuPointerGetAttribute = +[](void* out, int what, CUdeviceptr p) -> CUresult {
+                    calls.push_back("cuPointerGetAttribute in "+std::to_string(mode));
+                    return pa(out, what, p);
+                };
+                const CUcontext X9 = (CUcontext)(uintptr_t)0xD900;
+                Ctx* p9 = nullptr;
+                const bool ok9 = thrown(a, X9, &p9).empty() && p9;
+                Slot &s9 = takeSlot(*p9);
+                s9.stream = (CUstream)(uintptr_t)0x65;
+                busy.insert(s9.stream);
+                {
+                    std::lock_guard<std::mutex> g(p9->m);
+                    setAside(a, *p9, s9);
+                }
+                calls.clear();
+                mode = 0;
+                const int r9 = setAsideOnDevice(a, 0);
+                std::string seq;
+                for(const std::string &c : calls) seq += " | "+c;
+                bool inOrder = ok9 && r9 == 1 && calls.size() >= 3 && calls.front() == "exchange 2" && calls.back() == "exchange 0" && mode == 0;
+                for(size_t i = 1; i + 1 < calls.size(); i++) if(calls[i].find(" in 2") == std::string::npos) inOrder = false;
+#ifndef _WIN32
+                // D10 (the work still set aside here: the parent's counts are not 0)
+                const pid_t pid = fork();
+                if(pid == 0){
+                    const int dev0 = setAsideOnDevice(nullptr, 0), any = setAsideOnDevice(nullptr, -1);
+                    _exit(dev0 == 0 && any == 0 ? 0 : 10+dev0*3+any);
+                }
+                int status = -1;
+                waitpid(pid, &status, 0);
+                const int parentAny = setAsideOnDevice(nullptr, -1);
+                check(WIFEXITED(status) && WEXITSTATUS(status) == 0 && parentAny == 1,
+                      "D10 in a child made by fork() while the parent has work set aside: 0 for the device and for -1 (child status "+
+                      std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1)+"; the parent's -1: "+std::to_string(parentAny)+")");
+#endif
+                busy.erase(s9.stream);
+                setAsideOnDevice(a, 0);
+                tt.cuThreadExchangeStreamCaptureMode = ex0;
+                tt.cuDeviceGet = dg0;
+                tt.cuStreamQuery = sq0;
+                tt.cuCtxSetCurrent = sc0;
+                tt.cuPointerGetAttribute = pa0;
+                check(inOrder, "D9 with work set aside, the capture mode relaxed before every driver call and set back after: "+
+                      std::to_string(r9)+seq);
+            }
+            // D6
+            check(d6.empty(), "D6 the count of set-aside slots matched the contexts' after every step:"+(d6.empty() ? std::string(" yes") : d6));
+        }
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;

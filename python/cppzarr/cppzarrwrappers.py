@@ -10,7 +10,9 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from .cppzarr import (pybind11_convert_to_v3, pybind11_default_threads, pybind11_gpu_available, pybind11_gpu_set_cufile, pybind11_gpu_set_nvcomp,
+from .cppzarr import (pybind11_convert_to_v3, pybind11_default_threads, pybind11_gpu_available, pybind11_gpu_set_aside_any,
+                      pybind11_gpu_set_aside_on,
+                      pybind11_gpu_set_cufile, pybind11_gpu_set_nvcomp,
                       pybind11_last_read_times, pybind11_on_network, pybind11_open_zarrs, pybind11_read_times_available,
                       pybind11_read_zarr, pybind11_read_zarr_gpu, pybind11_read_zarr_opened, pybind11_region_info,
                       pybind11_release_buffers, pybind11_write_zarr, pybind11_write_zarr_gpu, pybind11_create_zarr,
@@ -72,8 +74,9 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # A GPU read's error that says "its work may still write into out" (its GPU work did not finish
     # within CPPZARR_GPU_TIMEOUT, or the wait for it ended in a CUDA error) returns while that work may
     # still write into out: out (or the array made for gpu=True) is then kept, and must not be reused; so is any GPU
-    # memory the read borrowed. A PyTorch tensor or CuPy array and the borrowed memory are kept until a GPU read or write
-    # on that GPU begun after the call has got past that work (then let go, the borrowed memory back to its allocator);
+    # memory the read borrowed. A PyTorch tensor or CuPy array and the borrowed memory are kept until the library reports
+    # no such work in any CUDA context of that GPU, asked after later calls there (then let go, the borrowed memory back
+    # to its allocator);
     # other GPU memory, and what an interrupt leaves kept, for the life of the process. An interrupt (KeyboardInterrupt) as a GPU
     # read returns keeps nothing more when the read had ended; it keeps out and the memory borrowed when the read said
     # its work may still run, or when the interrupt came as the read began, before it could say how it ended. Until that work ends, GPU reads and writes on that GPU begun after it
@@ -714,23 +717,25 @@ def _stream_handle(stream):
 # stream the call runs on, after the wrapper's capture checks, before the GIL is let go, with the thread's capture mode
 # relaxed: a block freed on that stream is handed out again by the allocator at once, while work queued there may still
 # use it, and the library's work starts after that work. No block while the calling thread's current stream of that
-# allocator's library is being captured, or after an error that said work may still run on that GPU, until a GPU call
-# there begun after it, in the device's primary context, has got past that work (it worked, or failed "Not enough GPU
-# memory" with no work left running: _lend_worked; meanwhile a call makes and frees its own buffers).
+# allocator's library is being captured, or after an error that said work may still run on that GPU (or an outcome not
+# known), until the library says that no CUDA context of that GPU has such work any more (_lend_clear: it is asked
+# after each later call there that ended without saying so, at admit and at the head of the line while the GPU is
+# paused, and at the give-back's decision; meanwhile a call makes and frees its own buffers). Every context of the GPU
+# is asked, not only the one a call ran in: PyTorch and CuPy allocate in whatever context is current, so their caches can
+# hold memory of a context of its own, whose frees wait for that context's work.
 # Kept after lost work. A block lent to a call whose error says its work may still run is kept, as the call's outs or
 # data are, so that no pool hands it on while that work may use it: entered in _lend_kept, it goes back to its allocator
-# once a later call on that GPU, begun after it was kept, got past the library's check of set-aside work (it worked, or
-# failed "Not enough GPU memory" with no work left running) on memory of the device's primary context (a tensor, a CuPy
-# array, or a call lent a block the library accepted). The library lets a call past that check only once no slot of
-# its context is set aside any more, and the block was used only by work on those slots' streams. A block kept after an
-# outcome that is not known (an interrupt, an exception that escaped the library) stays kept for the life of the process.
+# once the library says that no context of that GPU has set-aside work any more (_lend_clear), which it says only once
+# every slot set aside there, whose streams alone that work used, has ended, and while no call there ended saying its
+# work may still run with nothing set aside ("cannot tell"). A block kept after an outcome that is not known (an
+# interrupt, an exception that escaped the library) stays kept for the life of the process.
 _LEND_MIN = 64 << 20
 _LEND_LEAST = 16 << 20
 _lend_hints = {}
 _lend_small = {}
 _lend_refused = {}
-# (device: the generation at which work was last lost there, its lending paused until a call begun after it gets past
-# that work; see _lend_worked)
+# (device: the generation at which work was last lost there, its lending paused until the library says the device is
+# clear; see _lend_clear)
 _lend_lost = {}
 # (the blocks kept after lost work, for their release (_lend_release): (generation, device, allocator, what holds it); and
 # the generation of the last loss noted: a block entered, or a GPU paused)
@@ -772,15 +777,21 @@ def _lend_lose_of(mem):
 def _gpu_lost_work(device=None):
     # True while a GPU read or write of this library may still have work running on device (a CUDA ordinal as this
     # process sees it; None: any GPU), lending on or off: from the moment a call ends with an error (or, interrupted as
-    # its binding returned, a stored outcome) that says its work may still run, or with its outcome not known, until a
-    # later call on that device, begun after, gets past the library's check of set-aside work in the device's primary
-    # context (_lend_worked). For the sibling library cpp-tiff's wrapper, which asks it without importing this module
-    # before it asks an allocator for memory that may be refused, as this wrapper asks cpp-tiff's (_lend_paused). It may
-    # be stale True (nothing waits on it); it never raises, imports, blocks or takes a lock
+    # its binding returned, a stored outcome) that says its work may still run, or with its outcome not known, until this
+    # library reports no set-aside work in any CUDA context of that device and no "cannot tell" mark there (_lend_clear,
+    # asked after later calls there and where lending would ask an allocator). While we hold a pause, the library's two
+    # process-wide counts are read too (pybind11_gpu_set_aside_any: three atomic loads, no lock, the GIL held): when no slot
+    # is set aside anywhere and no context is marked, False, the pause left as it is for _lend_clear. For the sibling
+    # library cpp-tiff's wrapper, which asks it without importing this module before it asks an allocator for memory
+    # that may be refused, as this wrapper asks cpp-tiff's (_lend_paused). It may be stale True only while the library
+    # still counts work set aside somewhere; it never raises, imports, blocks or takes a lock
     try:
         if device is None:
-            return bool(_lend_lost)
-        return bool(device in _lend_lost)
+            if not _lend_lost:
+                return False
+        elif device not in _lend_lost:
+            return False
+        return pybind11_gpu_set_aside_any() != 0
     except Exception:
         return False
 
@@ -805,46 +816,62 @@ def _lend_any_paused():
     return bool(_lend_lost) or _sibling_lost_work(None)
 
 
-def _lend_worked(mem, device, started, primary=None):
-    # A call begun at generation started (None: nothing was lost or kept then) on GPU memory mem got past the library's
-    # check of set-aside work: it worked, or failed "Not enough GPU memory" (or with the give-back's words) with no work
-    # left running.
-    # When the call ran in the device's primary context (memory of PyTorch or CuPy, or a call lent a block the library
-    # accepted: primary), its GPU's pause ends if the loss came before the call began, and what was kept on that GPU up
-    # to started goes back. The library checks only the set-aside work of the call's own CUDA context, where lending's
-    # blocks live only for the primary one: a call in another context says nothing of them. The library lets a call past
-    # that check only once no slot of its context is set aside any more, so every piece of work that could use those
-    # blocks has ended, as it has for the library's own set-aside buffers, which it uses again then. Whether the call was
-    # of the primary context is decided first, so that one that was not (memory known only by its interface, not lent a
-    # block) makes no device lookup. Never raises
+def _lend_clear(device):
+    # Asks the library whether any CUDA context of device still has GPU work of a read or write that may still run
+    # (pybind11_gpu_set_aside_on: 1, 0, or -1 when it cannot tell); on 0 the device's pause ends, if it is still the one read
+    # before the question (a loss noted meanwhile keeps it), and what was kept there up to the generation read before the
+    # question goes back (_lend_release). On 1 or -1, or an exception (as -1), both stay. Returns whether the device is
+    # clear of our pause after it. Never raises, but for an interrupt
     try:
-        if started is None:
-            return
-        if primary is None:
-            primary = type(mem).__module__.split('.')[0] in ('torch', 'cupy')
-        if not primary:
-            return
+        was = _lend_lost.get(device)
+        kept = _lend_kept_gen[0]
+        if pybind11_gpu_set_aside_on(device) != 0:
+            return False
+        if was is not None:
+            with _lend_lock:
+                if _lend_lost.get(device) == was:
+                    _lend_lost.pop(device, None)
+        if _lend_kept:
+            _lend_release(device, kept)
+        return device not in _lend_lost
+    except Exception:
+        return False
+
+
+def _lend_done(mem, device=None):
+    # A GPU call on memory mem (device: its device, when known) ended without saying that its work may still run: when
+    # that device has a pause or kept entries, the library is asked whether it is clear (_lend_clear). Its callers make
+    # one truth test of _lend_lost and _lend_kept first, so that a call while nothing is paused or kept asks nothing.
+    # Never raises, but for an interrupt
+    try:
         if device is None:
             device = _lend_device(mem)
         if device is None:
             return
-        was = _lend_lost.get(device)
-        if was is not None and was <= started:
-            with _lend_lock:
-                # (only the loss compared: one noted meanwhile, at a newer generation, keeps the pause)
-                if _lend_lost.get(device) == was:
-                    _lend_lost.pop(device, None)
-        if _lend_kept:
-            _lend_release(device, started)
+        if device in _lend_lost or any(e[1] == device for e in _lend_kept):
+            _lend_clear(device)
     except Exception:
         pass
 
 
+def _lend_still_paused(device):
+    # _lend_paused, after asking the library whether our pause there can end (_lend_clear) when there is one
+    if device in _lend_lost:
+        _lend_clear(device)
+    return _lend_paused(device)
+
+
+def _lend_clear_ours():
+    # Our paused devices asked (_lend_clear), so that a stale pause of ours keeps nothing from going on
+    for d in list(_lend_lost):
+        _lend_clear(d)
+
+
 def _lend_kept_memory(keep):
     # The outs or data (and the wrapper's copies) of a call whose error says its work may still run, which the binding
-    # has kept: those of PyTorch or CuPy (the device's primary context) entered for release as the blocks are
-    # (_lend_worked), let go then rather than freed; memory known only by its interface stays kept for the life of the
-    # process. Never raises
+    # has kept: those of PyTorch or CuPy, in whatever context, entered for release as the blocks are (_lend_clear: once no
+    # context of their device has work that may still run), let go then rather than freed; memory known only by its
+    # interface stays kept for the life of the process. Never raises
     try:
         for obj in keep:
             if type(obj).__module__.split('.')[0] not in ('torch', 'cupy'):
@@ -861,8 +888,8 @@ def _lend_kept_memory(keep):
 
 
 def _lend_release(device, started):
-    # The blocks kept on device up to generation started back to their allocators, and what else was kept there up to it
-    # let go (allocator None): each entry out of _lend_kept and one keep of what holds it out of _kept_after_lost_work
+    # The blocks kept on device up to generation started (as read before the library was asked, see _lend_clear) back to
+    # their allocators, and what else was kept there up to it let go (allocator None): each entry out of _lend_kept and one keep of what holds it out of _kept_after_lost_work
     # (the same object can be kept twice, as one tensor given to two calls that both lost work: the other keep stays),
     # under _lend_lock, each entry held here before its keep is dropped, so that no finalizer runs under the lock and an
     # interrupt in between leaves the block kept or freed, never lost; the blocks freed, and the last references let go,
@@ -1425,8 +1452,8 @@ class _Lend:
 
     def admit(self):
         # A lent call's block, and its place among the lent calls on its GPU (see "the line", above); none while its GPU
-        # is paused, here or in cpp-tiff (_lend_paused)
-        if _lend_paused(self.device):
+        # is paused, here or in cpp-tiff (_lend_paused; ours asked of the library first, _lend_still_paused: on clear it goes on)
+        if _lend_still_paused(self.device):
             return
         t = self.turn = _lend_turn(self.device)
         self.expires = _lend_expiry(self.key[0] if self.key else 'r', self.nbytes)
@@ -1493,7 +1520,7 @@ class _Lend:
             if late or (t.queue and t.queue[0] is self):
                 others = len(t.flying)
                 self.checked()
-                if want and _lend_paused(self.device):
+                if want and _lend_still_paused(self.device):
                     # (work lost on its GPU while it waited, here or in cpp-tiff: nothing asked of an allocator, whose
                     # refusal would wait for that work; its own buffers, as a call begun while the GPU is paused)
                     want = 0
@@ -1503,6 +1530,8 @@ class _Lend:
                 if whole:
                     if not others or late:
                         gave, self.give_back = self.give_back, None
+                        if gave is not None and not others and _lend_kept_gen[0] == gave:
+                            _lend_clear_ours()
                         if gave is not None and not others and not _lend_any_paused() and _lend_kept_gen[0] == gave:
                             # (the library asked for the caches back, for nvCOMP's start or a setup: given back first, when
                             # no other lent call is under way and no work was lost since the give-back was decided)
@@ -1698,7 +1727,7 @@ class _Lend:
 
     def give(self, lost=False, said=False):
         # The block back to its allocator, or (lost: the call's work may still use it) kept: for the life of the process,
-        # unless the library's own error said so (said), then entered for its release (see _lend_worked)
+        # unless the library's own error said so (said), then entered for its release (see _lend_clear)
         held = self.held
         if held is not None and lost:
             # (kept before the call lets go of it: an interrupt in between cannot hand it back)
@@ -1756,18 +1785,19 @@ def _lend_called(call, mode, ptr, nbytes, state):
     return r
 
 
-def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None, got=None, started=None):
+def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None, got=None):
     # The slow path of a GPU read or write with lending on (its callers decide CPPZARR_GPU_LEND=0 and the small calls
     # themselves, inline: see _read_gpu): call(lend, ptr, bytes, holder) -> (error, needed, used), one GPU read or write
     # of the library, lent GPU memory as above for GPU memory mem (a read's first output, or the data) of nbytes, on
     # stream (a handle); raises _LibraryError with the library's error. check_capture: the calling thread's current stream
     # may be being captured (a read given stream=). recheck: the wrapper's own stream and capture checks of the call, run
     # again after a wait in line (they raise). small: the call's key in _lend_small, as its caller made it. got: the
-    # (error, needed) of a small call that failed, made by the caller (its run once more is this function's). started:
-    # _lend_kept_gen[0] as the call began, None when nothing was lost or kept then (see _lend_worked). A call whose
+    # (error, needed) of a small call that failed, made by the caller (its run once more is this function's). A call whose
     # outcome is not known (see _lend_called) keeps its block for the life of the process; after an error that says its
-    # work may still run, until a later call has got past that work. Either way its GPU is paused (_lend_lose), in the
-    # finally: also when an exception (an interrupt) was raised as the binding returned such an outcome
+    # work may still run, until the library says its GPU is clear (_lend_clear). Either way its GPU is paused
+    # (_lend_lose), in the finally: also when an exception (an interrupt) was raised as the binding returned such an
+    # outcome. A call that ended otherwise, while its GPU has a pause or kept entries, asks whether it is clear
+    # (_lend_done), in the finally
     state = [False, False]
     lend = None
     try:
@@ -1782,24 +1812,23 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
             err, needed = got
             state[0] = state[1] = _work_may_run(err)
         # (the library's request for the caches back first: it is not the call's run once more)
-        err, needed = _lend_give_back(call, lend, mem, err, needed, state, started)
+        err, needed = _lend_give_back(call, lend, mem, err, needed, state)
         if (err and lend.mode >= 0 and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and
                 not _work_may_run(err)):
-            # (the call got past the library's check of set-aside work: what was kept on its GPU goes back first, as it
-            # may be what holds the device, and its pause ends; then once more, in its turn: see "the line", above; a
-            # small call kept on the slots is lent this time)
-            _lend_worked(mem, lend.device, started, True if lend.bytes else None)
+            # (what was kept on its GPU goes back first, as it may be what holds the device, and its pause ends, when the
+            # library says the GPU is clear; then once more, in its turn: see "the line", above; a small call kept on the
+            # slots is lent this time)
+            if _lend_lost or _lend_kept:
+                _lend_done(mem, lend.device)
             lend.again(needed)
             err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
             lend.learn(needed)
             err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
-            err, needed = _lend_give_back(call, lend, mem, err, needed, state, started)
+            err, needed = _lend_give_back(call, lend, mem, err, needed, state)
             if err and lend.mode >= 0:
                 err += lend.note()
         if err:
             raise _LibraryError(err)
-        if started is not None:
-            _lend_worked(mem, lend.device, started, True if lend.bytes else None)
     finally:
         if lend is not None:
             try:
@@ -1813,7 +1842,11 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
                 try:
                     lend.give(state[0], state[0] and state[1])
                 finally:
-                    lend.leave()
+                    try:
+                        lend.leave()
+                    finally:
+                        if not state[0] and (_lend_lost or _lend_kept):
+                            _lend_done(mem, lend.device)
 
 
 # The library's words asking a call that lends to give its allocators' caches back (nvCOMP's start short of GPU memory,
@@ -1823,7 +1856,7 @@ _GIVE_BACK = 'gives that back to the device and calls once more'
 _GIVE_BACK_KINDS = re.compile(r"; nvCOMP's ([a-z0-9 ]+) has not started on this GPU")
 
 
-def _lend_give_back(call, lend, mem, err, needed, state, started=None):
+def _lend_give_back(call, lend, mem, err, needed, state):
     # The library's words asking the call to give its allocators' caches back, for nvCOMP's start (said once a part of
     # nvCOMP and GPU) or for its setup (once a second and GPU): the call made again at once, every time, not counted as
     # its run once more and never seen by its caller; the caches given back first when no GPU of the process is paused
@@ -1836,8 +1869,9 @@ def _lend_give_back(call, lend, mem, err, needed, state, started=None):
         now = time.monotonic()
         kinds = [(lend.device, k) for k in m.group(1).split(' and ')] if m else []
         fresh = any(k not in _lend_gave_back for k in kinds) if m else now - _lend_setup_gave.get(lend.device, -2.0) >= 1.0
-        # (the words come only past the library's check of set-aside work: as "Not enough GPU memory" does)
-        _lend_worked(mem, lend.device, started, True if lend.bytes else None)
+        # (our paused GPUs asked first, so that a stale pause of ours does not spend the library's one ask: _lend_clear)
+        if _lend_lost:
+            _lend_clear_ours()
         # (the generation of losses as the give-back is decided: checked again at the head of the line. No give-back while
         # a GPU is paused here or in cpp-tiff: the library's one ask for that part is then spent for the process, and the
         # call made again does that part's work on the CPU, as agreed with cpp-tiff)
@@ -2054,9 +2088,21 @@ def _lend_escaped(holder, objs):
     # interrupt raised as the binding returned), the GPUs of objs (the outs, or the data) are paused as after the
     # library's own error, lending on or off (_gpu_lost_work); when the outcome says so, what the binding kept is entered
     # for its release (_lend_kept_memory), as after that error. On the slow path _lent_call has paused the GPU already
-    # (the second pause only moves the generation on). Never raises, but for an interrupt
+    # (the second pause only moves the generation on). When the stored outcome says the work ended (holder[1] False),
+    # the call ended without "may still run": the library is asked for objs' GPUs as after any such call (_lend_done).
+    # Never raises, but for an interrupt
     try:
-        if not _held_outcome(holder):
+        held = _held_outcome(holder)
+        if held is False:
+            if _lend_lost or _lend_kept:
+                seen = set()
+                for obj in objs:
+                    d = _lend_device(obj)
+                    if d is not None and d not in seen:
+                        seen.add(d)
+                        _lend_done(obj, d)
+            return
+        if not held:
             return
         seen = set()
         for obj in objs:
@@ -2175,30 +2221,28 @@ def _read_gpu(requests, order, num_threads, stream):
                     # (memory no allocator could lend to: neither PyTorch's nor CuPy's, with no lender, torch or cupy in
                     # the process: the library's own buffers, lend -1, as _lent_call would make it)
                     lend = -1
-            # (started: see _lend_worked; one truth test while nothing was lost or kept)
-            started = _lend_kept_gen[0] if (_lend_lost or _lend_kept) else None
             if lend is not None:
                 holder = last[0] = []
                 err, needed, _ = pybind11_read_zarr_gpu(reqs, o, threads, handle, lend, 0, 0, holder, outs, _kept_after_lost_work)
                 if not err:
                     if lend == 1 and needed >= _LEND_MIN:
                         _lend_grew(small, needed)
-                    if started is not None:
-                        _lend_worked(mem, None, started)
+                    # (one truth test while nothing is paused or kept: see _lend_done)
+                    if _lend_lost or _lend_kept:
+                        _lend_done(mem)
                     continue
                 if lend < 0:
-                    if started is not None and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and not _work_may_run(err):
-                        # (past the library's check of set-aside work, as a call that worked)
-                        _lend_worked(mem, None, started)
+                    if (_lend_lost or _lend_kept) and not _work_may_run(err):
+                        _lend_done(mem)
                     if _work_may_run(err):
                         # (its GPU paused, as _lent_call would, lending on or off: see _gpu_lost_work)
                         _lend_lose_of(mem)
                     raise _LibraryError(err)
                 failed = (err, needed)
-            _lent_slow_read(reqs, o, threads, handle, outs, mem, nbytes, small, failed, stream, last, started)
+            _lent_slow_read(reqs, o, threads, handle, outs, mem, nbytes, small, failed, stream, last)
     except _LibraryError as e:
         # (when the read's GPU work may still write into the outs, the binding has kept them (outs), so that no pool hands
-        # their memory on: those of PyTorch and CuPy until a later call on that GPU has got past that work)
+        # their memory on: those of PyTorch and CuPy until the library reports that GPU clear of such work, _lend_clear)
         if _work_may_run(str(e)):
             _lend_kept_memory(outs)
         _raise_gpu_error(e)
@@ -2210,7 +2254,7 @@ def _read_gpu(requests, order, num_threads, stream):
         raise
 
 
-def _lent_slow_read(reqs, o, threads, handle, outs, mem, nbytes, small, failed, stream, last, started):
+def _lent_slow_read(reqs, o, threads, handle, outs, mem, nbytes, small, failed, stream, last):
     # _read_gpu's slow path (_lent_call) for one order group. recheck: the wrapper's own stream and capture checks, run
     # again after a wait in line: given no stream, the current stream of each library among the outs; given one, that
     # stream
@@ -2224,7 +2268,7 @@ def _lent_slow_read(reqs, o, threads, handle, outs, mem, nbytes, small, failed, 
     def run(lend, ptr, nb, holder):
         last[0] = holder
         return pybind11_read_zarr_gpu(reqs, o, threads, handle, lend, ptr, nb, holder, outs, _kept_after_lost_work)
-    _lent_call(run, mem, 'r', nbytes, handle, stream is not None, recheck, small, failed, started)
+    _lent_call(run, mem, 'r', nbytes, handle, stream is not None, recheck, small, failed)
 
 
 # The phrases of an error after which a GPU read's or write's work may still run (a timeout, or a CUDA error while
@@ -2259,9 +2303,9 @@ class GpuError(RuntimeError):
     nvCOMP fail with a CUDA error or hang comes back as a GpuError. The message starts with 'GPU: '.
     work_may_still_run: True when the call returned while its GPU work may still run (the message says "its work
     may still write into out" or "its work may still read the data"): that work may still write into out (a read)
-    or read the data (a write), which cppzarr then keeps alive (a PyTorch tensor or CuPy array until a GPU read or write
-    on that GPU begun after the call has got past that work; other GPU memory, and after an interrupt, for the life of
-    the process); a caller must not reuse that out or change that data, so that a retry on the CPU needs a new output.
+    or read the data (a write), which cppzarr then keeps alive (a PyTorch tensor or CuPy array until the library reports
+    no such work left in any CUDA context of that GPU, asked after later calls there; other GPU memory, and after an
+    interrupt, for the life of the process); a caller must not reuse that out or change that data, so that a retry on the CPU needs a new output.
     False otherwise.
     "GPU: Not enough GPU memory ..." of a call that borrows GPU memory (a read into or a write from a PyTorch tensor or
     a CuPy array, or other GPU memory where the process uses PyTorch's or CuPy's allocator on that GPU; a small call kept
@@ -2968,8 +3012,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # that says "its work may still read the data" (the write's GPU work did not finish within
     # CPPZARR_GPU_TIMEOUT, or the wait for it ended in a CUDA error) returns while that work may still
     # read the data: the data (and any copy made of it here) is then kept, and must not be changed or reused, and so is
-    # any GPU memory the write borrowed: a PyTorch tensor's or CuPy array's (and the copy) until a GPU read or write on
-    # that GPU begun after the call has got past that work, other GPU memory, and what an interrupt leaves kept, for the
+    # any GPU memory the write borrowed: a PyTorch tensor's or CuPy array's (and the copy) until the library reports no
+    # such work left in any CUDA context of that GPU (asked after later calls there), other GPU memory, and what an interrupt leaves kept, for the
     # life of the process. An interrupt (KeyboardInterrupt) as
     # a GPU write returns keeps them too only when the write said its work may still run, or when the interrupt came as
     # the write began, before it could say how it ended. The GPU compresses blosc's zstd and lz4 and the zstd codec at nvCOMP's one level
@@ -3119,7 +3163,6 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                         type(data).__module__.split('.')[0] not in ('torch', 'cupy')):
                     # (no allocator could lend: see _read_gpu)
                     lend = -1
-            started = _lend_kept_gen[0] if (_lend_lost or _lend_kept) else None
             if lend is not None:
                 holder = last[0] = []
                 err, needed, _ = pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords,
@@ -3129,12 +3172,12 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                 if not err:
                     if lend == 1 and needed >= _LEND_MIN:
                         _lend_grew(small, needed)
-                    if started is not None:
-                        _lend_worked(data, None, started)
+                    if _lend_lost or _lend_kept:
+                        _lend_done(data)
                     return
                 if lend < 0:
-                    if started is not None and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and not _work_may_run(err):
-                        _lend_worked(data, None, started)
+                    if (_lend_lost or _lend_kept) and not _work_may_run(err):
+                        _lend_done(data)
                     if _work_may_run(err):
                         _lend_lose_of(data)
                     raise _LibraryError(err)
@@ -3151,10 +3194,10 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                                                clevel, order, chunks, dimension_separator, crop, zarr_format, shards or [], threads,
                                                handle, bool(uuid), bool(sparse), lend, lptr, nb, holder, keep_data,
                                                _kept_after_lost_work)
-            _lent_call(run, data, 'w', nbytes, handle, recheck=recheck, small=small, got=failed, started=started)
+            _lent_call(run, data, 'w', nbytes, handle, recheck=recheck, small=small, got=failed)
         except _LibraryError as e:
             # (when the write's GPU work may still read the data, the binding has kept it (keep_data), so that no pool hands
-            # its memory on: PyTorch's and CuPy's until a later call on that GPU has got past that work)
+            # its memory on: PyTorch's and CuPy's until the library reports that GPU clear of such work, _lend_clear)
             if _work_may_run(str(e)):
                 _lend_kept_memory(keep_data)
             _raise_gpu_error(e)
@@ -3200,9 +3243,10 @@ def gpu_release_buffers():
     # cupy.cuda.runtime.deviceReset() resets it, the next call makes new ones by itself.) The buffers of a
     # call whose GPU work may still run (an error that says "its work may still write into out" or "read
     # the data") are not freed until that work has ended, and the outputs and data such a call used are
-    # kept (PyTorch's and CuPy's until a GPU read or write on that GPU begun after the call has got past that work, other
-    # GPU memory for the life of the process); while that work may run this leaves that GPU's buffers as they are and frees
-    # the other GPUs'; when another GPU read or write is under way in another thread as this is called, it frees
+    # kept (PyTorch's and CuPy's until the library reports no such work left in any CUDA context of that GPU, other GPU
+    # memory for the life of the process); while that work may run this leaves that context's buffers as they are (and
+    # those of a context where a call's work may still run that the library cannot ask about, as after an exception
+    # that escaped a call, until that context is reset) and frees the other contexts'; when another GPU read or write is under way in another thread as this is called, it frees
     # nothing and returns at once (a GPU read or write that starts while this frees waits for it).
     pybind11_gpu_release_buffers()
 

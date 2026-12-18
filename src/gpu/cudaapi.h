@@ -123,6 +123,10 @@ struct Api {
     // (the lock of the contexts' list, taken by every GPU read and write in context(), and by the frees of buffers:
     // see freeOrKeep and releaseGpuBuffers)
     mutable std::mutex ctxMutex;
+    // (the slots set aside in the process, every context's: changed exactly where a context's lostCount changes; and the
+    // contexts marked "cannot tell", whose call's work may still run with no slot set aside: see setAsideOnDevice in
+    // gpucommon.h, which answers 0 at once while both are 0)
+    mutable std::atomic<int> setAsideSlots{0}, cannotTellCtxs{0};
     // (the driver's CUDA version, cuDriverGetVersion's: 12080 for CUDA 12.8; 0 if it did not say)
     int driverVersion = 0;
     std::string nvcompPath;

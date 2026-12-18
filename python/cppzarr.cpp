@@ -22,6 +22,10 @@
 #include "gpureadzarr.h"
 #include "gpuwritezarr.h"
 
+// (the library's own, not in its installed headers, src/gpu/gpucommon.h: whether any CUDA context of a device still has
+// GPU work of a read or write that may still run: 1, 0, or -1 when it cannot tell; see pybind11_gpu_set_aside_on)
+namespace czcuda { struct Api; int setAsideOnDevice(const Api* a, int ordinal); }
+
 // The NumPy dtype for an array's data type: bfloat16 is ml_dtypes' type, the others
 // NumPy's own
 static pybind11::dtype numpyDtype(const DtypeInfo &t, const std::string &dtype) {
@@ -469,7 +473,7 @@ static pybind11::str pyText(const std::string &s) {
 // first check of the interpreter after this binding returns or raises; when it raises, that check comes at the start of
 // the first function the caller's handler calls, before the handler's own bookkeeping. So, before anything that can
 // fail: when e says the call's work may still run (the phrases of src/gpu/gpucommon.h's saysWorkMayRun), keep's objects
-// (the outs, or the data) go into kept (the wrapper's list of memory kept while that work may run, see _lend_worked); then that
+// (the outs, or the data) go into kept (the wrapper's list of memory kept while that work may run, see _lend_clear); then that
 // outcome goes into holder as a bool after the marker; then the result (e as text, needed, used), also into holder.
 // holder, keep, kept: None for none
 static pybind11::tuple endGpuCall(const std::string &e, const uint64_t needed, const uint64_t used, const pybind11::object &holder,
@@ -860,6 +864,19 @@ PYBIND11_MODULE(cppzarr, m) {
 	          pybind11::gil_scoped_release nogil;
 	          releaseBuffers();
 	      }, "Free the buffers reads and writes keep between calls");
+
+	m.def("pybind11_gpu_set_aside_on", [](const int device) {
+	          pybind11::gil_scoped_release nogil;
+	          return czcuda::setAsideOnDevice(nullptr, device);
+	      }, pybind11::arg("device"),
+	      "Whether a GPU read's or write's work may still run in any CUDA context of the device (a CUDA ordinal as this process "
+	      "numbers them): 1, 0 (none, or no GPU call yet), or -1 when the library cannot tell (a call's work may still run "
+	      "on no slot it can ask, or the question failed); 0 at once while nothing is set aside in the process");
+
+	// (ordinal -1: the library's two process-wide counts alone, three atomic loads with the GIL held: never a lock)
+	m.def("pybind11_gpu_set_aside_any", []() { return czcuda::setAsideOnDevice(nullptr, -1); },
+	      "1 while a GPU read's or write's work may still run anywhere in the process as far as the library counts (a slot "
+	      "set aside, or a context it cannot tell about), else 0; three atomic loads");
 
 	m.def("pybind11_kept_bytes", []() { return std::make_tuple(keptBufferBytes(), keptReadBufferBytes(), keptBufferCap()); },
 	      "The bytes of the buffers reads and writes keep between calls, those of the reads, and the most kept");

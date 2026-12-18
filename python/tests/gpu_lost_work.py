@@ -14,7 +14,7 @@
 #       for the first's work; for reads and for writes;
 # (v)   pinned buffers of reads decoded on the host from overlapping threads stay one per slot (see below);
 # (vi)  with lending (CPPZARR_GPU_LEND not 0): the GPU memory CuPy's pool lent the read of (i) is kept with its out, and
-#       the pool gives another block for that size on S; nothing is lent until a GPU call begun after it has got past
+#       the pool gives another block for that size on S; nothing is lent until the library says the GPU is clear of
 #       that work; the refused reads 2 release nothing; after read 3 worked the block is no longer kept and CuPy's pool
 #       gives its pointer again for its size on S (the other block given for that size held until then, so that the
 #       released block is the only free one of its size on S), and the next read on S is lent again; after (iv) the
@@ -25,6 +25,19 @@
 # once; the spinner started only after that copy has ended, so that the library's own work, not the caller's copy,
 # waits behind it: a wait for the caller's work keeps the default limit, not CPPZARR_GPU_TIMEOUT) that times out: once
 # a write worked, the pool uses less by at least the copy.
+# (viii) work lost in a CUDA context of its own, C2 (cuCtxCreate), on this GPU (needs PyTorch; skipped without): a
+#       kernel of C2's own fills the GPU, and a read into interface-only memory of C2 times out (CPPZARR_GPU_TIMEOUT=1).
+#       While that kernel runs, reads into PyTorch tensors of the primary context work (4 MiB ones, which are lent
+#       nothing anyway, then a 128 MiB one of a kind lent a block before the kernel), and the GPU stays paused
+#       (_gpu_lost_work) and nothing is asked of an allocator (no block lent, none refused); the library, asked in a loop
+#       while another thread captures and replays a small CUDA graph on the primary context, answers 1 and the captures
+#       work; once the kernel has ended it answers 0 beside such captures, and a later such read (one of at most 10, 0.2 s apart) ends the pause. Then the same with a PyTorch tensor made while C2 was current as the lost
+#       read's out: kept, through the primary context's reads beside the kernel, and let go once the GPU is clear. (The
+#       wrapper asks the library about every context of the GPU: PyTorch and CuPy allocate in the current context, so
+#       their caches can hold C2's memory, whose frees wait for C2's work.)
+# (ix)  a forked child (of a process that read on the CPU, so that its writes run on the child's helper thread, and
+#       never used CUDA) loses a write's work (CPPZARR_GPU_TIMEOUT=1, a CuPy spinner): its GPU paused, the data kept; once
+#       the kernel has ended, the next write ends the pause, lets the data go, and reads back right.
 # (vii) with two GPUs visible (skipped with one), twice: as the process lends, then with CPPZARR_GPU_LEND=0: while a
 #       read's work is set aside on GPU 0 (CPPZARR_GPU_TIMEOUT=3; lending: GPU 1's calls that work leave GPU 0's kept
 #       block kept), reads and writes there fail at once, and those on
@@ -401,6 +414,262 @@ for nth in (1, 2):
     r5, r20, right = (int(v) for v in line[0].split()[1:])
     check(r20 - r5 < 256 and right == 1, f"(v) reads decoded on the host from {nth} thread(s), CPPZARR_KEEP_MB=64: resident memory "
                                          f"{r5} MiB after the 5th read, {r20} MiB after the 20th, the data {'right' if right else 'wrong'}")
+
+# (viii) work lost in a CUDA context of its own: the pause ends only once the library says the whole GPU is clear
+try:
+    import torch
+    have_torch = torch.cuda.is_available()
+except Exception:
+    have_torch = False
+if not have_torch:
+    print('note  (viii) skipped: it needs PyTorch with CUDA', flush=True)
+else:
+    import ctypes
+    cu = ctypes.CDLL('libcuda.so.1')
+    dv = dev.id
+    torch.zeros(1, device=f'cuda:{dv}')
+    cdev, c2, popped = ctypes.c_int(), ctypes.c_void_p(), ctypes.c_void_p()
+    mod2, fn2, st2, mem2 = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_uint64()
+    with open(os.path.join(d, 'spin.ptx'), 'rb') as f:
+        ptx = f.read() + b'\0'
+    ok2 = (not cu.cuDeviceGet(ctypes.byref(cdev), dv) and not cu.cuCtxCreate_v2(ctypes.byref(c2), 0, cdev) and
+           not cu.cuModuleLoadData(ctypes.byref(mod2), ptx) and not cu.cuModuleGetFunction(ctypes.byref(fn2), mod2, b'spin') and
+           not cu.cuStreamCreate(ctypes.byref(st2), 1) and
+           not cu.cuMemAlloc_v2(ctypes.byref(mem2), ctypes.c_size_t(big.nbytes)) and not cu.cuCtxPopCurrent_v2(ctypes.byref(popped)))
+
+    def spin_c2(seconds):
+        ns = ctypes.c_uint64(int(seconds * 1e9))
+        params = (ctypes.c_void_p * 1)(ctypes.addressof(ns))
+        cu.cuCtxPushCurrent_v2(c2)
+        r = cu.cuLaunchKernel(fn2, sms * 32, 1, 1, 64, 1, 1, 0, st2, params, None)
+        cu.cuCtxPopCurrent_v2(ctypes.byref(popped))
+        time.sleep(0.3)
+        return r
+
+    def c2_done():
+        cu.cuCtxPushCurrent_v2(c2)
+        cu.cuStreamSynchronize(st2)
+        cu.cuCtxPopCurrent_v2(ctypes.byref(popped))
+
+    class C2Mem:
+        # (F-ordered uint16 memory of big's shape in C2, known only by its interface)
+        def __init__(self):
+            sh = big.shape
+            self.__cuda_array_interface__ = {'shape': sh, 'typestr': '<u2', 'data': (mem2.value, False), 'version': 3,
+                                             'strides': tuple(2 * int(np.prod(sh[:k])) for k in range(len(sh)))}
+    asks8 = []
+    _alloc8 = _w._lend_alloc
+
+    def alloc8(m, n, device, stream):
+        asks8.append((m, n >> 20))
+        return _alloc8(m, n, device, stream)
+    _w._lend_alloc = alloc8
+    tp = torch.empty(small.shape[::-1], dtype=torch.uint16, device=f'cuda:{dv}').permute(2, 1, 0)
+
+    def primary_read():
+        tp.zero_()
+        dt, m = attempt(lambda: cppzarr.read_zarr(ps, out=tp))
+        torch.cuda.synchronize(dv)
+        return m == '' and bool(np.array_equal(tp.cpu().numpy(), small)), m
+    def beside_capture(seconds, until_zero=False):
+        # (a thread captures a small graph and replays it, again and again for seconds, while this one asks the library
+        # about the device; until_zero: asked until it answers 0. Returns the answers and the captures' result)
+        cap = {}
+
+        def captures():
+            try:
+                x = torch.arange(4096, device=f'cuda:{dv}', dtype=torch.float32)
+                n, ok = 0, True
+                end = time.monotonic() + seconds
+                while time.monotonic() < end:
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        y = x * 2 + 1
+                    g.replay()
+                    torch.cuda.synchronize(dv)
+                    ok = ok and bool(torch.equal(y, x * 2 + 1))
+                    n += 1
+                cap.update(n=n, ok=ok)
+            except Exception as e:
+                cap.update(ok=False, error=f'{type(e).__name__}: {e}'[:200])
+        th = threading.Thread(target=captures)
+        th.start()
+        answers = []
+        while th.is_alive():
+            r = _w.pybind11_gpu_set_aside_on(dv)
+            answers.append(r)
+            if until_zero and r == 0:
+                break
+            time.sleep(0.001)
+        th.join(120)
+        return answers, cap
+
+    def after_c2():
+        # (reads of the primary context after C2's kernel, until one finds the GPU clear: C2's lost work runs after the
+        # kernel, briefly)
+        for n in range(1, 11):
+            right, m = primary_read()
+            if not _w._gpu_lost_work(dv):
+                break
+            time.sleep(0.2)
+        return right, m, n
+    try:
+        if not ok2:
+            check(False, "(viii) the context C2 could not be set up (cuCtxCreate, the kernel, memory)")
+        else:
+            # (a) interface-only memory of C2 loses its work. (A read into C2's memory first, before the kernel: C2's setup
+            # and nvCOMP's first use there wait for the work under way in C2, outside CPPZARR_GPU_TIMEOUT)
+            for _ in range(2):
+                primary_read()
+            # (a 128 MiB read into a tensor of the primary context, of a kind the wrapper lends at admit: its kind's need
+            # learnt by two reads before the kernel, the second lent a block)
+            tbig = torch.empty(big.shape[::-1], dtype=torch.uint16, device=f'cuda:{dv}').permute(2, 1, 0)
+            del asks8[:]
+            for _ in range(2):
+                cppzarr.read_zarr(pb, out=tbig)
+            torch.cuda.synchronize(dv)
+            lent_before = list(asks8)
+            cppzarr.read_zarr(pb, out=C2Mem())
+            c2_done()
+            spin_c2(8)
+            timeout(1)
+            dt, m = attempt(lambda: cppzarr.read_zarr(pb, out=C2Mem()))
+            timeout(None)
+            paused = _w._gpu_lost_work(dv)
+            del asks8[:]
+            beside = [primary_read() for _ in range(3)]
+            tbig.zero_()
+            db, mb = attempt(lambda: cppzarr.read_zarr(pb, out=tbig))
+            torch.cuda.synchronize(dv)
+            bigright = mb == '' and bool(np.array_equal(tbig.cpu().numpy(), big))
+            still, asked = _w._gpu_lost_work(dv), list(asks8)
+            lending8 = os.environ.get('CPPZARR_GPU_LEND', '') != '0'
+            check('may still write into out' in m and paused and all(b[0] for b in beside) and bigright and still and asked == [] and
+                  (bool(lent_before) or not lending8),
+                  f"(viii) a read into C2's memory timed out ({dt:.2f} s, {m[:50]}); beside C2's kernel, reads into tensors of "
+                  f"the primary context: 4 MiB {[b[0] for b in beside]}, 128 MiB {bigright} ({mb[:60]}; its kind lent before the "
+                  f"kernel: {lent_before}); the GPU still paused ({still}), asked of the allocators: {asked}")
+            del tbig
+            # (the library asked while another thread captures a CUDA graph on the primary context (PyTorch's default
+            # global capture mode) and replays it: the question beside the capture's calls leaves it valid, as the
+            # library relaxes its thread's capture mode before any driver call)
+            asked_c, cap = beside_capture(1.5)
+            check(cap.get('ok') and cap.get('n', 0) > 0 and set(asked_c) == {1},
+                  f"(viii) while C2's work is set aside, the library asked {len(asked_c)} times beside a thread's CUDA graph "
+                  f"captures on the primary context: answers {sorted(set(asked_c))}; captures {cap}")
+            c2_done()
+            # (C2's kernel ended: asked beside captures until the library answers 0, as C2's lost work drains)
+            asked_z, cap = beside_capture(5.0, until_zero=True)
+            check(cap.get('ok') and asked_z and asked_z[-1] == 0, f"(viii) once C2's kernel ended, the library answers 0 beside a "
+                  f"thread's CUDA graph captures (after {len(asked_z)} questions, answers {sorted(set(asked_z))}); captures {cap}")
+            right, m2, n = after_c2()
+            check(right and not _w._gpu_lost_work(dv), f"(viii) once C2's kernel ended, a read ends the pause "
+                  f"({not _w._gpu_lost_work(dv)}, read {n} of at most 10, 0.2 s apart, as C2's lost work drains): {m2[:80] or 'right'}")
+            # (b) a tensor made while C2 was current, the lost read's out
+            torch.cuda.synchronize(dv)
+            torch.cuda.empty_cache()
+            cu.cuCtxPushCurrent_v2(c2)
+            try:
+                t2 = torch.empty(big.shape[::-1], dtype=torch.uint16, device=f'cuda:{dv}').permute(2, 1, 0)
+            finally:
+                cu.cuCtxPopCurrent_v2(ctypes.byref(popped))
+            owner = ctypes.c_void_p()
+            cu.cuPointerGetAttribute(ctypes.byref(owner), 1, ctypes.c_uint64(t2.data_ptr()))
+            if owner.value != c2.value:
+                print(f"note  (viii) (b) skipped: PyTorch made the tensor in another context ({owner.value} != {c2.value})", flush=True)
+            else:
+                spin_c2(8)
+                timeout(1)
+                dt, m = attempt(lambda: cppzarr.read_zarr(pb, out=t2))
+                timeout(None)
+                kept_b = is_kept(t2) and any(e[3] is t2 for e in _w._lend_kept)
+                del asks8[:]
+                beside = [primary_read() for _ in range(3)]
+                still = (_w._gpu_lost_work(dv), is_kept(t2), list(asks8))
+                check('may still write into out' in m and kept_b and all(b[0] for b in beside) and still == (True, True, []),
+                      f"(viii) a read into a tensor made in C2 timed out ({m[:40]}): kept and entered ({kept_b}); beside C2's "
+                      f"kernel the primary context's reads {[b[0] for b in beside]} left (paused, kept, asked) = {still}")
+                c2_done()
+                right, m2, n = after_c2()
+                check(right and not _w._gpu_lost_work(dv) and not is_kept(t2),
+                      f"(viii) once C2's kernel ended, a read ends the pause ({not _w._gpu_lost_work(dv)}, read {n}) and lets "
+                      f"the tensor go ({not is_kept(t2)}): {m2[:80] or 'right'}")
+                del t2
+    finally:
+        _w._lend_alloc = _alloc8
+        torch.cuda.synchronize(dv)
+        # (PyTorch's cache, which can hold C2's memory, and the library's buffers in C2 freed now, with nothing set aside:
+        # (vii) asks that GPU 0's free memory stay as it was)
+        torch.cuda.empty_cache()
+        cppzarr.gpu_release_buffers()
+
+# (ix) a forked child: a write lost on its helper thread, then its pause ended by the next write once the GPU is clear
+FORK = r'''
+import json, os, sys, time
+import numpy as np
+import cppzarr
+from cppzarr import cppzarrwrappers as wr
+d = sys.argv[1]
+a = ((np.arange(256 * 256 * 512, dtype=np.uint64) // 3) % 1000).astype(np.uint16).reshape(256, 256, 512)
+p = os.path.join(d, 'fork_a.zarr')
+cppzarr.write_zarr(p, a, chunks=[64, 64, 64])
+cppzarr.read_zarr(p, num_threads=4)
+pid = os.fork()
+if pid == 0:
+    res = {}
+    try:
+        import cupy
+        dev = cupy.cuda.Device()
+        sms = dev.attributes['MultiProcessorCount']
+        spin = cupy.RawModule(path=os.path.join(sys.argv[2], 'spin.ptx')).get_function('spin')
+        ss = cupy.cuda.Stream(non_blocking=True)
+        g = cupy.asarray(np.asfortranarray(a))
+        cppzarr.write_zarr(os.path.join(d, 'warm.zarr'), g, chunks=[64, 64, 64])
+        dev.synchronize()
+        spin((sms * 32,), (64,), (np.uint64(int(8e9)),), stream=ss)
+        time.sleep(0.3)
+        os.environ['CPPZARR_GPU_TIMEOUT'] = '1'
+        try:
+            cppzarr.write_zarr(os.path.join(d, 'lost.zarr'), g, chunks=[64, 64, 64])
+            m = ''
+        except Exception as e:
+            m = str(e)
+        os.environ.pop('CPPZARR_GPU_TIMEOUT')
+        res['lost'] = m[:200]
+        res['paused, kept'] = (wr._gpu_lost_work(dev.id), any(k is g for k in wr._kept_after_lost_work))
+        ss.synchronize()
+        q = os.path.join(d, 'after.zarr')
+        for _ in range(240):
+            try:
+                cppzarr.write_zarr(q, g, chunks=[64, 64, 64])
+                m2 = ''
+                break
+            except Exception as e:
+                m2 = str(e)
+                time.sleep(0.5)
+        res['after'] = m2[:80]
+        res['paused, kept after'] = (wr._gpu_lost_work(dev.id), any(k is g for k in wr._kept_after_lost_work))
+        res['right'] = bool(np.array_equal(cppzarr.read_zarr(q), a))
+    except BaseException as e:
+        res = {'error': f'{type(e).__name__}: {e}'[:300]}
+    with open(os.path.join(d, 'fork.json'), 'w') as fh:
+        json.dump(res, fh)
+    os._exit(0)
+os.waitpid(pid, 0)
+'''
+import json
+import subprocess
+fd = os.path.join(d, 'fork')
+os.makedirs(fd, exist_ok=True)
+try:
+    subprocess.run([sys.executable, '-c', FORK, fd, d], env=dict(os.environ, CPPZARR_FORK_DIRECT='0'), timeout=600, capture_output=True)
+    with open(os.path.join(fd, 'fork.json')) as fh:
+        fr = json.load(fh)
+except Exception as e:
+    fr = {'error': f'{type(e).__name__}: {e}'[:300]}
+check('may still read the data' in fr.get('lost', '') and fr.get('paused, kept') == [True, True] and fr.get('after') == '' and
+      fr.get('paused, kept after') == [False, False] and fr.get('right'),
+      f"(ix) a forked child's write lost on its helper thread, then its pause ended by the next write: {fr}")
 
 # (vii) two GPUs: work set aside on GPU 0 holds up GPU 0 only
 if cupy.cuda.runtime.getDeviceCount() < 2:

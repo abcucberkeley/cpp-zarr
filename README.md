@@ -303,10 +303,11 @@ still write into out" (after "the GPU did not finish this read within CPPZARR_GP
 waiting ended in a CUDA error, "could not confirm that the GPU finished this read (error)") returns while
 the read's GPU work may still write into the outputs: they must be kept alive and not reused (the MATLAB GPU functions
 keep the arrays they were given or made for the life of the process; the Python wrapper keeps them, and any GPU memory
-it lent the read, until a GPU read or write on that GPU begun after the call, on PyTorch or CuPy memory or lent memory
-by the wrapper, has got past that work (it worked, or failed short of GPU memory: the library lets no call past while
-that work may still run; calls on memory known only by its `__cuda_array_interface__` let nothing go and leave the
-GPU's lending paused), for PyTorch tensors and CuPy
+it lent the read, until the library reports that no CUDA context of that GPU has work of a GPU read or write that may
+still run (asked after each later call on that GPU, of any memory, and before lending there; a call whose error said so
+with none of its work set aside where the library can ask, which it does not expect, or from which an exception escaped
+once it had its context, keeps that GPU's answer "cannot tell", and that context's buffers, until that context is reset
+or destroyed; its later calls lent no room then grow and keep the library's own buffers there, as unlent calls do), for PyTorch tensors and CuPy
 arrays (other GPU memory: for the life of the process), and keeps them for the life of the process when an interrupt
 (KeyboardInterrupt) comes as a read begins, before it can say how it ended; an interrupt once a read has ended cleanly
 keeps nothing).
@@ -431,8 +432,8 @@ on at once (a bigger write goes in parts, the files of one written while the GPU
 CPPZARR_GPU_TIMEOUT limits a write's wait for its own GPU work as a read's (30 s plus 1 s per 50 MB of
 the data by default); an error that says "its work may still read the data" returns while that work may
 still read the data, which must then be kept alive and not changed or reused (the Python wrapper keeps
-it, and any copy it made, as it keeps a read's outputs: PyTorch's and CuPy's until a later call on that GPU has got
-past that work, other GPU memory for the life of the process).
+it, and any copy it made, as it keeps a read's outputs: PyTorch's and CuPy's until the library reports no such work
+left on that GPU, other GPU memory for the life of the process).
 
 GPU reads into PyTorch tensors and CuPy arrays (`gpu=True`'s among them), and GPU writes from them, borrow
 their GPU buffers for the length of the call from that library's allocator (PyTorch's caching allocator, CuPy's

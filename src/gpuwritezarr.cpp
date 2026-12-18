@@ -412,10 +412,44 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     return gpuWriteZarr(Zarr, data, startCoords, endCoords, writeShape, inStrides, bits, useUuid, crop, sparse, stream, nullptr);
 }
 
+// The write itself (gpuWriteZarr, below, around it): end, its context once known and how many slots it set aside
+static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
+                                const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
+                                const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
+                                const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch, CallEnd &end);
+
 uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
                      const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
                      const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
                      const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch){
+    // (as gpuReadZarr: a write whose error says its work may still run but set no slot aside, or from which an exception
+    // escaped once its context was known, marks that context "cannot tell"; a safety net, as there: the write's work is
+    // queued only on the streams of slots it then marks used (streamOf), which are set aside when that work may still
+    // run. In a child made by fork() the write runs on the child's helper thread, inside this function called there,
+    // which marks it)
+    CallEnd end;
+    try{
+        const uint8_t r = gpuWriteZarrCall(Zarr, data, startCoords, endCoords, writeShape, inStrides, bits, useUuid, crop, sparse,
+                                           stream, scratch, end);
+        if(r && end.cx && !end.setAside && saysWorkMayRun(Zarr.get_errString())){
+            std::string why;
+            if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
+        }
+        return r;
+    }
+    catch(...){
+        if(end.cx){
+            std::string why;
+            if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
+        }
+        throw;
+    }
+}
+
+static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
+                                const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
+                                const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
+                                const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch, CallEnd &end){
     // (in a child made by fork(), on the thread that forked: see ForkSafety)
     if(ForkSafety::get().needRegionThread()){
         uint8_t r = 1;
@@ -473,7 +507,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     WriteStats stats;
 
     bool pushed = false;
-    Ctx* cx = nullptr;
+    Ctx*& cx = end.cx;
     std::vector<WriteSlot*> slots;
     // (whether work of the write was queued on each slot's stream: a slot whose work may still run is set aside)
     std::vector<uint8_t> slotUsed(2, 0);
@@ -521,7 +555,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         }
         bool holds = true;
         for(size_t k = 0; k < n; k++) holds = holds && need[k] <= *have[k];
-        if(!scratch || scratch->keep || holds){
+        // (in a context marked "cannot tell", which frees nothing, the slot's own as with keep: see gpuReadZarr's parts)
+        if(!scratch || scratch->keep || holds || cx->cannotTell.load()){
             reserveDevice(a, *cx, ptr, have, need, n, tight, laterDev, laterHost, freedIdle, extra);
             for(size_t k = 0; k < n; k++){ v.p[k] = *ptr[k]; v.b[k] = *have[k]; }
             v.from = 0;
@@ -592,6 +627,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 if(!lostWhy.empty() && slotUsed[i]){
                     setAside(a, *cx, *slots[i]);
                     setAsideCount++;
+                    end.setAside++;
                 }
                 else{
                     // (a write that failed for want of GPU memory keeps none: its slots' GPU buffers go with the
@@ -1440,9 +1476,11 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 for(int j = 0; j < 2; j++){
                     const int k = j ? 5 : 6;
                     if(want[j] <= v.b[k]) continue;
-                    // (a buffer laid out in lent memory too small for it: one of the write's own instead, freed at its end)
-                    CUdeviceptr &q = v.from == 0 ? *ptr[j] : mine[si].p[k];
-                    size_t &h = v.from == 0 ? *have[j] : mine[si].b[k];
+                    // (a buffer laid out in lent memory too small for it: one of the write's own instead, freed at its end;
+                    // the slot's own in a context marked "cannot tell", which frees nothing)
+                    const bool own = v.from == 0 || cx->cannotTell.load();
+                    CUdeviceptr &q = own ? *ptr[j] : mine[si].p[k];
+                    size_t &h = own ? *have[j] : mine[si].b[k];
                     growDeviceLater(a, q, h, want[j], laterDev, tight);
                     v.p[k] = q;
                     v.b[k] = h;

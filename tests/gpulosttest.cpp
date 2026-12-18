@@ -55,6 +55,12 @@
 //      zstd read in X lent a block, short of its start: no words (the host route at once; strict: the strict text); once
 //      the kernel and that work have ended, a first lz4 read in X short of its start: the words, "lz4 decompressor"
 //   N7b N7's write given a scratch with keep true and no block: the words ("lz4 compressor"), then N7's second call
+// And a context marked "cannot tell" (markCannotTell, as when an exception escaped a call there), which frees nothing:
+//   M1 8 zstd reads and 8 zstd writes in X, marked, each given a scratch with keep false and no memory (lent no room):
+//      all right, and the device's free memory after the third read (write) stays within 16 MiB of it at every later
+//      one, the calls using and growing the slots' own buffers as with keep true (through the L6 fixup each such call
+//      made buffers of its own, which went to the context's list and stayed there: the free memory fell by about a
+//      call's need each time). The mark lasts until X is destroyed: the case's process ends instead
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -323,6 +329,25 @@ uint8_t startWrite(const std::string &path, const char* cname, const std::vector
         sc.keep = false;
         const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, sh, sh, {1, sh[0], sh[0]*sh[1]}, 16, false, false, true, nullptr,
                                        block ? &sc : nullptr);
+        err = Z.get_errString();
+        A->cuCtxSetCurrent(SX);
+        return r;
+    }
+    catch(const std::string &e){ err = e; A->cuCtxSetCurrent(SX); return 1; }
+}
+// The same with a scratch with keep false and no memory always passed (lent no room)
+uint8_t startWriteK(const std::string &path, const char* cname, const std::vector<uint64_t> &sh, const CUdeviceptr data, std::string &err){
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    try{
+        zarr Zw(path, {128, 128, 128}, 0, 1, cname, "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        Zw.write_zarray();
+        zarr Z(path);
+        const std::vector<uint64_t> zero{0, 0, 0};
+        Z.set_chunkInfo(zero, sh);
+        GpuZarrScratch sc;
+        sc.keep = false;
+        const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, sh, sh, {1, sh[0], sh[0]*sh[1]}, 16, false, false, true, nullptr, &sc);
         err = Z.get_errString();
         A->cuCtxSetCurrent(SX);
         return r;
@@ -624,6 +649,36 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
               "the words: ..."+err.substr(err.size() > 120 ? err.size()-120 : 0));
         freeFill();
     }
+    else if(name == "M1"){
+        markCannotTell(A, context(A, SX));
+        const std::string wp = dir+"/st_m1"+(strict ? "_s" : "")+".zarr";
+        std::vector<uint64_t> fr, fw;
+        bool rightR = true, rightW = true;
+        std::string firstErr;
+        for(int i = 0; i < 8; i++){
+            r = startReadK(startPath(dir, "zstd"), sBig, out, 0, 0, false, err);
+            rightR = rightR && !r && holdsX(out, vBig);
+            if(r && firstErr.empty()) firstErr = err;
+            fr.push_back(freeNow());
+        }
+        for(int i = 0; i < 8; i++){
+            r = startWriteK(wp, "zstd", sBig, src, err);
+            rightW = rightW && !r && cpuReadsAs(wp, sBig, vBig);
+            if(r && firstErr.empty()) firstErr = err;
+            fw.push_back(freeNow());
+        }
+        auto steady = [&](const std::vector<uint64_t> &v){
+            for(size_t k = 3; k < v.size(); k++) if(v[k]+16*mbB < v[2]) return false;
+            return true;
+        };
+        auto list = [&](const std::vector<uint64_t> &v){ std::string t; for(const uint64_t f : v) t += (t.empty() ? "" : " ")+std::to_string(f >> 20); return t; };
+        check(context(A, SX).cannotTell.load() && rightR && steady(fr), tag+": X marked \"cannot tell\", 8 reads lent no room: right "+std::to_string(rightR)+
+              ", free MiB after each: "+list(fr)+(firstErr.empty() ? std::string() : "; "+firstErr.substr(0, 120)));
+        check(context(A, SX).cannotTell.load() && rightW && steady(fw), tag+": X marked, 8 writes lent no room: right "+std::to_string(rightW)+
+              ", free MiB after each: "+list(fw));
+        std::error_code ec;
+        fs::remove_all(wp, ec);
+    }
     else if(name == "N7" || name == "N7b"){
         const bool scratched = name == "N7b";
         // (a 128^3 uint16 array of one chunk: its write's buffers, measured in a context of their own)
@@ -706,7 +761,7 @@ void startCases(const std::string &dir){
     char self[4096] = {0};
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
-    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b"}){
+    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1"}){
         for(const bool strict : {false, true}){
             const std::string cmd = "timeout 300 '"+std::string(self)+"' --start "+name+" "+(strict ? "1" : "0")+" '"+dir+"' 2>/dev/null";
             FILE* p = popen(cmd.c_str(), "r");

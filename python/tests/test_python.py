@@ -2012,6 +2012,27 @@ from cppzarr import cppzarrwrappers as wr
 MiB = 1 << 20
 NEED = 100 * MiB
 res = {}
+# (the library's answer whether a device still has set-aside work, faked: aside[device], 0 when not there; asked counts
+# the questions. Since L6 the wrapper's pause ends, and what it kept goes back, only on 0)
+aside, asked = {}, []
+def set_aside_on(device):
+    asked.append(device)
+    return aside.get(device, 0)
+wr.pybind11_gpu_set_aside_on = set_aside_on
+# (the library's two process-wide counts, faked: not 0 while any device has work set aside here, or counts['force'])
+counts = {'force': None}
+def set_aside_any():
+    if counts['force'] is not None:
+        return counts['force']
+    return 1 if any(aside.values()) else 0
+wr.pybind11_gpu_set_aside_any = set_aside_any
+# (a loss leaves its work set aside on its device, as the library does, until a case says that work has ended:
+# aside[device] = 0, or aside.clear())
+_lose_real = wr._lend_lose
+def lose_noted(device):
+    aside[device] = 1
+    _lose_real(device)
+wr._lend_lose = lose_noted
 lock = threading.Lock()
 budget = {'torch': 0, 'cupy': 0}
 used = {'torch': 0, 'cupy': 0}
@@ -2200,11 +2221,13 @@ ta.join(30)
 t = wr._lend_turn(0)
 res['recheck'] = {'got': rb, 'seen': seen['n'], 'ok': rb[0] == 0 and 'Capturing' in rb[1] and seen['n'] == 1 and not t.queue and not t.flying
                   and starts('checked') == []}
-# 8. the pause after an error that says work may still run is per GPU, and ends with a call that works there
+# 8. the pause after an error that says work may still run is per GPU, and ends once the library says that GPU is clear
+# (since L6: asked at admit; the work ends after the call on GPU 0 that finds it still set aside)
 reset(10 * NEED)
 r_lost = lent('lost', T(0), lost=True)
 asks.clear(); lent('gpu1', T(1)); other_gpu = [a for a in asks if a[2]]
 asks.clear(); lent('gpu0', T(0)); paused = list(asks); s0 = starts('gpu0')
+aside[0] = 0
 asks.clear(); lent('gpu0 again', T(0)); after = [a for a in asks if a[2]]
 res['pause'] = {'lost': r_lost, 'gpu1': other_gpu, 'gpu0': (paused, s0), 'after': after,
                 'ok': 'may still' in r_lost[1] and len(other_gpu) == 1 and paused == [] and s0 == [('gpu0', 0)] and len(after) == 1
@@ -2612,10 +2635,14 @@ def w3():
         wr._lend_lost[5] = 1
     else:
         wr._lend_lost.add(5)
+    # (its work still set aside there, as the library would say: since L6 a pause the library says is clear no longer
+    # holds the give-back back, H6)
+    aside[5] = 1
     try:
         m, e = run_seq([SIZED + WORDS.format('gzip decompressor'), 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', ''])
     finally:
         wr._lend_lost.pop(5, None) if isinstance(wr._lend_lost, dict) else wr._lend_lost.discard(5)
+        aside.pop(5, None)
     return {'modes': m, 'error': e, 'totals': totals(), 'noted': (0, 'gzip decompressor') in gave(),
             'ok': len(m) == 3 and not e and totals() == 0 and (0, 'gzip decompressor') not in gave()}
 g_check('W3 a GPU paused after lost work: no give-back', w3)
@@ -2698,14 +2725,16 @@ else:
     del wr._lend_total
 for k_, v_ in gres.items():
     res['give back ' + k_] = v_
-# 18. blocks kept after lost work, released by a later call's passage (stand-ins, no GPU). K1 a lent call whose binding
-# says its work may still write into out: its block kept (the budget still counts it), one entry; a later call on that
-# GPU that works: the block back, nothing kept, the pause ended. K2 a call inside the binding when another call loses its
-# work, which then works: the other's block still kept and the GPU still paused; the next call releases both. K3 a call
-# on interface-only memory with no block that works: nothing released. K4 a call on another GPU: nothing released here.
+# 18. blocks kept after lost work, released once the library says the GPU is clear (stand-ins, no GPU; since L6 the
+# library's answer, aside[device], decides, not the call's memory or when it began). K1 a lent call whose binding says
+# its work may still write into out: its block kept (the budget still counts it), one entry; once that work has ended, a
+# later call on that GPU: the block back, nothing kept, the pause ended. K2 a call inside the binding when another call
+# loses its work, which then works while that work still runs: the other's block still kept and the GPU still paused;
+# once it has ended, the next call releases both. K3 a call on interface-only memory that works while the work still
+# runs: nothing released. K4 a call on another GPU: nothing released here (then, the work ended, a call releases it).
 # K5 an outcome not known (KeyboardInterrupt after the marker): the block kept and never entered, still kept after later
-# calls. K6 the allocator's whole budget is the kept block, the GPU paused: the next call's first try, lent nothing, gets
-# "Not enough GPU memory"; the block is released, the pause ends, and the run once more is lent what it needed and works.
+# calls. K6 the allocator's whole budget is the kept block, the GPU paused, the work ended: the next call, asked at
+# admit, finds the GPU clear: the block is released, the pause ends, and the call is lent what it needed at once.
 # K7 a forked child has no entries
 kept_of = lambda: getattr(wr, '_lend_kept', [])
 def blk_call(name, lost=False, need=NEED, needs_block=False, hold=0.0, ends=None):
@@ -2750,6 +2779,7 @@ def k1():
     run_k(T(d), blk_call('warm'))
     e1 = run_k(T(d), blk_call('lost', lost=True))
     kept1, used1, ent1, paused1 = len(wr._kept_after_lost_work), used['torch'], len(kept_of()), d in wr._lend_lost
+    aside[d] = 0
     e2 = run_k(T(d), blk_call('works'))
     return {'lost': e1[:60], 'kept, used MiB, entries, paused': (kept1, used1 >> 20, ent1, paused1),
             'after': (len(wr._kept_after_lost_work), used['torch'] >> 20, len(kept_of()), d in wr._lend_lost, e2),
@@ -2766,11 +2796,12 @@ def k2():
     eb = run_k(T(d), blk_call('b', lost=True))
     ta.join(30)
     still = (len(wr._kept_after_lost_work), len(kept_of()), d in wr._lend_lost, used['torch'] >> 20)
+    aside[d] = 0
     ec = run_k(T(d), blk_call('c'))
     return {'a': got.get('a'), 'b': eb[:60], 'after a': still, 'after c': (len(wr._kept_after_lost_work), len(kept_of()), d in wr._lend_lost,
             used['torch'] >> 20), 'ok': got.get('a') == '' and 'may still' in eb and still == (1, 1, True, NEED >> 20) and not ec and
             not wr._kept_after_lost_work and not kept_of() and d not in wr._lend_lost and used['torch'] == 0}
-k_check('K2 a call begun before the loss releases nothing', k2)
+k_check('K2 a call that ends while the lost work runs releases nothing', k2)
 def k3k4():
     d = 0
     run_k(T(d), blk_call('warm'))
@@ -2782,10 +2813,11 @@ def k3k4():
     k3 = len(wr._kept_after_lost_work) == 1 and len(kept_of()) == 1 and used['torch'] == NEED
     e4 = run_k(T(1), blk_call('other gpu'))
     k4 = len(wr._kept_after_lost_work) == 1 and len(kept_of()) == 1 and used['torch'] == NEED
+    aside[d] = 0
     e5 = run_k(T(d), blk_call('works'))
     return {'errors': (e1[:40], e3, e4, e5), 'K3': k3, 'K4': k4, 'ok': 'may still' in e1 and not e3 and not e4 and not e5 and k3 and k4 and
             not wr._kept_after_lost_work and not kept_of() and used['torch'] == 0}
-k_check('K3 K4 interface-only memory and another GPU release nothing', k3k4)
+k_check('K3 K4 interface-only memory while the work runs, and another GPU, release nothing', k3k4)
 def k5():
     d = 2
     run_k(T(d), blk_call('warm'))
@@ -2807,12 +2839,13 @@ def k6():
     run_k(T(d), blk_call('warm'))
     e1 = run_k(T(d), blk_call('lost', lost=True))
     a = (used['torch'] >> 20, d in wr._lend_lost)
+    aside[d] = 0
     c = blk_call('next', needs_block=True)
     e2 = run_k(T(d), c)
     return {'lost': e1[:40], 'used, paused': a, 'next': (c.n, e2[:200]), 'after': (len(wr._kept_after_lost_work), len(kept_of()), d in wr._lend_lost),
-            'ok': 'may still' in e1 and a == (NEED >> 20, True) and not e2 and c.n['blocks'] == [0, NEED >> 20] and
+            'ok': 'may still' in e1 and a == (NEED >> 20, True) and not e2 and c.n['blocks'] == [NEED >> 20] and
             not wr._kept_after_lost_work and not kept_of() and d not in wr._lend_lost}
-k_check('K6 the pause ends at "Not enough GPU memory" and the block lies there for the run once more', k6)
+k_check('K6 the GPU found clear at admit: the kept block goes back and the call is lent it at once', k6)
 def k7():
     reset(10 * NEED)
     d = 6
@@ -2823,6 +2856,7 @@ def k7():
     if pid == 0:
         os._exit(0 if not kept_of() and not wr._lend_lost else 1)
     _, status = os.waitpid(pid, 0)
+    aside[d] = 0
     run_k(T(d), blk_call('works'))
     return {'entries before': before, 'child status': status, 'ok': before == 1 and status == 0 and not kept_of()}
 k_check('K7 a forked child has no entries', k7)
@@ -2841,7 +2875,9 @@ def bind19(*a, **k):
         plan19['how'] = ''
         raise KeyboardInterrupt
     write = len(a) > 12
-    interrupt = plan19['how'] == 'interrupt-lost'
+    interrupt = plan19['how'] in ('interrupt-lost', 'interrupt-clean')
+    if plan19['how'] == 'interrupt-clean':
+        plan19['how'] = ''
     if plan19['how'] in ('lost', 'interrupt-lost'):
         plan19['how'] = ''
         kept_.extend(keep_)
@@ -2868,6 +2904,9 @@ class Cai19:
 def kept19(x):
     return any(y is x for y in wr._kept_after_lost_work)
 def rd19(mem, how=''):
+    # (a call that is not to lose work comes after the work lost before it has ended: the library's answer then 0)
+    if not how:
+        aside.clear()
     plan19['how'] = how
     try:
         wr._read_gpu([(os.path.join(ldir, 'none.zarr'), None, None, mem)], None, 1, None)
@@ -2875,6 +2914,8 @@ def rd19(mem, how=''):
     except BaseException as e:
         return type(e).__name__
 def wt19(mem, how=''):
+    if not how:
+        aside.clear()
     plan19['how'] = how
     try:
         wr.write_zarr(os.path.join(ldir, 'e1.zarr'), mem, chunks=[16, 16, 16])
@@ -2924,7 +2965,7 @@ for lend0 in (False, True):
         eres['write data and copy' + tag] = (e, e_, a, b, a == (True, True, True) and b == (False, False, False) and not e2)
         # (I1: an interrupt as the binding returns "work may still run", on the inline path (a small kind, or LEND=0): the
         # GPU paused, the out or data kept and entered for release; with the marker alone, paused and kept, not entered;
-        # a later call begun after ends the pause and lets go what was entered)
+        # once the library says the GPU is clear (since L6), a later call ends the pause and lets go what was entered)
         sh19 = (16, 16, 16)
         for i in range(2):
             rd19(TT(shape=sh19)); wt19(TT(shape=sh19))
@@ -3004,6 +3045,7 @@ def b_and_a(d, a_first, b_lost, b_hold=1.0, warm=False, plain=False):
     after = [(n, ok) for when, n, ok in timed if when >= b_end]
     return got.get('a'), got.get('b'), after, [(n, ok) for _, n, ok in timed]
 def clean20():
+    aside.clear()
     for h in list(wr._kept_after_lost_work):
         if isinstance(h, Held):
             free(h.m, h)
@@ -3061,8 +3103,8 @@ def lent_any(name, mem, **kw):
         return -1, type(e).__name__
 def f1g():
     # (as F1a, B interrupted as its binding returns an outcome that says its work may still run (I1): its GPU paused and
-    # its block entered all the same; A, at the head of the line, and the next call C ask nothing; C, begun after the
-    # loss, works and ends the pause, its release giving B's block back)
+    # its block entered all the same; A, at the head of the line, asks nothing; once B's work has ended, the next call C
+    # finds the GPU clear at admit (since L6): the pause ends, B's block goes back, and C is lent its block at once)
     d = 28
     lent(f'warm {d}', T(d), hold=0)
     lent(f'warm {d}', T(d), hold=0)
@@ -3078,6 +3120,8 @@ def f1g():
     after = [(n, ok) for when, n, ok in timed if when >= b_end]
     paused, entered = d in wr._lend_lost, len([e for e in kept_of() if e[1] == d])
     del timed[:]
+    # (B's work ended: C finds the GPU clear)
+    aside[d] = 0
     c = lent(f'C{d}', T(d), hold=0.0)
     asked_c = [(n, ok) for _, n, ok in timed]
     after_c = (d in wr._lend_lost, len([e for e in kept_of() if e[1] == d]))
@@ -3085,11 +3129,11 @@ def f1g():
     return {'A': got.get('a'), 'B': got.get('b'), 'asked after B': after, 'paused, entered': (paused, entered), 'C': c,
             'C asked': asked_c, 'after C (paused, entries)': after_c,
             'ok': got.get('a') is not None and not got['a'][1] and got.get('b') == (-1, 'KeyboardInterrupt') and after == [] and
-            paused and entered == 1 and c == (1, '') and asked_c == [] and after_c == (False, 0)}
+            paused and entered == 1 and c == (1, '') and asked_c == [(NEED >> 20, True)] and after_c == (False, 0)}
 f_check('F1g B interrupted as its binding returns lost work: nothing asked', f1g)
 def f1h():
     # (N1: F1(a)'s generation check. A gets the give-back's words while B and D are under way, and waits at the head of
-    # the line; B loses its work; C, begun after, works and ends the pause; D ends: A is alone and no GPU is paused, but
+    # the line; B loses its work; once it has ended, C ends the pause; D ends: A is alone and no GPU is paused, but
     # work was lost since the give-back was decided: no whole-device request. Without the check, A would make one)
     d = 29
     del timed[:]
@@ -3105,6 +3149,7 @@ def f1h():
     tb.join(30)
     time.sleep(0.2)
     paused_b = d in wr._lend_lost
+    aside[d] = 0
     got['c'] = lent(f'C{d}', T(d), hold=0.0)
     paused_c = d in wr._lend_lost
     ta.join(30); td.join(30)
@@ -3116,9 +3161,9 @@ def f1h():
             got.get('c') == (1, '') and got.get('d') == (1, '') and paused_b and not paused_c and whole == []}
 f_check('F1h work lost and its pause ended while the give-back waits: none made', f1h)
 # 20b. the keeps and the pause after lost work. F2 one object kept under two entries: releasing the older leaves one
-# keep. F3 a loss noted while a call ends the pause stays; a call on memory known only by its interface (not the primary
-# context) that works leaves the pause; tensor or CuPy memory, or a call lent a block, ends it, also failing "Not enough
-# GPU memory" with no work left running (Z2); a call begun before the loss does not
+# keep. F3 (since L6) _lend_clear, the library's answer for the device deciding: the pause stays on 1 and -1 (and on an
+# exception, as -1) and ends on 0; kept entries go back only on 0, and only up to the generation read before the question
+# (an entry made while it is asked stays); a loss noted while the library is asked keeps its pause
 def f2():
     d = 26
     obj = T(d)
@@ -3138,58 +3183,111 @@ f_check('F2 one object kept twice: one keep released at a time', f2)
 def f3():
     d = 27
     got = {}
-    class Racy(dict):
-        fired = False
-        def get(self, k, *dflt):
-            v = dict.get(self, k, *dflt)
-            if k == d and not Racy.fired:
-                # (another thread's loss on that GPU, noted between the look and the pop)
-                Racy.fired = True
-                wr._lend_kept_gen[0] += 1
-                dict.__setitem__(self, d, wr._lend_kept_gen[0])
-            return v
-    saved3 = wr._lend_lost
-    racy = Racy()
-    wr._lend_lost = racy
-    try:
-        wr._lend_lose(d)
-        g0 = dict.get(racy, d)
-        wr._lend_worked(T(d), d, g0)
-        newer = dict.get(racy, d)
-    finally:
-        wr._lend_lost = saved3
-    got['race'] = (g0, newer)
-    race = newer is not None and newer > g0
-    def lost_at():
-        wr._lend_lose(d)
-        return wr._lend_lost[d]
-    g = lost_at()
-    wr._lend_worked(Cai(), d, g)
-    got['interface-only works'] = d in wr._lend_lost
-    wr._lend_worked(Cai(), d, g)
-    got['interface-only short of memory'] = d in wr._lend_lost
-    wr._lend_worked(T(d), d, g - 1)
-    got['tensor begun before'] = d in wr._lend_lost
-    wr._lend_worked(T(d), d, g)
-    got['tensor works'] = d in wr._lend_lost
-    g = lost_at()
-    wr._lend_worked(C(d), d, g)
-    got['CuPy works'] = d in wr._lend_lost
-    g = lost_at()
-    wr._lend_worked(T(d), d, g)
-    got['tensor short of memory (Z2)'] = d in wr._lend_lost
-    g = lost_at()
-    wr._lend_worked(Cai(), d, g, True)
-    got['interface-only lent a block'] = d in wr._lend_lost
     clean20()
-    return {'paused after': got, 'ok': race and got == {'race': got['race'], 'interface-only works': True,
-            'interface-only short of memory': True, 'tensor begun before': True, 'tensor works': False, 'CuPy works': False,
-            'tensor short of memory (Z2)': False, 'interface-only lent a block': False}}
-f_check('F3 the pause ends only for a call of the primary context, and keeps a newer loss', f3)
+    def kept_entry():
+        obj = Held('torch', 0)
+        wr._kept_after_lost_work.append(obj)
+        with wr._lend_lock:
+            wr._lend_kept_gen[0] += 1
+            wr._lend_kept.append((wr._lend_kept_gen[0], d, None, obj))
+        return obj
+    def state(obj):
+        return (d in wr._lend_lost, any(k is obj for k in wr._kept_after_lost_work))
+    wr._lend_lose(d)
+    o = kept_entry()
+    for answer in (1, -1, 'raise'):
+        saved = wr.pybind11_gpu_set_aside_on
+        if answer == 'raise':
+            def boom(device):
+                raise RuntimeError('a stand-in')
+            wr.pybind11_gpu_set_aside_on = boom
+        else:
+            aside[d] = answer
+        try:
+            got[f'on {answer}'] = (wr._lend_clear(d), state(o))
+        finally:
+            wr.pybind11_gpu_set_aside_on = saved
+    aside[d] = 0
+    got['on 0'] = (wr._lend_clear(d), state(o))
+    # (an entry made while the library is asked: past the generation read, it stays; and a loss noted meanwhile)
+    wr._lend_lose(d)
+    o1 = kept_entry()
+    late = []
+    saved = wr.pybind11_gpu_set_aside_on
+    def racy(device):
+        late.append(kept_entry())
+        _lose_real(device)
+        return 0
+    wr.pybind11_gpu_set_aside_on = racy
+    try:
+        got['racing'] = (wr._lend_clear(d), state(o1), state(late[0]) if late else None)
+    finally:
+        wr.pybind11_gpu_set_aside_on = saved
+    clean20()
+    want = {'on 1': (False, (True, True)), 'on -1': (False, (True, True)), 'on raise': (False, (True, True)),
+            'on 0': (True, (False, False)), 'racing': (False, (True, False), (True, True))}
+    return {'got': got, 'ok': got == want}
+f_check('F3 _lend_clear: the pause and the kept memory go only on 0, up to the generation read', f3)
+# 20e. (L6) where the library is asked. Q4 admit on a paused GPU asks, and on 0 the call goes on lent (one block); on 1
+# it is lent nothing. Q5 a stale pause of ours on another GPU (its work ended) no longer keeps the give-back from being
+# made: our paused GPUs are asked first. Q6 an interrupt with its outcome not known (the marker alone): the next call on
+# that GPU keeps the pause while the library still has work set aside there, and ends it once it has none
+def q4():
+    clean20()
+    d = 31
+    lent('warm31', T(d), hold=0); lent('warm31', T(d), hold=0)
+    wr._lend_lose(d)
+    del asked[:]
+    asks.clear()
+    r1 = lent('paused31', T(d), hold=0)
+    still = (d in wr._lend_lost, [a for a in asks if a[2]], list(asked))
+    aside[d] = 0
+    del asked[:]
+    asks.clear()
+    r2 = lent('clear31', T(d), hold=0)
+    after = (d in wr._lend_lost, [a for a in asks if a[2]], d in asked)
+    clean20()
+    return {'on 1': (r1, still), 'on 0': (r2, after), 'ok': r1 == (1, '') and still[0] and still[1] == [] and d in still[2] and
+            r2 == (1, '') and not after[0] and len(after[1]) == 1 and after[2]}
+f_check('Q4 admit on a paused GPU asks the library: lent on 0, not on 1', q4)
+def q5():
+    clean20()
+    asks.clear()
+    if isinstance(wr._lend_lost, dict):
+        wr._lend_lost[6] = 1
+    aside[6] = 0
+    try:
+        m, e = run_seq([SIZED + WORDS.format('gzip compressor'), ''])
+    finally:
+        wr._lend_lost.pop(6, None)
+    made = totals()
+    clean20()
+    return {'modes': m, 'error': e, 'whole-device requests': made, 'ok': len(m) == 2 and not e and made >= 1}
+f_check('Q5 a stale pause of ours on another GPU, clear by the library: the give-back is made', q5)
+def q6():
+    clean20()
+    d = 32
+    lent('warm32', T(d), hold=0); lent('warm32', T(d), hold=0)
+    r = lent_any('entered32', T(d), ends='entered')
+    paused = d in wr._lend_lost
+    # (first as if the library had set its work aside, which still runs: the next call keeps the pause)
+    aside[d] = 1
+    r1 = lent('busy32', T(d), hold=0)
+    kept = d in wr._lend_lost
+    # (then as if it set nothing aside: its answer is 0)
+    aside[d] = 0
+    r2 = lent('next32', T(d), hold=0)
+    after = d in wr._lend_lost
+    clean20()
+    return {'interrupt': r, 'paused': paused, 'while set aside': (r1, kept), 'next': r2, 'paused after': after,
+            'ok': r == (-1, 'KeyboardInterrupt') and paused and r1 == (1, '') and kept and r2 == (1, '') and not after}
+f_check('Q6 an outcome not known: the pause stays while the library has work set aside, and ends once it has none', q6)
 # 20c. (I2) _gpu_lost_work, and the sibling library's asked. G1 ours: False at the start; True for the device and for
 # None after a lent loss, an inline small call's loss, a loss with CPPZARR_GPU_LEND=0, and an interrupt as the binding
-# returns "work may still run"; False for another device; False again after a call of the primary context on that
-# device, begun after, works; never raises, _lend_lost an object whose methods raise. G2 a stand-in for cpp-tiff's
+# returns "work may still run"; False for another device; False again after a call on that device works once the library
+# says it is clear (since L6); never raises, _lend_lost an object whose methods raise. G3 (L6) our pause kept but the
+# library's counts 0 (nothing set aside, nothing marked): False for the device and for None, the pause left as it is;
+# counts not 0: True. G2 a stand-in for cpp-tiff's
 # wrapper in sys.modules whose _gpu_lost_work says GPU 0 (and any) has lost work: a lent call on GPU 0 is admitted with
 # no block (GPU 1's gets one); a call at the head of the line asks nothing; the give-back makes no whole-device request
 # (and the call works, its codec's work on the CPU); returning False, or raising, everything as without it
@@ -3200,6 +3298,8 @@ def g1():
     got['start'] = (wr._gpu_lost_work(), wr._gpu_lost_work(0))
     def seen(tag, d=0):
         got[tag] = (wr._gpu_lost_work(d), wr._gpu_lost_work(), wr._gpu_lost_work(d + 1))
+        # (the lost work ended: the library's answer 0)
+        aside.clear()
         lent(f'{tag} after', T(d), hold=0.0)
         got[tag + ', then a call that works'] = (wr._gpu_lost_work(d), wr._gpu_lost_work())
         clean20()
@@ -3255,6 +3355,53 @@ def g1():
         want[tag + ', then a call that works'] = (False, False)
     return {'got': got, 'ok': got == want}
 f_check('G1 _gpu_lost_work', g1)
+def g3():
+    clean20()
+    got = {}
+    wr._lend_lose(33)
+    for force in (0, 1):
+        counts['force'] = force
+        try:
+            got[force] = (wr._gpu_lost_work(33), wr._gpu_lost_work(), wr._gpu_lost_work(34), 33 in wr._lend_lost)
+        finally:
+            counts['force'] = None
+    clean20()
+    return {'got': got, 'ok': got == {0: (False, False, False, True), 1: (True, True, False, True)}}
+f_check('G3 _gpu_lost_work: a pause of ours with the library counting nothing set aside is False, the pause kept', g3)
+def q7():
+    # (N3: an interrupt as an inline call's binding returns a clean outcome (holder[1] False): the library is asked, as
+    # after any call that ended without "may still run": once its answer is 0 the pause ends and what was kept goes back)
+    clean20()
+    got = {}
+    saved = (wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of, wr._check_library_stream)
+    wr.pybind11_read_zarr_gpu, wr._find_nvcomp = bind19, (lambda: None)
+    wr._check_current_stream = lambda a, what: None
+    wr._stream_of = lambda a, what='out': None
+    wr._check_library_stream = lambda module, device, what: None
+    try:
+        sh = (16, 16, 16)
+        for lend0 in (False, True):
+            if lend0:
+                os.environ['CPPZARR_GPU_LEND'] = '0'
+            wr._lend_off = None
+            try:
+                for i in range(2):
+                    rd19(TT(shape=sh))
+                clean20()
+                t1 = TT(shape=sh)
+                rd19(t1, 'lost')
+                st = (0 in wr._lend_lost, kept19(t1))
+                aside[0] = 0
+                e = rd19(TT(shape=sh), 'interrupt-clean')
+                got['LEND=0' if lend0 else 'inline small'] = (st, e, 0 in wr._lend_lost, kept19(t1))
+                clean20()
+            finally:
+                os.environ.pop('CPPZARR_GPU_LEND', None)
+                wr._lend_off = None
+    finally:
+        (wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of, wr._check_library_stream) = saved
+    return {'got': got, 'ok': all(v == ((True, True), 'KeyboardInterrupt', False, False) for v in got.values()) and len(got) == 2}
+f_check('Q7 an interrupt as an inline call returns a clean outcome: the library asked, the pause ended', q7)
 def g2():
     import types
     got = {}
@@ -3797,7 +3944,9 @@ def test_gpu_errors(tmp, rng, libs):
         g = cupy.asarray(np.asfortranarray(data))
         expect('a write with a timeout of 1 us', lambda: cppzarr.write_zarr(os.path.join(tmp, 'gpu_err_w.zarr'), g, cname='zstd',
                                                                               chunks=[64, 64, 64]), True)
-        write_kept = len(w._kept_after_lost_work) - kept - read_kept
+        # (the write's data itself, by identity: since L6 a lent write's admit asks the library, which after sync() finds
+        # the GPU clear of the read's work, so that the read's output is let go before the write: counts would not add)
+        write_kept = sum(1 for x in w._kept_after_lost_work if x is g)
     finally:
         if old is None:
             os.environ.pop('CPPZARR_GPU_TIMEOUT', None)

@@ -989,8 +989,38 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     return gpuReadZarr(regionsIn, cOrder, stream, threadsIn, errString, float16AsFloat32, nullptr);
 }
 
+// The read itself (gpuReadZarr, below, around it): end, its context once known and how many slots it set aside
+static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
+                               std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end);
+
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
                     std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch){
+    // (a read whose error says its work may still run but set no slot aside, or from which an exception escaped once its
+    // context was known: its context marked "cannot tell", for setAsideOnDevice: the work it may have left is on no slot
+    // the library can ask. A safety net: every part of a read takes a slot (takePart), and a wait with no slot's stream
+    // waits for nothing and says nothing (waitForStreams), so no error the read builds itself is known to say its work
+    // may still run with none set aside; what remains is an exception escaping the read's own error handling, and paths
+    // not foreseen)
+    CallEnd end;
+    try{
+        const uint8_t r = gpuReadZarrCall(regionsIn, cOrder, stream, threadsIn, errString, float16AsFloat32, scratch, end);
+        if(r && end.cx && !end.setAside && saysWorkMayRun(errString)){
+            std::string why;
+            if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
+        }
+        return r;
+    }
+    catch(...){
+        if(end.cx){
+            std::string why;
+            if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
+        }
+        throw;
+    }
+}
+
+static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
+                               std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end){
     if(scratch){ scratch->needed = 0; scratch->used = 0; }
     std::string why;
     const Api* a = api(&why);
@@ -1007,7 +1037,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     const CaptureRelaxed relaxed(a);
     CUcontext ctx = nullptr;
     bool pushed = false;
-    Ctx* cx = nullptr;
+    Ctx*& cx = end.cx;
     const int threads = threadsIn > 0 ? threadsIn : std::max(1, cppzarrCallThreads());
     // The files are read with at least CPPZARR_GPU_READS (128) threads, however few the call has:
     // reading mostly waits on the storage, and cold reads from network storage need many at once
@@ -1155,7 +1185,10 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
             std::lock_guard<std::mutex> g(cx->m);
             for(auto &q : pending){
                 if(!q.slot) continue;
-                if(!lostWhy.empty()) setAside(a, *cx, *q.slot);
+                if(!lostWhy.empty()){
+                    setAside(a, *cx, *q.slot);
+                    end.setAside++;
+                }
                 else{
                     // (a read that failed for want of GPU memory keeps none: its slots' GPU buffers go with the ones
                     // it outgrew)
@@ -2061,7 +2094,9 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
                     if(cf){ v.p[0] = slot.comp; v.b[0] = slot.compBytes; }
                     nvStartRoom(a, startExtra);
                 }
-                else if(!scratch || scratch->keep){
+                // (in a context marked "cannot tell", which frees nothing, a call lent no room uses and grows the slot's own
+                // buffers as with keep: buffers of its own would stay in the context's list for the context's life, call after call)
+                else if(!scratch || scratch->keep || cx->cannotTell.load()){
                     reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, startExtra);
                     slotView();
                 }

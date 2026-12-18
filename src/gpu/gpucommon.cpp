@@ -3,6 +3,9 @@
 #include <cstring>
 #include <map>
 #include "kernels_ptx.h"
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 namespace czcuda {
 
@@ -80,6 +83,15 @@ Pool& pool(){
 namespace {
 // (under Api's ctxMutex)
 std::vector<std::unique_ptr<Ctx>> ctxs;
+// (the driver table, once a context was set up: setAsideOnDevice's first look, without apiIfLoaded's lock; null again in a
+// child made by fork(), where the parent's table, contexts and counts are not the child's: a child forked after its
+// parent used CUDA cannot use it, and one forked before sets up its own contexts)
+std::atomic<const Api*> queryApi{nullptr};
+#ifndef _WIN32
+struct QueryApiForkReset {
+    QueryApiForkReset(){ pthread_atfork(nullptr, nullptr, [](){ queryApi.store(nullptr, std::memory_order_relaxed); }); }
+} queryApiForkReset;
+#endif
 }  // namespace
 
 void ck(const Api* a, CUresult r, const char* what){
@@ -100,12 +112,14 @@ static bool stillValid(const Api* a, const Ctx &x){
 // with cuFile are deregistered, since new buffers can take their addresses; its set-aside slots'
 // work went with the reset, and holds nothing up. (Marked under ctxMutex and the context's lock, which setAside
 // holds when it looks.)
-static void markStale(Ctx &x){
+static void markStale(const Api* a, Ctx &x){
     const Cufile* cf = nullptr;
     std::lock_guard<std::mutex> g(x.m);
     x.stale = true;
-    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; }
-    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; }
+    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; a->setAsideSlots--; }
+    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; a->setAsideSlots--; }
+    // (a "cannot tell" mark goes with the reset too: the context's work went with it)
+    if(x.cannotTell.exchange(false)) a->cannotTellCtxs--;
     x.laterDev.clear();
     x.laterHost.clear();
     for(auto &s : x.slots){
@@ -133,7 +147,7 @@ Ctx& context(const Api* a, CUcontext c){
         if(x->ctx != c || x->stale) continue;
         // (a reset context: its set-aside slots' work went with the reset)
         if(!stillValid(a, *x)){
-            markStale(*x);
+            markStale(a, *x);
             continue;
         }
         // (first: a call fails at once, touching no GPU memory, while the work of an earlier call that timed out may
@@ -181,6 +195,10 @@ Ctx& context(const Api* a, CUcontext c){
     CUdevice dev = 0;
     ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
     a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
+    x->device = dev;
+    // (the table setAsideOnDevice reads first, without loadMutex: set once, by the first context)
+    const Api* none = nullptr;
+    queryApi.compare_exchange_strong(none, a);
     ctxs.push_back(std::move(x));
     return *ctxs.back();
 }
@@ -207,6 +225,9 @@ void releaseGpuBuffers(const Api* a){
         // are freed like any other's. The other contexts are freed all the same: their frees wait for no work of this
         // one.)
         if(setAsideIn(*x) && lostWorkPendingLocked(a, *x)) continue;
+        // (nor is a context marked "cannot tell" freed: work may run there that no slot can be asked about, and a free
+        // would wait for it; see Ctx's cannotTell)
+        if(x->cannotTell.load()) continue;
         for(const uint64_t d : x->laterDev) a->cuMemFree((CUdeviceptr)d);
         for(const uint64_t h : x->laterHost) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
         x->laterDev.clear();
@@ -230,6 +251,57 @@ void releaseGpuBuffers(const Api* a){
             s->hinBytes = s->hresBytes = s->hopsBytes = s->houtBytes = 0;
             s->dinBytes = s->uncBytes = s->compBytes = s->workBytes = s->tempBytes = s->dopsBytes = s->packedBytes = 0;
         }
+    }
+}
+
+int setAsideOnDevice(const Api* given, const int ordinal){
+    // (the table of the first context set up; null before any: nothing was ever set aside)
+    const Api* q = given ? given : queryApi.load(std::memory_order_acquire);
+    if(!q || (q->setAsideSlots.load() <= 0 && q->cannotTellCtxs.load() <= 0)) return 0;
+    // (any device, the counts alone: never a lock)
+    if(ordinal < 0) return 1;
+    try{
+        // (the loaded table: null in a child made by fork() after its parent used CUDA, whose work is not the child's;
+        // apiIfLoaded makes no driver call)
+        const Api* a = given ? given : apiIfLoaded();
+        if(!a) return 0;
+        // (the thread's capture mode relaxed before any driver call, cuDeviceGet's included, as every call of the library
+        // does: in the default mode a call the driver holds unsafe beside another thread's CUDA graph capture fails that
+        // capture, and a stream query answering with the capture's error would read as work still running)
+        const CaptureRelaxed relaxed(a);
+        CUdevice dev = 0;
+        if(a->cuDeviceGet(&dev, ordinal)) return -1;
+        std::lock_guard<std::mutex> g(a->ctxMutex);
+        int answer = 0;
+        for(auto &x : ctxs){
+            if(x->device != dev) continue;
+            // (a mark made on a context after it was found stale: its work went with the reset)
+            if(x->stale){
+                if(x->cannotTell.exchange(false)) a->cannotTellCtxs--;
+                continue;
+            }
+            // (the mark read without the context's lock, which another call's frees may hold while they wait for its GPU
+            // work; the lock taken below only for a context with a slot set aside, which has no such frees)
+            const bool marked = x->cannotTell.load(), aside = setAsideIn(*x);
+            if(!marked && !aside) continue;
+            // (a context found reset or destroyed: its work went with it, and its marks)
+            if(!stillValid(a, *x)){
+                if(aside) markStale(a, *x);
+                else if(x->cannotTell.exchange(false)) a->cannotTellCtxs--;
+                continue;
+            }
+            if(marked){
+                answer = -1;
+                continue;
+            }
+            const CtxFor current(a, x->ctx);
+            std::lock_guard<std::mutex> gs(x->m);
+            if(lostWorkPendingLocked(a, *x) && answer == 0) answer = 1;
+        }
+        return answer;
+    }
+    catch(...){
+        return -1;
     }
 }
 

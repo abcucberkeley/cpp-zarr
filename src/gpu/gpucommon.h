@@ -97,6 +97,16 @@ struct Ctx {
     CUfunction gather32 = nullptr, gather64 = nullptr, pack = nullptr;
     int sms = 1;
     int cc = 0;                      // (its device's compute capability, major * 10 + minor)
+    CUdevice device = -1;            // (its device, as cuCtxGetDevice gives it)
+    // ("cannot tell": a call here ended saying its work may still run with no slot of it set aside, or an exception
+    // escaped a call once its context was known (see markCannotTell): work may run here that no slot of the library can
+    // be asked about. setAsideOnDevice answers -1 for this device, and the context's buffers are kept, never freed
+    // (freesNow, releaseGpuBuffers: a free waits for its context's GPU work), until the context is found reset or
+    // destroyed. Atomic, read and changed without any lock (counted in Api's cannotTellCtxs): no question or free
+    // decision waits for this context's lock for it. While it is marked, a call lent no room for a part (a GpuZarrScratch
+    // with keep false) uses and grows the slot's own buffers, as with keep true, so that buffers made for one call are
+    // not kept for the context's life call after call)
+    std::atomic<bool> cannotTell{false};
     CUstream copyStream = nullptr;   // (GDS reads: the stored bytes' copies to the host, on their own)
     std::mutex m;
     // (its slots set aside, the only count of them: changed under m alone, and read without it by its own calls' check
@@ -165,6 +175,38 @@ void ck(const Api* a, CUresult r, const char* what);
 // frees a context's buffers only in that context's own calls and in releaseGpuBuffers, which leaves such a context
 // alone, and it never destroys or resets a context.
 Ctx& context(const Api* a, CUcontext c);
+
+// Whether any context of CUDA device ordinal (as the process numbers its devices) still has GPU work of a GPU read or
+// write that may still run. Under the contexts' lock (ctxMutex), for each context of that device: one marked "cannot
+// tell" (Ctx's cannotTell, read without its lock) makes the answer -1; one with a slot set aside (setAsideIn) is asked
+// as setAsideWhere asks: found valid, made current, under its lock (taken only for such a context: one whose frees,
+// which hold its lock, wait for its GPU work has none set aside, as setting a slot aside needs that lock),
+// lostWorkPendingLocked, which waits for nothing and puts slots whose work has ended back to use: 1 when such work may
+// still run. Contexts found reset or destroyed are passed over (one with a slot set aside marked stale; a mark cleared
+// without its lock). The question itself failing: -1. Else 0. While no slot is set aside in the process and no context is
+// marked, 0 at once: three atomic loads (the table and the two counts), no lock and no driver call; ordinal -1 asks only
+// that (0, or 1 when either count is not 0), and never takes a lock (the wrapper's _gpu_lost_work). Past that, the
+// thread's capture mode is relaxed before any driver call (see CaptureRelaxed). Before any GPU read or write, and in a child made by fork() (its parent's
+// contexts and counts are not its own), 0. For the Python wrapper, which ends its pause after lost work on that device, and
+// gives back what it kept there, on 0. a: the driver table (null: the loaded one, as the binding asks; tests pass a
+// stand-in). (The library's one exported name for it.)
+int setAsideOnDevice(const Api* a, int ordinal);
+
+// Marks c "cannot tell" (see Ctx's cannotTell), without any lock: a call's error path, which may run while another call
+// in c frees under c's lock. (A mark made on a context found stale meanwhile is cleared by the next setAsideOnDevice.)
+static inline void markCannotTell(const Api* a, Ctx &c){
+    // (counted before the mark, and the count lowered again if c was marked already: a clear between the two then never
+    // takes the count below the marks, where setAsideOnDevice's fast path would answer 0 beside a marked context)
+    a->cannotTellCtxs++;
+    bool was = false;
+    if(!c.cannotTell.compare_exchange_strong(was, true)) a->cannotTellCtxs--;
+}
+
+// What a GPU read or write leaves for its end (see gpuReadZarr): its context once known, and how many slots it set aside
+struct CallEnd {
+    Ctx* cx = nullptr;
+    int setAside = 0;
+};
 
 // Frees the buffers of every context's slots that no read or write is using, and those calls outgrew
 // (gpuReleaseBuffers); frees nothing, and returns at once, while another GPU read or write is under way in the process
@@ -430,12 +472,13 @@ static inline CUstream slotStream(const Api* a, S &sl, CUevent after){
 // every GPU read and write in its context fails at once until that work has ended (lostWorkPendingLocked), however long
 // it runs; calls in other contexts go on
 template <typename S>
-static inline void setAside(const Api*, Ctx &c, S &sl){
+static inline void setAside(const Api* a, Ctx &c, S &sl){
     // (a slot of a context found reset meanwhile: its work went with the reset, and the slot is never used again)
     if(c.stale) sl.dead = true;
     else if(!sl.lost){
         sl.lost = true;
         c.lostCount++;
+        a->setAsideSlots++;
     }
     sl.busy = false;
 }
@@ -458,6 +501,7 @@ static inline bool stillLost(const Api* a, Ctx &c, S &sl){
     }
     sl.lost = false;
     c.lostCount--;
+    a->setAsideSlots--;
     return false;
 }
 
@@ -606,12 +650,13 @@ static inline void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
     s.dinBytes = s.uncBytes = s.compBytes = s.workBytes = s.tempBytes = s.dopsBytes = s.packedBytes = 0;
 }
 
-// Whether freeOrKeep would free now in context c: no slot of c is set aside and no other call is under way in c
-// (calls that wait for the others' end for want of GPU memory do not count: see RoomTurn; calls in other contexts do
+// Whether freeOrKeep would free now in context c: no slot of c is set aside, c is not marked "cannot tell" (work may run
+// there that no slot can be asked about: a free would wait for it, see Ctx's cannotTell), and no other call is under way
+// in c (calls that wait for the others' end for want of GPU memory do not count: see RoomTurn; calls in other contexts do
 // not either: c's frees wait for c's own GPU work alone, see Ctx's inFlight; nor does a slot set aside in another
 // context, for the same reason). (Only a hint, unless made under ctxMutex.)
 static inline bool freesNow(const Api*, const Ctx &c){
-    return !setAsideIn(c) && c.inFlight.load()-c.waiting.load() <= 1;
+    return !setAsideIn(c) && !c.cannotTell.load() && c.inFlight.load()-c.waiting.load() <= 1;
 }
 
 // At a call's end, once its GPU work has ended or its slots are set aside: the buffers it let go (dev, host) freed,
