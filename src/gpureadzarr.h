@@ -34,7 +34,8 @@
 // that the driver never gives back (2 MiB, and for zstd decompression about 0.45 MiB a multiprocessor more): it is
 // made only with 16 MiB free beyond the call's buffers (16 MiB and 0.5 MiB a multiprocessor for zstd decompression, 70
 // MiB on an A100, 90 on a B200), one call at a time for each codec and context; a call whose buffers fit, once it has
-// freed the library's idle buffers, and the start beside them does not, does those chunks' work on the CPU (said once on
+// freed the library's idle buffers, and the start beside them does not (a call given lent memory is asked first to have
+// its caller's allocator give its cache back: GpuZarrScratch's item 9), does those chunks' work on the CPU (said once on
 // stderr, as without nvCOMP; a write: all of it, through host memory), and nvCOMP starts at a later call that finds the
 // room (for a second after such a call where the start alone had no room, calls ask the free memory but make no room
 // for it); a call whose buffers alone
@@ -45,7 +46,8 @@
 // Environment variables: CPPZARR_NVCOMP_LIBRARY (nvCOMP's library file); CPPZARR_NVCOMP (0: nvCOMP
 // is not loaded, and its codecs are decompressed and compressed on the host); CPPZARR_GPU_STRICT (1:
 // a read or write that would decompress or compress on the host for want of nvCOMP fails instead,
-// with the reason, also while GPU memory is too short for its start on a GPU or once it could not start there); CPPZARR_GPU_TIMEOUT
+// with the reason, also while GPU memory is too short for its start on a GPU or once it could not start there; a call
+// given lent memory gets item 9's request first); CPPZARR_GPU_TIMEOUT
 // (seconds a read waits for its own GPU work before it fails, timed from when the work queued on its
 // stream before the call is done; 0 for no limit; by default 30 plus 1 per 50 MB of the read's outputs:
 // nvCOMP can hang on damaged data); CPPZARR_GPU_PROFILE (each read prints where its
@@ -244,6 +246,19 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    primary context).
 // 7. One block serves one call at a time. The layout inside it is the library's own and can change.
 // 8. Pinned host memory, streams and events stay the library's.
+// 9. A call given a GpuZarrScratch (keep or not) whose nvCOMP start in its context finds too little GPU memory beside
+//    its buffers, while no context of the process has a call's set-aside work, fails once for each part of nvCOMP and
+//    context with the sized error and these words after it: "; nvCOMP's zstd decompressor has not started on this GPU,
+//    and its start takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the
+//    device and calls once more (asked once for this GPU)" (the other decompressors and the zstd and lz4 compressors by
+//    their names, joined by " and "). The caller is expected to give the GPU memory its allocator caches back to the
+//    device and call again; a call made again without that decodes those chunks on the CPU (a write goes through host
+//    memory), as every other call does. Where the device has the start's room but not the call's buffers beside it, a
+//    call with keep false gets the sized error without those words: lending the call more is the answer. A call given
+//    a GpuZarrScratch whose setup (its streams and events, made at a slot's first use) finds no GPU memory, while no
+//    context has set-aside work, gets the setup's error with "; its setup takes memory from the GPU itself: a caller
+//    whose allocator caches GPU memory gives that back to the device and calls once more (asked at most once a second
+//    for this GPU)" after it, at most once a second for each context.
 struct GpuZarrScratch {
     void* base = nullptr;
     uint64_t bytes = 0;

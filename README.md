@@ -511,7 +511,9 @@ CPPZARR_GPU_PROFILE=1 says how long a call waited there). A call that borrows an
 library's buffers among them, is run once more in its turn: it waits at the head of the line until no other
 borrowing call is under way on that GPU, asks the allocators it borrows from for as much memory as it needed, and
 runs with it, or with none, the line held: the allocator hands over what it caches (other calls' borrowed memory
-among it), and gives back to the device what it caches when it must refuse.
+among it), and gives back to the device what it caches when it must refuse. A call that borrows whose setup (the
+streams and events a slot makes at its first use) finds no GPU memory is first made again after its allocators gave
+what they cache on that GPU back to the device, at most once a second for each GPU (see nvCOMP's start, below).
 Then it fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
 (57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
 (`work_may_still_run` False) and none of its GPU buffers kept (while other GPU reads or writes are under way,
@@ -541,10 +543,25 @@ write: all of it, through host memory), saying so once on stderr ("cpp-zarr: nvC
 too short for nvCOMP's start on this GPU ...") and trying again at a later call; with CPPZARR_GPU_STRICT=1 it fails
 instead. For a second after a call made room in vain where the start alone had none, calls on that GPU make none for it: they only ask
 the free memory, and start nvCOMP if it is there. A call whose buffers do not fit even without the start is short of
-GPU memory as described above. The memory must be free on the device: what PyTorch's or CuPy's allocator caches
-does not count, and cpp-zarr never empties those caches. In a process whose cache fills the GPU, make the first GPU
-read of compressed data on each GPU before that, or give the device the memory back once (`torch.cuda.empty_cache()`,
-`cupy.get_default_memory_pool().free_all_blocks()`). (A call that borrows, with that room free but not its buffers'
+GPU memory as described above. The memory must be free on the device, beside any memory a call borrows, which cannot
+hold it: what PyTorch's or CuPy's allocator caches does not count. A Python call that borrows (a small one kept on the
+library's buffers too) and finds it short has its allocators (PyTorch's caching allocator or CuPy's pool, the ones it
+borrows from) give what they cache on that GPU back to the device, and runs once more, where nvCOMP starts: once for
+each nvCOMP codec (its decompressor, its compressor), GPU and process, and never while a call's timed-out work may
+still run on any GPU of the process. Here, and for a call's setup (below), cpp-zarr makes an allocator empty its cache
+on purpose (the run once more above can do so too, when the allocator refuses what the call needed): it asks for the
+device's whole memory, which the allocator refuses after emptying its cache
+on that GPU only (on an A100 0.04 s for PyTorch's with 1 GiB cached and 0.11 s for CuPy's with 512 MiB in its pool, 0.7 s
+for PyTorch's with 24 GiB; it waits
+for the GPU work under way on that GPU, not on others), and it counts as one more out-of-memory event in
+`torch.cuda.memory_stats()['num_ooms']` and runs the out-of-memory observers registered with PyTorch. Where memory that
+other code holds still leaves too little, the call does the codec's work on the CPU as above; where the device has the
+start's room but not the call's buffers beside it, the run once more lends it those. `CPPZARR_GPU_LEND=0` turns this
+off with borrowing; C++ callers that lend no memory and the MATLAB functions take the CPU route. The same give-back is
+made for a call whose setup (the streams and events a slot makes at its first use) finds no GPU memory, at most once a
+second for each GPU, as with CPPZARR_GPU_LEND=0 the library would have freed its own buffers for it. A C++ caller that
+passes lent memory (`GpuZarrScratch`) gets the request as an error, once a codec and GPU (a setup's: once a second):
+see `gpureadzarr.h`. (A call that borrows, with that room free but not its buffers'
 beside it, fails "Not enough GPU memory ... (N MiB of it for nvCOMP's start on this GPU)", and the wrapper runs it once
 more as above.) A start that fails all the same is tried once more; then the call fails with "nvCOMP's zstd
 decompressor could not start on this GPU ...", and that GPU's later calls do that codec's work on the CPU (strict: they

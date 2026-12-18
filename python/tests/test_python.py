@@ -1997,7 +1997,8 @@ def test_lend_line(tmp, libs=None):
     smaller block and holds the line to its end; the run once more after "Not enough GPU memory" is two library calls, the
     second with the line held; the limit of a wait (CPPZARR_GPU_TIMEOUT=0: 30 s, never none; a short one: the call goes
     on); a refusal not asked again at once; after a wait, the call's own checks run again and their error is raised; the
-    pause after an error that says work may still run is per GPU; a call whose outcome is not known (KeyboardInterrupt
+    pause after an error that says work may still run is per GPU, and work lost while a call waits makes it ask no
+    allocator for anything once it has its turn; a call whose outcome is not known (KeyboardInterrupt
     after its library call) keeps its block, and a read's outs and a write's data are kept then; a call whose give()
     raises still leaves the line, so that the next call does not wait for its limit; who lends to memory known only by its interface (no
     lender: none, and torch and cupy not imported; the GPU's lenders, the last first); a small call decided by one lookup,
@@ -2525,6 +2526,267 @@ if saved_l[5] is not None:
 wr._Lend.__init__, wr._lend_learn, wr._cuda_data = _init0, _learn0, _cd0
 for k_, v_ in lres.items():
     res['lean ' + k_] = v_
+# 17. the give-back (case b): the library's words asking the call to give its allocators' caches back (stand-in bindings,
+# no GPU). W1 the words for "zstd decompressor", then success: 2 library calls, no error, the device's whole memory
+# asked once (refused), (0, 'zstd decompressor') noted; the same words later: called again, no second whole-device
+# request. W2 the words, then "Not enough GPU memory" without them, then success: 3 library calls, no error (the words did
+# not use up the run once more). W3 a GPU paused after lost work: called again, no request, nothing noted (and its run
+# once more still to come). W4 "lz4 decompressor and snappy decompressor": both noted; the setup's words: one request, none 0.1 s later, one 1.1 s later.
+# W5 a small call (lend 1) that gets the words: the give-back, then the call made again lent (lend 0). W6 16 threads x 50
+# calls with give-backs of both kinds in the mix all end, the line empty, nothing for the collector
+WORDS = ("; nvCOMP's {} has not started on this GPU, and its start takes memory from the GPU itself: a caller whose allocator caches GPU "
+         "memory gives that back to the device and calls once more (asked once for this GPU)")
+SETUP = ("; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and "
+         "calls once more (asked at most once a second for this GPU)")
+SIZED = 'GPU: Not enough GPU memory for this read (80 MiB more needed (70 MiB of it for nvCOMP\'s start on this GPU), 10 MiB free): stand-in'
+SETUPERR = 'GPU: Not enough GPU memory for this read (3 MiB of GPU memory free, for its setup): stand-in'
+TOTAL = 1 << 40
+_total0 = getattr(wr, '_lend_total', None)
+wr._lend_total = lambda m, device: TOTAL
+gave = lambda: getattr(wr, '_lend_gave_back', set())
+def seq_call(results, modes=None):
+    # (a stand-in binding giving results in turn, the last one again once they are used up)
+    left = list(results)
+    def call(mode, ptr, nbytes, holder=None):
+        if modes is not None:
+            modes.append(mode)
+        err = left.pop(0) if len(left) > 1 else left[0]
+        r = (err, 4 * MiB, 0)
+        if holder is not None:
+            holder.append(None)
+            holder.append(wr._work_may_run(err))
+            holder.append(r)
+        return r
+    return call
+def totals():
+    return len([x for x in asks if x[1] == TOTAL >> 20])
+def run_seq(results, mem=None, kind='r'):
+    modes = []
+    try:
+        wr._lent_call(seq_call(results, modes), mem if mem is not None else T(), kind, 64 * MiB, 0)
+        return modes, ''
+    except Exception as e:
+        return modes, f'{type(e).__name__}: {e}'[:200]
+reset(10 * NEED)
+wr._lend_lost.clear()
+gres = {}
+def g_check(name, f):
+    try:
+        gres[name] = f()
+    except Exception as e:
+        gres[name] = {'error': f'{type(e).__name__}: {e}'[:300], 'ok': False}
+def w1():
+    asks.clear()
+    m1, e1 = run_seq([SIZED + WORDS.format('zstd decompressor'), ''])
+    t1, g1 = totals(), (0, 'zstd decompressor') in gave()
+    asks.clear()
+    m2, e2 = run_seq([SIZED + WORDS.format('zstd decompressor'), ''])
+    return {'first': (m1, e1, t1, g1), 'later': (m2, e2, totals()),
+            'ok': len(m1) == 2 and not e1 and t1 == 1 and g1 and len(m2) == 2 and not e2 and totals() == 0}
+g_check('W1 the words: called again after the give-back, once', w1)
+def w2():
+    asks.clear()
+    m, e = run_seq([SIZED + WORDS.format('deflate decompressor'), 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', ''])
+    return {'modes': m, 'error': e, 'ok': len(m) == 3 and not e}
+g_check('W2 the words are not the run once more', w2)
+def w3():
+    asks.clear()
+    wr._lend_lost.add(5)
+    try:
+        m, e = run_seq([SIZED + WORDS.format('gzip decompressor'), 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', ''])
+    finally:
+        wr._lend_lost.discard(5)
+    return {'modes': m, 'error': e, 'totals': totals(), 'noted': (0, 'gzip decompressor') in gave(),
+            'ok': len(m) == 3 and not e and totals() == 0 and (0, 'gzip decompressor') not in gave()}
+g_check('W3 a GPU paused after lost work: no give-back', w3)
+def w4():
+    asks.clear()
+    m, e = run_seq([SIZED + WORDS.format('lz4 decompressor and snappy decompressor'), ''])
+    both = (0, 'lz4 decompressor') in gave() and (0, 'snappy decompressor') in gave()
+    asks.clear()
+    s1 = run_seq([SETUPERR + SETUP, ''])
+    t1 = totals()
+    time.sleep(0.1)
+    s2 = run_seq([SETUPERR + SETUP, ''])
+    t2 = totals()
+    time.sleep(1.1)
+    s3 = run_seq([SETUPERR + SETUP, ''])
+    t3 = totals()
+    return {'kinds': (m, e, both), 'setup': [(len(s[0]), s[1]) for s in (s1, s2, s3)], 'totals': (t1, t2, t3),
+            'ok': len(m) == 2 and not e and both and all(len(s[0]) == 2 and not s[1] for s in (s1, s2, s3)) and (t1, t2, t3) == (1, 1, 2)}
+g_check('W4 two kinds noted; the setup once a second', w4)
+def w5():
+    saved5 = (wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of)
+    calls5 = []
+    plan5 = {'left': []}
+    def bind5(*a, **k):
+        lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+        calls5.append(lend)
+        err = plan5['left'].pop(0) if plan5['left'] else ''
+        r = (err, 2 * MiB, 0)
+        holder.append(None)
+        holder.append(False)
+        holder.append(r)
+        return r
+    wr.pybind11_read_zarr_gpu, wr._find_nvcomp = bind5, (lambda: None)
+    wr._check_current_stream = lambda a, what: None
+    wr._stream_of = lambda a, what='out': None
+    try:
+        # (a size class of its own: the lean checks' kinds have learnt other needs)
+        sh = (8, 64, 64)
+        for i in range(2):
+            wr._read_gpu([(os.path.join(ldir, 'none.zarr'), None, None, TT(shape=sh))], None, 1, None)
+        del calls5[:]
+        asks.clear()
+        plan5['left'] = [SIZED + WORDS.format('zstd compressor'), '']
+        wr._read_gpu([(os.path.join(ldir, 'none.zarr'), None, None, TT(shape=sh))], None, 1, None)
+        got = 'no error'
+    except Exception as e:
+        got = f'{type(e).__name__}: {e}'[:200]
+    finally:
+        wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of = saved5
+    return {'lends': calls5[:], 'got': got, 'totals': totals(), 'ok': calls5 == [1, 0] and got == 'no error' and totals() == 1}
+g_check('W5 a small call asked: given back, then lent', w5)
+def w6():
+    reset(3 * NEED, 2 * NEED)
+    wr._lend_lenders[0] = ('torch', 'cupy')
+    gc.collect()
+    errs6 = []
+    def worker6(i):
+        rnd = random.Random(100 + i)
+        for k in range(50):
+            x = rnd.random()
+            first = (SIZED + WORDS.format(rnd.choice(('zstd decompressor', 'lz4 compressor'))) if x < 0.1 else
+                     SETUPERR + SETUP if x < 0.2 else '')
+            mem = (T(), C())[rnd.randrange(2)]
+            m, e = run_seq([first, ''], mem, 'rw'[k % 2])
+            if e:
+                errs6.append(e)
+    th6 = [threading.Thread(target=worker6, args=(i,)) for i in range(16)]
+    [t.start() for t in th6]; [t.join(120) for t in th6]
+    alive6 = sum(t.is_alive() for t in th6)
+    del th6
+    t6 = wr._lend_turn(0)
+    unreachable6 = gc.collect()
+    return {'alive': alive6, 'errors': errs6[:3], 'left': (len(t6.queue), len(t6.flying), used['torch'], used['cupy']),
+            'unreachable': unreachable6, 'ok': alive6 == 0 and not errs6 and not t6.queue and not t6.flying and
+            used == {'torch': 0, 'cupy': 0} and unreachable6 == 0}
+g_check('W6 16 threads x 50 calls with give-backs', w6)
+if _total0 is not None:
+    wr._lend_total = _total0
+else:
+    del wr._lend_total
+for k_, v_ in gres.items():
+    res['give back ' + k_] = v_
+# 20. work lost on a GPU while a call waits in its line (stand-ins, no GPU). F1: a lent call B under way on a GPU, then
+# failing with an error that says its work may still run; meanwhile a call A on that GPU got (a) the library's give-back
+# words, (b) "Not enough GPU memory", or (d) a refusal as it was admitted, and waits in line: once B has lost its work,
+# A asks no allocator for anything (no whole-device request, no block), as a refusal would wait for that work; (c) a
+# give-back whose wait runs out beside another lent call under way (no loss) makes no whole-device request. Still made:
+# the give-back with no loss (one whole-device request, then a block), and the plain line's block with no loss
+reset(10 * NEED)
+wr._lend_lost.clear()
+del wr._kept_after_lost_work[:]
+if hasattr(wr, '_lend_kept'):
+    del wr._lend_kept[:]
+wr._lend_total = lambda m, device: TOTAL
+timed = []
+_alloc20 = wr._lend_alloc
+def alloc20(m, n, device, stream):
+    try:
+        r = _alloc20(m, n, device, stream)
+        timed.append((time.monotonic(), n >> 20, True))
+        return r
+    except Exception:
+        timed.append((time.monotonic(), n >> 20, False))
+        raise
+wr._lend_alloc = alloc20
+fres = {}
+def f_check(name, f):
+    try:
+        fres[name] = f()
+    except Exception as e:
+        fres[name] = {'error': f'{type(e).__name__}: {e}'[:300], 'ok': False}
+NEM = 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x'
+def b_and_a(d, a_first, b_lost, b_hold=1.0, warm=False, plain=False):
+    # (B on device d holds b_hold s, then fails lost or works; A begins 0.3 s after it: a stand-in giving a_first, then
+    # success (plain: a lent call of its own, refused as it is admitted). Returns A's result, B's, the asks made after
+    # B's library call ended, all asks of the case)
+    if warm:
+        lent(f'warm {d}', T(d), hold=0)
+        lent(f'warm {d}', T(d), hold=0)
+    del timed[:]
+    got = {}
+    tb = threading.Thread(target=lambda: got.setdefault('b', lent(f'B{d}', T(d), hold=b_hold, lost=b_lost)))
+    tb.start()
+    time.sleep(0.3)
+    if plain:
+        ta = threading.Thread(target=lambda: got.setdefault('a', lent(f'A{d}', T(d), hold=0.0)))
+    else:
+        ta = threading.Thread(target=lambda: got.setdefault('a', run_seq([a_first, ''], T(d))))
+    ta.start()
+    ta.join(30); tb.join(30)
+    b_end = at('end', f'B{d}')
+    after = [(n, ok) for when, n, ok in timed if when >= b_end]
+    return got.get('a'), got.get('b'), after, [(n, ok) for _, n, ok in timed]
+def clean20():
+    for h in list(wr._kept_after_lost_work):
+        if isinstance(h, Held):
+            free(h.m, h)
+    del wr._kept_after_lost_work[:]
+    if hasattr(wr, '_lend_kept'):
+        del wr._lend_kept[:]
+    wr._lend_lost.clear()
+def f1a():
+    a, b, after, every = b_and_a(20, SIZED + WORDS.format('zstd decompressor'), True)
+    clean20()
+    return {'A': a, 'B': (b[0], b[1][:50]) if b else b, 'asked after the loss': after, 'asked': every,
+            'ok': a is not None and not a[1] and b is not None and 'may still' in b[1] and after == []}
+f_check('F1a the words, then work lost while it waits: nothing asked', f1a)
+def f1b():
+    a, b, after, every = b_and_a(21, NEM, True)
+    clean20()
+    return {'A': a, 'B': (b[0], b[1][:50]) if b else b, 'asked after the loss': after, 'asked': every,
+            'ok': a is not None and not a[1] and b is not None and 'may still' in b[1] and after == []}
+f_check('F1b "Not enough GPU memory", then work lost while it waits: nothing asked', f1b)
+def f1c():
+    os.environ['CPPZARR_GPU_TIMEOUT'] = '1'
+    try:
+        a, b, after, every = b_and_a(22, SIZED + WORDS.format('zstd decompressor'), False, b_hold=2.5)
+    finally:
+        os.environ.pop('CPPZARR_GPU_TIMEOUT')
+    clean20()
+    whole = [x for x in every if x[0] == TOTAL >> 20]
+    return {'A': a, 'B': b, 'asked': every, 'ok': a is not None and not a[1] and b == (1, '') and whole == []}
+f_check('F1c a give-back whose wait runs out beside a call under way: none', f1c)
+def f1d():
+    reset(NEED + NEED // 2)
+    a, b, after, every = b_and_a(23, None, True, warm=True, plain=True)
+    clean20()
+    reset(10 * NEED)
+    return {'A': a, 'B': (b[0], b[1][:50]) if b else b, 'asked after the loss': after, 'asked': every,
+            'ok': a == (1, '') and b is not None and 'may still' in b[1] and after == [] and (NEED >> 20, False) in every}
+f_check('F1d the plain line, work lost while it waits: nothing asked', f1d)
+def f1e():
+    a, b, after, every = b_and_a(24, SIZED + WORDS.format('zstd decompressor'), False)
+    clean20()
+    return {'A': a, 'B': b, 'asked after B': after, 'ok': a is not None and not a[1] and b == (1, '') and
+            after[:1] == [(TOTAL >> 20, False)] and len(after) == 2 and after[1][1]}
+f_check('F1e the give-back with no loss: made', f1e)
+def f1f():
+    reset(NEED + NEED // 2)
+    a, b, after, every = b_and_a(25, None, False, warm=True, plain=True)
+    reset(10 * NEED)
+    return {'A': a, 'B': b, 'asked after B': after, 'ok': a == (1, '') and b == (1, '') and after == [(NEED >> 20, True)]}
+f_check('F1f the plain line with no loss: its block whole', f1f)
+wr._lend_alloc = _alloc20
+if _total0 is not None:
+    wr._lend_total = _total0
+else:
+    del wr._lend_total
+for k_, v_ in fres.items():
+    res['lost in line ' + k_] = v_
+reset(10 * NEED)
 # 11b. without the NVIDIA driver (ctypes asked for a name that does not exist in place of libcuda.so.1, as on a machine
 # with none): 200 calls on memory known only by its interface leave nothing for the collector (each ctypes.CDLL that
 # fails leaves a class in a reference cycle; the driver is tried once a process, here by a first call before the count),
@@ -4977,100 +5239,223 @@ print(json.dumps(r))
 
 def test_gpu_nvcomp_start(tmp, libs):
     """nvCOMP's start in a GPU's CUDA context when the caller's allocator caches nearly all of the GPU (Linux, nvCOMP;
-    each case a child process: nvCOMP's state and the stderr note are the process's). out is made with torch.empty
-    (or cupy.empty), and nothing else runs on the GPU first, so that nvCOMP's start needs its memory: 2 MiB, and for zstd
-    decompression about 0.45 MiB a multiprocessor more, which the driver takes beside the caches. The allocator's cache
-    is then filled until 10 or 40 MiB stay free on the device, and the process's first GPU read of a blosc zstd array
-    goes to out (lent, as the wrapper lends by default). Through 1.9.0 and the commit before this test, that read failed
-    with "nvCOMP could not start decompressing (status 1000, ...)", and so did every zstd read after it in the process,
-    memory freed or not. Now: the read is right, decoded on the CPU, and stderr says why once ("too short for nvCOMP's
-    start"); the caller empties its cache (torch.cuda.empty_cache(), or CuPy's free_all_blocks()), and 1.1 s later a
-    read is right and decoded by nvCOMP (its CPPZARR_GPU_PROFILE line does not say the host decoded it). With
-    CPPZARR_GPU_STRICT=1 the first read raises GpuError with the reason, work_may_still_run False, after the wrapper ran
-    it once more (a first call of its kind is lent nothing, and its own buffers do not fit: it fails short of memory for
-    them first, and the wrapper runs it once more with a lent block, where only the start lacks room); the read after the
-    cache was emptied is right and nvCOMP's."""
-    if not sys.platform.startswith('linux') or cppzarr.gpu_nvcomp_version()[0] is None:
-        print(f'nvCOMP start beside full caches  skipped ({"not Linux" if not sys.platform.startswith("linux") else "no nvCOMP"})')
+    each case a child process: nvCOMP's state, the give-backs and the stderr note are the process's). out is made with
+    torch.empty (or cupy.empty), and nothing else runs on the GPU first, so that nvCOMP's start needs its memory: 2 MiB,
+    and for zstd decompression about 0.45 MiB a multiprocessor more, which the driver takes beside the caches. Through
+    1.9.0 the process's first zstd read then failed with "nvCOMP could not start decompressing (status 1000, ...)" for
+    good; through the commit before the give-back it was right but decoded on the CPU (strict: failed). Now a call that
+    borrows has its allocator give what it caches on that GPU back to the device (one refused request: one more
+    out-of-memory event in torch.cuda.memory_stats()['num_ooms']), once for each nvCOMP codec, GPU and process, and runs
+    once more, where nvCOMP starts. Checked: (Y1) PyTorch's cache filled until 10 MiB, and until half the start's reserve,
+    are free: the first zstd read is right and nvCOMP's (its CPPZARR_GPU_PROFILE line says no chunk was decoded on the
+    host), no note on stderr, num_ooms up by one, the cache given back (PyTorch's reserved memory fell); with
+    CPPZARR_GPU_STRICT=1 the same, no error; the cache filled again, a first lz4 read: its own give-back (num_ooms up by
+    one, nvCOMP's); a zstd read after: num_ooms unchanged. Live tensors holding the GPU instead (a small array, half
+    the reserve free): the first read right on the CPU with the note, num_ooms up by one, unchanged by the next read. A
+    CuPy array with CuPy's pool holding the GPU: right and nvCOMP's, the pool's cache given back (its total fell). (Y2) a
+    kind found small on lz4 reads at ease, PyTorch's cache then filled, the first zstd read of that kind: right and
+    nvCOMP's. (Y3, two GPUs, else skipped) a read's work set aside on GPU 0 (a kernel holds it, CPPZARR_GPU_TIMEOUT=2;
+    the wrapper's own pause of GPU 0 cleared, so that the library's guard is what is checked), then the first zstd read
+    on GPU 1 with its cache holding the device: right on the CPU, num_ooms of GPU 1 unchanged, nothing given back."""
+    if not sys.platform.startswith('linux') or cppzarr.gpu_nvcomp_version()[0] is None or 'torch' not in libs:
+        why = 'not Linux' if not sys.platform.startswith('linux') else 'no nvCOMP' if cppzarr.gpu_nvcomp_version()[0] is None else 'no PyTorch'
+        print(f'nvCOMP start beside full caches  skipped ({why})')
         return True
     good = True
-    shape = (256, 256, 256)
-    want = ((np.arange(int(np.prod(shape)), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
-    path = os.path.join(tmp, 'gpu_nvstart.zarr')
-    cppzarr.write_zarr(path, want, chunks=[128, 128, 128], cname='zstd', clevel=1)
+    big, small = (256, 256, 256), (64, 64, 64)
+    paths = {}
+    for name, shape, cname, chunks in (('zstd', big, 'zstd', 128), ('lz4', big, 'lz4', 128), ('szstd', small, 'zstd', 32),
+                                       ('slz4', small, 'lz4', 32)):
+        a = ((np.arange(int(np.prod(shape)), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
+        paths[name] = os.path.join(tmp, f'gpu_nvstart_{name}.zarr')
+        cppzarr.write_zarr(paths[name], a, chunks=[chunks] * 3, cname=cname, clevel=1, order='C')
     code = r"""
 import json, os, sys, time
 import numpy as np, cppzarr
-lib, path, free_mib = sys.argv[1], sys.argv[2], int(sys.argv[3])
-shape = (256, 256, 256)
-want = ((np.arange(int(np.prod(shape)), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
+from cppzarr import cppzarrwrappers as wr
+mode, d = sys.argv[1], sys.argv[2]
 MiB = 1 << 20
-if lib == 'torch':
-    import torch
-    out = torch.empty(shape, dtype=torch.uint16, device='cuda')
-    torch.cuda.synchronize()
-    f = torch.cuda.mem_get_info()[0]
-    if f > free_mib * MiB:
-        big = torch.empty(f - free_mib * MiB, dtype=torch.uint8, device='cuda')
-        del big
-    info = lambda: torch.cuda.mem_get_info()[0]
-    empty = torch.cuda.empty_cache
-    back = lambda: out.cpu().numpy()
-else:
+P = {k: os.path.join(d, f'gpu_nvstart_{k}.zarr') for k in ('zstd', 'lz4', 'szstd', 'slz4')}
+def want(k):
+    shape = (256, 256, 256) if k in ('zstd', 'lz4') else (64, 64, 64)
+    return ((np.arange(int(np.prod(shape)), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
+res = {}
+import torch
+dev = 1 if mode == 'twogpu' else 0
+if mode == 'twogpu':
+    if torch.cuda.device_count() < 2:
+        print(json.dumps({'skipped': 'one GPU'}), flush=True)
+        os._exit(0)
     import cupy
-    out = cupy.empty(shape, dtype=cupy.uint16)
-    cupy.cuda.Stream.null.synchronize()
-    f = cupy.cuda.Device().mem_info[0]
-    if f > free_mib * MiB:
-        big = cupy.empty(f - free_mib * MiB, dtype=cupy.uint8)
-        del big
-    info = lambda: cupy.cuda.Device().mem_info[0]
-    empty = cupy.get_default_memory_pool().free_all_blocks
-    back = lambda: cupy.asnumpy(out)
-res = {'free': info() >> 20}
-def read(k):
-    try:
-        cppzarr.read_zarr(path, out=out, order='C')
-        res[k] = 'ok' if np.array_equal(back(), want) else 'WRONG DATA'
-    except cppzarr.GpuError as e:
-        res[k] = 'GpuError: ' + str(e)
-        res[k + '_may_run'] = e.work_may_still_run
-    except Exception as e:
-        res[k] = type(e).__name__ + ': ' + str(e)
-read('first')
-empty()
-time.sleep(1.1)
-read('then')
-print(json.dumps(res), flush=True)
-"""
-    cases = [('torch', 10, False), ('torch', 40, False), ('torch', 10, True), ('cupy', 10, False)]
-    for lib, free_mib, strict in cases:
-        if lib not in libs:
-            print(f'  (no {lib}: its case skipped)')
+    sms0 = cupy.cuda.Device(0).attributes['MultiProcessorCount']
+    spin = cupy.RawKernel(r'''
+extern "C" __global__ void spin(unsigned long long ns){
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do { asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); } while(t - t0 < ns);
+}''', 'spin')
+    with cupy.cuda.Device(0):
+        o0 = cupy.empty((256, 256, 256), cupy.uint16)
+        cppzarr.read_zarr(P['zstd'], out=o0)
+        cupy.cuda.Device(0).synchronize()
+        s0 = cupy.cuda.Stream(non_blocking=True)
+        with s0:
+            spin((sms0 * 32,), (64,), (np.uint64(20 * 10**9),))
+        time.sleep(0.3)
+        os.environ['CPPZARR_GPU_TIMEOUT'] = '2'
+        try:
+            cppzarr.read_zarr(P['zstd'], out=o0)
+            res['set aside'] = 'it worked'
+        except Exception as e:
+            res['set aside'] = str(e)[:120]
+        del os.environ['CPPZARR_GPU_TIMEOUT']
+    # (the wrapper's own pause of GPU 0 cleared: the library's guard alone keeps GPU 1's call from giving back)
+    res['paused'] = sorted(wr._lend_lost)
+    wr._lend_lost.clear()
+sms = torch.cuda.get_device_properties(dev).multi_processor_count
+need = 16 + sms // 2
+lib = 'cupy' if mode == 'cupy' else 'torch'
+if lib == 'cupy':
+    import cupy
+    pool = cupy.get_default_memory_pool()
+def new_out(k):
+    shape = (256, 256, 256) if k in ('zstd', 'lz4') else (64, 64, 64)
+    if lib == 'cupy':
+        with cupy.cuda.Device(dev):
+            return cupy.empty(shape, cupy.uint16)
+    return torch.empty(shape, dtype=torch.uint16, device=f'cuda:{dev}')
+def free_now():
+    if lib == 'cupy':
+        return cupy.cuda.Device(dev).mem_info[0]
+    torch.cuda.synchronize(dev)
+    return torch.cuda.mem_get_info(dev)[0]
+def fill(level, live=False):
+    # (the allocator's blocks until about level MiB stay free on the device, in steps of 16 MiB at least (PyTorch rounds
+    # smaller requests up to segments of 20 MiB); let go into the cache, or kept alive as live tensors)
+    held, step = [], 4096 * MiB
+    while step >= 16 * MiB:
+        f = free_now()
+        if f - step < level * MiB:
+            step //= 2
             continue
-        env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_STRICT', 'CPPZARR_GPU_LEND')}
-        env['CPPZARR_GPU_PROFILE'] = '1'
+        try:
+            held.append(cupy.empty(step, cupy.uint8) if lib == 'cupy' else torch.empty(step, dtype=torch.uint8, device=f'cuda:{dev}'))
+        except Exception:
+            step //= 2
+    res.setdefault('free', []).append(free_now() >> 20)
+    if live:
+        return held
+    del held
+    return None
+def ooms():
+    return torch.cuda.memory_stats(dev).get('num_ooms', 0) if lib == 'torch' else 0
+def cached():
+    return torch.cuda.memory_reserved(dev) if lib == 'torch' else pool.total_bytes()
+def read(tag, k, out):
+    sys.stderr.write(f'@@ {tag}\n'); sys.stderr.flush()
+    o, c = ooms(), cached()
+    try:
+        cppzarr.read_zarr(P[k], out=out)
+        if lib == 'torch':
+            torch.cuda.synchronize(dev)
+            back = out.cpu().numpy()
+        else:
+            back = cupy.asnumpy(out)
+        got = 'right' if np.array_equal(back, want(k)) else 'WRONG'
+    except Exception as e:
+        got = f'{type(e).__name__}: {str(e)[:300]}'
+    sys.stderr.write(f'@@ end {tag}\n'); sys.stderr.flush()
+    res[tag] = {'got': got, 'ooms': ooms() - o, 'cached MiB': [c >> 20, cached() >> 20]}
+with (cupy.cuda.Device(dev) if lib == 'cupy' else torch.cuda.device(dev)):
+    if mode in ('cache10', 'cachehalf', 'cupy', 'twogpu'):
+        out = new_out('zstd')
+        fill(10 if mode != 'cachehalf' else need // 2)
+        read('first', 'zstd', out)
+        if mode in ('cache10', 'cachehalf'):
+            fill(10)
+            read('lz4', 'lz4', out)
+            read('again', 'zstd', out)
+    elif mode == 'live':
+        out = new_out('szstd')
+        held = fill(need // 2, live=True)
+        read('first', 'szstd', out)
+        read('next', 'szstd', out)
+        del held
+    elif mode == 'small':
+        out = new_out('slz4')
+        for i in range(3):
+            read(f'at ease {i}', 'slz4', out)
+        res['small kinds'] = len(wr._lend_small)
+        fill(need // 2)
+        read('first', 'szstd', out)
+res['gave back'] = sorted(str(k) for k in getattr(wr, '_lend_gave_back', ()))
+print(json.dumps(res), flush=True)
+os._exit(0)
+"""
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_STRICT', 'CPPZARR_GPU_LEND', 'CPPZARR_GPU_PROFILE')}
+    env['CPPZARR_GPU_PROFILE'] = '1'
+    cases = [('cache10', False), ('cachehalf', False), ('cache10', True), ('live', False), ('cupy', False), ('small', False),
+             ('twogpu', False)]
+    for mode, strict in cases:
+        if mode == 'cupy' and 'cupy' not in libs or mode == 'twogpu' and 'cupy' not in libs:
+            print(f'  (no CuPy: the {mode} case skipped)')
+            continue
+        e = dict(env)
         if strict:
-            env['CPPZARR_GPU_STRICT'] = '1'
-        r = subprocess.run([sys.executable, '-c', code, lib, path, str(free_mib)], env=env, capture_output=True, text=True, timeout=600)
-        lines = [l for l in r.stdout.splitlines() if l.startswith('{')]
-        if r.returncode or not lines:
-            print(f'  {lib}, {free_mib} MiB free{" strict" if strict else ""}: the child failed: {r.stderr[-400:]}')
+            e['CPPZARR_GPU_STRICT'] = '1'
+        label = f'  {mode}{" strict" if strict else ""}'
+        try:
+            child = subprocess.run([sys.executable, '-c', code, mode, tmp], env=e, capture_output=True, text=True, timeout=600)
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError, subprocess.TimeoutExpired) as x:
+            print(f'{label}: the child failed ({type(x).__name__}): {(child.stderr[-800:] if "child" in dir() else "")}  FAIL')
             good = False
             continue
-        res = json.loads(lines[-1])
-        prof = [l for l in r.stderr.splitlines() if l.startswith('cppzarr GPU read:') and 'regions' in l]
-        notes = [l for l in r.stderr.splitlines() if l.startswith('cpp-zarr: nvCOMP is not available')]
-        then_gpu = res.get('then') == 'ok' and bool(prof) and '(0 decoded on the host)' in prof[-1] and 'chunks decoded on the host' not in prof[-1]
-        if not strict:
-            ok = (res.get('first') == 'ok' and len(notes) == 1 and "too short for nvCOMP's start" in notes[0] and
-                  len(prof) >= 2 and any("nvCOMP's start short of GPU memory" in l for l in prof[:-1]) and then_gpu)
+        if 'skipped' in r:
+            print(f'{label}  skipped ({r["skipped"]})')
+            continue
+        # (each read's profile lines, between its markers)
+        lines, at = {}, None
+        for ln in child.stderr.splitlines():
+            if ln.startswith('@@ end '):
+                at = None
+            elif ln.startswith('@@ '):
+                at = ln[3:]
+            elif at is not None and ln.startswith('cppzarr GPU read:') and 'regions' in ln:
+                lines.setdefault(at, []).append(ln)
+        last = lambda t: (lines.get(t) or [''])[-1]
+        nv = lambda t: '(0 decoded on the host)' in last(t) and 'chunks decoded on the host' not in last(t)
+        host = lambda t: "nvCOMP's start short of GPU memory" in last(t)
+        notes = [l for l in child.stderr.splitlines() if l.startswith('cpp-zarr: nvCOMP is not available')]
+        g = lambda t: r.get(t, {}).get('got', 'missing')
+        oo = lambda t: r.get(t, {}).get('ooms', -1)
+        cm = lambda t: r.get(t, {}).get('cached MiB', [0, 0])
+        if mode in ('cache10', 'cachehalf', 'cupy'):
+            fell = cm('first')[1] < cm('first')[0] // 2
+            ok = (g('first') == 'right' and nv('first') and not notes and fell and (mode == 'cupy' or oo('first') == 1) and
+                  "(0, 'zstd decompressor')" in r['gave back'])
+            if mode != 'cupy':
+                ok = ok and g('lz4') == 'right' and nv('lz4') and oo('lz4') == 1 and "(0, 'lz4 decompressor')" in r['gave back'] and \
+                    g('again') == 'right' and oo('again') == 0
+            print(f"{label}: {r.get('free')} MiB free; first zstd read {g('first')[:160]} {'nvCOMP' if nv('first') else 'NOT nvCOMP'}'s, num_ooms "
+                  f"+{oo('first')}, cached {cm('first')} MiB; lz4 {g('lz4')[:80]} +{oo('lz4')}; again +{oo('again')}; notes {len(notes)}; "
+                  f"given back {r['gave back']}  {'OK' if ok else 'FAIL'}")
+        elif mode == 'live':
+            ok = (g('first') == 'right' and host('first') and len(notes) == 1 and oo('first') == 1 and g('next') == 'right' and
+                  oo('next') == 0 and r['gave back'] == ["(0, 'zstd decompressor')"])
+            print(f"{label}: live tensors, {r.get('free')} MiB free: first {g('first')[:160]} {'on the host' if host('first') else 'NOT on the host'}, "
+                  f"num_ooms +{oo('first')}, next +{oo('next')}, notes {len(notes)}, given back {r['gave back']}  {'OK' if ok else 'FAIL'}")
+        elif mode == 'small':
+            ok = r.get('small kinds', 0) >= 1 and g('first') == 'right' and nv('first') and "(0, 'zstd decompressor')" in r['gave back']
+            print(f"{label}: a kind small on lz4 reads ({r.get('small kinds')} small kinds), {r.get('free')} MiB free: its first zstd read "
+                  f"{g('first')[:160]} {'nvCOMP' if nv('first') else 'NOT nvCOMP'}'s, num_ooms +{oo('first')}, given back {r['gave back']}  "
+                  f"{'OK' if ok else 'FAIL'}")
         else:
-            first = res.get('first', '')
-            ok = (first.startswith('GpuError: GPU: CPPZARR_GPU_STRICT is set') and "too short for nvCOMP's start" in first and
-                  res.get('first_may_run') is False and 'ran it once more' in first and then_gpu)
-        print(f"  {lib}, {res.get('free')} MiB free{' strict' if strict else ''}: first read {res.get('first', '')[:160]}; "
-              f"after the cache was emptied {res.get('then', '')[:120]}{'' if then_gpu else ' (not decoded by nvCOMP)'}  {'OK' if ok else 'FAIL'}")
+            ok = ('may still' in r.get('set aside', '') and g('first') == 'right' and host('first') and oo('first') == 0 and
+                  r['gave back'] == [])
+            print(f"{label}: GPU 1 while GPU 0 has set-aside work ({r.get('set aside', '')[:60]}; paused {r.get('paused')}), {r.get('free')} MiB "
+                  f"free: {g('first')[:160]} {'on the host' if host('first') else 'NOT on the host'}, num_ooms of GPU 1 +{oo('first')}, given back "
+                  f"{r['gave back']}  {'OK' if ok else 'FAIL'}")
         good = good and ok
     print(f"nvCOMP start beside full caches  {'OK' if good else 'FAIL'}")
     return good

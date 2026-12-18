@@ -42,6 +42,8 @@
 //      out of memory once, alone: room made (the call's own and the idle slots' GPU buffers freed), the setup done; beside
 //      another call: it waits for that call's end first; out of memory twice: the sized error ("... (N MiB of GPU memory
 //      free, for its setup): ..."), noMemory set; another error: thrown as it is, not tried again
+//   S1b the same out of memory twice in a call that passed lent memory (scratched): the error ends with the setup's
+//      give-back words; a second such call in the same context within the second: none (at most once a second)
 //   S2 a read whose setup gets no pinned host memory (its check buffer's cuMemHostAlloc refused through the driver table):
 //      the error names pinned host memory, not GPU memory
 //   L13 4 reads at once without nvCOMP (CPPZARR_NVCOMP=0) with about 21 MiB free, each run a process of its own (slots
@@ -343,6 +345,33 @@ int setupUnit(){
     run({(CUresult)1}, false, err, noMemory, secs);
     check(log == "X" && !noMemory && err.find("cuStreamCreate") != std::string::npos && err.find("Not enough") == std::string::npos,
           "S1 another error of the setup is thrown as it is, not tried again: \""+err+"\"");
+    // S1b: a call that passed lent memory, its setup out of memory twice: the setup's words, once a second in its context
+    {
+        const std::string setupWords = "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to "
+                                       "the device and calls once more (asked at most once a second for this GPU)";
+        Ctx c;
+        auto lentSetup = [&](){
+            answers = {(CUresult)2, (CUresult)2};
+            log.clear();
+            bool freedIdle = false, nm = false;
+            std::vector<uint64_t> dev, host;
+            CtxCall self; self.enter(c);
+            RoomTurn turn(&t);
+            std::string e;
+            try{
+                setupWithRoom(&t, c, [&](){ CUstream s = nullptr; ckSetup(&t, t.cuStreamCreate(&s, 1), "cuStreamCreate"); },
+                              [&](std::vector<uint64_t>&){}, turn, 5, "read", false, dev, host, freedIdle, nm, true, 0, true);
+            }
+            catch(const std::exception &x){ e = x.what(); }
+            return e;
+        };
+        const std::string e1 = lentSetup(), e2 = lentSetup();
+        const bool ends = e1.size() > setupWords.size() && e1.compare(e1.size()-setupWords.size(), setupWords.size(), setupWords) == 0;
+        check(ends && e1.find("Not enough GPU memory for this read (3 MiB of GPU memory free, for its setup)") != std::string::npos &&
+              e2.find("Not enough GPU memory for this read") != std::string::npos && e2.find("gives that back") == std::string::npos,
+              "S1b a lent call's setup out of memory twice: the setup's give-back words ("+std::to_string(ends)+"), a second within the second none: ..."+
+              e1.substr(e1.size() > 100 ? e1.size()-100 : 0));
+    }
     return 0;
 }
 

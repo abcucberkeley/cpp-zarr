@@ -139,6 +139,12 @@ struct Ctx {
     std::atomic<int64_t> nvShortUntil{0};
     // (one first use at a time of each part of nvCOMP: the decompressors, then the compressors; see NvStartGuard)
     std::mutex nvStartM[2*NCodecs];
+    // (a caller that passed lent memory was asked to give its allocator's cache back for the start here of this part of
+    // nvCOMP: its decompressors, then its compressors; once each, see giveBackKinds)
+    std::atomic<bool> nvGiveBackAsked[2*NCodecs]{};
+    // (when such a caller was last asked the same for a setup here, steady_clock nanoseconds as nvShortUntil (0: never):
+    // at most once a second, see setupGiveBack)
+    mutable std::atomic<int64_t> setupAskedAt{0};
 };
 
 struct Fail : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -795,6 +801,15 @@ static inline bool nvStartRetry(const Api* a, std::atomic<int> &state, const int
     a->nvStale.store(true);
     throw Fail(gpuText(nvStartFailedText(what)));
 }
+// The name of a part of nvCOMP in errors: "zstd decompressor", "lz4 compressor", ... (codec k, its decompressor or its
+// compressor)
+static inline const char* nvPartName(const int k, const bool decompressor){
+    static const char* const dec[NCodecs] = {"zstd decompressor", "lz4 decompressor", "deflate decompressor", "gzip decompressor",
+                                             "snappy decompressor"};
+    static const char* const comp[NCodecs] = {"zstd compressor", "lz4 compressor", "deflate compressor", "gzip compressor",
+                                              "snappy compressor"};
+    return k < 0 || k >= NCodecs ? "" : decompressor ? dec[k] : comp[k];
+}
 // The other direction of codec k's nvCOMP use that fails together with it (lz4's decompressor and compressor), or null
 static inline std::atomic<int>* nvPartner(Ctx &c, const int k, const bool decompressor){
     if(k != LZ4) return nullptr;
@@ -1078,6 +1093,60 @@ struct CtxCall {
 // noMemoryText's advice only, on the out-of-memory error path: work set aside holds up its own context alone.
 int setAsideWhere(const Api* a, const Ctx* own);
 
+// ---------------------------------------------------------------- the give-back (a caller's allocator cache, case b)
+// A call that passed lent memory (a GpuZarrScratch, keep or not: in Python a call that borrows, a small one kept on the
+// library's buffers too) and whose nvCOMP start in its context finds too little GPU memory beside its buffers, while no
+// context of the process has set-aside work that may still run, is asked once for each part of nvCOMP and context to
+// have its allocator give what it caches back to the device and call once more: the call fails with the sized error and
+// these words after it (the sibling library cpp-tiff's, byte for byte: both libraries' Python wrappers match them). A call
+// made again does that work on the CPU as any other call, or starts nvCOMP where the memory came back. A call whose setup
+// finds no GPU memory gets its own words (setupGiveBack), at most once a second for each context. Never asked while work
+// set aside in any context may still run: an allocator's refusal waits for the GPU work of its own GPU.
+// kinds: the parts' names (nvPartName), joined by " and "
+static inline std::string giveBackWords(const std::string &kinds){
+    return "; nvCOMP's "+kinds+" has not started on this GPU, and its start takes memory from the GPU itself: a caller whose "
+           "allocator caches GPU memory gives that back to the device and calls once more (asked once for this GPU)";
+}
+// Whether a call that passed lent memory (scratched) may still be asked to give its allocator's cache back for a start in
+// c: one of the parts of nvCOMP it needs (dec[k], comp as for nvStartExtra) has not started and was not asked for in c,
+// and no context of the process has set-aside work that may still run (setAsideWhere: never with ctxMutex or a
+// context's lock held). Marks nothing
+static inline bool giveBackOpen(const Api* a, const Ctx &c, const bool scratched, const bool* dec, const int comp){
+    if(!scratched) return false;
+    bool open = comp >= 0 && comp < NCodecs && c.nvComp[comp].load() == NvNotUsed && !c.nvGiveBackAsked[NCodecs+comp].load();
+    for(int k = 0; dec && k < NCodecs && !open; k++)
+        open = dec[k] && c.nvDec[k].load() == NvNotUsed && !c.nvGiveBackAsked[k].load();
+    return open && setAsideWhere(a, nullptr) == 0;
+}
+// The same, asked now: the names of the parts of nvCOMP the call needs that have not started in c, joined by " and ", each
+// marked as asked; "" when none of them is new (or not scratched, or set-aside work may still run somewhere)
+static inline std::string giveBackKinds(const Api* a, Ctx &c, const bool scratched, const bool* dec, const int comp){
+    if(!scratched) return "";
+    bool want[2*NCodecs] = {}, any = false;
+    for(int k = 0; dec && k < NCodecs; k++) any |= want[k] = dec[k] && c.nvDec[k].load() == NvNotUsed;
+    if(comp >= 0 && comp < NCodecs) any |= want[NCodecs+comp] = c.nvComp[comp].load() == NvNotUsed;
+    if(!any || setAsideWhere(a, nullptr) != 0) return "";
+    bool fresh = false;
+    std::string kinds;
+    for(int i = 0; i < 2*NCodecs; i++){
+        if(!want[i]) continue;
+        if(!c.nvGiveBackAsked[i].exchange(true)) fresh = true;
+        kinds += std::string(kinds.empty() ? "" : " and ")+nvPartName(i < NCodecs ? i : i-NCodecs, i < NCodecs);
+    }
+    return fresh ? kinds : "";
+}
+// The setup's words for a call that passed lent memory (scratched) whose setup (its streams and events) found no GPU memory,
+// at most once a second in c and while no context has set-aside work that may still run; "" otherwise
+static inline std::string setupGiveBack(const Api* a, const Ctx &c, const bool scratched){
+    if(!scratched) return "";
+    int64_t was = c.setupAskedAt.load();
+    const int64_t now = nvClockNow();
+    if(was && now-was < (int64_t)1000000000) return "";
+    if(setAsideWhere(a, nullptr) != 0 || !c.setupAskedAt.compare_exchange_strong(was, now)) return "";
+    return "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device "
+           "and calls once more (asked at most once a second for this GPU)";
+}
+
 // The error of a read or write ("read", "write") that the GPU lacks the memory for, after the library freed its own
 // idle buffers (freed) and tried parts down to its smallest (smallest; false: a part that cannot be made smaller, or
 // memory for something other than a part): what the part needs more, what is free, and what gives memory back
@@ -1090,8 +1159,11 @@ int setAsideWhere(const Api* a, const Ctx* own);
 // write from PyTorch or CuPy memory, which the wrapper may run once more with memory from that library's allocator), and
 // lentBytes bytes lent (0: none). e.setup: the call's setup had no room (see setupWithRoom): "(M MiB of GPU memory free, for
 // its setup)"; e.host, its pinned host memory: "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)".
+// scratched: the call passed lent memory (a GpuZarrScratch, keep or not): a setup's error then ends with setupGiveBack's
+// words, at most once a second in c.
 static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* what, const NoGpuMemory &e, const bool freed,
-                                       const bool smallest, const bool several, const bool lent = false, const uint64_t lentBytes = 0){
+                                       const bool smallest, const bool several, const bool lent = false, const uint64_t lentBytes = 0,
+                                       const bool scratched = false){
     const bool read = !std::strcmp(what, "read");
     std::string t = std::string(CPPZARR_GPU_ERROR_PREFIX)+(e.host ? "Not enough pinned host memory for this " : "Not enough GPU memory for this ")+what+" ("+
                     (e.host ? std::string("cuMemHostAlloc, for its setup") : e.setup ? std::to_string(e.freeB >> 20)+" MiB of GPU memory free, for its setup"
@@ -1121,6 +1193,7 @@ static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* w
               "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
     if(read && several) t += ", or read fewer regions at a time";
     if(!read) t += ", or write on the CPU from a copy of the data in host memory";
+    if(e.setup && c) t += setupGiveBack(a, *c, scratched);
     return t;
 }
 
@@ -1130,11 +1203,12 @@ static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* w
 // (dropOwn) and the context's idle ones freed when no other call is under way there, else, once, a wait for the other
 // calls (turn, up to timeout) and then the frees; then setup runs once more, and if it still has no room the call fails
 // (noMemory set: it keeps no GPU buffer) with noMemoryText's setup text. Other errors of setup are thrown as they are.
-// what: "read" or "write"; several: a read of several regions; lent, lentBytes: as for noMemoryText.
+// what: "read" or "write"; several: a read of several regions; lent, lentBytes, scratched: as for noMemoryText (a call
+// that passed lent memory gets the setup's give-back words, at most once a second for the context).
 template <typename Setup, typename Drop>
 static void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &turn, const double timeout, const char* what,
                           const bool several, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, bool &noMemory,
-                          const bool lent = false, const uint64_t lentBytes = 0){
+                          const bool lent = false, const uint64_t lentBytes = 0, const bool scratched = false){
     try{ setup(); return; }
     catch(const NoGpuMemory &e){ if(!e.setup) throw; }
     if(freesNow(a, c)) dropOwn(dev);
@@ -1153,7 +1227,7 @@ static void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomT
         if(!e.setup) throw;
     }
     noMemory = true;
-    throw Fail(noMemoryText(a, &c, what, NoGpuMemory(0, freeGpuMemory(a), true), freedIdle, false, several, lent, lentBytes));
+    throw Fail(noMemoryText(a, &c, what, NoGpuMemory(0, freeGpuMemory(a), true), freedIdle, false, several, lent, lentBytes, scratched));
 }
 
 // The seconds a GPU read or write waits for its own GPU work before it fails: CPPZARR_GPU_TIMEOUT (0: no limit), or

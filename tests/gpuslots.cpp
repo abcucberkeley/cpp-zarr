@@ -31,6 +31,16 @@
 //   V9 a codec marked cannot-start after a call routed it to the GPU, before its part: it has no reserve (nvStartExtra 0),
 //      and nvCannotNow, which the part asks whenever its codecs have not started, finds it with no guard taken; a guard
 //      never taken can be released
+// And the give-back (case b: a call that passed lent memory asked to have its caller's allocator give its cache back):
+//   G1 giveBackWords is the shared literal; giveBackKinds: "" without a scratch; a part's name once, then ""; parts joined
+//      by " and "; "" and nothing marked while a slot set aside in another context has a busy stream, the name once that
+//      stream is idle
+//   G2 setupGiveBack: "" without a scratch; the words once, "" within the second, the words again 1.1 s later; "" while
+//      set-aside work may run
+//   G3 setupWithRoom whose setup runs out of memory twice: with a scratch the error ends with the setup's words, without
+//      none; a pinned host memory setup error has none
+//   G4 giveBackOpen: false without a scratch, for a part that has started, for a part asked before, and while set-aside
+//      work may run; true otherwise, marking nothing
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -487,6 +497,119 @@ int main(){
         const bool ok = nvStartExtra(c, dec, -1) == 0 && nvStartExtra(c, nullptr, Zstd) == 0 && nvCannotNow(c, dec, -1) == Deflate &&
                         nvCannotNow(c, nullptr, Zstd, &isComp) == Zstd && isComp && !g.holds();
         check(ok, "V9 a codec turned cannot-start after the route has no reserve, and nvCannotNow finds it with no guard taken");
+    }
+    // G1 to G4 (no context has set-aside work here but where a case makes some, in B)
+    const std::string setupWords = "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to "
+                                   "the device and calls once more (asked at most once a second for this GPU)";
+    Slot &asideB = takeSlot(cb);
+    asideB.stream = (CUstream)(uintptr_t)0x53;
+    auto holdB = [&](const bool on){
+        if(on){
+            busy.insert(asideB.stream);
+            std::lock_guard<std::mutex> g(cb.m);
+            asideB.busy = true;
+            setAside(a, cb, asideB);
+        }
+        else{
+            busy.erase(asideB.stream);
+            // (asked as a call would: the slot back to use once its stream is idle)
+            setAsideWhere(a, nullptr);
+        }
+    };
+    {
+        std::lock_guard<std::mutex> g(cb.m);
+        asideB.busy = false;
+    }
+    // G1
+    {
+        Ctx g, g2, g3;
+        const bool z[NCodecs] = {true, false, false, false, false}, zl[NCodecs] = {true, true, false, false, false};
+        const bool words = giveBackWords("zstd decompressor") ==
+            "; nvCOMP's zstd decompressor has not started on this GPU, and its start takes memory from the GPU itself: a caller whose allocator "
+            "caches GPU memory gives that back to the device and calls once more (asked once for this GPU)";
+        const bool none = giveBackKinds(a, g, false, z, -1).empty() && !g.nvGiveBackAsked[Zstd].load();
+        const std::string k1 = giveBackKinds(a, g, true, z, -1), k2 = giveBackKinds(a, g, true, z, -1);
+        const std::string both = giveBackKinds(a, g2, true, zl, LZ4), both2 = giveBackKinds(a, g2, true, zl, LZ4);
+        g2.nvDec[LZ4] = NvStarted;
+        g2.nvGiveBackAsked[Zstd] = false;
+        const std::string fresh = giveBackKinds(a, g2, true, zl, LZ4);
+        holdB(true);
+        const std::string held = giveBackKinds(a, g3, true, z, -1);
+        const bool unmarked = !g3.nvGiveBackAsked[Zstd].load();
+        holdB(false);
+        const std::string after = giveBackKinds(a, g3, true, z, -1);
+        check(words && none && k1 == "zstd decompressor" && k2.empty() && both == "zstd decompressor and lz4 decompressor and lz4 compressor" &&
+              both2.empty() && fresh == "zstd decompressor and lz4 compressor" && held.empty() && unmarked && after == "zstd decompressor",
+              "G1 giveBackWords' literal ("+std::to_string(words)+"); giveBackKinds: none without a scratch ("+std::to_string(none)+"), once '"+k1+
+              "' then '"+k2+"', '"+both+"' then '"+both2+"', one part new again: '"+fresh+"'; beside set-aside work '"+held+
+              "' (unmarked "+std::to_string(unmarked)+"), after it '"+after+"'");
+    }
+    // G2
+    {
+        Ctx g;
+        const bool none = setupGiveBack(a, g, false).empty() && g.setupAskedAt.load() == 0;
+        const std::string s1 = setupGiveBack(a, g, true), s2 = setupGiveBack(a, g, true);
+        g.setupAskedAt -= (int64_t)1100000000;
+        const std::string s3 = setupGiveBack(a, g, true);
+        g.setupAskedAt = 0;
+        holdB(true);
+        const std::string s4 = setupGiveBack(a, g, true);
+        holdB(false);
+        const std::string s5 = setupGiveBack(a, g, true);
+        check(none && s1 == setupWords && s2.empty() && s3 == setupWords && s4.empty() && s5 == setupWords,
+              "G2 setupGiveBack: none without a scratch, the words once a second ("+std::to_string(!s1.empty())+std::to_string(s2.empty())+
+              std::to_string(!s3.empty())+"), none beside set-aside work ("+std::to_string(s4.empty())+"), the words after it ("+
+              std::to_string(!s5.empty())+")");
+    }
+    // G3
+    {
+        auto twice = [&](const bool scratched){
+            Ctx g;
+            int tries = 0;
+            bool freedIdle = false, noMemory = false;
+            std::vector<uint64_t> dev, host;
+            RoomTurn turn(a);
+            std::string err;
+            current = B;
+            {
+                CtxCall self;
+                self.enter(g);
+                try{
+                    setupWithRoom(a, g, [&](){ tries++; throw NoGpuMemory(0, 0, true); }, [&](std::vector<uint64_t>&){}, turn, 2, "read", false, dev, host,
+                                  freedIdle, noMemory, false, 0, scratched);
+                }
+                catch(const std::exception &e){ err = e.what(); }
+            }
+            return err;
+        };
+        const std::string with = twice(true), without = twice(false);
+        Ctx g;
+        const std::string host = noMemoryText(a, &g, "read", NoGpuMemory(0, 0, true, true), true, false, false, false, 0, true);
+        const bool ends = with.size() > setupWords.size() && with.compare(with.size()-setupWords.size(), setupWords.size(), setupWords) == 0 &&
+                          with.find("Not enough GPU memory for this read (") != std::string::npos;
+        check(ends && without.find("gives that back") == std::string::npos && without.find("Not enough GPU memory") != std::string::npos &&
+              host.find("pinned host memory") != std::string::npos && host.find("gives that back") == std::string::npos,
+              "G3 a setup out of memory twice: with a scratch its error ends with the setup's words ("+std::to_string(ends)+"), without none; a pinned "
+              "host memory setup error none: ..."+with.substr(with.size() > 90 ? with.size()-90 : 0));
+    }
+    // G4
+    {
+        Ctx g;
+        const bool z[NCodecs] = {true, false, false, false, false};
+        const bool none = !giveBackOpen(a, g, false, z, -1);
+        const bool open2 = giveBackOpen(a, g, true, z, -1) && giveBackOpen(a, g, true, z, -1) && !g.nvGiveBackAsked[Zstd].load();
+        holdB(true);
+        const bool beside = !giveBackOpen(a, g, true, z, -1);
+        holdB(false);
+        const bool comp = giveBackOpen(a, g, true, nullptr, LZ4);
+        g.nvGiveBackAsked[Zstd] = true;
+        const bool asked = !giveBackOpen(a, g, true, z, -1);
+        g.nvGiveBackAsked[Zstd] = false;
+        g.nvDec[Zstd] = NvStarted;
+        const bool started = !giveBackOpen(a, g, true, z, -1);
+        check(none && open2 && beside && comp && asked && started, "G4 giveBackOpen: false without a scratch ("+std::to_string(none)+"), true twice "
+              "marking nothing ("+std::to_string(open2)+"), false beside set-aside work ("+std::to_string(beside)+"), a compressor ("+
+              std::to_string(comp)+"), false once asked ("+std::to_string(asked)+") and once started ("+std::to_string(started)+")");
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;

@@ -5,6 +5,7 @@ import math
 import operator
 import numpy as np
 import os
+import re
 import sys
 import threading
 import time
@@ -803,6 +804,15 @@ def _lend_alloc(m, n, device, stream):
     return held, int(held.ptr)
 
 
+def _lend_total(m, device):
+    # The bytes device holds in all, as allocator m's library says (caches_back asks for that much)
+    if m == 'torch':
+        import torch
+        return int(torch.cuda.mem_get_info(device)[1])
+    import cupy
+    return int(cupy.cuda.Device(device).mem_info[1])
+
+
 def _lend_free(m, held):
     # A block of _lend_alloc back to allocator m (CuPy's goes back to its pool as held is let go)
     if m == 'torch':
@@ -848,16 +858,35 @@ def _lend_sizes(n, below=None):
 # buffers, its turn among the context's calls) has all the room there is. A call that still fails "Not enough GPU
 # memory" with no work left running (a small call kept on the slots among them) runs once more: it waits at the head of
 # the line until no other lent call is under way, asks each of its allocators for what it needed whole (a refusal gives
-# that allocator's cache back to the GPU), and runs with that block or with none, the line held. Every wait has a
-# limit (_lend_wait_seconds: never none); a call whose wait runs out goes on as it would
-# have without the line. After a wait, the call's own stream and capture checks run again (recheck, from the call's
-# site), and no block is asked of an allocator whose current stream is being captured. Nothing is added to a call when
-# no call is lined up but a dict insert and delete. One line per GPU and process for cpp-zarr's calls: the sibling
-# library cpp-tiff's wrapper keeps its own.
+# that allocator's cache back to the GPU), and runs with that block or with none, the line held. The give-back: a call
+# the library asks, by its sized error and the words _GIVE_BACK (nvCOMP's start in its context short of GPU memory: once
+# a part of nvCOMP and context; a setup short of it: once a second and context), to give its allocators' caches back is
+# made again at once, every time, outside its run once more and never seen by its caller: when no GPU of the process is
+# paused after lost work and the give-back was not made before for that GPU and part (a setup: not in the last second
+# on that GPU), it first waits at the head of the line until no other lent call is under way and asks each allocator of
+# its chain for the device's whole memory, which the allocator refuses after emptying its cache on that GPU
+# (caches_back), then for its block whole; else it is made again with no give-back, and the library does that work on
+# the CPU. Work lost while a call waits: a refusal frees the allocator's cache, and freeing GPU memory waits for the
+# work of its CUDA context, the set-aside work of a call whose error says its work may still run among it (for ever,
+# if its kernel hangs). So at the head of the line, a call whose GPU is paused asks no allocator for anything, in every
+# branch (its own buffers, as a call begun while its GPU is paused); the give-back is made only with no other lent call
+# under way (not when the wait runs out beside one) and no GPU of the process paused. A known limit: a call outside
+# the line (a small call on the library's slots, decided inline) can lose its work just after that check, while the
+# allocator is asked. Every wait has a limit (_lend_wait_seconds: never none); a call whose wait runs out goes on as it
+# would have without the line. After a wait, the call's own stream and capture checks run again (recheck, from the
+# call's site), and no block is asked of an allocator whose current stream is being captured. Nothing is added to a
+# call when no call is lined up but a dict insert and delete. One line per GPU and process for cpp-zarr's calls: the
+# sibling library cpp-tiff's wrapper keeps its own.
 _lend_turns = {}
 _lend_lenders = {}
 _lend_boot = {}
 _lend_unlendable = set()
+# (device, a part of nvCOMP): the give-backs made for its start there, once a process each; device: when the give-back
+# for a setup was last made there (once a second). Keyed by device, while the library asks once per part and CUDA
+# context: after a context reset, or for a second context on that device, the library asks again and the wrapper makes
+# no give-back (the call made again does that part's work on the CPU), an edge left as it is
+_lend_gave_back = set()
+_lend_setup_gave = {}
 _lend_cuda = []
 _lend_gpus = []
 _lend_gen = itertools.count(1)
@@ -886,6 +915,8 @@ def _lend_forked():
     _lend_turns.clear()
     _lend_lenders.clear()
     _lend_boot.clear()
+    _lend_gave_back.clear()
+    _lend_setup_gave.clear()
 
 
 if hasattr(os, 'register_at_fork'):
@@ -1135,14 +1166,15 @@ class _Lend:
     # from, its first first; frm: the one take asks; by: the one that gave its block. want: the block a lent call asks
     # for (0: none, a first call of its kind); turn, queued: its GPU's line, and whether it is in it; waited: whether it
     # has waited in line (a capture may have begun since the wrapper's checks: recheck runs them again); small: its key
-    # in _lend_small
+    # in _lend_small; give_back: its run once more first makes its allocators give their caches back (caches_back)
     __slots__ = ('mode', 'ptr', 'bytes', 'held', 'device', 'stream', 'key', 'asked', 'refusals', 'want', 'turn', 'queued',
                  'seconds', 'check_capture', 'recheck', 'own', 'chain', 'frm', 'by', 'waited', 'room', 'small', 'nbytes',
-                 'thread', 'expires', 'done')
+                 'thread', 'expires', 'done', 'give_back')
 
     def __init__(self, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None):
         # (small: the call's key in _lend_small, as its caller made it; CPPZARR_GPU_LEND=0 is the caller's to look at)
         self.mode, self.ptr, self.bytes, self.held, self.key, self.device, self.small = -1, 0, 0, None, None, None, None
+        self.give_back = False
         self.asked, self.refusals, self.nbytes, self.stream = [], 0, nbytes, 0
         self.want, self.turn, self.queued, self.seconds = 0, None, False, None
         self.check_capture, self.recheck = check_capture, recheck
@@ -1279,11 +1311,20 @@ class _Lend:
             if late or (t.queue and t.queue[0] is self):
                 others = len(t.flying)
                 self.checked()
+                if want and self.device in _lend_lost:
+                    # (work lost on its GPU while it waited: nothing asked of an allocator, whose refusal would wait for
+                    # that work; its own buffers, as a call begun while the GPU is paused)
+                    want = 0
                 if want and not whole and self.capturing(first):
                     # (no block may be asked for: as a first call of its kind)
                     want = 0
                 if whole:
                     if not others or late:
+                        gave, self.give_back = self.give_back, False
+                        if gave and not others and not _lend_lost:
+                            # (the library asked for the caches back, for nvCOMP's start or a setup: given back first, when
+                            # no other lent call is under way and no GPU is paused after lost work)
+                            self.caches_back()
                         # (what it needed, asked of each of its allocators: a refusal gives that one's cache back)
                         if want:
                             for m in self.chain:
@@ -1381,13 +1422,15 @@ class _Lend:
                     with t.cond:
                         t.cond.notify_all()
 
-    def again(self, needed):
+    def again(self, needed, give_back=False):
         # After "Not enough GPU memory" with no work left running: the call's block given back, its turn waited for at
         # the head of the line until no other lent call is under way, then what it needed asked for whole of each of
         # its allocators (a refusal gives that allocator's cache back to the GPU, where the library's own buffers can
-        # use it); it runs once more with that block or with none, the line held to its end
+        # use it); it runs once more with that block or with none, the line held to its end. give_back: before that, at
+        # the head of the line, each allocator gives its cache on that GPU back to the device (caches_back), unless a GPU
+        # is paused after lost work then (see "the line", above)
         self.give()
-        self.mode, self.asked = 0, []
+        self.mode, self.asked, self.give_back = 0, [], give_back
         t = self.turn
         if t is None:
             t = self.turn = _lend_turn(self.device)
@@ -1397,6 +1440,25 @@ class _Lend:
             with t.cond:
                 t.cond.notify_all()
         self.line_up(0 if self.device in _lend_lost else (max(int(needed), 1) + (1 << 20) - 1) >> 20 << 20, whole=True)
+
+    def caches_back(self):
+        # Each allocator the call borrows from, asked once for as much as the device holds in all, which it must refuse:
+        # it gives what it caches on that GPU back to the device first, where nvCOMP's start (or a setup) finds it. A
+        # refusal frees that GPU's cache alone and waits for no other GPU's work (measured on A100s and TITAN Vs). Not
+        # through take: the refusal is not noted in _lend_refused, so the block asked for next is not held back
+        for m in self.chain:
+            if self.capturing(m):
+                continue
+            mode = pybind11_gpu_relax_capture_mode()
+            try:
+                held, _ = _lend_alloc(m, _lend_total(m, self.device), self.device, self.stream)
+            except Exception:
+                continue
+            finally:
+                pybind11_gpu_restore_capture_mode(mode)
+            # (given after all: handed back at once)
+            _lend_free(m, held)
+            del held
 
     def take_any(self, sizes):
         # The first block of sizes the allocator gives, on the call's stream; False when it gives none
@@ -1525,6 +1587,8 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
         else:
             err, needed = got
             state[0] = _work_may_run(err)
+        # (the library's request for the caches back first: it is not the call's run once more)
+        err, needed = _lend_give_back(call, lend, mem, err, needed, state)
         if (err and lend.mode >= 0 and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and
                 not _work_may_run(err)):
             # (once more, in its turn: see "the line", above; a small call kept on the slots is lent this time)
@@ -1532,6 +1596,7 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
             err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
             lend.learn(needed)
             err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
+            err, needed = _lend_give_back(call, lend, mem, err, needed, state)
             if err and lend.mode >= 0:
                 err += lend.note()
         if err:
@@ -1548,6 +1613,40 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
                 lend.give(state[0])
             finally:
                 lend.leave()
+
+
+# The library's words asking a call that lends to give its allocators' caches back (nvCOMP's start short of GPU memory,
+# or its setup: see GpuZarrScratch's item 9 in gpureadzarr.h; the sibling library cpp-tiff's words), and their parts of
+# nvCOMP ("zstd decompressor", "lz4 compressor", ..., joined by " and "; none for a setup)
+_GIVE_BACK = 'gives that back to the device and calls once more'
+_GIVE_BACK_KINDS = re.compile(r"; nvCOMP's ([a-z0-9 ]+) has not started on this GPU")
+
+
+def _lend_give_back(call, lend, mem, err, needed, state):
+    # The library's words asking the call to give its allocators' caches back, for nvCOMP's start (said once a part of
+    # nvCOMP and GPU) or for its setup (once a second and GPU): the call made again at once, every time, not counted as
+    # its run once more and never seen by its caller; the caches given back first when no GPU of the process is paused
+    # after lost work and the give-back was not made for that GPU and part before (a setup: not in the last second on
+    # that GPU), else none (the call made again then does that work on the CPU). Returns the call's (error, needed)
+    n = 0
+    while err and lend.mode >= 0 and _GIVE_BACK in err and not _work_may_run(err) and n < 3:
+        n += 1
+        m = _GIVE_BACK_KINDS.search(err)
+        now = time.monotonic()
+        kinds = [(lend.device, k) for k in m.group(1).split(' and ')] if m else []
+        fresh = any(k not in _lend_gave_back for k in kinds) if m else now - _lend_setup_gave.get(lend.device, -2.0) >= 1.0
+        if fresh and not _lend_lost:
+            if m:
+                _lend_gave_back.update(kinds)
+            else:
+                _lend_setup_gave[lend.device] = now
+            lend.again(needed, give_back=True)
+        else:
+            lend.again(needed)
+        err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
+        lend.learn(needed)
+        err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
+    return err, needed
 
 
 def _lend_refused_scratch(call, lend, mem, err, needed, state):
@@ -1659,7 +1758,9 @@ def gpu_nvcomp_version():
     fail instead. With a version, a GPU's first read or write that finds too little GPU memory for nvCOMP's start
     there (16 MiB free beyond its buffers, 70 MiB on an A100 for zstd decompression; what PyTorch's or CuPy's cache
     holds does not count) does those chunks' work on the CPU and says so the same way, and nvCOMP starts at a
-    later call that finds the room (see README.md, "nvCOMP's start")."""
+    later call that finds the room, unless the call borrows (a read into or a write from a PyTorch tensor or a CuPy
+    array): then its allocator gives what it caches on that GPU back to the device, once for each nvCOMP codec, GPU and
+    process, and nvCOMP starts (see README.md, "nvCOMP's start")."""
     _find_nvcomp()
     return pybind11_gpu_nvcomp_version()
 
@@ -1918,7 +2019,10 @@ class GpuError(RuntimeError):
     a CuPy array, or other GPU memory where the process uses PyTorch's or CuPy's allocator on that GPU; a small call kept
     on the library's own buffers too) comes after the call was run once more in its turn, once no other borrowing call
     was under way on that GPU, lent as much GPU memory as it needed, else none (an allocator that refuses gives back
-    what it caches first); the message ends with what the allocators refused and what was lent."""
+    what it caches first); the message ends with what the allocators refused and what was lent. Such a call whose
+    nvCOMP start (once for each nvCOMP codec, GPU and process) or setup (at most once a second for each GPU) the library
+    found short of GPU memory is made again first, after its allocators gave what they cache on that GPU back to the
+    device (unless a call's timed-out work may still run on a GPU of the process): that request is never raised."""
 
     def __init__(self, message):
         super().__init__(message)

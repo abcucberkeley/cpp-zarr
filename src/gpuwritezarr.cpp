@@ -650,7 +650,8 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             CUevent e = nullptr;
             ckSetup(a, a->cuEventCreate(&e, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
             callerDone = e;
-        }, [](std::vector<uint64_t>&){}, turn, timeout, "write", false, laterDev, laterHost, freedIdle, noMemory, lending, lent.room());
+        }, [](std::vector<uint64_t>&){}, turn, timeout, "write", false, laterDev, laterHost, freedIdle, noMemory, lending, lent.room(),
+           scratch != nullptr);
         ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
         slots.push_back(&takeWriteSlot(*cx));
         slots.push_back(&takeWriteSlot(*cx));
@@ -734,17 +735,17 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
         // first use here the device must have nvStartNeed free, after the write's own slots' buffers (when no other call
         // is under way) and the context's idle ones were freed (a strict write waits once for the other calls first),
         // else this write is compressed on the host, said once on stderr (with CPPZARR_GPU_STRICT it fails), and calls
-        // here do not run that ladder again for 1 s (they ask the free memory only)
-        static const char* const compNames[NCodecs] = {"zstd compressor", "lz4 compressor", "deflate compressor", "gzip compressor",
-                                                       "snappy compressor"};
+        // here do not run that ladder again for 1 s (they ask the free memory only). A write that passed lent memory is
+        // first asked, once for each compressor and context, to give its allocator's cache back (giveBackKinds), and runs
+        // that ladder within the second too while it may still be asked (giveBackOpen)
         if(onGpu && L.codec >= 0){
             std::string why;
             const int st = cx->nvComp[L.codec].load();
-            if(st == NvCannotStart) why = nvCannotStartWhy(compNames[L.codec]);
+            if(st == NvCannotStart) why = nvCannotStartWhy(nvPartName(L.codec, false));
             else if(st == NvNotUsed){
                 const uint64_t need = nvStartNeed(*cx, false);
                 uint64_t freeB = freeGpuMemory(a);
-                if(freeB && freeB < need && !nvShortNow(*cx)){
+                if(freeB && freeB < need && (!nvShortNow(*cx) || giveBackOpen(a, *cx, scratch != nullptr, nullptr, L.codec))){
                     // (room, with nothing of the write queued: its own slots' GPU buffers let go (into the context's list
                     // while other calls are under way) and the idle ones freed; then a strict write waits once for the other
                     // calls, as RoomTurn wants, holding none of its buffers)
@@ -758,8 +759,18 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                         freeB = freeGpuMemory(a);
                     }
                     turn.lowerGate();
-                    // (the window starts only when this ladder ran: calls within it ask the free memory alone)
-                    if(freeB && freeB < need) nvShortFor(*cx, 1.0);
+                    if(freeB && freeB < need){
+                        // (b) the sized error with the give-back words, the window not started (a call asked does not
+                        // start it: the call made once more asks the driver again)
+                        const std::string kinds = giveBackKinds(a, *cx, scratch != nullptr, nullptr, L.codec);
+                        if(!kinds.empty()){
+                            noMemory = true;
+                            throw Fail(noMemoryText(a, cx, "write", NoGpuMemory(need, freeB, false, false, need), freedIdle, false, false, lending,
+                                                    lent.room(), scratch != nullptr)+giveBackWords(kinds));
+                        }
+                        // (the window starts only when this ladder ran: calls within it ask the free memory alone)
+                        nvShortFor(*cx, 1.0);
+                    }
                 }
                 if(freeB && freeB < need) why = nvStartShortWhy(need, need, freeB);
             }
@@ -831,7 +842,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
             WriteSlot &sl = *slots[0];
             // (its stream made as setup: see setupWithRoom)
             setupWithRoom(a, *cx, [&](){ streamOf(0); }, [&](std::vector<uint64_t> &dev){ dropDevice(*slots[0], dev); dropDevice(*slots[1], dev); },
-                          turn, timeout, "write", false, laterDev, laterHost, freedIdle, noMemory, lending, lent.room());
+                          turn, timeout, "write", false, laterDev, laterHost, freedIdle, noMemory, lending, lent.room(), scratch != nullptr);
             const CUstream s = streamOf(0);
             // (a slab is one chunk of the region's shape, k deep, with F order's storage order)
             std::vector<int64_t> g(geo);
@@ -895,7 +906,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                         }
                     }
                     noMemory = true;
-                    throw Fail(noMemoryText(a, cx, "write", e, freedIdle, true, false, lending, lent.room()));
+                    throw Fail(noMemoryText(a, cx, "write", e, freedIdle, true, false, lending, lent.room(), scratch != nullptr));
                 }
             }
             const CUdeviceptr din = v.p[0], unc = v.p[1], work = v.p[2];
@@ -1204,11 +1215,11 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 if(cx->nvComp[L.codec].load(std::memory_order_relaxed) != NvStarted){
                     if(nvCannotNow(*cx, nullptr, L.codec) >= 0){
                         startGuard.release();
-                        const std::string why = nvCannotStartWhy(compNames[L.codec]);
+                        const std::string why = nvCannotStartWhy(nvPartName(L.codec, false));
                         if(envOn("CPPZARR_GPU_STRICT"))
                             throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and the chunks of "+Zarr.get_fileName()+" would be "
                                        "compressed on the CPU: nvCOMP is not available ("+why+")");
-                        if(&p != &parts.front() || parts.front().begun) throw Fail(gpuText(nvStartFailedText(compNames[L.codec])));
+                        if(&p != &parts.front() || parts.front().begun) throw Fail(gpuText(nvStartFailedText(nvPartName(L.codec, false))));
                         a->noteNoNvcomp(why);
                         throw ToHost{why};
                     }
@@ -1225,9 +1236,9 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 const bool starts = a->nv.compTempSize6[L.codec] && L.codec == Zstd;
                 int tr = ask();
                 if(starts){
-                    if(nvStartRetry(a, cx->nvComp[L.codec], tr, false, compNames[L.codec])){
+                    if(nvStartRetry(a, cx->nvComp[L.codec], tr, false, nvPartName(L.codec, false))){
                         tr = ask();
-                        nvStartRetry(a, cx->nvComp[L.codec], tr, true, compNames[L.codec], nvPartner(*cx, L.codec, false));
+                        nvStartRetry(a, cx->nvComp[L.codec], tr, true, nvPartName(L.codec, false), nvPartner(*cx, L.codec, false));
                     }
                 }
                 // (a sizing that is no start: a 1000 right after a start failed in the process, once more)
@@ -1279,9 +1290,9 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                 };
                 // (as for the sizing above: the compressor's first compression in the context, lz4's start)
                 int cr = compress();
-                if(nvStartRetry(a, cx->nvComp[L.codec], cr, false, compNames[L.codec])){
+                if(nvStartRetry(a, cx->nvComp[L.codec], cr, false, nvPartName(L.codec, false))){
                     cr = compress();
-                    nvStartRetry(a, cx->nvComp[L.codec], cr, true, compNames[L.codec], nvPartner(*cx, L.codec, false));
+                    nvStartRetry(a, cx->nvComp[L.codec], cr, true, nvPartName(L.codec, false), nvPartner(*cx, L.codec, false));
                 }
                 if(cr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start compressing (status "+std::to_string(cr)+", "+a->nvcompPath+")"+
                                   nvcompCannotRunHint(cr, "compress"));
@@ -1781,6 +1792,15 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                     // (the memory came back meanwhile: the part again, a few times at most)
                     if(e.extra && nowFree >= need && startTries++ < 3) continue;
                     if(startShortOnly && !(lending && nowFree >= e.extra)){
+                        // (b) as the route check above: a caller that passed lent memory asked first, once a compressor and
+                        // context, the second not started
+                        const std::string kinds = giveBackKinds(a, *cx, scratch != nullptr, nullptr, L.codec);
+                        if(!kinds.empty()){
+                            noMemory = true;
+                            throw Fail(noMemoryText(a, cx, "write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra),
+                                                    freedIdle, !e.setup && !startOnly, false, lending, lent.room(), scratch != nullptr)+
+                                       giveBackWords(kinds));
+                        }
                         const std::string why = nvStartShortWhy(need, e.extra, nowFree);
                         // (the second without making room again only when the start alone has no room)
                         if(nowFree < e.extra) nvShortFor(*cx, 1.0);
@@ -1796,7 +1816,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
                     }
                     noMemory = true;
                     throw Fail(noMemoryText(a, cx, "write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra), freedIdle,
-                                            !e.setup && !startOnly, false, lending, lent.room()));
+                                            !e.setup && !startOnly, false, lending, lent.room(), scratch != nullptr));
                 }
             }
         };
@@ -1856,7 +1876,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     catch(const NoGpuMemory &e){
         // (GPU memory for something other than a part's buffers, which smaller parts do not help)
         noMemory = true;
-        std::string err = noMemoryText(a, cx, "write", e, freedIdle, false, false, lending, lent.room());
+        std::string err = noMemoryText(a, cx, "write", e, freedIdle, false, false, lending, lent.room(), scratch != nullptr);
         release();
         err = gpuCallError(err, lostWhy);
         if(!lostWhy.empty()) err += " (writing \""+Zarr.get_fileName()+"\"; "+std::to_string(setAsideCount)+" of its 2 sets of GPU buffers set aside)";

@@ -18,7 +18,9 @@
 // first read or write of a process to go to the host for want of nvCOMP says so once on stderr, and
 // with CPPZARR_GPU_STRICT=1 such a write fails instead. So does a write whose compressor has not started
 // in the data's CUDA context while the GPU lacks the room for its start (16 MiB free, after the library's
-// idle buffers were freed), and one whose compressor could not start there (see gpureadzarr.h).
+// idle buffers were freed), and one whose compressor could not start there (see gpureadzarr.h); a write given lent
+// memory (GpuZarrScratch) is first asked, once a compressor and context, to have its caller's allocator give its cache
+// back (item 9 there).
 //
 // Needs, at run time only, what GPU reads need (gpureadzarr.h): an NVIDIA GPU and its driver, and
 // to compress on the GPU nvCOMP 5 or 6, loaded when a write would first compress with it. Linux for

@@ -41,6 +41,20 @@
 //      (measured by the same write in a third context): lz4's start, its first compression, comes after the part's
 //      buffers, which fit while they and the start's 16 MiB do not: the write goes through host memory and is right, the
 //      compressor not started, said once (strict: the strict text); the fill freed, 1.1 s later: compressed by nvCOMP
+// A call given a GpuZarrScratch (keep or not) is first asked, once for each part of nvCOMP and context, to have its
+// caller's allocator give its cache back (case b, GpuZarrScratch's item 9: the sized error with the give-back words): in
+// N1, N3 and N4, whose calls are lent a block, the first call gets the words (out untouched), and the call made again is
+// the case as written above (strict too: the words first, then the strict text); N1's third call gets no words. And:
+//   N1b a first zstd read lent a block, need/2 free: the sized error and the words, out untouched, nothing set aside, the
+//      decompressor not started, the short second not started; the fill freed: right, and nvCOMP's
+//   N1k the same with keep true and no block (a small call of the Python wrapper), on the small array: the words, then the
+//      call again on the host (strict: the strict text); the fill freed, 1.1 s later: nvCOMP's
+//   N1w a read with no scratch first (the host route, which starts the short second), then within that second a read
+//      lent a block: the words, not the host route
+//   N1x while a read's work is set aside in the primary context (a kernel holds GPU 0; CPPZARR_GPU_TIMEOUT=1): a first
+//      zstd read in X lent a block, short of its start: no words (the host route at once; strict: the strict text); once
+//      the kernel and that work have ended, a first lz4 read in X short of its start: the words, "lz4 decompressor"
+//   N7b N7's write given a scratch with keep true and no block: the words ("lz4 compressor"), then N7's second call
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -278,6 +292,21 @@ uint8_t startRead(const std::string &path, const std::vector<uint64_t> &sh, cons
     A->cuCtxSetCurrent(SX);
     return r;
 }
+// The same with a scratch always passed (keep: its keep; block 0: none lent)
+uint8_t startReadK(const std::string &path, const std::vector<uint64_t> &sh, const CUdeviceptr out, const CUdeviceptr block,
+                   const uint64_t bytes, const bool keep, std::string &err){
+    zarr Z(path);
+    const std::vector<uint64_t> zero{0, 0, 0};
+    Z.set_chunkInfo(zero, sh);
+    std::vector<GpuRegion> regions{{&Z, zero, sh, (void*)(uintptr_t)out}};
+    GpuZarrScratch sc;
+    sc.base = (void*)(uintptr_t)block;
+    sc.bytes = bytes;
+    sc.keep = keep;
+    const uint8_t r = gpuReadZarr(regions, false, nullptr, 4, err, false, &sc);
+    A->cuCtxSetCurrent(SX);
+    return r;
+}
 uint8_t startWrite(const std::string &path, const char* cname, const std::vector<uint64_t> &sh, const CUdeviceptr data, const CUdeviceptr block,
                    const uint64_t bytes, std::string &err){
     std::error_code ec;
@@ -322,6 +351,17 @@ void lieAboutFree(const bool on){
     else if(realInfo) w->cuMemGetInfo = realInfo;
 }
 std::string mib(const uint64_t b){ return std::to_string(b >> 20)+" MiB"; }
+// The give-back words of case b for a part of nvCOMP (the sibling library cpp-tiff's, byte for byte), and whether err
+// is the sized error with them
+std::string giveWords(const std::string &kind){
+    return "; nvCOMP's "+kind+" has not started on this GPU, and its start takes memory from the GPU itself: a caller whose allocator caches "
+           "GPU memory gives that back to the device and calls once more (asked once for this GPU)";
+}
+bool asksBack(const std::string &err, const std::string &kind, const char* what = "read"){
+    return err.rfind(std::string("GPU: Not enough GPU memory for this ")+what+" (", 0) == 0 && err.find(giveWords(kind)) != std::string::npos;
+}
+bool anyWords(const std::string &err){ return err.find("gives that back to the device and calls once more") != std::string::npos; }
+bool shortNowX(){ A->cuCtxSetCurrent(SX); return nvShortNow(context(A, SX)); }
 
 int startCase(const std::string &name, const bool strict, const std::string &dir){
     if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
@@ -371,6 +411,13 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         const std::vector<uint16_t> &v = small ? vSmall : vBig;
         const CUdeviceptr o = small ? outS : out, b = small ? 0 : block;
         const uint64_t f = fillTo(needZ/2);
+        if(b){
+            // (case b: lent a block, the first call is asked to give its caller's cache back)
+            r = startRead(path, sh, o, b, blockBytes, err);
+            check(r && asksBack(err, "zstd decompressor") && holdsX(o, v, 0xab) && decState(Zstd) == NvNotUsed,
+                  tag+": the first zstd read lent a block with "+mib(f)+" free gets the give-back words, out untouched: "+err.substr(0, 100)+
+                  " ..."+err.substr(err.size() > 90 ? err.size()-90 : 0));
+        }
         r = startRead(path, sh, o, b, b ? blockBytes : 0, err);
         if(!strict){
             const bool ok = !r && holdsX(o, v) && decState(Zstd) == NvNotUsed && reason().find(shortWords) != std::string::npos;
@@ -381,6 +428,13 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
             const bool ok = r && err.find(strictWords) != std::string::npos && err.find(shortWords) != std::string::npos &&
                             (small || holdsX(o, v, 0xab)) && context(A, SX).lostCount.load() == 0;
             check(ok, tag+": the first zstd read with "+mib(f)+" free fails with the strict text, out untouched: "+err.substr(0, 160));
+        }
+        if(b){
+            // (a third call: no words, the case's route again; err cleared: a call that works leaves it as it was)
+            err.clear();
+            r = startRead(path, sh, o, b, blockBytes, err);
+            check(!anyWords(err) && (strict ? r && err.find(strictWords) != std::string::npos : !r && holdsX(o, v)),
+                  tag+": a third call gets no words: "+(r ? err.substr(0, 120) : std::string("right, on the host")));
         }
         r = again(path, sh, o, b);
         check(!r && holdsX(o, v) && decState(Zstd) == NvStarted, tag+": the fill freed, 1.1 s later: right, decoded by nvCOMP"+
@@ -406,6 +460,9 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         for(const auto &k : ks){
             const uint64_t f = fillTo(6*mbB);
             r = startRead(startPath(dir, k.kind), sBig, out, block, blockBytes, err);
+            check(r && asksBack(err, nvPartName(k.codec, true)) && decState(k.codec) == NvNotUsed,
+                  tag+": the first "+k.kind+" read lent a block gets the give-back words: ..."+err.substr(err.size() > 160 ? err.size()-160 : 0));
+            r = startRead(startPath(dir, k.kind), sBig, out, block, blockBytes, err);
             // (gzip's chunks can also be zlib streams: the gzip codec's are gzip streams here)
             if(!strict) check(!r && holdsX(out, vBig) && decState(k.codec) == NvNotUsed && reason().find(shortWords) != std::string::npos,
                               tag+": the first "+k.kind+" read with "+mib(f)+" free is right, decoded on the host"+(r ? ": "+err.substr(0, 120) : std::string()));
@@ -421,6 +478,9 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         for(const auto &k : ks){
             const std::string wp = dir+"/st_w_"+k.cname+(strict ? "_s" : "")+".zarr";
             const uint64_t f = fillTo(6*mbB);
+            r = startWrite(wp, k.cname, sBig, src, block, blockBytes, err);
+            check(r && asksBack(err, nvPartName(k.codec, false), "write") && compState(k.codec) == NvNotUsed,
+                  tag+": the first "+k.cname+" write lent a block gets the give-back words: ..."+err.substr(err.size() > 160 ? err.size()-160 : 0));
             r = startWrite(wp, k.cname, sBig, src, block, blockBytes, err);
             if(!strict) check(!r && cpuReadsAs(wp, sBig, vBig) && compState(k.codec) == NvNotUsed && reason().find(shortWords) != std::string::npos,
                               tag+": the first "+k.cname+" write with "+mib(f)+" free is written through host memory, right"+(r ? ": "+err.substr(0, 120) : std::string()));
@@ -479,7 +539,93 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         check(lz4Again && zlibFirst, tag+": then the lz4 read again and a first zlib read are right and nvCOMP's"+
               (lz4Again ? std::string() : ": "+e1.substr(0, 120))+(zlibFirst ? std::string() : ": "+err.substr(0, 120)));
     }
-    else if(name == "N7"){
+    else if(name == "N1b"){
+        const uint64_t f = fillTo(needZ/2);
+        r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
+        A->cuCtxSetCurrent(SX);
+        const int lost = context(A, SX).lostCount.load();
+        check(r && asksBack(err, "zstd decompressor") && holdsX(out, vBig, 0xab) && lost == 0 && decState(Zstd) == NvNotUsed && !shortNowX(),
+              tag+": a first zstd read lent a block with "+mib(f)+" free (need "+mib(needZ)+"): the sized error and the words, out untouched, "
+              "nothing set aside, not started, no short second: "+err.substr(0, 110)+" ..."+err.substr(err.size() > 60 ? err.size()-60 : 0));
+        freeFill();
+        r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
+        check(!r && holdsX(out, vBig) && decState(Zstd) == NvStarted, tag+": the fill freed, the call made again: right, decoded by nvCOMP"+
+              (r ? ": "+err.substr(0, 120) : std::string()));
+    }
+    else if(name == "N1k"){
+        const uint64_t f = fillTo(needZ/2);
+        r = startReadK(startPath(dir, "small"), sSmall, outS, 0, 0, true, err);
+        check(r && asksBack(err, "zstd decompressor") && decState(Zstd) == NvNotUsed,
+              tag+": a first zstd read with keep true and no block, "+mib(f)+" free: the words: ..."+err.substr(err.size() > 120 ? err.size()-120 : 0));
+        r = startReadK(startPath(dir, "small"), sSmall, outS, 0, 0, true, err);
+        if(!strict) check(!r && holdsX(outS, vSmall) && decState(Zstd) == NvNotUsed && reason().find(shortWords) != std::string::npos,
+                          tag+": the call again: right, decoded on the host"+(r ? ": "+err.substr(0, 120) : std::string()));
+        else check(r && err.find(strictWords) != std::string::npos && !anyWords(err), tag+": the call again: the strict text: "+err.substr(0, 120));
+        freeFill();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        r = startReadK(startPath(dir, "small"), sSmall, outS, 0, 0, true, err);
+        check(!r && holdsX(outS, vSmall) && decState(Zstd) == NvStarted, tag+": the fill freed, 1.1 s later: right, decoded by nvCOMP"+
+              (r ? ": "+err.substr(0, 120) : std::string()));
+    }
+    else if(name == "N1w"){
+        const uint64_t f = fillTo(needZ/2);
+        r = startRead(startPath(dir, "small"), sSmall, outS, 0, 0, err);
+        const bool first = strict ? r && err.find(strictWords) != std::string::npos : !r && holdsX(outS, vSmall);
+        const bool second = shortNowX();
+        r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
+        check(first && second && r && asksBack(err, "zstd decompressor"), tag+": a read with no scratch with "+mib(f)+" free goes to the host and "
+              "starts the short second ("+std::to_string(first)+std::to_string(second)+"); a read lent a block within it gets the words: ..."+
+              err.substr(err.size() > 120 ? err.size()-120 : 0));
+        freeFill();
+    }
+    else if(name == "N1x"){
+        // (the kernel in P, and a read there that times out: its slot set aside)
+        static const char* spinPtx =
+            ".version 7.0\n.target sm_70\n.address_size 64\n"
+            ".visible .entry cz_test_spin(.param .u64 ns){\n"
+            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n"
+            " ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        ckd(A->cuCtxSetCurrent(P), "cuCtxSetCurrent");
+        CUmodule mod = nullptr;
+        CUfunction spin = nullptr;
+        CUstream hog = nullptr;
+        ckd(A->cuModuleLoadDataEx(&mod, spinPtx, 0, nullptr, nullptr), "cuModuleLoadDataEx");
+        ckd(A->cuModuleGetFunction(&spin, mod, "cz_test_spin"), "cuModuleGetFunction");
+        ckd(A->cuStreamCreate(&hog, 1), "cuStreamCreate");
+        CUdeviceptr outP = 0;
+        ckd(A->cuMemAlloc(&outP, bBig), "cuMemAlloc");
+        std::string e0;
+        if(startRead(startPath(dir, "zstd"), sBig, outP, 0, 0, e0)){ check(false, tag+": P's first read failed: "+e0.substr(0, 120)); return 1; }
+        ckd(A->cuCtxSetCurrent(P), "cuCtxSetCurrent");
+        {
+            unsigned long long ns = 8000000000ull;
+            void* args[] = {&ns};
+            ckd(A->cuLaunchKernel(spin, 2*(unsigned)sms, 1, 1, 1024, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel (hog)");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+        setenv("CPPZARR_GPU_TIMEOUT", "1", 1);
+        r = startRead(startPath(dir, "zstd"), sBig, outP, 0, 0, e0);
+        unsetenv("CPPZARR_GPU_TIMEOUT");
+        const bool aside = r && e0.find("its work may still write into out") != std::string::npos;
+        const uint64_t f = fillTo(needZ/2);
+        r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
+        const bool hostNow = strict ? r && err.find(strictWords) != std::string::npos : !r && holdsX(out, vBig) && decState(Zstd) == NvNotUsed;
+        check(aside && !anyWords(err) && hostNow, tag+": beside P's set-aside work ("+std::to_string(aside)+"), a first zstd read in X lent a block with "+
+              mib(f)+" free gets no words and goes to the host at once"+(r ? ": "+err.substr(0, 120) : std::string()));
+        freeFill();
+        ckd(A->cuCtxSetCurrent(P), "cuCtxSetCurrent");
+        ckd(A->cuStreamSynchronize(hog), "cuStreamSynchronize (hog)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        const uint64_t f2 = fillTo(6*mbB);
+        r = startRead(startPath(dir, "lz4"), sBig, out, block, blockBytes, err);
+        check(r && asksBack(err, "lz4 decompressor"), tag+": once that work has ended, a first lz4 read in X lent a block with "+mib(f2)+" free gets "
+              "the words: ..."+err.substr(err.size() > 120 ? err.size()-120 : 0));
+        freeFill();
+    }
+    else if(name == "N7" || name == "N7b"){
+        const bool scratched = name == "N7b";
         // (a 128^3 uint16 array of one chunk: its write's buffers, measured in a context of their own)
         const std::vector<uint64_t> s1{128, 128, 128};
         const std::vector<uint16_t> v1 = valuesOf(s1);
@@ -498,7 +644,11 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
                 zarr Z(wp);
                 const std::vector<uint64_t> zero{0, 0, 0};
                 Z.set_chunkInfo(zero, s1);
-                const uint8_t w = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, s1, s1, {1, s1[0], s1[0]*s1[1]}, 16, false, false, true, nullptr);
+                // (N7b: a scratch with keep true and no block, as a small call of the Python wrapper; the measuring write none)
+                GpuZarrScratch sc;
+                sc.keep = true;
+                const uint8_t w = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, s1, s1, {1, s1[0], s1[0]*s1[1]}, 16, false, false, true, nullptr,
+                                               scratched && data != srcY ? &sc : nullptr);
                 e = Z.get_errString();
                 return w;
             }
@@ -521,6 +671,11 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
         if(ry || !bufs){ check(false, tag+": the measuring write failed: "+ey.substr(0, 120)); return 1; }
         const uint64_t f = fillTo(bufs+8*mbB);
+        if(scratched){
+            r = write1(wx, srcX, err);
+            check(r && asksBack(err, "lz4 compressor", "write") && compState(LZ4) == NvNotUsed, tag+": with a scratch kept, "+mib(f)+" free: the "
+                  "give-back words: ..."+err.substr(err.size() > 120 ? err.size()-120 : 0));
+        }
         r = write1(wx, srcX, err);
         if(!strict) check(!r && cpuReadsAs(wx, s1, v1) && compState(LZ4) == NvNotUsed && reason().find(shortWords) != std::string::npos,
                           tag+": a first lz4 write lent nothing, of one chunk, with "+mib(f)+" free (its buffers "+mib(bufs)+") goes through host "
@@ -551,7 +706,7 @@ void startCases(const std::string &dir){
     char self[4096] = {0};
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
-    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7"}){
+    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b"}){
         for(const bool strict : {false, true}){
             const std::string cmd = "timeout 300 '"+std::string(self)+"' --start "+name+" "+(strict ? "1" : "0")+" '"+dir+"' 2>/dev/null";
             FILE* p = popen(cmd.c_str(), "r");

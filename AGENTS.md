@@ -117,12 +117,12 @@ Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZA
 - The device is the memory's (`out=`, the data), or CuPy's current one for `gpu=True`. After a `GpuError` ("GPU: ...")
   whose `work_may_still_run` is true, never reuse `out` or the data. A child forked after its parent used CUDA
   (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
-- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread, leaving them valid; given the capturing
-  stream, or the legacy one while a blocking stream (CuPy's `Stream()`) is captured, a call raises `GpuError`. Its
-  default stream is out's or the data's library's current one: in `torch.cuda.graph` on its thread it fails.
+- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread, leaving them valid; on a stream being
+  captured (their default one inside `torch.cuda.graph` on its thread) they raise `GpuError`: `README.md`.
 - A call borrows GPU buffers from PyTorch's or CuPy's allocator (its memory's, or one the process uses on its GPU);
-  else, or `CPPZARR_GPU_LEND=0`, it keeps its own (1.1 GiB after 1 GiB read). Short of memory, calls wait their turn
-  and work in smaller parts, then raise `GpuError`.
+  else, or `CPPZARR_GPU_LEND=0`, it keeps its own (1.1 GiB after 1 GiB read). Short of memory, calls wait their turn,
+  use smaller parts, then raise `GpuError`. For nvCOMP's start (once) or a setup (at most once a second), a lending
+  allocator empties its cache on that GPU (`README.md`).
 
 ### Threads and memory
 
