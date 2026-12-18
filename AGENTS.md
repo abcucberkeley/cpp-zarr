@@ -1,6 +1,6 @@
 # cpp-zarr: instructions for coding agents
 
-> **Keep this file current.** It describes the branch or tag you are reading it on. A change that alters
+> **Keep this file current.** It describes the branch or tag it is on. A change that alters
 > anything stated here (an install step, a command or option, an environment variable, a supported system or
 > version, a build, test or release step) updates this file in the same commit, and
 > `python3 .github/scripts/check_agents_md.py` must pass. If something here is wrong, fix it; do not work around it.
@@ -97,7 +97,7 @@ int main(){
 | `CPPZARR_NVCOMP_LIBRARY`, `CPPZARR_NVCOMP` | the libnvcomp file to load (else the `gpu` extra's); `0`: never load nvCOMP |
 | `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its GPU work (default 30 + 1 per 50 MB; `0`: none, turn waits too; entry waits keep the default) |
-| `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | a GPU read's parts: at least 32 MB, about 64 MB; a GPU write's (256); smaller when memory is short |
+| `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | GPU read parts: at least 32 MB, about 64; write parts 256; smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU reads' file threads (128); GPUDirect Storage (`src/gpureadzarr.h`) |
 | `CPPZARR_GPU_LEND` | `0`: no GPU call borrows from PyTorch or CuPy (read at the first GPU call) |
 | `CPPZARR_GPU_PROFILE` | `1`: each GPU call's times and GPU buffer sizes (stderr) |
@@ -160,7 +160,7 @@ MSYS2 UCRT64 in CI). CMake 3.14 or newer. The first configure downloads c-blosc,
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCPPZARR_BUILD_TESTS=ON -DCMAKE_INSTALL_LIBDIR=lib   # 10-30 s, downloads
-cmake --build build --parallel 8                     # ~45 s on 8 cores, 0.6 GB memory, 100 MB of disk
+cmake --build build --parallel 8                     # ~45 s on 8 cores, 0.6 GB memory, 100 MB disk
 cmake --install build --prefix install               # the library in install's lib, headers in its include
 ```
 
@@ -218,18 +218,18 @@ Run them after a change to `src/gpu/`, `src/gpu*zarr.cpp`, `mexSrc/*gpumex.cpp` 
 
 ### CI
 
-- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; 5-8 min. Jobs: this file's
+- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; 5-15 min. Jobs: this file's
   check; C++ and Python on ubuntu-24.04, macos-15, windows-2025 (build, CTest, Python tests, build-path, zstd and zlib
-  checks; exports but on Windows; license copies and names shared with cpp-tiff's wheel on Linux); `tests/parent_project`;
-  MATLAB R2024b on the three, with `check_mex_openmp.sh` and the Windows MEX files as the `mex-windows` artifact
-  (14 days). Every job gates. It builds no release and publishes nothing.
+  checks; exports but on Windows; on Linux license copies, names shared with cpp-tiff's wheel, and the Python tests on
+  3.14t, 3.15 and 3.15t); `tests/parent_project`; MATLAB R2024b on the three, with `check_mex_openmp.sh` and the
+  Windows MEX files as the `mex-windows` artifact (14 days). Every job gates. It builds no release, publishes nothing.
 
 ### Conventions
 
 - The library exports its API only (no C++ runtime, zlib, zstd, or name cpp-tiff's library exports), and the MEX
   files run no OpenMP of their own: `.github/scripts/check_exports.sh`, `check_shared_exports.sh`, `check_zlib.py`,
   `check_zstd.py`, `check_build_paths.sh`, `check_mex_openmp.sh` fail otherwise. MEX files and library change together.
-- The Linux wheel image pinned in `python/pyproject.toml` changes only together with cpp-tiff's (one shared libgomp).
+- The Linux wheel image pinned in `python/pyproject.toml` changes only with cpp-tiff's (one shared libgomp).
 - Commit messages: what changed, why, and how it was checked, with numbers. Branches: `main` (latest release), `dev`.
 
 ### Releases
@@ -242,7 +242,7 @@ Run them after a change to `src/gpu/`, `src/gpu*zarr.cpp`, `mexSrc/*gpumex.cpp` 
 
 ## Never
 
-- Never commit data files, test arrays, credentials, or a site's host names, paths, user names or dataset names.
+- Never commit data files, test arrays, credentials, or a site's host names, paths, user or dataset names.
 - Never tag, publish or upload without a maintainer's go for that release; never force-push.
 - Never add a `CLAUDE.md` (but a root one whose first line is `@AGENTS.md`), `.claude/CLAUDE.md`,
   `CLAUDE.local.md` or `AGENTS.override.md`: tools would read it in place of this file.
