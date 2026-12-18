@@ -3701,8 +3701,12 @@ used['torch'] = 0
 print(json.dumps(res))
 """
     env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_LEND', 'CPPZARR_GPU_TIMEOUT')}
+    # (the script from a file: at about 80 KB it is longer than a Windows command line may be, 32,767 characters)
+    script = os.path.join(tmp, 'lend_line_child.py')
+    with open(script, 'w', encoding='utf-8') as f:
+        f.write(code)
     try:
-        child = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, timeout=600)
+        child = subprocess.run([sys.executable, script], env=env, capture_output=True, text=True, timeout=600)
         r = json.loads(child.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
         print(f'  the child failed ({type(e).__name__}): {(child.stderr[-1500:] if "child" in dir() else "")}')
