@@ -45,6 +45,19 @@
 //      none; a pinned host memory setup error has none
 //   G4 giveBackOpen: false without a scratch, for a part that has started, for a part asked before, and while set-aside
 //      work may run; true otherwise, marking nothing
+// And a context marked "cannot tell" (its buffers kept, see E1), where a free on its GPU may wait for work no slot can be
+// asked about:
+//   E2 the out-of-memory error advises no free there, lent or not, read or write, setup or not: the words for work set
+//      aside in the call's own context, and none of torch.cuda.empty_cache(), free_all_blocks(), clearing gpuArrays or
+//      asking a lending allocator again (an unmarked context's error still has them); and no give-back: giveBackOpen
+//      false, giveBackKinds "" marking nothing, setupGiveBack "" for a scratched call, and no give-back words in its error;
+//      with another context marked instead (one of another device, then another of the same device), an unmarked
+//      context's error (read and write, setup or not) has CuPy's free alone, empty_cache named only as what would wait
+//      for that work, never advised, and a scratched call there no give-back (giveBackOpen false, giveBackKinds ""
+//      marking nothing, setupGiveBack "", none in its error)
+//   E3 checkGpuMemory (through reserveDevice) counts a buffer there at the size it grows to (twice the 8 MiB it
+//      outgrows, for 9 MiB): with 14 MiB free, a 4 MiB buffer and that one throw NoGpuMemory(20 MiB) with nothing made;
+//      with room, the sizes made (4 and 16 MiB) come to that figure; unmarked, 4 and 9 MiB fit in 14
 // And setAsideOnDevice, whether any context of a device still has set-aside work (the Python wrapper's question before it
 // ends a pause), with contexts on stand-in devices 0 and 1:
 //   D1 nothing set aside in the process: 0, with no driver call and no lock (the contexts' lock held by another thread)
@@ -701,6 +714,137 @@ int main(){
         check(none && open2 && beside && comp && asked && started, "G4 giveBackOpen: false without a scratch ("+std::to_string(none)+"), true twice "
               "marking nothing ("+std::to_string(open2)+"), false beside set-aside work ("+std::to_string(beside)+"), a compressor ("+
               std::to_string(comp)+"), false once asked ("+std::to_string(asked)+") and once started ("+std::to_string(started)+")");
+    }
+    // E2
+    {
+        const bool z[NCodecs] = {true, false, false, false, false};
+        const std::string own = "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there "
+                                "waits for it)";
+        auto advises = [](const std::string &t){
+            return t.find("empty_cache") != std::string::npos || t.find("free_all_blocks") != std::string::npos ||
+                   t.find("clear gpuArrays") != std::string::npos || t.find("ask that allocator again") != std::string::npos;
+        };
+        Ctx cm, cu;
+        markCannotTell(a, cm);
+        std::vector<std::string> marked;
+        for(const char* what : {"read", "write"})
+            for(const bool lent : {false, true}){
+                marked.push_back(noMemoryText(a, &cm, what, NoGpuMemory(64 << 20, 10 << 20), false, true, true, lent, lent ? 32 << 20 : 0, lent));
+                marked.push_back(noMemoryText(a, &cm, what, NoGpuMemory(0, 10 << 20, true), false, false, false, lent, 0, true));
+            }
+        bool okM = true;
+        std::string bad;
+        for(const std::string &t : marked){
+            const bool good = t.find(own) != std::string::npos && !advises(t) && t.find("gives that back") == std::string::npos;
+            if(!good && bad.empty()) bad = t.substr(t.find("): ")+3, 260);
+            okM = okM && good;
+        }
+        const bool tails = marked[0].find(own+", or read fewer regions at a time") != std::string::npos &&
+                           marked[4].find(own+", or write on the CPU from a copy of the data in host memory") != std::string::npos;
+        const bool openM = !giveBackOpen(a, cm, true, z, -1);
+        const std::string kindsM = giveBackKinds(a, cm, true, z, -1);
+        const bool unmarkedAsk = !cm.nvGiveBackAsked[Zstd].load();
+        cm.setupAskedAt = 0;   // (the setup errors above asked it: asked afresh)
+        const std::string setupM = setupGiveBack(a, cm, true);
+        const bool setupQuiet = cm.setupAskedAt.load() == 0;
+        if(cm.cannotTell.exchange(false)) table().cannotTellCtxs--;
+        // (another context marked: one of another device, then one of the same device as cu)
+        const std::string cupyOnly = "; free GPU memory that other code holds: memory cached by CuPy counts as used until "
+                                     "cupy.get_default_memory_pool().free_all_blocks(), made with this GPU current, gives it back";
+        cu.device = 0;
+        bool okO = true;
+        std::string badO;
+        for(const int dev : {1, 0}){
+            Ctx co;
+            co.device = dev;
+            markCannotTell(a, co);
+            std::vector<std::string> other;
+            for(const char* what : {"read", "write"}){
+                other.push_back(noMemoryText(a, &cu, what, NoGpuMemory(64 << 20, 10 << 20), false, true, true));
+                other.push_back(noMemoryText(a, &cu, what, NoGpuMemory(0, 10 << 20, true), false, false, false, false, 0, true));
+            }
+            for(const std::string &t : other){
+                // (empty_cache named only as what would wait, never advised)
+                const bool good = t.find(cupyOnly) != std::string::npos && t.find("torch.cuda.empty_cache() or") == std::string::npos &&
+                                  t.find("empty_cache() would wait for it") != std::string::npos && t.find("gives that back") == std::string::npos;
+                if(!good && badO.empty()) badO = "device "+std::to_string(dev)+": "+t.substr(t.find("): ")+3, 260);
+                okO = okO && good;
+            }
+            cu.setupAskedAt = 0;
+            const bool openO = giveBackOpen(a, cu, true, z, -1);
+            const std::string kindsO = giveBackKinds(a, cu, true, z, -1), setupO = setupGiveBack(a, cu, true);
+            const bool quietO = !cu.nvGiveBackAsked[Zstd].load() && cu.setupAskedAt.load() == 0;
+            if(openO || !kindsO.empty() || !setupO.empty() || !quietO){
+                okO = false;
+                if(badO.empty()) badO = "device "+std::to_string(dev)+": give-back open "+std::to_string(openO)+", kinds '"+kindsO+"', setup '"+
+                                        setupO.substr(0, 40)+"', asked nothing "+std::to_string(quietO);
+            }
+            if(co.cannotTell.exchange(false)) table().cannotTellCtxs--;
+            cu.nvGiveBackAsked[Zstd] = false;
+            cu.setupAskedAt = 0;
+        }
+        const std::string uPlain = noMemoryText(a, &cu, "read", NoGpuMemory(64 << 20, 10 << 20), false, true, false);
+        const std::string uLent = noMemoryText(a, &cu, "write", NoGpuMemory(64 << 20, 10 << 20), false, true, false, true, 32 << 20, true);
+        const bool okU = uPlain.find("torch.cuda.empty_cache() or") != std::string::npos && uPlain.find(own) == std::string::npos &&
+                         uLent.find("ask that allocator again") != std::string::npos && giveBackOpen(a, cu, true, z, -1) &&
+                         giveBackKinds(a, cu, true, z, -1) == "zstd decompressor" && setupGiveBack(a, cu, true) == setupWords;
+        check(okM && tails && openM && kindsM.empty() && unmarkedAsk && setupM.empty() && setupQuiet && okU && okO,
+              "E2 a marked context's out-of-memory error advises no free, lent or not ("+std::to_string(okM)+", tails "+std::to_string(tails)+
+              "), no give-back (open "+std::to_string(!openM)+", kinds '"+kindsM+"', asked "+std::to_string(!unmarkedAsk)+", setup '"+
+              setupM.substr(0, 40)+"'); another context marked: CuPy's free alone, no give-back ("+std::to_string(okO)+"); unmarked as before ("+
+              std::to_string(okU)+")"+(bad.empty() ? std::string() : ": "+bad)+(badO.empty() ? std::string() : "; other: "+badO));
+    }
+    // E3
+    {
+        static int tries = 0;
+        static std::vector<size_t> made;
+        static Api t4{};
+        t4.cuGetErrorString = +[](CUresult, const char** s4) -> CUresult { *s4 = "a stand-in error"; return 0; };
+        t4.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = freeBytes; *tot = (size_t)80 << 30; return 0; };
+        t4.cuMemAlloc = +[](CUdeviceptr* p, size_t n) -> CUresult {
+            tries++;
+            if(n > freeBytes) return (CUresult)2;
+            freeBytes -= n;
+            made.push_back(n);
+            *p = nextPtr;
+            nextPtr += 0x1000;
+            return 0;
+        };
+        t4.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
+        t4.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        const size_t mb = (size_t)1 << 20;
+        struct Out { bool threw; uint64_t need; size_t sum; int tries; std::vector<size_t> made; };
+        auto reserve = [&](const bool marked, const size_t freeB){
+            Ctx c;
+            if(marked) markCannotTell(&t4, c);
+            CUdeviceptr p0 = 0, p1 = 0xE300;
+            size_t h0 = 0, h1 = 8*mb;
+            CUdeviceptr* const pp[2] = {&p0, &p1};
+            size_t* const hh[2] = {&h0, &h1};
+            const size_t need[2] = {4*mb, 9*mb};
+            std::vector<uint64_t> dev, host;
+            bool freedR = false;
+            Out o{false, 0, 0, 0, {}};
+            tries = 0;
+            made.clear();
+            freeBytes = freeB;
+            try{ reserveDevice(&t4, c, pp, hh, need, 2, false, dev, host, freedR); }
+            catch(const NoGpuMemory &e){ o.threw = true; o.need = e.need; }
+            freeBytes = (size_t)1 << 30;
+            o.tries = tries;
+            o.made = made;
+            for(const size_t n : made) o.sum += n;
+            if(c.cannotTell.exchange(false)) t4.cannotTellCtxs--;
+            return o;
+        };
+        const Out short1 = reserve(true, 14*mb), room = reserve(true, 1 << 30), plain = reserve(false, 14*mb);
+        const bool okS = short1.threw && short1.need == 20*mb && short1.tries == 0 && short1.made.empty();
+        const bool okR = !room.threw && room.made == std::vector<size_t>{4*mb, 16*mb} && room.sum == 20*mb;
+        const bool okP = !plain.threw && plain.made == std::vector<size_t>{4*mb, 9*mb};
+        auto st = [](const Out &o){ return " ("+std::to_string(o.threw)+", "+std::to_string(o.need >> 20)+" MiB thrown, "+std::to_string(o.tries)+
+                                    " tried, "+std::to_string(o.made.size())+" made, "+std::to_string(o.sum >> 20)+" MiB)"; };
+        check(okS && okR && okP, "E3 a marked context's memory check counts the doubled growth: short "+std::to_string(okS)+st(short1)+
+              ", with room "+std::to_string(okR)+st(room)+", unmarked "+std::to_string(okP)+st(plain));
     }
     // D1 to D6
     {

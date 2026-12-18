@@ -583,6 +583,13 @@ static inline bool keepsBuffers(const Ctx &c){
     return c.cannotTell.load(std::memory_order_relaxed);
 }
 
+// The bytes a buffer of have bytes (0: none there) is grown to for need bytes (growDeviceLater, growComp): grownBytes,
+// and in a context c marked "cannot tell" (keepsBuffers) with a buffer there, at least twice have
+static inline size_t grownBytesIn(const size_t need, const size_t have, const bool exact, const Ctx* c){
+    const size_t n = grownBytes(need, exact);
+    return have && c && keepsBuffers(*c) ? std::max<size_t>(n, 2*have) : n;
+}
+
 // A buffer of a call's slot grown to at least need bytes: the one it outgrew is not freed now but put in dev (GPU
 // memory) or host (pinned host memory), which freeOrKeep frees once the call's GPU work has ended: a free waits for
 // the GPU's work, an earlier part's of the same call too, which may never end. Throws NoGpuMemory when the GPU lacks
@@ -590,12 +597,12 @@ static inline bool keepsBuffers(const Ctx &c){
 // the buffer outgrown is put in dev only once the new one is made (on NoGpuMemory the slot keeps it), and the new one is
 // made of twice its size when that is more than the need (never of the need alone), so that each buffer outgrown there
 // is at most half the one that replaced it: those one buffer of a slot outgrew come to less than its size, which is less
-// than twice the largest need it grew for.
+// than twice the largest need it grew for (or 1 MiB). Its size is grownBytesIn's, which checkGpuMemory counts too.
 static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &dev,
                                    const bool exact = false, const Ctx* c = nullptr){
     if(need <= have) return;
     if(p && c && keepsBuffers(*c)){
-        const size_t n = std::max<size_t>(grownBytes(need, exact), 2*have);
+        const size_t n = grownBytesIn(need, have, exact, c);
         CUdeviceptr q = 0;
         const CUresult r = a->cuMemAlloc(&q, n);
         if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(n, freeGpuMemory(a));
@@ -625,14 +632,16 @@ static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, c
 // less than they come to, so that a part that cannot have all of its buffers makes none. (Nothing is asked of the
 // driver when none must grow, as in every call after the first of its size.) extra: bytes that must stay free beyond
 // the buffers (nvStartExtra: nvCOMP's start at a context's first use of it), counted with them and thrown with them
-// (NoGpuMemory's extra); with extra the driver is asked also when no buffer must grow.
+// (NoGpuMemory's extra); with extra the driver is asked also when no buffer must grow. c: the call's context; marked
+// "cannot tell", each buffer counted at the size it grows to there (grownBytesIn: at least twice the one it outgrows,
+// which it keeps until the new one is made), so that the check, the allocation and the error's figure agree.
 static inline void checkGpuMemory(const Api* a, const size_t* need, const size_t* have, const size_t n, const bool exact,
-                                  const uint64_t extra = 0){
+                                  const uint64_t extra = 0, const Ctx* c = nullptr){
     uint64_t more = 0, least = 0;
     for(size_t i = 0; i < n; i++){
         if(need[i] <= have[i]) continue;
-        more += grownBytes(need[i], exact);
-        least += grownBytes(need[i], true);
+        more += grownBytesIn(need[i], have[i], exact, c);
+        least += grownBytesIn(need[i], have[i], true, c);
     }
     if(!more && !extra) return;
     const uint64_t freeB = freeGpuMemory(a);
@@ -778,9 +787,9 @@ static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, si
         }
         freed = freeOrKeep(a, c, dev, host, nullptr, nullptr, true);
     }
-    size_t has[16];
+    size_t has[16] = {};
     for(size_t i = 0; i < n && i < 16; i++) has[i] = *have[i];
-    checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra);
+    checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra, &c);
     for(size_t i = 0; i < n; i++) if(need[i]) growDeviceLater(a, *p[i], *have[i], need[i], dev, tight, &c);
 }
 
@@ -1182,22 +1191,24 @@ static inline std::string giveBackWords(const std::string &kinds){
 // Whether a call that passed lent memory (scratched) may still be asked to give its allocator's cache back for a start in
 // c: one of the parts of nvCOMP it needs (dec[k], comp as for nvStartExtra) has not started and was not asked for in c,
 // and no context of the process has set-aside work that may still run (setAsideWhere: never with ctxMutex or a
-// context's lock held). Marks nothing
+// context's lock held), nor is c or any other context marked "cannot tell" (keepsBuffers, cannotTellCtxs: a refusal on
+// any GPU could wait for that work; the count may briefly run above the marks, which only keeps this closed). Marks nothing
 static inline bool giveBackOpen(const Api* a, const Ctx &c, const bool scratched, const bool* dec, const int comp){
     if(!scratched) return false;
     bool open = comp >= 0 && comp < NCodecs && c.nvComp[comp].load() == NvNotUsed && !c.nvGiveBackAsked[NCodecs+comp].load();
     for(int k = 0; dec && k < NCodecs && !open; k++)
         open = dec[k] && c.nvDec[k].load() == NvNotUsed && !c.nvGiveBackAsked[k].load();
-    return open && setAsideWhere(a, nullptr) == 0;
+    return open && !keepsBuffers(c) && a->cannotTellCtxs.load() <= 0 && setAsideWhere(a, nullptr) == 0;
 }
 // The same, asked now: the names of the parts of nvCOMP the call needs that have not started in c, joined by " and ", each
-// marked as asked; "" when none of them is new (or not scratched, or set-aside work may still run somewhere)
+// marked as asked; "" when none of them is new (or not scratched, or set-aside work may still run somewhere, or c or
+// another context is marked "cannot tell")
 static inline std::string giveBackKinds(const Api* a, Ctx &c, const bool scratched, const bool* dec, const int comp){
     if(!scratched) return "";
     bool want[2*NCodecs] = {}, any = false;
     for(int k = 0; dec && k < NCodecs; k++) any |= want[k] = dec[k] && c.nvDec[k].load() == NvNotUsed;
     if(comp >= 0 && comp < NCodecs) any |= want[NCodecs+comp] = c.nvComp[comp].load() == NvNotUsed;
-    if(!any || setAsideWhere(a, nullptr) != 0) return "";
+    if(!any || keepsBuffers(c) || a->cannotTellCtxs.load() > 0 || setAsideWhere(a, nullptr) != 0) return "";
     bool fresh = false;
     std::string kinds;
     for(int i = 0; i < 2*NCodecs; i++){
@@ -1208,13 +1219,15 @@ static inline std::string giveBackKinds(const Api* a, Ctx &c, const bool scratch
     return fresh ? kinds : "";
 }
 // The setup's words for a call that passed lent memory (scratched) whose setup (its streams and events) found no GPU memory,
-// at most once a second in c and while no context has set-aside work that may still run; "" otherwise
+// at most once a second in c and while no context has set-aside work that may still run, no context (c or another)
+// marked "cannot tell"; "" otherwise
 static inline std::string setupGiveBack(const Api* a, const Ctx &c, const bool scratched){
     if(!scratched) return "";
     int64_t was = c.setupAskedAt.load();
     const int64_t now = nvClockNow();
     if(was && now-was < (int64_t)1000000000) return "";
-    if(setAsideWhere(a, nullptr) != 0 || !c.setupAskedAt.compare_exchange_strong(was, now)) return "";
+    if(keepsBuffers(c) || a->cannotTellCtxs.load() > 0 || setAsideWhere(a, nullptr) != 0 ||
+       !c.setupAskedAt.compare_exchange_strong(was, now)) return "";
     return "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device "
            "and calls once more (asked at most once a second for this GPU)";
 }
@@ -1222,10 +1235,11 @@ static inline std::string setupGiveBack(const Api* a, const Ctx &c, const bool s
 // The error of a read or write ("read", "write") that the GPU lacks the memory for, after the library freed its own
 // idle buffers (freed) and tried parts down to its smallest (smallest; false: a part that cannot be made smaller, or
 // memory for something other than a part): what the part needs more, what is free, and what gives memory back
-// (torch.cuda.empty_cache() left out while work is set aside in any context of the process (setAsideWhere): it gives
-// back every GPU's cache, a stuck GPU's too, and so waits for that work, which may never end; the sibling library
-// cpp-tiff measured it returning only when a kernel on the other GPU ended, 96 s later; and when that work is in c, the
-// call's own context (null: not known yet), no free is advised: every free of that GPU's memory waits for it).
+// (torch.cuda.empty_cache() left out while work is set aside in any context of the process (setAsideWhere), or any other
+// context is marked "cannot tell" (cannotTellCtxs): it gives back every GPU's cache, a stuck GPU's too, and so waits for
+// that work, which may never end; the sibling library cpp-tiff measured it returning only when a kernel on the other GPU
+// ended, 96 s later; and when that work is in c, the call's own context (null: not known yet), no free is advised: every
+// free of that GPU's memory waits for it).
 // several: a read of several regions. e.extra: the part of the need that is nvCOMP's start ("N MiB more needed (X MiB
 // of it for nvCOMP's start on this GPU)"). lent: the call had a GpuZarrScratch with keep false (in Python, a read into or a
 // write from PyTorch or CuPy memory, which the wrapper may run once more with memory from that library's allocator), and
@@ -1233,7 +1247,10 @@ static inline std::string setupGiveBack(const Api* a, const Ctx &c, const bool s
 // its setup)"; e.host, its pinned host memory: "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)".
 // scratched: the call passed lent memory (a GpuZarrScratch, keep or not): a setup's error then ends with setupGiveBack's
 // words, at most once a second in c. In a context marked "cannot tell", which frees nothing whatever other calls do,
-// keptWordsMarked in place of the words on other calls and gpu_release_buffers().
+// keptWordsMarked in place of the words on other calls and gpu_release_buffers(), and no free advised (no
+// torch.cuda.empty_cache(), free_all_blocks(), clearing gpuArrays, nor asking a lending allocator again: work the library
+// cannot ask about may run there, which any free or refusal on that GPU could wait for) but the words for work set aside
+// in the call's own context; nor the give-back's words (giveBackOpen, giveBackKinds, setupGiveBack).
 // (noMemoryText's words for a context marked "cannot tell": its buffers kept, see keepsBuffers; agreed with the sibling
 // library cpp-tiff, whose text says the same)
 static inline const char* keptWordsMarked(){
@@ -1244,6 +1261,7 @@ static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* w
                                        const bool smallest, const bool several, const bool lent = false, const uint64_t lentBytes = 0,
                                        const bool scratched = false){
     const bool read = !std::strcmp(what, "read");
+    const bool marked = c && keepsBuffers(*c);
     std::string t = std::string(CPPZARR_GPU_ERROR_PREFIX)+(e.host ? "Not enough pinned host memory for this " : "Not enough GPU memory for this ")+what+" ("+
                     (e.host ? std::string("cuMemHostAlloc, for its setup") : e.setup ? std::to_string(e.freeB >> 20)+" MiB of GPU memory free, for its setup"
                              : std::to_string((e.need+((1 << 20)-1)) >> 20)+" MiB more needed"+
@@ -1252,25 +1270,33 @@ static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* w
                                (smallest ? std::string(", for its smallest part") : std::string()))+
                     (lent && lentBytes ? ", "+std::to_string(lentBytes >> 20)+" MiB lent to it" : std::string())+"): ";
     t += freed ? "cpp-zarr freed its own kept GPU buffers first"
-               : c && keepsBuffers(*c) ? keptWordsMarked()
+               : marked ? keptWordsMarked()
                : "cpp-zarr could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() "
                  "frees them between calls)";
     if(e.host) return t+"; free host memory that other code holds or pins (pinned memory is also limited by the system's limit on "
                         "locked memory)";
-    if(lent) t += "; free GPU memory that other code holds (a caller that lends GPU memory to its calls, as the Python wrapper does from "
+    if(marked) t += "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there "
+                    "waits for it)";
+    else if(lent) t += "; free GPU memory that other code holds (a caller that lends GPU memory to its calls, as the Python wrapper does from "
                   "PyTorch's or CuPy's allocator, can ask that allocator again for what this call needed)";
-    else if(const int where = setAsideWhere(a, c)){
+    else{
+        // (a mark is never c's here: any mark counted is another context's, whose work the library cannot ask about.
+        // Its call gets the words for work set aside in another context, CuPy's free alone: PyTorch's empty_cache gives
+        // back every GPU's cache, and so would wait for that work. The count may briefly run above the marks: then the
+        // words are only more careful)
+        int where = setAsideWhere(a, c);
+        if(!where && a->cannotTellCtxs.load() > 0) where = 1;
         // (in the call's own context: every free of that GPU's memory waits for that work; in another: CuPy's free with
         // this GPU current does not, PyTorch's empty_cache, which gives back every GPU's cache, does)
         if(where == 2) t += "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there "
                             "waits for it)";
-        else t += "; free GPU memory that other code holds: memory cached by CuPy counts as used until "
+        else if(where) t += "; free GPU memory that other code holds: memory cached by CuPy counts as used until "
                   "cupy.get_default_memory_pool().free_all_blocks(), made with this GPU current, gives it back (PyTorch's cache cannot "
                   "be given back while another CUDA context's work is stuck: torch.cuda.empty_cache() would wait for it) (in MATLAB, "
                   "clear gpuArrays that are no longer needed)";
+        else t += "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
+                  "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
     }
-    else t += "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
-              "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
     if(read && several) t += ", or read fewer regions at a time";
     if(!read) t += ", or write on the CPU from a copy of the data in host memory";
     if(e.setup && c) t += setupGiveBack(a, *c, scratched);

@@ -1834,6 +1834,7 @@ else:
         holder = threading.Thread(target=hold_locks)
         holder.start()
         held.wait(10)
+        holding = held.is_set()
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', DeprecationWarning)
             pid = os.fork()
@@ -1850,9 +1851,9 @@ else:
         done.set()
         holder.join()
         _, status = os.waitpid(pid, 0)
-        good = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        good = holding and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
         print(f"a batch read in a child made by fork() while another thread held the batches' locks  {'OK' if good else 'FAIL'}"
-              + ('' if good else f" (child's status {status})"))
+              + ('' if good else f" (child's status {status}" + ('' if holding else ", the locks not held") + ")"))
         ok = ok and good
 
     # ... and such a child reads and writes with the threads num_threads gives it, or the process's default

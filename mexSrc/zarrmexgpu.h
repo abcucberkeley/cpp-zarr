@@ -31,6 +31,7 @@ static inline bool mexGpuCall(F f, std::string &err, const char* what, const cha
     catch(abi::__forced_unwind &){ throw; }
 #endif
     catch(const std::exception &e){ why = e.what(); err = std::string(CPPZARR_GPU_ERROR_PREFIX)+"The GPU "+what+" failed with an unexpected error ("+why+"): its work may still "+uses; }
+    catch(const std::string &s){ err = std::string(CPPZARR_GPU_ERROR_PREFIX)+"The GPU "+what+" failed with an unexpected error ("+s+"): its work may still "+uses; }
     catch(...){ err = std::string(CPPZARR_GPU_ERROR_PREFIX)+"The GPU "+what+" failed with an unexpected error: its work may still "+uses; }
     return true;
 }

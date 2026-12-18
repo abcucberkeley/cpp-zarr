@@ -140,7 +140,8 @@ std::string lentProfile(const GpuZarrScratch* scratch, const Lent &lent, const u
 // stream s, the GDS reads' own, which then finishes); registered with cuFile when cf is given, so
 // that GDS reads go straight into it. The buffer it outgrew goes to dev (see growDeviceLater, as for exact and
 // NoGpuMemory, and for a context c marked "cannot tell": then let go only once the new one is made, of at least twice
-// its size).
+// its size (grownBytesIn), so that those it outgrew there come to less than twice the largest need it grew for (or
+// 1 MiB)).
 void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const size_t keep, CUstream s,
               std::vector<uint64_t> &dev, const bool exact = false, const Ctx* c = nullptr){
     if(need <= sl.compBytes) return;
@@ -156,7 +157,7 @@ void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const
         sl.compRegistered = false;
     };
     if(sl.comp && !keep && !marked) release();
-    const size_t n = marked ? std::max<size_t>(grownBytes(need, exact), 2*sl.compBytes) : grownBytes(need, exact);
+    const size_t n = grownBytesIn(need, sl.compBytes, exact, marked ? c : nullptr);
     CUdeviceptr p = 0;
     const CUresult r = a->cuMemAlloc(&p, n);
     if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(n, freeGpuMemory(a));
@@ -216,7 +217,7 @@ void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size
         freed = freeOrKeep(a, cx, dev, host, nullptr, nullptr, true);
     }
     const size_t have[4] = {slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes};
-    checkGpuMemory(a, need, have, 4, tight, extra);
+    checkGpuMemory(a, need, have, 4, tight, extra, &cx);
     growComp(a, cf, slot, total, keep, cx.copyStream, dev, tight, &cx);
     growDeviceLater(a, slot.dec, slot.decBytes, dec, dev, tight, &cx);
     growDeviceLater(a, slot.work, slot.workBytes, work, dev, tight, &cx);

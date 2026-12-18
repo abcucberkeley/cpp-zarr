@@ -124,9 +124,9 @@ void gpuSetCufileLibrary(const std::string &path);
 // kernels and buffers went with it and makes new ones: nothing is to be freed then. Python's gpu_release_buffers() and MATLAB's clear of the GPU mex files (or clear mex) call
 // it; releaseBuffers (parallelwritezarr.h) frees the host buffers of CPU reads and writes. While the
 // work of a call that timed out may still run in a CUDA context, that context's buffers are left as they are (a free
-// there would wait for that work); the other contexts' are freed. So is a context marked "cannot tell" (a call there
-// ended saying its work may still run with none of it set aside, or an exception escaped it), until it is reset or
-// destroyed.
+// there would wait for that work); the other contexts' are freed. A context marked "cannot tell" (a call there ended
+// saying its work may still run with none of it set aside, or an exception escaped it) keeps its buffers too, until it
+// is reset or destroyed.
 void gpuReleaseBuffers();
 
 // For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's
@@ -251,8 +251,9 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 // 7. One block serves one call at a time. The layout inside it is the library's own and can change.
 // 8. Pinned host memory, streams and events stay the library's.
 // 9. A call given a GpuZarrScratch (keep or not) whose nvCOMP start in its context finds too little GPU memory beside
-//    its buffers, while no context of the process has a call's set-aside work, fails once for each part of nvCOMP and
-//    context with the sized error and these words after it: "; nvCOMP's zstd decompressor has not started on this GPU,
+//    its buffers, while no context of the process has a call's set-aside work (nor is any context marked "cannot tell",
+//    its own or another, see gpuReleaseBuffers), fails once for each part of nvCOMP and context with the sized error and
+//    these words after it: "; nvCOMP's zstd decompressor has not started on this GPU,
 //    and its start takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the
 //    device and calls once more (asked once for this GPU)" (the other decompressors and the zstd and lz4 compressors by
 //    their names, joined by " and "). The caller is expected to give the GPU memory its allocator caches back to the
@@ -260,9 +261,9 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    memory), as every other call does. Where the device has the start's room but not the call's buffers beside it, a
 //    call with keep false gets the sized error without those words: lending the call more is the answer. A call given
 //    a GpuZarrScratch whose setup (its streams and events, made at a slot's first use) finds no GPU memory, while no
-//    context has set-aside work, gets the setup's error with "; its setup takes memory from the GPU itself: a caller
-//    whose allocator caches GPU memory gives that back to the device and calls once more (asked at most once a second
-//    for this GPU)" after it, at most once a second for each context.
+//    context has set-aside work (nor is any context marked), gets the setup's error with "; its setup takes memory from
+//    the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and calls once more (asked
+//    at most once a second for this GPU)" after it, at most once a second for each context.
 struct GpuZarrScratch {
     void* base = nullptr;
     uint64_t bytes = 0;

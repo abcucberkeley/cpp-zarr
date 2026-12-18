@@ -308,10 +308,10 @@ still run (asked after each later call on that GPU, of any memory, and before le
 with none of its work set aside where the library can ask, which it does not expect, or from which an exception escaped
 once it had its context, keeps that GPU's answer "cannot tell", and that context's buffers, until that context is reset
 or destroyed; its later calls lent no room then grow and keep the library's own buffers there, as unlent calls do, and
-no call there lets them go, short of GPU memory or not: its error then says so), for PyTorch tensors and CuPy
-arrays (other GPU memory: for the life of the process), and keeps them for the life of the process when an interrupt
-(KeyboardInterrupt) comes as a read begins, before it can say how it ended; an interrupt once a read has ended cleanly
-keeps nothing).
+no call there lets them go, short of GPU memory or not: its error then says so, and advises no free, which there could
+wait for that work), for PyTorch tensors and CuPy arrays (other GPU memory: for the life of the process), and keeps them
+for the life of the process when an interrupt (KeyboardInterrupt) comes as a read begins, before it can say how it
+ended; an interrupt once a read has ended cleanly keeps nothing).
 That work runs on the library's own streams: a call queues nothing on the caller's stream but an event,
 so the caller's other work there goes on. (Measured on an A100: the driver runs the legacy default stream's
 work on one of its hardware channels, and after some sequences of first uses of streams, the caller's and the
@@ -537,7 +537,9 @@ holds. For a call of PyTorch or CuPy memory the error says what the Python wrapp
 and what it got, when it ran the call once more; for others, memory that PyTorch's or CuPy's allocator caches counts as used until
 `torch.cuda.empty_cache()` or `cupy.get_default_memory_pool().free_all_blocks()` gives it back (in MATLAB, clearing
 gpuArrays that are no longer needed), which the error says (while the work of a call that timed out may still run it
-leaves torch.cuda.empty_cache() out, and on that work's own GPU both: see "its work may still write into out" above);
+leaves torch.cuda.empty_cache() out, and on that work's own GPU both: see "its work may still write into out" above; the
+same for a CUDA context marked "cannot tell": in that context it advises no free, and in any other it leaves
+torch.cuda.empty_cache() out);
 `gpu=True` reads also need the output array's memory,
 which CuPy makes before the read. One failure on a nearly full device in a process whose GPU calls have not yet run
 (nothing warmed) still comes before these steps: "cuLaunchKernel: out of memory" at a first kernel launch; make a
@@ -561,18 +563,17 @@ hold it: what PyTorch's or CuPy's allocator caches does not count. A Python call
 library's buffers too) and finds it short has its allocators (PyTorch's caching allocator or CuPy's pool, the ones it
 borrows from) give what they cache on that GPU back to the device, and runs once more, where nvCOMP starts: once for
 each nvCOMP codec (its decompressor, its compressor), GPU and process, and never while a call's timed-out work may
-still run on any GPU of the process (cpp-zarr's, or the sibling library cpp-tiff's, whose wrapper says so: then the
-codec's work goes to the CPU). Here, and for a call's setup (below), cpp-zarr makes an allocator empty its cache
-on purpose (the run once more above can do so too, when the allocator refuses what the call needed): it asks for the
-device's whole memory, which the allocator refuses after emptying its cache
-on that GPU only (on an A100 0.04 s for PyTorch's with 1 GiB cached and 0.11 s for CuPy's with 512 MiB in its pool, 0.7 s
-for PyTorch's with 24 GiB; it waits
-for the GPU work under way on that GPU, not on others), and it counts as one more out-of-memory event in
-`torch.cuda.memory_stats()['num_ooms']` and runs the out-of-memory observers registered with PyTorch. Where memory that
-other code holds still leaves too little, the call does the codec's work on the CPU as above; where the device has the
-start's room but not the call's buffers beside it, the run once more lends it those (or, when its allocators have
-none to give, borrows nothing, as with `CPPZARR_GPU_LEND=0`: where only nvCOMP's start lacks room, that codec's work on
-the CPU, and the sized error where the buffers do not fit alone).
+still run on any GPU of the process (cpp-zarr's, or the sibling library cpp-tiff's, whose wrapper says so), nor while
+any CUDA context of the process is marked "cannot tell" (above): then the codec's work goes to the CPU. Here, and for a
+call's setup (below), cpp-zarr makes an allocator empty its cache on purpose (the run once more above can do so too,
+when the allocator refuses what the call needed): it asks for the device's whole memory, which the allocator refuses
+after emptying its cache on that GPU only (on an A100 0.04 s for PyTorch's with 1 GiB cached and 0.11 s for CuPy's with
+512 MiB in its pool, 0.7 s for PyTorch's with 24 GiB; it waits for the GPU work under way on that GPU, not on others),
+and it counts as one more out-of-memory event in `torch.cuda.memory_stats()['num_ooms']` and runs the out-of-memory
+observers registered with PyTorch. Where memory that other code holds still leaves too little, the call does the codec's
+work on the CPU as above; where the device has the start's room but not the call's buffers beside it, the run once more
+lends it those (or, when its allocators have none to give, borrows nothing, as with `CPPZARR_GPU_LEND=0`: where only
+nvCOMP's start lacks room, that codec's work on the CPU, and the sized error where the buffers do not fit alone).
 `CPPZARR_GPU_LEND=0` turns this off with borrowing; C++ callers that lend no memory and the MATLAB functions take the
 CPU route. The same give-back is made for a call whose setup (the streams and events a slot makes at its first use) finds no GPU memory, at most once a
 second for each GPU, as with CPPZARR_GPU_LEND=0 the library would have freed its own buffers for it. A C++ caller that

@@ -63,9 +63,11 @@
 //      call's need each time), and the slots' bytes the same from the third call on
 //   M2 X marked: a zstd read warms a slot, the device is filled to 4 MiB free, a read of one 320^3 chunk (which cannot
 //      be cut) fails with the sized error, whose words say that X keeps its buffers (not other calls, not
-//      gpu_release_buffers()), and the warm read is right again, the slots' bytes and the free memory as they were; the
-//      same for writes (before marked contexts kept them, the failed call let the slots' buffers go into X's list for good, and the next
-//      call found no room for new ones)
+//      gpu_release_buffers()) and that what PyTorch or CuPy cache cannot be given back until that work ends, with no
+//      free advised (no empty_cache(), free_all_blocks() or clearing gpuArrays), and the warm read is right again, the
+//      slots' bytes and the free memory as they were; the same for writes (before marked contexts kept them, the failed
+//      call let the slots' buffers go into X's list for good, and the next call found no room for new ones). Without
+//      nvCOMP the one-chunk call may work (its chunk decoded on the host); one that fails has those words too
 //   M3 X marked: 6 reads of rising size (12 to 32 MiB decoded): the buffers the slots outgrew, kept in X's list, come to
 //      no more than the slots' bytes at the end (the grows doubling, see growDeviceLater)
 // M1 to M3 also run without nvCOMP (not strict). The mark lasts until X is destroyed: each case's process ends instead
@@ -744,7 +746,8 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         toDevice(SX, srcOne, vOne.data(), bOne);
         ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
         markCannotTell(A, context(A, SX));
-        const bool nv = haveNvcomp();
+        // (whether nvCOMP is in use, asked after the warm calls have loaded it: asked before them, with nothing loaded
+        // yet, it said no and the words were not checked)
         auto sized = [&](const uint8_t rr, const std::string &e, const char* what){
             return rr && e.rfind(std::string("GPU: Not enough GPU memory for this ")+what+" (", 0) == 0;
         };
@@ -752,9 +755,15 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         // keptWordsMarked in src/gpu/gpucommon.h says them)
         const std::string keptWords = "cpp-zarr keeps its own GPU buffers in this CUDA context, where work it cannot ask about may still "
                                       "run (a free there would wait for it), until the context is reset or destroyed";
+        // (and no free advised there, a free on X's GPU may wait for that work: the words for work set aside in the
+        // call's own context, none of the frees noMemoryText advises elsewhere)
+        const std::string ownWords = "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free "
+                                     "there waits for it)";
         auto marked = [&](const std::string &e){
             return e.find(keptWords) != std::string::npos && e.find("gpu_release_buffers") == std::string::npos &&
-                   e.find("other GPU reads or writes were under way") == std::string::npos;
+                   e.find("other GPU reads or writes were under way") == std::string::npos && e.find(ownWords) != std::string::npos &&
+                   e.find("empty_cache") == std::string::npos && e.find("free_all_blocks") == std::string::npos &&
+                   e.find("clear gpuArrays") == std::string::npos && e.find("ask that allocator again") == std::string::npos;
         };
         // A read: one of the zstd array (8 chunks of 128^3) warms the slot; the device filled; the one-chunk read fails
         // with the sized error (with nvCOMP; without, its chunk decoded on the host may fit); the first read again is
@@ -770,11 +779,12 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
         const bool againR = !r && holdsX(out, vBig);
         const uint64_t s2 = slotBytes(context(A, SX)), f2 = freeNow();
-        const bool bigR = nv ? sized(rb, eb, "read") && marked(eb) : true;
+        const bool nvR = haveNvcomp();
+        const bool bigR = (nvR ? rb != 0 : true) && (!rb || (sized(rb, eb, "read") && marked(eb)));
         check(warmR && bigR && againR && s1 == s0 && s2 == s0 && f2+2*mbB >= f0,
-              tag+": X marked, filled to "+mib(f0)+" free: a one-chunk read "+(rb ? "failed" : "worked")+(bigR ? "" : " (not the marked sized error)")+
+              tag+": X marked"+(nvR ? "" : " (no nvCOMP)")+", filled to "+mib(f0)+" free: a one-chunk read "+(rb ? "failed" : "worked")+(bigR ? "" : " (not the marked sized error)")+
               ", then the warm read "+(againR ? "right" : "FAILED: "+err.substr(0, 160))+"; slots' MiB "+mib(s0)+" / "+mib(s1)+" / "+mib(s2)+
-              ", free "+mib(f0)+" / "+mib(f1)+" / "+mib(f2)+(rb ? "; "+eb.substr(0, 400) : std::string()));
+              ", free "+mib(f0)+" / "+mib(f1)+" / "+mib(f2)+(rb ? "; "+eb.substr(0, 700) : std::string()));
         freeFill();
         // A write: the same, a zstd write of the 256^3 data (128^3 chunks) warming the write slots, then a write of the
         // one-chunk data
@@ -790,11 +800,12 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         const uint64_t t2 = slotBytes(context(A, SX)), g2 = freeNow();
         freeFill();
         const bool againW = !r && cpuReadsAs(wp, sBig, vBig);
-        const bool bigW = nv ? sized(rw, ew, "write") && marked(ew) : true;
+        const bool nvW = haveNvcomp();
+        const bool bigW = (nvW ? rw != 0 : true) && (!rw || (sized(rw, ew, "write") && marked(ew)));
         check(warmW && bigW && againW && t1 == t0 && t2 == t0 && g2+2*mbB >= g0,
-              tag+": X marked, filled to "+mib(g0)+" free: a one-chunk write "+(rw ? "failed" : "worked")+(bigW ? "" : " (not the marked sized error)")+
+              tag+": X marked"+(nvW ? "" : " (no nvCOMP)")+", filled to "+mib(g0)+" free: a one-chunk write "+(rw ? "failed" : "worked")+(bigW ? "" : " (not the marked sized error)")+
               ", then the warm write "+(againW ? "right" : "FAILED: "+err.substr(0, 160))+"; slots' MiB "+mib(t0)+" / "+mib(t1)+" / "+mib(t2)+
-              ", free "+mib(g0)+" / "+mib(g1)+" / "+mib(g2)+(rw ? "; "+ew.substr(0, 400) : std::string()));
+              ", free "+mib(g0)+" / "+mib(g1)+" / "+mib(g2)+(rw ? "; "+ew.substr(0, 700) : std::string()));
         std::error_code ec;
         fs::remove_all(wp, ec);
         fs::remove_all(wq, ec);
