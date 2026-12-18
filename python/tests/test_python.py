@@ -2891,6 +2891,10 @@ def k6():
             not wr._kept_after_lost_work and not kept_of() and d not in wr._lend_lost}
 k_check('K6 the GPU found clear at admit: the kept block goes back and the call is lent it at once', k6)
 def k7():
+    # (no os.fork on Windows: skipped there before its lost call, which would leave GPU 6 paused and its block kept for
+    # the cases after it)
+    if not hasattr(os, 'fork'):
+        return {'skipped': 'no os.fork', 'ok': True}
     reset(10 * NEED)
     d = 6
     run_k(T(d), blk_call('warm'))
