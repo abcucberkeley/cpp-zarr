@@ -131,7 +131,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // gpuReadZarr returns)
     std::vector<GpuRegion> regions{{&Zarr, startCoords, endCoords, mxGPUGetData(out)}};
     std::string err;
-    if(gpuReadZarr(regions, false, nullptr, 0, err, true)){
+    if(mexGpuCall([&](){ return gpuReadZarr(regions, false, nullptr, 0, err, true) != 0; }, err, "read", "write into out")){
         // (an error after which the read's GPU work may still write into out, see gpureadzarr.h: out is kept,
         // never destroyed, and this MEX file locked, so that MATLAB never hands its memory on while that work may
         // still write there)

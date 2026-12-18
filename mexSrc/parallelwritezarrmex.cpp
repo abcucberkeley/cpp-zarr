@@ -386,8 +386,10 @@ void mexFunction(int nlhs, mxArray *plhs[],
         std::vector<uint64_t> inStrides(nDims);
         uint64_t acc = 1;
         for(uint64_t d = 0; d < nDims; d++){ inStrides[d] = acc; acc *= iDims[d]; }
-        err = gpuWriteZarr(Zarr, mxGPUGetDataReadOnly(gpuData.g), startCoords, endCoords, writeShape, inStrides, outBytes*8, useUuid, crop,
-                           sparse, nullptr);
+        std::string escaped;
+        err = mexGpuCall([&](){ return gpuWriteZarr(Zarr, mxGPUGetDataReadOnly(gpuData.g), startCoords, endCoords, writeShape, inStrides,
+                                                    outBytes*8, useUuid, crop, sparse, nullptr) != 0; }, escaped, "write", "read the data");
+        if(!escaped.empty()) Zarr.set_errString(escaped);
     }
 #else
     void* zarrArr = zarrC ? zarrC : mxGetData(prhs[1]);

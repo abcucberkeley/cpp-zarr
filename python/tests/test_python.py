@@ -1815,6 +1815,46 @@ else:
               + ('' if good else f" (child's status {status})"))
         ok = ok and good
 
+    # A child made by fork() while another thread held the batches' locks (their pools' and their trials') reads a batch:
+    # its locks are new (a held one would make its first batch wait for good)
+    if hasattr(os, 'fork'):
+        import signal
+        import threading
+        import warnings
+        from cppzarr import cppzarrwrappers as czw
+        fb = os.path.join(tmp, "fork_batch.zarr")
+        bd = np.arange(16 * 32 * 32, dtype=np.uint16).reshape(16, 32, 32)
+        cppzarr.write_zarr(fb, bd, chunks=[8, 16, 16])
+        held, done = threading.Event(), threading.Event()
+
+        def hold_locks():
+            with czw._pools_lock, czw._trials_lock:
+                held.set()
+                done.wait(60)
+        holder = threading.Thread(target=hold_locks)
+        holder.start()
+        held.wait(10)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            code = 3
+            try:
+                signal.alarm(30)
+                got = cppzarr.read_zarr_batch([(fb, [0, 0, 0], [8, 32, 32]), (fb, [8, 0, 0], [16, 32, 32])], num_threads=2)
+                czw._extras_allowed(2)
+                code = 0 if np.array_equal(np.concatenate(got), bd) else 1
+            except BaseException:
+                code = 2
+            os._exit(code)
+        done.set()
+        holder.join()
+        _, status = os.waitpid(pid, 0)
+        good = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        print(f"a batch read in a child made by fork() while another thread held the batches' locks  {'OK' if good else 'FAIL'}"
+              + ('' if good else f" (child's status {status})"))
+        ok = ok and good
+
     # ... and such a child reads and writes with the threads num_threads gives it, or the process's default
     # (here OMP_NUM_THREADS=3), as a process that did not fork does: the child's thread for the forking thread's
     # parallel regions takes on what that thread's own regions would run with, and calls of one thread stay on

@@ -2521,6 +2521,18 @@ _trials = {}
 _trials_lock = threading.Lock()
 
 
+def _batch_forked():
+    # (a forked child has none of the parent's other threads: a lock that one of them held as the process forked would stay
+    # held in the child, whose first batch would wait for it for good; new ones, as for _lend_lock)
+    global _pools_lock, _trials_lock
+    _pools_lock = threading.Lock()
+    _trials_lock = threading.Lock()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_batch_forked)
+
+
 def _extras_allowed(size):
     # Whether a batch of size requests may run more readers than threads (see _trials)
     with _trials_lock:
