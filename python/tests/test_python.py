@@ -3601,7 +3601,9 @@ def worker(i):
 t0 = time.monotonic()
 th = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
 [t.start() for t in th]; [t.join(120) for t in th]
-alive = sum(t.is_alive() for t in th)
+# (a list, not a generator expression: on free-threaded Pythons a generator expression's function at module level is
+# freed only by the collector, which gc.collect() below would count)
+alive = sum([t.is_alive() for t in th])
 del th
 t = wr._lend_turn(0)
 unreachable = gc.collect()
