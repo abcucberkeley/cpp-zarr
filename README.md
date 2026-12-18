@@ -519,8 +519,11 @@ On one GPU, two calls short of memory go one after the other, and new calls wait
 CPPZARR_GPU_PROFILE=1 says how long a call waited there). A call that borrows and fails so, a small call kept on the
 library's buffers among them, is run once more in its turn: it waits at the head of the line until no other
 borrowing call is under way on that GPU, asks the allocators it borrows from for as much memory as it needed, and
-runs with it, or with none, the line held: the allocator hands over what it caches (other calls' borrowed memory
-among it), and gives back to the device what it caches when it must refuse. A call that borrows whose setup (the
+runs with it, the line held: the allocator hands over what it caches (other calls' borrowed memory
+among it), and gives back to the device what it caches when it must refuse; given none, it runs with none. Where the
+error counted nvCOMP's start ("N MiB of it for nvCOMP's start", below) and it gets none, it runs borrowing nothing, as
+with `CPPZARR_GPU_LEND=0`: where only nvCOMP's start lacks room, that codec's work on the CPU, and the sized error where
+the buffers do not fit alone; the library then keeps its own buffers after the call, as such calls do. A call that borrows whose setup (the
 streams and events a slot makes at its first use) finds no GPU memory is first made again after its allocators gave
 what they cache on that GPU back to the device, at most once a second for each GPU (see nvCOMP's start, below).
 Then it fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
@@ -566,9 +569,11 @@ for PyTorch's with 24 GiB; it waits
 for the GPU work under way on that GPU, not on others), and it counts as one more out-of-memory event in
 `torch.cuda.memory_stats()['num_ooms']` and runs the out-of-memory observers registered with PyTorch. Where memory that
 other code holds still leaves too little, the call does the codec's work on the CPU as above; where the device has the
-start's room but not the call's buffers beside it, the run once more lends it those. `CPPZARR_GPU_LEND=0` turns this
-off with borrowing; C++ callers that lend no memory and the MATLAB functions take the CPU route. The same give-back is
-made for a call whose setup (the streams and events a slot makes at its first use) finds no GPU memory, at most once a
+start's room but not the call's buffers beside it, the run once more lends it those (or, when its allocators have
+none to give, borrows nothing, as with `CPPZARR_GPU_LEND=0`: where only nvCOMP's start lacks room, that codec's work on
+the CPU, and the sized error where the buffers do not fit alone).
+`CPPZARR_GPU_LEND=0` turns this off with borrowing; C++ callers that lend no memory and the MATLAB functions take the
+CPU route. The same give-back is made for a call whose setup (the streams and events a slot makes at its first use) finds no GPU memory, at most once a
 second for each GPU, as with CPPZARR_GPU_LEND=0 the library would have freed its own buffers for it. A C++ caller that
 passes lent memory (`GpuZarrScratch`) gets the request as an error, once a codec and GPU (a setup's: once a second):
 see `gpureadzarr.h`. (A call that borrows, with that room free but not its buffers'

@@ -1051,9 +1051,11 @@ def _lend_sizes(n, below=None):
 # buffers, its turn among the context's calls) has all the room there is. A call that still fails "Not enough GPU
 # memory" with no work left running (a small call kept on the slots among them) runs once more: it waits at the head of
 # the line until no other lent call is under way, asks each of its allocators for what it needed whole (a refusal gives
-# that allocator's cache back to the GPU), and runs with that block or with none, the line held. The give-back: a call
-# the library asks, by its sized error and the words _GIVE_BACK (nvCOMP's start in its context short of GPU memory: once
-# a part of nvCOMP and context; a setup short of it: once a second and context), to give its allocators' caches back is
+# that allocator's cache back to the GPU), and runs with that block or with none, the line held; given none where the
+# error named nvCOMP's start (_START_SHORT), it runs lending nothing (lend -1, as CPPZARR_GPU_LEND=0 makes it: where
+# only nvCOMP's start lacks room, that codec's work on the CPU). The give-back: a call the library asks, by its sized error and the words _GIVE_BACK (nvCOMP's start in its context short
+# of GPU memory: once a part of nvCOMP and context; a setup short of it: once a second and context), to give its
+# allocators' caches back is
 # made again at once, every time, outside its run once more and never seen by its caller: when no GPU of the process is
 # paused after lost work and the give-back was not made before for that GPU and part (a setup: not in the last second
 # on that GPU), it first waits at the head of the line until no other lent call is under way and asks each allocator of
@@ -1637,9 +1639,10 @@ class _Lend:
         # After "Not enough GPU memory" with no work left running: the call's block given back, its turn waited for at
         # the head of the line until no other lent call is under way, then what it needed asked for whole of each of
         # its allocators (a refusal gives that allocator's cache back to the GPU, where the library's own buffers can
-        # use it); it runs once more with that block or with none, the line held to its end. give_back (the generation of
-        # losses when the give-back was decided): before that, at the head of the line, each allocator gives its cache
-        # on that GPU back to the device (caches_back), unless work was lost meanwhile (see "the line", above)
+        # use it); it runs once more with that block or with none, the line held to its end (given none after an error
+        # that named nvCOMP's start, _lent_call runs it lending nothing, lend -1, as CPPZARR_GPU_LEND=0 does). give_back (the generation of losses when the give-back was
+        # decided): before that, at the head of the line, each allocator gives its cache on that GPU back to the device
+        # (caches_back), unless work was lost meanwhile (see "the line", above)
         self.give()
         self.mode, self.asked, self.give_back = 0, [], give_back
         t = self.turn
@@ -1796,8 +1799,8 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
     # outcome is not known (see _lend_called) keeps its block for the life of the process; after an error that says its
     # work may still run, until the library says its GPU is clear (_lend_clear). Either way its GPU is paused
     # (_lend_lose), in the finally: also when an exception (an interrupt) was raised as the binding returned such an
-    # outcome. A call that ended otherwise, while its GPU has a pause or kept entries, asks whether it is clear
-    # (_lend_done), in the finally
+    # outcome; so is a run once more that lent nothing (lend -1). A call that ended otherwise, while its GPU has a pause or kept
+    # entries, asks whether it is clear (_lend_done), in the finally
     state = [False, False]
     lend = None
     try:
@@ -1820,12 +1823,27 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
             # slots is lent this time)
             if _lend_lost or _lend_kept:
                 _lend_done(mem, lend.device)
+            start_short = _START_SHORT in err
             lend.again(needed)
+            unlent = start_short and lend.bytes < max(int(needed), 1)
+            if unlent:
+                # (nvCOMP's start in the call's context short of GPU memory beside its buffers, and no block, or less than
+                # it needed: the run once more lends nothing at all (lend -1), as CPPZARR_GPU_LEND=0 makes it, its block
+                # (if any) given back first. A lent call with no block would get the sized error again (GpuZarrScratch's
+                # item 9 in gpureadzarr.h); the library's rules for a call that lends nothing decide instead: where only
+                # nvCOMP's start lacks room, that codec's work on the CPU (with CPPZARR_GPU_STRICT=1 the strict error),
+                # the sized error where the buffers do not fit alone. The library then keeps its own buffers after the
+                # call, as with CPPZARR_GPU_LEND=0. Any other shortfall runs once more lent as before, with no block:
+                # its buffers freed at its end)
+                lend.give()
+                lend.mode = -1
             err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
             lend.learn(needed)
             err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
             err, needed = _lend_give_back(call, lend, mem, err, needed, state)
-            if err and lend.mode >= 0:
+            # (what was asked of the allocators, also when it then ran lending nothing; not after a block the library
+            # refused, _lend_refused_scratch)
+            if err and (lend.mode >= 0 or unlent):
                 err += lend.note()
         if err:
             raise _LibraryError(err)
@@ -1853,6 +1871,9 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
 # or its setup: see GpuZarrScratch's item 9 in gpureadzarr.h; the sibling library cpp-tiff's words), and their parts of
 # nvCOMP ("zstd decompressor", "lz4 compressor", ..., joined by " and "; none for a setup)
 _GIVE_BACK = 'gives that back to the device and calls once more'
+# The library's words in a sized error whose shortfall counts nvCOMP's start in the call's context ("(N MiB more needed (X
+# MiB of it for nvCOMP's start on this GPU)"): a run once more given no block then lends nothing (see _lent_call)
+_START_SHORT = " of it for nvCOMP's start"
 _GIVE_BACK_KINDS = re.compile(r"; nvCOMP's ([a-z0-9 ]+) has not started on this GPU")
 
 

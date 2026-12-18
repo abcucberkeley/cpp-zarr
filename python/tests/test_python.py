@@ -1973,6 +1973,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_write(tmp, rng, libs)
         ok = ok and test_gpu_nvcomp(tmp, rng, libs)
         ok = ok and test_gpu_nvcomp_start(tmp, libs)
+        ok = ok and test_gpu_nvcomp_start_unlent(tmp, libs)
         ok = ok and test_gpu_memory(tmp, libs)
         ok = ok and test_gpu_lending(tmp, libs)
         ok = ok and test_gpu_lending_pressure(tmp, libs)
@@ -1995,8 +1996,10 @@ def test_lend_line(tmp, libs=None):
     and of the library call (a sleep). Checked: calls that find no room wait in order of arrival and take nothing while a
     call waits, never more blocks out than fit (reads and writes in one line); a call alone and refused takes the biggest
     smaller block and holds the line to its end; the run once more after "Not enough GPU memory" is two library calls, the
-    second with the line held; the limit of a wait (CPPZARR_GPU_TIMEOUT=0: 30 s, never none; a short one: the call goes
-    on); a refusal not asked again at once; after a wait, the call's own checks run again and their error is raised; the
+    second with the line held, and lent nothing (lend -1) when its allocator refused what the call needed after an error
+    that counted nvCOMP's start (else lent with no block, as before); the limit of
+    a wait (CPPZARR_GPU_TIMEOUT=0: 30 s, never none; a short one: the call goes on); a refusal not asked again at once;
+    after a wait, the call's own checks run again and their error is raised; the
     pause after an error that says work may still run is per GPU, and work lost while a call waits makes it ask no
     allocator for anything once it has its turn; a call whose outcome is not known (KeyboardInterrupt
     after its library call) keeps its block, and a read's outs and a write's data are kept then; a call whose give()
@@ -2189,6 +2192,47 @@ tb = threading.Thread(target=lent, args=('beside', T()), kwargs={'hold': 0.01});
 ta.join(30); tb.join(30)
 res['again'] = {'runs': ra.get('r'), 'blocks': starts(), 'ok': ra.get('r') == (2, '') and starts('again')[1][1] == 2 * NEED >> 20 and
                 at('start', 'beside') >= at('end', 'again', 2)}
+# 4b. after a sized error that counts nvCOMP's start, a run once more whose allocator refuses what the call needed is
+# made lending nothing (lend -1, ptr 0, bytes 0: as CPPZARR_GPU_LEND=0 makes it, where the library takes the CPU route for
+# a codec whose start alone is short), and its error still says what was asked of the allocators; given its block, it
+# runs lent as before (lend 0 with that block); after a sized error that does not, refused, it runs lent with no block
+# (lend 0, ptr 0), as before
+def mode_call(fails_again, start=True):
+    seen = []
+    def call(mode, ptr, nbytes, holder=None):
+        if holder is not None:
+            holder.append(None)
+        seen.append((mode, ptr, nbytes >> 20))
+        if len(seen) == 1 or fails_again:
+            r = (('GPU: Not enough GPU memory for this read (209 MiB more needed (9 MiB of it for nvCOMP\'s start on this GPU), '
+                  '201 MiB free, for its smallest part): x') if start else
+                 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', 2 * NEED, 0)
+        else:
+            r = ('', 0 if mode < 0 else 2 * NEED, 0)
+        if holder is not None:
+            holder.append(False)
+            holder.append(r)
+        return r
+    call.seen = seen
+    return call
+unlent = {}
+for tag, b, fails_again, start in (('refused', 0, False, True), ('refused, fails again', 0, True, True),
+                                   ('given', 10 * NEED, False, True), ('refused, no start', 0, False, False)):
+    reset(b)
+    c = mode_call(fails_again, start)
+    try:
+        wr._lent_call(c, T(), 'r', 5 * MiB, 0, **started_now())
+        e = ''
+    except Exception as x:
+        e = str(x)
+    unlent[tag] = [c.seen, e[-150:]]
+again2 = unlent['refused, fails again']
+res['unlent once more'] = {'got': unlent, 'ok': unlent['refused'] == [[(0, 0, 0), (-1, 0, 0)], ''] and
+                           again2[0] == [(0, 0, 0), (-1, 0, 0)] and 'having refused 200 MiB' in again2[1] and
+                           again2[1].endswith('lent no GPU memory') and len(unlent['given'][0]) == 2 and
+                           unlent['given'][0][1][0] == 0 and unlent['given'][0][1][1] != 0 and
+                           unlent['given'][0][1][2] == 2 * NEED >> 20 and unlent['given'][1] == '' and
+                           unlent['refused, no start'] == [[(0, 0, 0), (0, 0, 0)], ''] and used['torch'] == 0}
 # 5. the limit: CPPZARR_GPU_TIMEOUT=0 waits at most 30 s (a read), 30 s and 1 s per 50 MB (a write); a short limit: the call goes on without its turn
 os.environ['CPPZARR_GPU_TIMEOUT'] = '0'
 lim0 = (wr._lend_wait_seconds('r', 0), wr._lend_wait_seconds('w', 500e6))
@@ -6141,6 +6185,149 @@ os._exit(0)
                   f"{r['gave back']}  {'OK' if ok else 'FAIL'}")
         good = good and ok
     print(f"nvCOMP start beside full caches  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_nvcomp_start_unlent(tmp, libs):
+    """A process's first zstd read, and first lz4 write, of a PyTorch tensor and of a CuPy array, with the allocator's
+    cache empty and the GPU held by memory neither allocator caches (cuMemAlloc), at a few levels of free memory where
+    the device can hold nvCOMP's start but not the call's buffers beside it, and the allocator cannot give the wrapper
+    what the call needs (Linux, nvCOMP, PyTorch; each call a child process of its own, so that nvCOMP has not started in
+    the context). The wrapper's run once more, given no block, used to call the library as a lending caller again,
+    which got the sized error again (GpuError), while the same call with CPPZARR_GPU_LEND=0 was right, the codec's work
+    on the CPU (an A100, free memory measured after the fill: reads at 137.9 MiB (a tensor) and 137.9 and 139.9 MiB (a CuPy
+    array), the read needing 135; writes at 21.9 to 29.9 MiB, the write's part needing 17 MiB and nvCOMP's start 16
+    more). It now runs lending nothing. Checked: at each level, lent and with
+    CPPZARR_GPU_LEND=0, the two arms end the same way (right on the host with the stderr note, or right, or the sized
+    error), not strict and with CPPZARR_GPU_STRICT=1 (the strict text), and every right call gives the values. Levels:
+    reads, the need measured by a lent read at ease plus 2, 4 and 6 MiB; writes, the part's buffers (from the strict text
+    of a write with CPPZARR_GPU_LEND=0 with 20 MiB free, or 24 or 28) plus 3, 7 and 11 MiB. These are fill targets: the
+    fill leaves up to 2 MiB more free (137.9 to 141.9 MiB and 21.9 to 29.9 MiB measured on an A100)."""
+    if not sys.platform.startswith('linux') or cppzarr.gpu_nvcomp_version()[0] is None or 'torch' not in libs:
+        why = 'not Linux' if not sys.platform.startswith('linux') else 'no nvCOMP' if cppzarr.gpu_nvcomp_version()[0] is None else 'no PyTorch'
+        print(f'nvCOMP start, the run once more lending nothing  skipped ({why})')
+        return True
+    shape = (256, 256, 256)
+    a = ((np.arange(int(np.prod(shape)), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
+    path = os.path.join(tmp, 'gpu_unlent_zstd.zarr')
+    cppzarr.write_zarr(path, a, chunks=[128] * 3, cname='zstd', clevel=1, order='C')
+    code = r"""
+import ctypes, json, os, sys
+import numpy as np, cppzarr
+from cppzarr import cppzarrwrappers as wr
+lib, level, path, op = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+MiB = 1 << 20
+shape = (256, 256, 256)
+want = ((np.arange(int(np.prod(shape)), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(shape)
+res = {}
+if lib == 'torch':
+    import torch
+    out = torch.empty(shape, dtype=torch.uint16, device='cuda:0') if op == 'read' else torch.from_numpy(want).cuda()
+    torch.cuda.synchronize(0)
+    torch.cuda.empty_cache()
+    def free_now():
+        torch.cuda.synchronize(0)
+        return torch.cuda.mem_get_info(0)[0]
+    back = lambda: out.cpu().numpy()
+    cached = lambda: torch.cuda.memory_reserved(0) - torch.cuda.memory_allocated(0)
+else:
+    import cupy
+    out = cupy.empty(shape, cupy.uint16) if op == 'read' else cupy.asarray(want)
+    cupy.cuda.Device(0).synchronize()
+    pool = cupy.get_default_memory_pool()
+    pool.free_all_blocks()
+    free_now = lambda: cupy.cuda.Device(0).mem_info[0]
+    back = lambda: cupy.asnumpy(out)
+    cached = lambda: pool.total_bytes() - pool.used_bytes()
+# (the fill: raw allocations of the primary context, which neither allocator caches nor can give back)
+cu = ctypes.CDLL('libcuda.so.1')
+held = []
+if level != 'measure':
+    for step in [1 << k for k in range(34, 20, -1)]:
+        while free_now() - step >= int(level) * MiB:
+            p = ctypes.c_uint64()
+            if cu.cuMemAlloc_v2(ctypes.byref(p), ctypes.c_size_t(step)):
+                break
+            held.append(p.value)
+    res['free'] = round(free_now() / MiB, 1)
+    res['cached'] = cached() >> 20
+sys.stderr.write('MARK\n')
+sys.stderr.flush()
+try:
+    if op == 'read':
+        cppzarr.read_zarr(path, out=out)
+        res['got'] = 'right' if np.array_equal(back(), want) else 'WRONG'
+    else:
+        w = os.path.join(os.path.dirname(path), f'gpu_unlent_w_{os.getpid()}.zarr')
+        cppzarr.write_zarr(w, out, chunks=[128] * 3, cname='lz4', clevel=1, order='C')
+        res['got'] = 'right' if np.array_equal(cppzarr.read_zarr(w), want) else 'WRONG'
+except Exception as e:
+    res['got'] = f'{type(e).__name__}: {e}'
+res['need'] = max([max(h[1], h[2]) for h in wr._lend_hints.values()] or [0]) >> 20
+for p in held:
+    cu.cuMemFree_v2(ctypes.c_uint64(p))
+print(json.dumps(res), flush=True)
+os._exit(0)
+"""
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_STRICT', 'CPPZARR_GPU_LEND', 'CPPZARR_GPU_PROFILE')}
+    said = 'cpp-zarr: nvCOMP is not available'
+
+    def child(lib, level, more, op='read'):
+        e = dict(env)
+        e.update(more)
+        try:
+            c = subprocess.run([sys.executable, '-c', code, lib, str(level), path, op], env=e, capture_output=True, text=True, timeout=300)
+            r = json.loads(c.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError, subprocess.TimeoutExpired) as x:
+            return {'got': f'the child failed ({type(x).__name__})', 'kind': 'failed'}
+        g = r['got']
+        noted = said in c.stderr.partition('MARK\n')[2]
+        r['kind'] = ('right on the host' if g == 'right' and noted else 'right' if g == 'right' else
+                     'strict' if 'CPPZARR_GPU_STRICT is set' in g and 'nvCOMP is not available' in g else
+                     'sized' if 'Not enough GPU memory' in g else 'other')
+        return r
+
+    m = child('torch', 'measure', {})
+    need = m.get('need', 0)
+    if m.get('got') != 'right' or not need:
+        print(f"  a lent read at ease to measure its need: {m.get('got', '')[:200]} (need {need} MiB)  FAIL")
+        print('nvCOMP start, the run once more lending nothing  FAIL')
+        return False
+    # (a write's part: the strict text of a first lz4 write with CPPZARR_GPU_LEND=0 where the device holds nvCOMP's start
+    # (16 MiB) and not the part's buffers beside it: their need together less the start's)
+    sized, w = None, {}
+    for level in (20, 24, 28):
+        w = child('torch', level, {'CPPZARR_GPU_STRICT': '1', 'CPPZARR_GPU_LEND': '0'}, 'write')
+        sized = re.search(r"MiB free of the (\d+) MiB they need together, (\d+) MiB of it for nvCOMP", w.get('got', ''))
+        if sized:
+            break
+    if not sized:
+        print(f"  a first lz4 write with CPPZARR_GPU_LEND=0 and {w.get('free')} MiB free to measure its part's buffers: "
+              f"{w.get('got', '')[:200]}  FAIL")
+        print('nvCOMP start, the run once more lending nothing  FAIL')
+        return False
+    part = int(sized.group(1)) - int(sized.group(2))
+    good, hosts = True, 0
+    for op, levels in (('read', (need + 2, need + 4, need + 6)), ('write', (part + 3, part + 7, part + 11))):
+        for lib in ('torch', 'cupy'):
+            if lib not in libs:
+                print(f'  (no CuPy: its {op}s skipped)')
+                continue
+            for strict in (False, True):
+                for level in levels:
+                    more = {'CPPZARR_GPU_STRICT': '1'} if strict else {}
+                    lent = child(lib, level, more, op)
+                    off = child(lib, level, dict(more, CPPZARR_GPU_LEND='0'), op)
+                    ok = lent['kind'] == off['kind'] and lent['kind'] in (('strict', 'sized', 'right') if strict else
+                                                                         ('right on the host', 'right', 'sized'))
+                    hosts += lent['kind'] == 'right on the host'
+                    good = good and ok
+                    print(f"  {op} {lib}{' strict' if strict else ''} at {level} MiB (lent {lent.get('free')}, CPPZARR_GPU_LEND=0 "
+                          f"{off.get('free')} MiB free, cached {lent.get('cached')}/{off.get('cached')}): lent {lent['kind']}"
+                          f"{'' if lent['kind'] in ('right', 'right on the host') else ' (' + lent['got'][:160] + ')'}, "
+                          f"CPPZARR_GPU_LEND=0 {off['kind']}  {'OK' if ok else 'FAIL'}")
+    print(f"nvCOMP start, the run once more lending nothing (a read needs {need} MiB, a write's part {part}; {hosts} lent calls right on "
+          f"the host)  {'OK' if good else 'FAIL'}")
     return good
 
 
