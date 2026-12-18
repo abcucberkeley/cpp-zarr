@@ -19,6 +19,12 @@
 #       gives its pointer again for its size on S (the other block given for that size held until then, so that the
 #       released block is the only free one of its size on S), and the next read on S is lent again; after (iv) the
 #       pool's bytes are reported (to be compared with a CPPZARR_GPU_LEND=0 run's).
+# Outs and data kept after such an error (lending and CPPZARR_GPU_LEND=0): read 1's out kept, still after the refused
+# reads 2, let go once read 3 worked; a gpu=True read that times out: once a call worked, CuPy's pool uses less by at
+# least its array; write 1's data kept, let go once write 3 worked; a write of a reversed view (the wrapper copies it,
+# once; the spinner started only after that copy has ended, so that the library's own work, not the caller's copy,
+# waits behind it: a wait for the caller's work keeps the default limit, not CPPZARR_GPU_TIMEOUT) that times out: once
+# a write worked, the pool uses less by at least the copy.
 # (vii) with two GPUs visible (skipped with one), twice: as the process lends, then with CPPZARR_GPU_LEND=0: while a
 #       read's work is set aside on GPU 0 (CPPZARR_GPU_TIMEOUT=3; lending: GPU 1's calls that work leave GPU 0's kept
 #       block kept), reads and writes there fail at once, and those on
@@ -60,9 +66,9 @@ spin = cupy.RawModule(path=os.path.join(d, 'spin.ptx')).get_function('spin')
 spin_stream = cupy.cuda.Stream(non_blocking=True)
 
 
-def start_spinner():
+def start_spinner(seconds=SPIN):
     # (64 threads a block, 32 blocks an SM: every resident slot of Volta and later GPUs)
-    spin((sms * 32,), (64,), (np.uint64(int(SPIN * 1e9)),), stream=spin_stream)
+    spin((sms * 32,), (64,), (np.uint64(int(seconds * 1e9)),), stream=spin_stream)
     time.sleep(0.3)
 
 
@@ -134,6 +140,14 @@ dt, m = attempt(lambda: cppzarr.read_zarr(pb, out=o1, stream=S))
 timeout(None)
 check(2.5 < dt < 6 and 'its work may still write into out' in m, f"(i) read 1 on S, timeout 3 s: {dt:.2f} s, {m[:100]}")
 from cppzarr import cppzarrwrappers as _w
+pool = cupy.get_default_memory_pool()
+
+
+def is_kept(x):
+    return any(y is x for y in _w._kept_after_lost_work)
+
+
+check(is_kept(o1), f"(i) read 1's out kept: {is_kept(o1)}")
 lending = os.environ.get('CPPZARR_GPU_LEND', '') != '0'
 if lending:
     # (vi) the block lent to read 1: kept for the life of the process; the pool gives another for its size on S
@@ -169,6 +183,7 @@ cppzarr.gpu_release_buffers()
 dt = time.perf_counter() - t
 check(dt < 0.1, f"(i) gpu_release_buffers() while the lost work runs: {dt:.3f} s")
 check(not o2.get(order='A').any() and not o3.get(order='A').any(), "(i) the refused reads wrote nothing")
+check(is_kept(o1), f"(i) read 1's out still kept after the refused reads 2: {is_kept(o1)}")
 if lending:
     check(block_kept() and o1.device.id in _w._lend_lost, f"(vi) the refused reads 2 released nothing: the block still kept "
           f"({block_kept()}), the GPU still paused ({o1.device.id in _w._lend_lost})")
@@ -176,6 +191,7 @@ spin_stream.synchronize()
 dt, m = until_free(lambda: cppzarr.read_zarr(pg, out=o3, stream=S))
 S.synchronize()
 check(m == '' and np.array_equal(o3.get(order='A'), bigger), f"(i) read 3 once the kernel and the lost work ended: {dt:.2f} s, {m[:100] or 'the data'}")
+check(not is_kept(o1), f"(i) read 1's out let go once read 3 worked: {not is_kept(o1)}")
 if lending:
     # (vi) read 3 got past the lost work: read 1's block goes back to CuPy's pool, which gives its pointer again on S
     gone = not block_kept()
@@ -202,12 +218,29 @@ if lending:
     check(o1.device.id not in _w._lend_lost and len(takes) == 1 and takes[0][1] and np.array_equal(o1.get(order='A'), big),
           f"(vi) after read 3, a read of read 1's kind on S is lent {takes[0][0] >> 20 if takes else 0} MiB again: {takes}")
 
+# (i) a gpu=True read that times out: its array kept, let go once a call worked (CuPy's pool uses less by its size)
+dev.synchronize()
+start_spinner(8)
+timeout(3)
+u0 = pool.used_bytes()
+dt, m = attempt(lambda: cppzarr.read_zarr(pb, gpu=True, stream=S))
+timeout(None)
+u1 = pool.used_bytes()
+spin_stream.synchronize()
+dt2, m2 = until_free(lambda: cppzarr.read_zarr(ps, out=o2, stream=S))
+S.synchronize()
+u2 = pool.used_bytes()
+check('its work may still write into out' in m and m2 == '' and u1 - u0 >= big.nbytes and u1 - u2 >= big.nbytes,
+      f"(i) a gpu=True read that timed out ({m[:60]}): CuPy's pool used {(u1 - u0) >> 20} MiB more, then {(u1 - u2) >> 20} MiB less "
+      f"once a read worked ({m2[:60] or 'it did'})")
+
 # (ii) writes
 start_spinner()
 timeout(3)
 dt, m = attempt(lambda: cppzarr.write_zarr(os.path.join(d, 'w1.zarr'), g_big, cname='zstd', chunks=[64, 64, 64], stream=S))
 timeout(None)
-check(2.5 < dt < 8 and 'its work may still read the data' in m, f"(ii) write 1, timeout 3 s: {dt:.2f} s, {m[:100]}")
+check(2.5 < dt < 8 and 'its work may still read the data' in m and is_kept(g_big),
+      f"(ii) write 1, timeout 3 s: {dt:.2f} s, {m[:100]}; its data kept: {is_kept(g_big)}")
 dt, m = attempt(lambda: cppzarr.write_zarr(os.path.join(d, 'w2.zarr'), g_small, cname='zstd', chunks=[64, 64, 64], stream=S))
 check(dt < 0.1 and m.startswith(LOST) and 'may still' not in m, f"(ii) write 2 right after: {dt:.3f} s, {m[:120]}")
 dt, m = attempt(lambda: cppzarr.read_zarr(ps, out=o2, stream=S))
@@ -220,6 +253,44 @@ spin_stream.synchronize()
 pw = os.path.join(d, 'w3.zarr')
 dt, m = until_free(lambda: cppzarr.write_zarr(pw, g_big, cname='zstd', chunks=[64, 64, 64], stream=S))
 check(m == '' and np.array_equal(cppzarr.read_zarr(pw), big), f"(ii) write 3 once the kernel and the lost work ended: {dt:.2f} s, {m[:100] or 'reads back right'}")
+check(not is_kept(g_big), f"(ii) write 1's data let go once write 3 worked: {not is_kept(g_big)}")
+# (ii) a write of a reversed view (the wrapper copies it) that times out: the copy let go once a write worked. The
+# wrapper's copy (cupy.ascontiguousarray) runs on CuPy's current stream, which S waits for: queued behind the spinner,
+# it would be the caller's own work, whose wait keeps the default limit (30 s and 1 s per 50 MB), not
+# CPPZARR_GPU_TIMEOUT, and the write would wait the spinner out and work. So the copy is made and finished first, and
+# the spinner started then, from within the wrapper's call of cupy.ascontiguousarray (called exactly once)
+dev.synchronize()
+timeout(3)
+rev = g_big[::-1]
+u0 = pool.used_bytes()
+_contiguous0 = cupy.ascontiguousarray
+copies = []
+
+
+def contiguous_then_spin(*a, **k):
+    c = _contiguous0(*a, **k)
+    copies.append(c.nbytes)
+    dev.synchronize()
+    start_spinner(8)
+    return c
+
+
+cupy.ascontiguousarray = contiguous_then_spin
+try:
+    dt, m = attempt(lambda: cppzarr.write_zarr(os.path.join(d, 'w_rev.zarr'), rev, cname='zstd', chunks=[64, 64, 64], stream=S))
+finally:
+    cupy.ascontiguousarray = _contiguous0
+timeout(None)
+check(len(copies) == 1, f"(ii) the reversed view's write copied it once, before the spinner: {len(copies)} copies {copies}, "
+      f"{dt:.2f} s")
+u1 = pool.used_bytes()
+spin_stream.synchronize()
+dt2, m2 = until_free(lambda: cppzarr.write_zarr(os.path.join(d, 'w_after.zarr'), g_small, cname='zstd', chunks=[64, 64, 64], stream=S))
+u2 = pool.used_bytes()
+check('its work may still read the data' in m and m2 == '' and u1 - u0 >= big.nbytes and u1 - u2 >= big.nbytes and not is_kept(rev),
+      f"(ii) a write of a reversed view that timed out ({m[:50]}): CuPy's pool used {(u1 - u0) >> 20} MiB more (the copy), then "
+      f"{(u1 - u2) >> 20} MiB less once a write worked ({m2[:60] or 'it did'}); the view let go: {not is_kept(rev)}")
+del rev
 
 # (iii) after a lost read: stream 0, and stream=None (the legacy default stream)
 for name, kw in (('stream=0', {'stream': 0}), ('stream=None', {})):

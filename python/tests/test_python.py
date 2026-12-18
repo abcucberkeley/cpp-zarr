@@ -2826,6 +2826,128 @@ k_check('K7 a forked child has no entries', k7)
 reset(10 * NEED)
 for k_, v_ in kres.items():
     res['kept ' + k_] = v_
+# 19. E1: outs and data kept after an error that says work may still run, let go by a later call's passage (stand-in
+# bindings and tensors, no GPU): a tensor out kept after a work-may-run result is let go by a later call that works, begun
+# after; an interface-only out stays kept; after an outcome not known (KeyboardInterrupt after the marker) the out stays
+# kept; the same with CPPZARR_GPU_LEND=0; a write's data and the wrapper's copy of it
+plan19 = {'how': ''}
+def bind19(*a, **k):
+    lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+    holder.append(None)
+    if plan19['how'] == 'entered':
+        plan19['how'] = ''
+        raise KeyboardInterrupt
+    write = len(a) > 12
+    interrupt = plan19['how'] == 'interrupt-lost'
+    if plan19['how'] in ('lost', 'interrupt-lost'):
+        plan19['how'] = ''
+        kept_.extend(keep_)
+        err = 'GPU: the GPU did not finish this ' + ('write within 1 s: its work may still read the data' if write else
+                                                     'read within 1 s: its work may still write into out')
+    else:
+        err = ''
+    r = (err, 2 * MiB, 0)
+    holder.append(wr._work_may_run(err))
+    holder.append(r)
+    if interrupt:
+        # (as an interrupt that came during the library call: raised at the interpreter's first check after the binding)
+        raise KeyboardInterrupt
+    return r
+saved19 = (wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of)
+wr.pybind11_read_zarr_gpu = wr.pybind11_write_zarr_gpu = bind19
+wr._find_nvcomp = lambda: None
+wr._check_current_stream = lambda a, what: None
+wr._stream_of = lambda a, what='out': None
+class Cai19:
+    def __init__(self):
+        self.__cuda_array_interface__ = {'data': (1 << 30, False), 'shape': (16, 16, 16), 'typestr': '<u2', 'version': 3}
+        self.shape, self.ndim = (16, 16, 16), 3
+def kept19(x):
+    return any(y is x for y in wr._kept_after_lost_work)
+def rd19(mem, how=''):
+    plan19['how'] = how
+    try:
+        wr._read_gpu([(os.path.join(ldir, 'none.zarr'), None, None, mem)], None, 1, None)
+        return ''
+    except BaseException as e:
+        return type(e).__name__
+def wt19(mem, how=''):
+    plan19['how'] = how
+    try:
+        wr.write_zarr(os.path.join(ldir, 'e1.zarr'), mem, chunks=[16, 16, 16])
+        return ''
+    except BaseException as e:
+        return type(e).__name__
+eres = {}
+for lend0 in (False, True):
+    tag = ' LEND=0' if lend0 else ''
+    if lend0:
+        os.environ['CPPZARR_GPU_LEND'] = '0'
+    wr._lend_off = None
+    try:
+        t1 = TT(shape=(16, 16, 16))
+        e = rd19(t1, 'lost')
+        a = kept19(t1)
+        e2 = rd19(TT(shape=(16, 16, 16)))
+        eres['tensor out' + tag] = (e, a, e2, kept19(t1), a and not e2 and not kept19(t1))
+        c1 = Cai19()
+        e = rd19(c1, 'lost')
+        a = kept19(c1)
+        rd19(TT(shape=(16, 16, 16)))
+        eres['interface-only out' + tag] = (e, a, kept19(c1), a and kept19(c1))
+        t2 = TT(shape=(16, 16, 16))
+        e = rd19(t2, 'entered')
+        a = kept19(t2)
+        rd19(TT(shape=(16, 16, 16)))
+        eres['out after an outcome not known' + tag] = (e, a, kept19(t2), e == 'KeyboardInterrupt' and a and kept19(t2))
+        d1 = TT(shape=(16, 16, 16))
+        d2 = TT(shape=(16, 16, 16), strides=(0, 16, 1))
+        copies = {'n': 0}
+        copied = []
+        _cont = TT.contiguous
+        def cont(self):
+            c = _cont(self)
+            copied.append(c)
+            return c
+        TT.contiguous = cont
+        try:
+            e = wt19(d1, 'lost')
+            e_ = wt19(d2, 'lost')
+        finally:
+            TT.contiguous = _cont
+        a = (kept19(d1), kept19(d2), bool(copied) and kept19(copied[-1]))
+        e2 = wt19(TT(shape=(16, 16, 16)))
+        b = (kept19(d1), kept19(d2), bool(copied) and kept19(copied[-1]))
+        eres['write data and copy' + tag] = (e, e_, a, b, a == (True, True, True) and b == (False, False, False) and not e2)
+        # (I1: an interrupt as the binding returns "work may still run", on the inline path (a small kind, or LEND=0): the
+        # GPU paused, the out or data kept and entered for release; with the marker alone, paused and kept, not entered;
+        # a later call begun after ends the pause and lets go what was entered)
+        sh19 = (16, 16, 16)
+        for i in range(2):
+            rd19(TT(shape=sh19)); wt19(TT(shape=sh19))
+        inline = lend0 or (any(k[0] == 'r' and k[1] is TT for k in wr._lend_small) and any(k[0] == 'w' and k[1] is TT for k in wr._lend_small))
+        for how in ('interrupt-lost', 'entered'):
+            for what, f19 in (('read', rd19), ('write', wt19)):
+                wr._lend_lost.clear()
+                m19 = TT(shape=sh19)
+                e = f19(m19, how)
+                st = (0 in wr._lend_lost, kept19(m19), any(x[3] is m19 for x in wr._lend_kept))
+                e2 = f19(TT(shape=sh19))
+                st2 = (0 in wr._lend_lost, kept19(m19))
+                want = (True, True, how == 'interrupt-lost')
+                eres[f'{what} interrupted ({how}){tag}'] = (e, inline, st, st2, e == 'KeyboardInterrupt' and inline and st == want and
+                                                         not e2 and st2 == (False, how == 'entered'))
+                del wr._kept_after_lost_work[:]
+                del wr._lend_kept[:]
+    finally:
+        os.environ.pop('CPPZARR_GPU_LEND', None)
+        wr._lend_off = None
+        del wr._kept_after_lost_work[:]
+        wr._lend_lost.clear()
+        if hasattr(wr, '_lend_kept'):
+            del wr._lend_kept[:]
+(wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of) = saved19
+res['outs let go'] = {'got': {k: v[:-1] for k, v in eres.items()}, 'ok': all(v[-1] for v in eres.values())}
 # 20. work lost on a GPU while a call waits in its line (stand-ins, no GPU). F1: a lent call B under way on a GPU, then
 # failing with an error that says its work may still run; meanwhile a call A on that GPU got (a) the library's give-back
 # words, (b) "Not enough GPU memory", or (d) a refusal as it was admitted, and waits in line: once B has lost its work,
@@ -3060,6 +3182,133 @@ def f3():
             'interface-only short of memory': True, 'tensor begun before': True, 'tensor works': False, 'CuPy works': False,
             'tensor short of memory (Z2)': False, 'interface-only lent a block': False}}
 f_check('F3 the pause ends only for a call of the primary context, and keeps a newer loss', f3)
+# 20c. (I2) _gpu_lost_work, and the sibling library's asked. G1 ours: False at the start; True for the device and for
+# None after a lent loss, an inline small call's loss, a loss with CPPZARR_GPU_LEND=0, and an interrupt as the binding
+# returns "work may still run"; False for another device; False again after a call of the primary context on that
+# device, begun after, works; never raises, _lend_lost an object whose methods raise. G2 a stand-in for cpp-tiff's
+# wrapper in sys.modules whose _gpu_lost_work says GPU 0 (and any) has lost work: a lent call on GPU 0 is admitted with
+# no block (GPU 1's gets one); a call at the head of the line asks nothing; the give-back makes no whole-device request
+# (and the call works, its codec's work on the CPU); returning False, or raising, everything as without it
+SIB = 'cpptiff.cpptiffwrappers'
+def g1():
+    got = {}
+    clean20()
+    got['start'] = (wr._gpu_lost_work(), wr._gpu_lost_work(0))
+    def seen(tag, d=0):
+        got[tag] = (wr._gpu_lost_work(d), wr._gpu_lost_work(), wr._gpu_lost_work(d + 1))
+        lent(f'{tag} after', T(d), hold=0.0)
+        got[tag + ', then a call that works'] = (wr._gpu_lost_work(d), wr._gpu_lost_work())
+        clean20()
+    lent('g1 lent', T(0), lost=True)
+    seen('lent')
+    try:
+        lent_any('g1 interrupt', T(0), lost=True, ends='interrupt')
+    except BaseException:
+        pass
+    seen('interrupted')
+    saved = (wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of, wr._check_library_stream)
+    wr.pybind11_read_zarr_gpu, wr._find_nvcomp = bind19, (lambda: None)
+    wr._check_current_stream = lambda a, what: None
+    wr._stream_of = lambda a, what='out': None
+    wr._check_library_stream = lambda module, device, what: None
+    try:
+        sh = (16, 16, 16)
+        for lend0 in (False, True):
+            if lend0:
+                os.environ['CPPZARR_GPU_LEND'] = '0'
+            wr._lend_off = None
+            try:
+                for i in range(2):
+                    rd19(TT(shape=sh))
+                clean20()
+                rd19(TT(shape=sh), 'lost')
+                tag = 'LEND=0' if lend0 else 'inline small'
+                got[tag] = (wr._gpu_lost_work(0), wr._gpu_lost_work(), wr._gpu_lost_work(1))
+                rd19(TT(shape=sh))
+                got[tag + ', then a call that works'] = (wr._gpu_lost_work(0), wr._gpu_lost_work())
+                clean20()
+            finally:
+                os.environ.pop('CPPZARR_GPU_LEND', None)
+                wr._lend_off = None
+    finally:
+        (wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of, wr._check_library_stream) = saved
+    class Raising:
+        def __bool__(self):
+            raise RuntimeError('a stand-in')
+        def __contains__(self, k):
+            raise RuntimeError('a stand-in')
+        def __len__(self):
+            raise RuntimeError('a stand-in')
+    saved_lost = wr._lend_lost
+    wr._lend_lost = Raising()
+    try:
+        got['raising'] = (wr._gpu_lost_work(), wr._gpu_lost_work(0))
+    finally:
+        wr._lend_lost = saved_lost
+    want = {'start': (False, False), 'raising': (False, False)}
+    for tag in ('lent', 'interrupted', 'inline small', 'LEND=0'):
+        want[tag] = (True, True, False)
+        want[tag + ', then a call that works'] = (False, False)
+    return {'got': got, 'ok': got == want}
+f_check('G1 _gpu_lost_work', g1)
+def g2():
+    import types
+    got = {}
+    sib = types.ModuleType(SIB)
+    mode = {'v': True}
+    def lost_work(device=None):
+        if mode['v'] == 'raise':
+            raise RuntimeError('a stand-in')
+        return bool(mode['v']) and device in (0, None)
+    sib._gpu_lost_work = lost_work
+    saved_mod = sys.modules.get(SIB)
+    sys.modules[SIB] = sib
+    try:
+        for v in (True, False, 'raise'):
+            mode['v'] = v
+            clean20()
+            reset(10 * NEED)
+            r0 = lent(f'g2 {v} gpu0', T(0), hold=0.0)
+            a0 = list(asks)
+            asks.clear()
+            r1 = lent(f'g2 {v} gpu1', T(1), hold=0.0)
+            a1 = list(asks)
+            # (the head of the line: B holds a block, A is refused and lines up; the sibling's answer as it is now)
+            reset(NEED + NEED // 2)
+            lent('warm 0', T(0), hold=0); lent('warm 0', T(0), hold=0)
+            mode_v, mode['v'] = mode['v'], False
+            del timed[:]
+            gotl = {}
+            tb = threading.Thread(target=lambda: gotl.setdefault('b', lent('Bs', T(0), hold=1.0)))
+            tb.start()
+            time.sleep(0.3)
+            ta = threading.Thread(target=lambda: gotl.setdefault('a', lent('As', T(0), hold=0.0)))
+            ta.start()
+            time.sleep(0.3)
+            mode['v'] = mode_v
+            ta.join(30); tb.join(30)
+            b_end = at('end', 'Bs')
+            line = [(n, ok) for when, n, ok in timed if when >= b_end]
+            # (the give-back: a part not asked for before on GPU 0)
+            reset(10 * NEED)
+            asks.clear()
+            m, e = run_seq([SIZED + WORDS.format({True: 'snappy compressor', False: 'gdeflate compressor', 'raise': 'bitcomp compressor'}[v]), ''], T(0))
+            whole = totals()
+            got[str(v)] = {'gpu0': (r0, a0), 'gpu1': (r1, a1), 'line': (gotl.get('a'), line), 'give-back': (len(m), e, whole)}
+            blocked = v is True
+            ok_v = (r0 == (1, '') and r1 == (1, '') and len(a1) == 1 and a1[0][2] and (a0 == [] if blocked else len(a0) == 1)
+                    and gotl.get('a') == (1, '') and gotl.get('b') == (1, '') and (line == [] if blocked else line == [(NEED >> 20, True)])
+                    and len(m) == 2 and not e and (whole == 0 if blocked else whole >= 1))
+            got[str(v)]['ok'] = ok_v
+    finally:
+        if saved_mod is None:
+            sys.modules.pop(SIB, None)
+        else:
+            sys.modules[SIB] = saved_mod
+        clean20()
+        reset(10 * NEED)
+    return {'got': got, 'ok': all(g['ok'] for g in got.values())}
+f_check('G2 cpp-tiff\'s lost work asked', g2)
 wr._lend_alloc = _alloc20
 if _total0 is not None:
     wr._lend_total = _total0

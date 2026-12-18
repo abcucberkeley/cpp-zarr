@@ -301,12 +301,15 @@ CPPZARR_GPU_TIMEOUT seconds of its own GPU work, timed from when the work queued
 call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). An error that says "its work may
 still write into out" (after "the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (n s)" or, when
 waiting ended in a CUDA error, "could not confirm that the GPU finished this read (error)") returns while
-the read's GPU work may still write into the outputs: they must be kept alive and not reused (the Python
-wrapper and the MATLAB GPU functions keep the arrays they were given or made for the life of the process; the wrapper
-keeps any GPU memory it lent the read too, until a GPU read or write on that GPU begun after it has got past that
-work (it worked, or failed short of GPU memory: the library lets no call past while that work may still run), and keeps
-both for the life of the process when an interrupt (KeyboardInterrupt) comes as a read begins, before it can say how it
-ended; an interrupt once a read has ended cleanly keeps nothing).
+the read's GPU work may still write into the outputs: they must be kept alive and not reused (the MATLAB GPU functions
+keep the arrays they were given or made for the life of the process; the Python wrapper keeps them, and any GPU memory
+it lent the read, until a GPU read or write on that GPU begun after the call, on PyTorch or CuPy memory or lent memory
+by the wrapper, has got past that work (it worked, or failed short of GPU memory: the library lets no call past while
+that work may still run; calls on memory known only by its `__cuda_array_interface__` let nothing go and leave the
+GPU's lending paused), for PyTorch tensors and CuPy
+arrays (other GPU memory: for the life of the process), and keeps them for the life of the process when an interrupt
+(KeyboardInterrupt) comes as a read begins, before it can say how it ended; an interrupt once a read has ended cleanly
+keeps nothing).
 That work runs on the library's own streams: a call queues nothing on the caller's stream but an event,
 so the caller's other work there goes on. (Measured on an A100: the driver runs the legacy default stream's
 work on one of its hardware channels, and after some sequences of first uses of streams, the caller's and the
@@ -428,7 +431,8 @@ on at once (a bigger write goes in parts, the files of one written while the GPU
 CPPZARR_GPU_TIMEOUT limits a write's wait for its own GPU work as a read's (30 s plus 1 s per 50 MB of
 the data by default); an error that says "its work may still read the data" returns while that work may
 still read the data, which must then be kept alive and not changed or reused (the Python wrapper keeps
-it, and any copy it made, for the life of the process).
+it, and any copy it made, as it keeps a read's outputs: PyTorch's and CuPy's until a later call on that GPU has got
+past that work, other GPU memory for the life of the process).
 
 GPU reads into PyTorch tensors and CuPy arrays (`gpu=True`'s among them), and GPU writes from them, borrow
 their GPU buffers for the length of the call from that library's allocator (PyTorch's caching allocator, CuPy's
@@ -463,7 +467,9 @@ of the wrapper's that PyTorch's allocator refuses counts there as an out-of-memo
 `torch.cuda.memory_stats()['num_ooms']`, runs the OOM observers registered with PyTorch, and PyTorch empties its own
 cache before it refuses (CuPy's pool frees its free blocks). The line is
 cpp-zarr's own: the calls of its sibling library cpp-tiff in the same process wait in a line of their own, so a call
-of one can be refused memory a call of the other holds (it then runs once more, below).
+of one can be refused memory a call of the other holds (it then runs once more, below). While a call of either may
+still have timed-out work running on a GPU, neither wrapper asks an allocator there for memory it may refuse (a
+refusal frees the cache, which waits for that work): each asks the other's `_gpu_lost_work`, without importing it.
 
 The library keeps the GPU buffers (and pinned host memory) of other calls for the next call: calls that need
 less than 64 MiB (a few chunks), calls on other GPU memory where the process uses neither allocator on that GPU or
@@ -550,7 +556,8 @@ hold it: what PyTorch's or CuPy's allocator caches does not count. A Python call
 library's buffers too) and finds it short has its allocators (PyTorch's caching allocator or CuPy's pool, the ones it
 borrows from) give what they cache on that GPU back to the device, and runs once more, where nvCOMP starts: once for
 each nvCOMP codec (its decompressor, its compressor), GPU and process, and never while a call's timed-out work may
-still run on any GPU of the process. Here, and for a call's setup (below), cpp-zarr makes an allocator empty its cache
+still run on any GPU of the process (cpp-zarr's, or the sibling library cpp-tiff's, whose wrapper says so: then the
+codec's work goes to the CPU). Here, and for a call's setup (below), cpp-zarr makes an allocator empty its cache
 on purpose (the run once more above can do so too, when the allocator refuses what the call needed): it asks for the
 device's whole memory, which the allocator refuses after emptying its cache
 on that GPU only (on an A100 0.04 s for PyTorch's with 1 GiB cached and 0.11 s for CuPy's with 512 MiB in its pool, 0.7 s

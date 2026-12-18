@@ -469,7 +469,7 @@ static pybind11::str pyText(const std::string &s) {
 // first check of the interpreter after this binding returns or raises; when it raises, that check comes at the start of
 // the first function the caller's handler calls, before the handler's own bookkeeping. So, before anything that can
 // fail: when e says the call's work may still run (the phrases of src/gpu/gpucommon.h's saysWorkMayRun), keep's objects
-// (the outs, or the data) go into kept (the wrapper's list of memory kept for the life of the process); then that
+// (the outs, or the data) go into kept (the wrapper's list of memory kept while that work may run, see _lend_worked); then that
 // outcome goes into holder as a bool after the marker; then the result (e as text, needed, used), also into holder.
 // holder, keep, kept: None for none
 static pybind11::tuple endGpuCall(const std::string &e, const uint64_t needed, const uint64_t used, const pybind11::object &holder,
