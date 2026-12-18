@@ -146,17 +146,20 @@ void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const
               std::vector<uint64_t> &dev, const bool exact = false, const Ctx* c = nullptr){
     if(need <= sl.compBytes) return;
     const bool marked = sl.comp && c && keepsBuffers(*c);
+    // (the push first: if it throws, the slot is as it was, its buffer still registered)
     auto release = [&](){
+        const uint64_t old = (uint64_t)sl.comp;
+        dev.push_back(old);
         if(sl.compRegistered){
             if(const Cufile* c = cufile(nullptr)) c->bufDeregister((const void*)(uintptr_t)sl.comp);
         }
-        const uint64_t old = (uint64_t)sl.comp;
-        dev.push_back(old);
         sl.comp = 0;
         sl.compBytes = 0;
         sl.compRegistered = false;
     };
     if(sl.comp && !keep && !marked) release();
+    // (the buffer outgrown goes to dev only after the new one is made: room for it first, see roomForOne)
+    if(sl.comp) roomForOne(dev);
     const size_t n = grownBytesIn(need, sl.compBytes, exact, marked ? c : nullptr);
     CUdeviceptr p = 0;
     const CUresult r = a->cuMemAlloc(&p, n);
@@ -164,8 +167,15 @@ void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const
     ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
     if(sl.comp){
         if(keep){
-            ck(a, a->cuMemcpyDtoDAsync(p, sl.comp, keep, s), "cuMemcpyDtoDAsync");
-            ck(a, a->cuStreamSynchronize(s), "cuStreamSynchronize");
+            // (a failed copy: the new buffer to dev, in the room made for the outgrown one, which the slot keeps)
+            try{
+                ck(a, a->cuMemcpyDtoDAsync(p, sl.comp, keep, s), "cuMemcpyDtoDAsync");
+                ck(a, a->cuStreamSynchronize(s), "cuStreamSynchronize");
+            }
+            catch(...){
+                dev.push_back((uint64_t)p);
+                throw;
+            }
         }
         release();
     }

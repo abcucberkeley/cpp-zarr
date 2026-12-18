@@ -583,6 +583,13 @@ static inline bool keepsBuffers(const Ctx &c){
     return c.cannotTell.load(std::memory_order_relaxed);
 }
 
+// Room for one more entry in a list of buffers to free (dev, host), made before a buffer is allocated whose outgrown
+// one goes in the list after it: that push_back then cannot throw (std::bad_alloc, host memory short), which would
+// lose the new buffer. Grows the list geometrically, never by one, and runs only when a buffer grows.
+static inline void roomForOne(std::vector<uint64_t> &v){
+    if(v.size() == v.capacity()) v.reserve(std::max<size_t>(8, 2*v.size()));
+}
+
 // The bytes a buffer of have bytes (0: none there) is grown to for need bytes (growDeviceLater, growComp): grownBytes,
 // and in a context c marked "cannot tell" (keepsBuffers) with a buffer there, at least twice have
 static inline size_t grownBytesIn(const size_t need, const size_t have, const bool exact, const Ctx* c){
@@ -603,6 +610,7 @@ static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, c
     if(need <= have) return;
     if(p && c && keepsBuffers(*c)){
         const size_t n = grownBytesIn(need, have, exact, c);
+        roomForOne(dev);
         CUdeviceptr q = 0;
         const CUresult r = a->cuMemAlloc(&q, n);
         if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(n, freeGpuMemory(a));
@@ -652,6 +660,7 @@ static inline void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, cons
                                    std::vector<uint64_t> &host, const size_t least = 1 << 20){
     if(need <= have) return;
     const size_t n = std::max<size_t>(need+need/4, least);
+    if(p) roomForOne(host);
     void* q = nullptr;
     ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
     if(keep && p) memcpy(q, p, keep);
@@ -671,20 +680,42 @@ struct CallInFlight {
 
 // A slot's GPU buffers let go into dev, for freeOrKeep to free (its pinned host memory stays: pinning it again takes
 // far longer than making GPU buffers again); under its context's lock, or for a slot the call holds with none of its
-// work queued
+// work queued. Each size is cleared with its pointer, so that a push_back that throws (std::bad_alloc) leaves no slot
+// with a null buffer and a size (which a later call would take as there, and use)
 static inline void dropDevice(Slot &s, std::vector<uint64_t> &dev){
     if(s.compRegistered){
         if(const Cufile* cf = cufile(nullptr)) cf->bufDeregister((const void*)(uintptr_t)s.comp);
         s.compRegistered = false;
     }
-    for(CUdeviceptr* p : {&s.comp, &s.dec, &s.work, &s.temp}) if(*p){ dev.push_back((uint64_t)*p); *p = 0; }
-    s.compBytes = s.decBytes = s.workBytes = s.tempBytes = 0;
+    CUdeviceptr* const p[4] = {&s.comp, &s.dec, &s.work, &s.temp};
+    size_t* const b[4] = {&s.compBytes, &s.decBytes, &s.workBytes, &s.tempBytes};
+    for(int k = 0; k < 4; k++){
+        if(*p[k]) dev.push_back((uint64_t)*p[k]);
+        *p[k] = 0;
+        *b[k] = 0;
+    }
 }
 static inline void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
-    for(CUdeviceptr* p : {&s.din, &s.unc, &s.comp, &s.work, &s.temp, &s.dops, &s.packed}) if(*p){ dev.push_back((uint64_t)*p); *p = 0; }
-    s.dinBytes = s.uncBytes = s.compBytes = s.workBytes = s.tempBytes = s.dopsBytes = s.packedBytes = 0;
+    CUdeviceptr* const p[7] = {&s.din, &s.unc, &s.comp, &s.work, &s.temp, &s.dops, &s.packed};
+    size_t* const b[7] = {&s.dinBytes, &s.uncBytes, &s.compBytes, &s.workBytes, &s.tempBytes, &s.dopsBytes, &s.packedBytes};
+    for(int k = 0; k < 7; k++){
+        if(*p[k]) dev.push_back((uint64_t)*p[k]);
+        *p[k] = 0;
+        *b[k] = 0;
+    }
 }
 
+// Every entry of from appended to to, and from emptied: all or none (std::bad_alloc leaves both lists as they were), so
+// that no buffer is ever in two lists (freed twice) or in none
+static inline void moveAll(std::vector<uint64_t> &from, std::vector<uint64_t> &to){
+    to.insert(to.end(), from.begin(), from.end());
+    from.clear();
+}
+// A call's let-go buffers put in its context's lists, for a later call to free
+static inline void keepLater(Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
+    moveAll(dev, c.laterDev);
+    moveAll(host, c.laterHost);
+}
 // Whether freeOrKeep would free now in context c: no slot of c is set aside, c is not marked "cannot tell" (work may run
 // there that no slot can be asked about: a free would wait for it, see Ctx's cannotTell), and no other call is under way
 // in c (calls that wait for the others' end for want of GPU memory do not count: see RoomTurn; calls in other contexts do
@@ -732,23 +763,15 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
         a->ctxMutex.unlock();
         if(dev.empty() && host.empty()) return false;
         gc.lock();
-        for(const uint64_t &d : dev) c.laterDev.push_back(d);
-        for(const uint64_t &h : host) c.laterHost.push_back(h);
-        dev.clear();
-        host.clear();
+        keepLater(c, dev, host);
         return false;
     }
     if(!freesNow(a, c)){
-        for(const uint64_t &d : dev) c.laterDev.push_back(d);
-        for(const uint64_t &h : host) c.laterHost.push_back(h);
-        dev.clear();
-        host.clear();
+        keepLater(c, dev, host);
         return false;
     }
-    for(const uint64_t &d : c.laterDev) dev.push_back(d);
-    for(const uint64_t &h : c.laterHost) host.push_back(h);
-    c.laterDev.clear();
-    c.laterHost.clear();
+    moveAll(c.laterDev, dev);
+    moveAll(c.laterHost, host);
     if(more) more(arg, host);
     if(idle && !c.stale){
         for(auto &s : c.slots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);

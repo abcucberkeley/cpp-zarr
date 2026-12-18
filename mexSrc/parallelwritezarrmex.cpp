@@ -371,6 +371,12 @@ void mexFunction(int nlhs, mxArray *plhs[],
 
     Zarr.set_chunkInfo(startCoords, endCoords);
     bool err = 0;
+#ifdef CPPZARR_MEX_GPU
+    // (lost: an exception escaped the GPU write, whose error is then lostText: escaped's, or a literal, see mexGpuCall)
+    std::string escaped;
+    bool lost = false;
+    const char* lostText = nullptr;
+#endif
     // The write machinery is element-width based, so one generic path covers
     // every supported dtype
     const std::string &dtypeOut = Zarr.get_dtype();
@@ -386,10 +392,9 @@ void mexFunction(int nlhs, mxArray *plhs[],
         std::vector<uint64_t> inStrides(nDims);
         uint64_t acc = 1;
         for(uint64_t d = 0; d < nDims; d++){ inStrides[d] = acc; acc *= iDims[d]; }
-        std::string escaped;
         err = mexGpuCall([&](){ return gpuWriteZarr(Zarr, mxGPUGetDataReadOnly(gpuData.g), startCoords, endCoords, writeShape, inStrides,
-                                                    outBytes*8, useUuid, crop, sparse, nullptr) != 0; }, escaped, "write", "read the data");
-        if(!escaped.empty()) Zarr.set_errString(escaped);
+                                                    outBytes*8, useUuid, crop, sparse, nullptr) != 0; }, escaped, "write", "read the data",
+                         CPPZARR_MEX_GPU_LOST_WRITE, lost, lostText);
     }
 #else
     void* zarrArr = zarrC ? zarrC : mxGetData(prhs[1]);
@@ -402,15 +407,18 @@ void mexFunction(int nlhs, mxArray *plhs[],
 #ifdef CPPZARR_MEX_GPU
     // (an error after which the write's GPU work may still read the data, see gpuwritezarr.h: its handle is kept,
     // never destroyed, and this MEX file locked, so that MATLAB never hands its memory on while that work may still
-    // read it)
-    if(err && Zarr.get_errString().find("its work may still read the data") != std::string::npos){
+    // read it; locked first, as the list, which only keeps its handle in reach, may find no memory)
+    if(err && (lost || Zarr.get_errString().find("its work may still read the data") != std::string::npos)){
         static std::vector<const mxGPUArray*> keptAfterLostWork;
-        keptAfterLostWork.push_back(gpuData.g);
-        gpuData.g = nullptr;
         mexLock();
+        const mxGPUArray* g = gpuData.g;
+        gpuData.g = nullptr;
+        try{ keptAfterLostWork.push_back(g); }
+        catch(...){}
     }
 #endif
 #ifdef CPPZARR_MEX_GPU
+    if(err && lost) mexErrMsgIdAndTxt(CPPZARR_MEX_GPU_ERROR_ID,"%s",lostText);
     if(err) mexErrMsgIdAndTxt(mexErrorId(Zarr.get_errString(), "zarr:writeError"),"%s",Zarr.get_errString().c_str());
 #else
     if(err) mexErrMsgIdAndTxt("zarr:writeError","%s",Zarr.get_errString().c_str());

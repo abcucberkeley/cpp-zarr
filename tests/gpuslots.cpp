@@ -58,6 +58,13 @@
 //   E3 checkGpuMemory (through reserveDevice) counts a buffer there at the size it grows to (twice the 8 MiB it
 //      outgrows, for 9 MiB): with 14 MiB free, a 4 MiB buffer and that one throw NoGpuMemory(20 MiB) with nothing made;
 //      with room, the sizes made (4 and 16 MiB) come to that figure; unmarked, 4 and 9 MiB fit in 14
+//   E4 host memory short as a buffer grows (operator new made to throw std::bad_alloc, as when host memory runs out):
+//      a marked context's growDeviceLater and growPinnedLater throw it with no new buffer made (none lost: the list of
+//      buffers to free has room before the allocation), the slot keeps its old buffer, and the same grow then works
+//      (16 MiB, the old one let go); and freeOrKeep's move of a call's buffers into the context's lists, its host list
+//      refused, leaves no buffer in two lists; dropDevice of a read slot (4 buffers) and of a write slot (7) whose
+//      second push_back throws leaves no buffer with a null pointer and a size, and each buffer in the slot or the list,
+//      once
 // And setAsideOnDevice, whether any context of a device still has set-aside work (the Python wrapper's question before it
 // ends a pause), with contexts on stand-in devices 0 and 1:
 //   D1 nothing set aside in the process: 0, with no driver call and no lock (the contexts' lock held by another thread)
@@ -80,7 +87,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
+#include <new>
 #include <thread>
 #include <map>
 #include <set>
@@ -94,6 +103,16 @@
 #include "gpu/gpucommon.h"
 
 using namespace czcuda;
+
+// (E4: the next failNews allocations of the process throw std::bad_alloc, as when host memory runs out)
+static std::atomic<int> failNews{0};
+void* operator new(std::size_t n){
+    if(failNews.load(std::memory_order_relaxed) > 0 && failNews.fetch_sub(1) > 0) throw std::bad_alloc();
+    if(void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 int failures = 0, total = 0;
@@ -845,6 +864,123 @@ int main(){
                                     " tried, "+std::to_string(o.made.size())+" made, "+std::to_string(o.sum >> 20)+" MiB)"; };
         check(okS && okR && okP, "E3 a marked context's memory check counts the doubled growth: short "+std::to_string(okS)+st(short1)+
               ", with room "+std::to_string(okR)+st(room)+", unmarked "+std::to_string(okP)+st(plain));
+    }
+    // E4
+    {
+        // (the stand-in driver's buffers made and not freed, which allocates nothing itself)
+        static int liveDev = 0, liveHost = 0;
+        static Api t5{};
+        t5.cuGetErrorString = +[](CUresult, const char** s5) -> CUresult { *s5 = "a stand-in error"; return 0; };
+        t5.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)1 << 30; *tot = (size_t)80 << 30; return 0; };
+        t5.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult { liveDev++; *p = nextPtr; nextPtr += 0x1000; return 0; };
+        t5.cuMemHostAlloc = +[](void** p, size_t, unsigned int) -> CUresult {
+            liveHost++;
+            *p = reinterpret_cast<void*>((uintptr_t)(0x7000000 + nextPtr));
+            nextPtr += 0x1000;
+            return 0;
+        };
+        t5.cuMemFree = +[](CUdeviceptr) -> CUresult { liveDev--; return 0; };
+        t5.cuMemFreeHost = +[](void*) -> CUresult { liveHost--; return 0; };
+        const size_t mb = (size_t)1 << 20;
+        Ctx c;
+        markCannotTell(&t5, c);
+        // a slot's 8 MiB GPU buffer (not the stand-in's: none of its buffers is live) grown for 9 MiB, the list empty
+        const CUdeviceptr oldD = 0xE400;
+        CUdeviceptr p = oldD;
+        size_t h = 8*mb;
+        std::vector<uint64_t> dev;
+        bool threwD = false;
+        failNews = 1;
+        try{ growDeviceLater(&t5, p, h, 9*mb, dev, false, &c); }
+        catch(const std::bad_alloc &){ threwD = true; }
+        failNews = 0;
+        // (lost: made by the stand-in and neither in the slot nor in the list)
+        const int lostD = liveDev-(p != oldD ? 1 : 0);
+        const bool keptD = p == oldD && h == 8*mb && dev.empty();
+        growDeviceLater(&t5, p, h, 9*mb, dev, false, &c);
+        const bool thenD = p != oldD && h == 16*mb && dev == std::vector<uint64_t>{oldD} && liveDev == 1;
+        // the same for a pinned host buffer of 8 MiB grown for 9 MiB (to 1.25 times the need)
+        uint8_t* const oldH = reinterpret_cast<uint8_t*>((uintptr_t)0x6E400);
+        uint8_t* q = oldH;
+        size_t hq = 8*mb;
+        std::vector<uint64_t> host;
+        bool threwH = false;
+        failNews = 1;
+        try{ growPinnedLater(&t5, q, hq, 9*mb, 0, host); }
+        catch(const std::bad_alloc &){ threwH = true; }
+        failNews = 0;
+        const int lostH = liveHost-(q != oldH ? 1 : 0);
+        const bool keptH = q == oldH && hq == 8*mb && host.empty();
+        growPinnedLater(&t5, q, hq, 9*mb, 0, host);
+        const bool thenH = q != oldH && hq == 9*mb+9*mb/4 && host == std::vector<uint64_t>{(uint64_t)(uintptr_t)oldH} && liveHost == 1;
+        // freeOrKeep in the marked context (it keeps them): the GPU list has room in the context's, the host list none
+        std::vector<uint64_t> d2{0xE501, 0xE502}, h2{0xE601};
+        c.laterDev.reserve(16);
+        c.laterHost.clear();
+        c.laterHost.shrink_to_fit();
+        bool threwK = false;
+        failNews = 1;
+        try{ freeOrKeep(&t5, c, d2, h2); }
+        catch(const std::bad_alloc &){ threwK = true; }
+        failNews = 0;
+        int twice = 0, listed = 0;
+        for(const uint64_t x : {(uint64_t)0xE501, (uint64_t)0xE502, (uint64_t)0xE601}){
+            const int n = (int)std::count(d2.begin(), d2.end(), x)+(int)std::count(h2.begin(), h2.end(), x)+
+                          (int)std::count(c.laterDev.begin(), c.laterDev.end(), x)+(int)std::count(c.laterHost.begin(), c.laterHost.end(), x);
+            if(n > 1) twice++;
+            if(n) listed++;
+        }
+        // dropDevice with its list's second push_back refused (room for one entry)
+        int nullSized = 0, misplaced = 0;
+        bool threwR = false, threwW = false;
+        {
+            Slot rs;
+            rs.comp = 0xE701; rs.dec = 0xE702; rs.work = 0xE703; rs.temp = 0xE704;
+            rs.compBytes = rs.decBytes = rs.workBytes = rs.tempBytes = mb;
+            std::vector<uint64_t> l;
+            l.reserve(1);
+            failNews = 1;
+            try{ dropDevice(rs, l); }
+            catch(const std::bad_alloc &){ threwR = true; }
+            failNews = 0;
+            const CUdeviceptr ps[4] = {rs.comp, rs.dec, rs.work, rs.temp};
+            const size_t bs[4] = {rs.compBytes, rs.decBytes, rs.workBytes, rs.tempBytes};
+            for(int k = 0; k < 4; k++){
+                if(!ps[k] && bs[k]) nullSized++;
+                const uint64_t x = 0xE701+k;
+                int n = (int)std::count(l.begin(), l.end(), x);
+                for(int j = 0; j < 4; j++) n += ps[j] == x;
+                if(n != 1) misplaced++;
+            }
+        }
+        {
+            WriteSlot ws;
+            CUdeviceptr* const p7[7] = {&ws.din, &ws.unc, &ws.comp, &ws.work, &ws.temp, &ws.dops, &ws.packed};
+            size_t* const b7[7] = {&ws.dinBytes, &ws.uncBytes, &ws.compBytes, &ws.workBytes, &ws.tempBytes, &ws.dopsBytes, &ws.packedBytes};
+            for(int k = 0; k < 7; k++){ *p7[k] = 0xE801+k; *b7[k] = mb; }
+            std::vector<uint64_t> l;
+            l.reserve(1);
+            failNews = 1;
+            try{ dropDevice(ws, l); }
+            catch(const std::bad_alloc &){ threwW = true; }
+            failNews = 0;
+            for(int k = 0; k < 7; k++){
+                if(!*p7[k] && *b7[k]) nullSized++;
+                const uint64_t x = 0xE801+k;
+                int n = (int)std::count(l.begin(), l.end(), x);
+                for(int j = 0; j < 7; j++) n += *p7[j] == x;
+                if(n != 1) misplaced++;
+            }
+        }
+        const bool okP = threwR && threwW && nullSized == 0 && misplaced == 0;
+        if(c.cannotTell.exchange(false)) t5.cannotTellCtxs--;
+        const bool okD = threwD && lostD == 0 && keptD && thenD, okH = threwH && lostH == 0 && keptH && thenH, okK = threwK && twice == 0 && listed == 3;
+        check(okD && okH && okK && okP, "E4 host memory short as a buffer grows: GPU "+std::to_string(okD)+" (threw "+std::to_string(threwD)+", "+
+              std::to_string(lostD)+" lost, old kept "+std::to_string(keptD)+", then grown "+std::to_string(thenD)+"), pinned "+std::to_string(okH)+
+              " (threw "+std::to_string(threwH)+", "+std::to_string(lostH)+" lost, old kept "+std::to_string(keptH)+", then grown "+std::to_string(thenH)+
+              "), freeOrKeep "+std::to_string(okK)+" (threw "+std::to_string(threwK)+", "+std::to_string(twice)+" in two lists, "+std::to_string(listed)+
+              " of 3 listed), dropDevice "+std::to_string(okP)+" (threw "+std::to_string(threwR)+std::to_string(threwW)+", "+
+              std::to_string(nullSized)+" null with a size, "+std::to_string(misplaced)+" lost or listed twice)");
     }
     // D1 to D6
     {

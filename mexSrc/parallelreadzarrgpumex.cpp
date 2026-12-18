@@ -131,17 +131,21 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // gpuReadZarr returns)
     std::vector<GpuRegion> regions{{&Zarr, startCoords, endCoords, mxGPUGetData(out)}};
     std::string err;
-    if(mexGpuCall([&](){ return gpuReadZarr(regions, false, nullptr, 0, err, true) != 0; }, err, "read", "write into out")){
+    bool lost = false;
+    const char* text = nullptr;
+    if(mexGpuCall([&](){ return gpuReadZarr(regions, false, nullptr, 0, err, true) != 0; }, err, "read", "write into out",
+                  CPPZARR_MEX_GPU_LOST_READ, lost, text)){
         // (an error after which the read's GPU work may still write into out, see gpureadzarr.h: out is kept,
         // never destroyed, and this MEX file locked, so that MATLAB never hands its memory on while that work may
-        // still write there)
+        // still write there; locked first, as the list, which only keeps out's handle in reach, may find no memory)
         static std::vector<mxGPUArray*> keptAfterLostWork;
-        if(err.find("its work may still write into out") != std::string::npos){
-            keptAfterLostWork.push_back(out);
+        if(lost || err.find("its work may still write into out") != std::string::npos){
             mexLock();
+            try{ keptAfterLostWork.push_back(out); }
+            catch(...){}
         }
         else mxGPUDestroyGPUArray(out);
-        mexErrMsgIdAndTxt(mexErrorId(err, "zarr:readError"),"%s",err.c_str());
+        mexErrMsgIdAndTxt(lost ? CPPZARR_MEX_GPU_ERROR_ID : mexErrorId(err, "zarr:readError"),"%s",text);
     }
     plhs[0] = mxGPUCreateMxArrayOnGPU(out);
     mxGPUDestroyGPUArray(out);
