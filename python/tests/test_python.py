@@ -2091,10 +2091,17 @@ def make_call(name, hold, need=NEED, fail_first=None, lost=False, ends=None):
         return r
     call.n = n
     return call
+import inspect
+_has_started = 'started' in inspect.signature(wr._lent_call).parameters
+def started_now():
+    # (what the wrapper's callers pass as started: the generation when something was lost or kept, else None)
+    if not _has_started:
+        return {}
+    return {'started': wr._lend_kept_gen[0] if (wr._lend_lost or wr._lend_kept) else None}
 def lent(name, mem, hold=0.05, kind='r', need=NEED, recheck=None, nb=64 * MiB, **kw):
     call = make_call(name, hold, need, **kw)
     try:
-        wr._lent_call(call, mem, kind, nb, 0, recheck=recheck)
+        wr._lent_call(call, mem, kind, nb, 0, recheck=recheck, **started_now())
         return call.n['runs'], ''
     except Exception as e:
         return call.n['runs'], f'{type(e).__name__}: {e}'
@@ -2262,12 +2269,16 @@ wr._lend_bootstrap, wr._lend_wait_seconds = _boot, _wait
 # 12. a call's outcome as the binding reports it: KeyboardInterrupt once a clean result is stored gives the block back;
 # once a result that says work may still run is stored keeps it; with the marker alone (entered, outcome not known: an
 # interrupt or an error converting the result) keeps it; before the marker (not entered), or an argument the binding
-# refuses, gives it back and keeps nothing
+# refuses, gives it back and keeps nothing. GPU 0 is paused where the block is kept (the stored outcome says the work may
+# still run, or the marker alone), and the block entered for its release only where that outcome says so (I1)
 reset(10 * NEED)
+wr._lend_lost.clear()
+del wr._lend_kept[:]
 ended = {}
 for how, lost_, want_kept in (('interrupt', False, 0), ('interrupt', True, 1), ('interrupt-before', False, 0), ('entered', False, 1),
                               ('convert', False, 1), ('argument', False, 0)):
     kept0 = len(wr._kept_after_lost_work)
+    entries0 = len(wr._lend_kept)
     try:
         lent(f'ends {how} {lost_}', T(), ends=how, lost=lost_)
         got = 'no exception'
@@ -2276,13 +2287,16 @@ for how, lost_, want_kept in (('interrupt', False, 0), ('interrupt', True, 1), (
     except UnicodeDecodeError:
         got = 'UnicodeDecodeError'
     kept = wr._kept_after_lost_work[kept0:]
-    ended[f'{how}{" (work may run)" if lost_ else ""}'] = (got, len(kept), used['torch'] >> 20, len(kept) == want_kept and
-                                                           used['torch'] == want_kept * NEED)
+    paused12, entered12 = 0 in wr._lend_lost, len(wr._lend_kept) - entries0
+    ended[f'{how}{" (work may run)" if lost_ else ""}'] = (got, len(kept), used['torch'] >> 20, paused12, entered12,
+                                                           len(kept) == want_kept and used['torch'] == want_kept * NEED and
+                                                           paused12 == bool(want_kept) and entered12 == int(lost_))
     for h in kept:
         free(h.m, h)
     del wr._kept_after_lost_work[kept0:]
+    del wr._lend_kept[entries0:]
     wr._lend_lost.clear()
-res['ends'] = {'got': ended, 'ok': all(v[3] for v in ended.values())}
+res['ends'] = {'got': ended, 'ok': all(v[-1] for v in ended.values())}
 # 14. a read's outs and a write's data, by how their binding ended once called: kept once it entered the library and its
 # outcome is not known (the marker alone, after an interrupt or an error converting its result) or its result says work
 # may still run; not after a clean result, nor before it entered (an interrupt before the marker, an argument it
@@ -2591,11 +2605,14 @@ def w2():
 g_check('W2 the words are not the run once more', w2)
 def w3():
     asks.clear()
-    wr._lend_lost.add(5)
+    if isinstance(wr._lend_lost, dict):
+        wr._lend_lost[5] = 1
+    else:
+        wr._lend_lost.add(5)
     try:
         m, e = run_seq([SIZED + WORDS.format('gzip decompressor'), 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', ''])
     finally:
-        wr._lend_lost.discard(5)
+        wr._lend_lost.pop(5, None) if isinstance(wr._lend_lost, dict) else wr._lend_lost.discard(5)
     return {'modes': m, 'error': e, 'totals': totals(), 'noted': (0, 'gzip decompressor') in gave(),
             'ok': len(m) == 3 and not e and totals() == 0 and (0, 'gzip decompressor') not in gave()}
 g_check('W3 a GPU paused after lost work: no give-back', w3)
@@ -2678,6 +2695,137 @@ else:
     del wr._lend_total
 for k_, v_ in gres.items():
     res['give back ' + k_] = v_
+# 18. blocks kept after lost work, released by a later call's passage (stand-ins, no GPU). K1 a lent call whose binding
+# says its work may still write into out: its block kept (the budget still counts it), one entry; a later call on that
+# GPU that works: the block back, nothing kept, the pause ended. K2 a call inside the binding when another call loses its
+# work, which then works: the other's block still kept and the GPU still paused; the next call releases both. K3 a call
+# on interface-only memory with no block that works: nothing released. K4 a call on another GPU: nothing released here.
+# K5 an outcome not known (KeyboardInterrupt after the marker): the block kept and never entered, still kept after later
+# calls. K6 the allocator's whole budget is the kept block, the GPU paused: the next call's first try, lent nothing, gets
+# "Not enough GPU memory"; the block is released, the pause ends, and the run once more is lent what it needed and works.
+# K7 a forked child has no entries
+kept_of = lambda: getattr(wr, '_lend_kept', [])
+def blk_call(name, lost=False, need=NEED, needs_block=False, hold=0.0, ends=None):
+    # (a stand-in binding: "Not enough GPU memory" whenever it is lent no block and needs_block; lost: its work may
+    # still run; ends 'entered': KeyboardInterrupt after the marker)
+    n = {'runs': 0, 'blocks': []}
+    def call(mode, ptr, nbytes, holder=None):
+        holder.append(None)
+        if ends == 'entered':
+            raise KeyboardInterrupt
+        n['runs'] += 1
+        n['blocks'].append(nbytes >> 20)
+        time.sleep(hold)
+        if lost:
+            r = ('GPU: the GPU did not finish this read within 1 s: its work may still write into out', need, 0)
+        elif needs_block and not nbytes:
+            r = ('GPU: Not enough GPU memory for this read (100 MiB more needed, 1 MiB free): stand-in', need, 0)
+        else:
+            r = ('', need, 0)
+        holder.append(wr._work_may_run(r[0]))
+        holder.append(r)
+        return r
+    call.n = n
+    return call
+def run_k(mem, call, kind='r', nb=64 * MiB):
+    try:
+        wr._lent_call(call, mem, kind, nb, 0, **started_now())
+        return ''
+    except BaseException as e:
+        return f'{type(e).__name__}: {e}'[:160]
+kres = {}
+def k_check(name, f):
+    try:
+        kres[name] = f()
+    except Exception as e:
+        kres[name] = {'error': f'{type(e).__name__}: {e}'[:300], 'ok': False}
+reset(10 * NEED)
+wr._lend_lost.clear()
+wr._kept_after_lost_work.clear()
+def k1():
+    d = 3
+    run_k(T(d), blk_call('warm'))
+    e1 = run_k(T(d), blk_call('lost', lost=True))
+    kept1, used1, ent1, paused1 = len(wr._kept_after_lost_work), used['torch'], len(kept_of()), d in wr._lend_lost
+    e2 = run_k(T(d), blk_call('works'))
+    return {'lost': e1[:60], 'kept, used MiB, entries, paused': (kept1, used1 >> 20, ent1, paused1),
+            'after': (len(wr._kept_after_lost_work), used['torch'] >> 20, len(kept_of()), d in wr._lend_lost, e2),
+            'ok': 'may still' in e1 and kept1 == 1 and used1 == NEED and ent1 == 1 and paused1 and not wr._kept_after_lost_work and
+            used['torch'] == 0 and not kept_of() and d not in wr._lend_lost and not e2}
+k_check('K1 a kept block goes back after a later call works', k1)
+def k2():
+    d = 4
+    run_k(T(d), blk_call('warm'))
+    got = {}
+    ta = threading.Thread(target=lambda: got.setdefault('a', run_k(T(d), blk_call('a', hold=1.0))))
+    ta.start()
+    time.sleep(0.3)
+    eb = run_k(T(d), blk_call('b', lost=True))
+    ta.join(30)
+    still = (len(wr._kept_after_lost_work), len(kept_of()), d in wr._lend_lost, used['torch'] >> 20)
+    ec = run_k(T(d), blk_call('c'))
+    return {'a': got.get('a'), 'b': eb[:60], 'after a': still, 'after c': (len(wr._kept_after_lost_work), len(kept_of()), d in wr._lend_lost,
+            used['torch'] >> 20), 'ok': got.get('a') == '' and 'may still' in eb and still == (1, 1, True, NEED >> 20) and not ec and
+            not wr._kept_after_lost_work and not kept_of() and d not in wr._lend_lost and used['torch'] == 0}
+k_check('K2 a call begun before the loss releases nothing', k2)
+def k3k4():
+    d = 0
+    run_k(T(d), blk_call('warm'))
+    e1 = run_k(T(d), blk_call('lost', lost=True))
+    lenders0 = dict(wr._lend_lenders)
+    wr._lend_lenders.clear()
+    e3 = run_k(Cai(), blk_call('cai'))
+    wr._lend_lenders.update(lenders0)
+    k3 = len(wr._kept_after_lost_work) == 1 and len(kept_of()) == 1 and used['torch'] == NEED
+    e4 = run_k(T(1), blk_call('other gpu'))
+    k4 = len(wr._kept_after_lost_work) == 1 and len(kept_of()) == 1 and used['torch'] == NEED
+    e5 = run_k(T(d), blk_call('works'))
+    return {'errors': (e1[:40], e3, e4, e5), 'K3': k3, 'K4': k4, 'ok': 'may still' in e1 and not e3 and not e4 and not e5 and k3 and k4 and
+            not wr._kept_after_lost_work and not kept_of() and used['torch'] == 0}
+k_check('K3 K4 interface-only memory and another GPU release nothing', k3k4)
+def k5():
+    d = 2
+    run_k(T(d), blk_call('warm'))
+    k0, e0, u0 = len(wr._kept_after_lost_work), len(kept_of()), used['torch']
+    e1 = run_k(T(d), blk_call('entered', ends='entered'))
+    a = (len(wr._kept_after_lost_work) - k0, len(kept_of()) - e0)
+    run_k(T(d), blk_call('works 1'))
+    run_k(T(d), blk_call('works 2'))
+    b = (len(wr._kept_after_lost_work) - k0, len(kept_of()) - e0, (used['torch'] - u0) >> 20)
+    for h in list(wr._kept_after_lost_work[k0:]):
+        free(h.m, h)
+    del wr._kept_after_lost_work[k0:]
+    return {'interrupt': e1, 'kept, entries': a, 'after two calls': b,
+            'ok': e1.startswith('KeyboardInterrupt') and a == (1, 0) and b == (1, 0, NEED >> 20)}
+k_check('K5 an outcome not known stays kept', k5)
+def k6():
+    d = 5
+    reset(NEED)
+    run_k(T(d), blk_call('warm'))
+    e1 = run_k(T(d), blk_call('lost', lost=True))
+    a = (used['torch'] >> 20, d in wr._lend_lost)
+    c = blk_call('next', needs_block=True)
+    e2 = run_k(T(d), c)
+    return {'lost': e1[:40], 'used, paused': a, 'next': (c.n, e2[:200]), 'after': (len(wr._kept_after_lost_work), len(kept_of()), d in wr._lend_lost),
+            'ok': 'may still' in e1 and a == (NEED >> 20, True) and not e2 and c.n['blocks'] == [0, NEED >> 20] and
+            not wr._kept_after_lost_work and not kept_of() and d not in wr._lend_lost}
+k_check('K6 the pause ends at "Not enough GPU memory" and the block lies there for the run once more', k6)
+def k7():
+    reset(10 * NEED)
+    d = 6
+    run_k(T(d), blk_call('warm'))
+    run_k(T(d), blk_call('lost', lost=True))
+    before = len(kept_of())
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0 if not kept_of() and not wr._lend_lost else 1)
+    _, status = os.waitpid(pid, 0)
+    run_k(T(d), blk_call('works'))
+    return {'entries before': before, 'child status': status, 'ok': before == 1 and status == 0 and not kept_of()}
+k_check('K7 a forked child has no entries', k7)
+reset(10 * NEED)
+for k_, v_ in kres.items():
+    res['kept ' + k_] = v_
 # 20. work lost on a GPU while a call waits in its line (stand-ins, no GPU). F1: a lent call B under way on a GPU, then
 # failing with an error that says its work may still run; meanwhile a call A on that GPU got (a) the library's give-back
 # words, (b) "Not enough GPU memory", or (d) a refusal as it was admitted, and waits in line: once B has lost its work,
@@ -2779,6 +2927,139 @@ def f1f():
     reset(10 * NEED)
     return {'A': a, 'B': b, 'asked after B': after, 'ok': a == (1, '') and b == (1, '') and after == [(NEED >> 20, True)]}
 f_check('F1f the plain line with no loss: its block whole', f1f)
+def lent_any(name, mem, **kw):
+    # (lent, with an exception that is not an Exception (KeyboardInterrupt) returned too)
+    try:
+        return lent(name, mem, **kw)
+    except BaseException as e:
+        return -1, type(e).__name__
+def f1g():
+    # (as F1a, B interrupted as its binding returns an outcome that says its work may still run (I1): its GPU paused and
+    # its block entered all the same; A, at the head of the line, and the next call C ask nothing; C, begun after the
+    # loss, works and ends the pause, its release giving B's block back)
+    d = 28
+    lent(f'warm {d}', T(d), hold=0)
+    lent(f'warm {d}', T(d), hold=0)
+    del timed[:]
+    got = {}
+    tb = threading.Thread(target=lambda: got.setdefault('b', lent_any(f'B{d}', T(d), hold=1.0, lost=True, ends='interrupt')))
+    tb.start()
+    time.sleep(0.3)
+    ta = threading.Thread(target=lambda: got.setdefault('a', run_seq([SIZED + WORDS.format('zstd decompressor'), ''], T(d))))
+    ta.start()
+    ta.join(30); tb.join(30)
+    b_end = at('end', f'B{d}')
+    after = [(n, ok) for when, n, ok in timed if when >= b_end]
+    paused, entered = d in wr._lend_lost, len([e for e in kept_of() if e[1] == d])
+    del timed[:]
+    c = lent(f'C{d}', T(d), hold=0.0)
+    asked_c = [(n, ok) for _, n, ok in timed]
+    after_c = (d in wr._lend_lost, len([e for e in kept_of() if e[1] == d]))
+    clean20()
+    return {'A': got.get('a'), 'B': got.get('b'), 'asked after B': after, 'paused, entered': (paused, entered), 'C': c,
+            'C asked': asked_c, 'after C (paused, entries)': after_c,
+            'ok': got.get('a') is not None and not got['a'][1] and got.get('b') == (-1, 'KeyboardInterrupt') and after == [] and
+            paused and entered == 1 and c == (1, '') and asked_c == [] and after_c == (False, 0)}
+f_check('F1g B interrupted as its binding returns lost work: nothing asked', f1g)
+def f1h():
+    # (N1: F1(a)'s generation check. A gets the give-back's words while B and D are under way, and waits at the head of
+    # the line; B loses its work; C, begun after, works and ends the pause; D ends: A is alone and no GPU is paused, but
+    # work was lost since the give-back was decided: no whole-device request. Without the check, A would make one)
+    d = 29
+    del timed[:]
+    got = {}
+    td = threading.Thread(target=lambda: got.setdefault('d', lent(f'D{d}', T(d), hold=2.0)))
+    td.start()
+    time.sleep(0.05)
+    tb = threading.Thread(target=lambda: got.setdefault('b', lent(f'B{d}', T(d), hold=1.0, lost=True)))
+    tb.start()
+    time.sleep(0.3)
+    ta = threading.Thread(target=lambda: got.setdefault('a', run_seq([SIZED + WORDS.format('zstd decompressor'), ''], T(d))))
+    ta.start()
+    tb.join(30)
+    time.sleep(0.2)
+    paused_b = d in wr._lend_lost
+    got['c'] = lent(f'C{d}', T(d), hold=0.0)
+    paused_c = d in wr._lend_lost
+    ta.join(30); td.join(30)
+    whole = [(n, ok) for _, n, ok in timed if n == TOTAL >> 20]
+    clean20()
+    return {'A': got.get('a'), 'B': (got['b'][0], got['b'][1][:50]) if got.get('b') else None, 'C': got.get('c'), 'D': got.get('d'),
+            'paused after B, after C': (paused_b, paused_c), 'whole-device requests': whole,
+            'ok': got.get('a') is not None and not got['a'][1] and got.get('b') is not None and 'may still' in got['b'][1] and
+            got.get('c') == (1, '') and got.get('d') == (1, '') and paused_b and not paused_c and whole == []}
+f_check('F1h work lost and its pause ended while the give-back waits: none made', f1h)
+# 20b. the keeps and the pause after lost work. F2 one object kept under two entries: releasing the older leaves one
+# keep. F3 a loss noted while a call ends the pause stays; a call on memory known only by its interface (not the primary
+# context) that works leaves the pause; tensor or CuPy memory, or a call lent a block, ends it, also failing "Not enough
+# GPU memory" with no work left running (Z2); a call begun before the loss does not
+def f2():
+    d = 26
+    obj = T(d)
+    g = wr._lend_kept_gen[0]
+    wr._kept_after_lost_work.extend([obj, obj])
+    wr._lend_kept.extend([(g + 1, d, None, obj), (g + 2, d, None, obj)])
+    wr._lend_kept_gen[0] = g + 2
+    wr._lend_release(d, g + 1)
+    left = sum(k is obj for k in wr._kept_after_lost_work)
+    entries = [e[0] - g for e in wr._lend_kept if e[3] is obj]
+    wr._lend_release(d, g + 2)
+    after = sum(k is obj for k in wr._kept_after_lost_work)
+    clean20()
+    return {'keeps after the first release': left, 'entries left': entries, 'after the second': after,
+            'ok': left == 1 and entries == [2] and after == 0}
+f_check('F2 one object kept twice: one keep released at a time', f2)
+def f3():
+    d = 27
+    got = {}
+    class Racy(dict):
+        fired = False
+        def get(self, k, *dflt):
+            v = dict.get(self, k, *dflt)
+            if k == d and not Racy.fired:
+                # (another thread's loss on that GPU, noted between the look and the pop)
+                Racy.fired = True
+                wr._lend_kept_gen[0] += 1
+                dict.__setitem__(self, d, wr._lend_kept_gen[0])
+            return v
+    saved3 = wr._lend_lost
+    racy = Racy()
+    wr._lend_lost = racy
+    try:
+        wr._lend_lose(d)
+        g0 = dict.get(racy, d)
+        wr._lend_worked(T(d), d, g0)
+        newer = dict.get(racy, d)
+    finally:
+        wr._lend_lost = saved3
+    got['race'] = (g0, newer)
+    race = newer is not None and newer > g0
+    def lost_at():
+        wr._lend_lose(d)
+        return wr._lend_lost[d]
+    g = lost_at()
+    wr._lend_worked(Cai(), d, g)
+    got['interface-only works'] = d in wr._lend_lost
+    wr._lend_worked(Cai(), d, g)
+    got['interface-only short of memory'] = d in wr._lend_lost
+    wr._lend_worked(T(d), d, g - 1)
+    got['tensor begun before'] = d in wr._lend_lost
+    wr._lend_worked(T(d), d, g)
+    got['tensor works'] = d in wr._lend_lost
+    g = lost_at()
+    wr._lend_worked(C(d), d, g)
+    got['CuPy works'] = d in wr._lend_lost
+    g = lost_at()
+    wr._lend_worked(T(d), d, g)
+    got['tensor short of memory (Z2)'] = d in wr._lend_lost
+    g = lost_at()
+    wr._lend_worked(Cai(), d, g, True)
+    got['interface-only lent a block'] = d in wr._lend_lost
+    clean20()
+    return {'paused after': got, 'ok': race and got == {'race': got['race'], 'interface-only works': True,
+            'interface-only short of memory': True, 'tensor begun before': True, 'tensor works': False, 'CuPy works': False,
+            'tensor short of memory (Z2)': False, 'interface-only lent a block': False}}
+f_check('F3 the pause ends only for a call of the primary context, and keeps a newer loss', f3)
 wr._lend_alloc = _alloc20
 if _total0 is not None:
     wr._lend_total = _total0

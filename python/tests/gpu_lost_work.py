@@ -14,10 +14,14 @@
 #       for the first's work; for reads and for writes;
 # (v)   pinned buffers of reads decoded on the host from overlapping threads stay one per slot (see below);
 # (vi)  with lending (CPPZARR_GPU_LEND not 0): the GPU memory CuPy's pool lent the read of (i) is kept with its out, and
-#       the pool gives another block for that size on S; nothing is lent until a GPU call has worked again, and after
-#       read 3 the next read on S is lent again.
+#       the pool gives another block for that size on S; nothing is lent until a GPU call begun after it has got past
+#       that work; the refused reads 2 release nothing; after read 3 worked the block is no longer kept and CuPy's pool
+#       gives its pointer again for its size on S (the other block given for that size held until then, so that the
+#       released block is the only free one of its size on S), and the next read on S is lent again; after (iv) the
+#       pool's bytes are reported (to be compared with a CPPZARR_GPU_LEND=0 run's).
 # (vii) with two GPUs visible (skipped with one), twice: as the process lends, then with CPPZARR_GPU_LEND=0: while a
-#       read's work is set aside on GPU 0 (CPPZARR_GPU_TIMEOUT=3), reads and writes there fail at once, and those on
+#       read's work is set aside on GPU 0 (CPPZARR_GPU_TIMEOUT=3; lending: GPU 1's calls that work leave GPU 0's kept
+#       block kept), reads and writes there fail at once, and those on
 #       GPU 1 (zstd 4 MiB, 128 MiB and 192 MiB reads, an lz4 128 MiB read and a zstd 128 MiB write, into CuPy arrays,
 #       and a zstd read into a PyTorch tensor where PyTorch is there) give the right data with the kernel still
 #       running; GPU 1 is still lent to (its second 128 MiB read takes a block) while GPU 0 is not;
@@ -142,7 +146,13 @@ if lending:
           f"(vi) read 1's lent block kept ({len(lent)} kept, {lent[-1].mem.size >> 20 if lent else 0} MiB); the pool gives "
           f"another for its size on S: {other is not None and bool(lent) and other.ptr != lent[-1].ptr}; no lending until a call "
           f"works: {o1.device.id in _w._lend_lost}")
-    del other
+    kept_ptr, kept_size = (lent[-1].ptr, lent[-1].mem.size) if lent else (0, 0)
+    # (other held until the check after read 3: given back now, it would be a second free block of that size on S, and
+    # the pool could give either)
+    del lent
+
+    def block_kept():
+        return any(isinstance(b, cupy.cuda.MemoryPointer) and b.ptr == kept_ptr for b in _w._kept_after_lost_work)
 t = time.perf_counter()
 o4.set(host_bytes, stream=S)
 S.synchronize()
@@ -159,11 +169,22 @@ cppzarr.gpu_release_buffers()
 dt = time.perf_counter() - t
 check(dt < 0.1, f"(i) gpu_release_buffers() while the lost work runs: {dt:.3f} s")
 check(not o2.get(order='A').any() and not o3.get(order='A').any(), "(i) the refused reads wrote nothing")
+if lending:
+    check(block_kept() and o1.device.id in _w._lend_lost, f"(vi) the refused reads 2 released nothing: the block still kept "
+          f"({block_kept()}), the GPU still paused ({o1.device.id in _w._lend_lost})")
 spin_stream.synchronize()
 dt, m = until_free(lambda: cppzarr.read_zarr(pg, out=o3, stream=S))
 S.synchronize()
 check(m == '' and np.array_equal(o3.get(order='A'), bigger), f"(i) read 3 once the kernel and the lost work ended: {dt:.2f} s, {m[:100] or 'the data'}")
 if lending:
+    # (vi) read 3 got past the lost work: read 1's block goes back to CuPy's pool, which gives its pointer again on S
+    gone = not block_kept()
+    with S:
+        back = cupy.cuda.alloc(kept_size)
+    check(gone and back.ptr == kept_ptr and o1.device.id not in _w._lend_lost,
+          f"(vi) after read 3 worked: the block no longer kept ({gone}), the pool gives its pointer again for its size on S "
+          f"({back.ptr == kept_ptr}), the GPU no longer paused ({o1.device.id not in _w._lend_lost})")
+    del back, other
     # (vi) lending again after read 3 worked: the next read of read 1's kind on S is lent a block
     takes = []
     _take = _w._Lend.take
@@ -261,6 +282,13 @@ for name, st in (('stream S', S), ('stream 0', 0)):
             dt, m = until_free(lambda: cppzarr.write_zarr(pw, g_big, cname='zstd', chunks=[64, 64, 64], stream=st))
             ok = m == '' and np.array_equal(cppzarr.read_zarr(pw), big)
         check(ok, f"(iv) {name}, a {kind} once the kernel and the lost work ended: {dt:.2f} s, {m[:80] or 'right'}")
+
+if lending:
+    print(f"note  (vi) after (iv): CuPy's pool holds {cupy.get_default_memory_pool().total_bytes() >> 20} MiB "
+          f"({cupy.get_default_memory_pool().free_bytes() >> 20} MiB of it free), {len(_w._kept_after_lost_work)} objects kept", flush=True)
+else:
+    print(f"note  after (iv): CuPy's pool holds {cupy.get_default_memory_pool().total_bytes() >> 20} MiB "
+          f"({cupy.get_default_memory_pool().free_bytes() >> 20} MiB of it free), {len(_w._kept_after_lost_work)} objects kept", flush=True)
 
 # (v) pinned buffers of reads decoded on the host, from threads that overlap, stay one per slot: a child process
 # with CPPZARR_NVCOMP=0 and CPPZARR_KEEP_MB=64 (so that the slots' pinned buffers are above the half of the cap
@@ -426,7 +454,12 @@ else:
         dt, m = on(D0, lambda: cppzarr.read_zarr(ps, out=o2))
         check(dt < 0.1 and m.startswith(LOST) and 'may still' not in m, f"(vii) {tag}: GPU 0: read 2 right after: {dt:.3f} s, {m[:100]}")
         f0 = free_on(D0)
+        kept0 = [b.ptr for b in _w._kept_after_lost_work if isinstance(b, cupy.cuda.MemoryPointer) and b.device.id == 0]
         ok1, lent1, warm1, (back1, rel1, used1) = gpu1_calls('stuck', lend)
+        if lend:
+            still0 = [b.ptr for b in _w._kept_after_lost_work if isinstance(b, cupy.cuda.MemoryPointer) and b.device.id == 0]
+            check(len(kept0) == 1 and still0 == kept0, f"(vii) {tag}: GPU 1's calls that worked left GPU 0's kept block kept "
+                                                      f"({len(kept0)} kept before, {len(still0)} after)")
         with D0:
             still = not spin_stream.done
         check(ok1 and still, f"(vii) {tag}: GPU 1: its reads and writes, beside GPU 0's set-aside work, all gave the right data "

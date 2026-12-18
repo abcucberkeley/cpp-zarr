@@ -303,8 +303,10 @@ still write into out" (after "the GPU did not finish this read within CPPZARR_GP
 waiting ended in a CUDA error, "could not confirm that the GPU finished this read (error)") returns while
 the read's GPU work may still write into the outputs: they must be kept alive and not reused (the Python
 wrapper and the MATLAB GPU functions keep the arrays they were given or made for the life of the process; the wrapper
-keeps any GPU memory it lent the read too, and does the same when an interrupt (KeyboardInterrupt) comes as a read
-begins, before it can say how it ended; an interrupt once a read has ended cleanly keeps nothing).
+keeps any GPU memory it lent the read too, until a GPU read or write on that GPU begun after it has got past that
+work (it worked, or failed short of GPU memory: the library lets no call past while that work may still run), and keeps
+both for the life of the process when an interrupt (KeyboardInterrupt) comes as a read begins, before it can say how it
+ended; an interrupt once a read has ended cleanly keeps nothing).
 That work runs on the library's own streams: a call queues nothing on the caller's stream but an event,
 so the caller's other work there goes on. (Measured on an A100: the driver runs the legacy default stream's
 work on one of its hardware channels, and after some sequences of first uses of streams, the caller's and the
