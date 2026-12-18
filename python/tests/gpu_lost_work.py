@@ -409,6 +409,8 @@ else:
             os.environ.pop('CPPZARR_GPU_LEND', None)
         else:
             os.environ['CPPZARR_GPU_LEND'] = '0'
+        # (read once a process: read again)
+        _w._lend_off = None
         # (GPU 1 at ease first, with GPU 0 working: what a release gives back with nothing stuck, and the warm times)
         with D0:
             o1 = cupy.empty(big.shape, big.dtype, order='F')
@@ -467,6 +469,7 @@ else:
     os.environ.pop('CPPZARR_GPU_LEND', None)
     if not lending:
         os.environ['CPPZARR_GPU_LEND'] = '0'
+    _w._lend_off = None
 
 print('GPU LOST WORK TESTS ' + ('PASSED' if not failures else f'FAILED ({failures})'), flush=True)
 sys.stdout.flush()

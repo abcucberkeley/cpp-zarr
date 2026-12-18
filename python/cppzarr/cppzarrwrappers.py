@@ -78,7 +78,8 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # work on stream goes on. Read such a file on the CPU, not on another GPU: data that made one GPU hang would hang
     # the next one as well.
     # A GPU read into a PyTorch tensor or a CuPy array borrows its GPU buffers from that library's allocator for the
-    # length of the call (CPPZARR_GPU_LEND=0: the library's own, kept between calls; see _Lend and README.md).
+    # length of the call (CPPZARR_GPU_LEND=0, read once a process, at its first GPU read or write: the library's own,
+    # kept between calls; see _Lend and README.md).
     # GPU reads run beside CUDA graph captures (torch.cuda.graph, CuPy's begin_capture) in any thread and leave
     # them valid; one whose stream (by default out's library's current stream) is being captured (inside
     # torch.cuda.graph on this thread, or CuPy's begin_capture on out's current stream), or is the legacy default
@@ -240,7 +241,7 @@ def _gpu_dtype_name(a):
     return np.dtype(a.dtype).name
 
 
-def _gpu_ready(a, refused=None, stream=None):
+def _gpu_ready(a, refused=None, stream=None, cd=None):
     # GPU data the writer takes: in this machine's byte order, with positive strides (others are
     # copied on the GPU first, on the data's library's current stream on its device: CuPy arrays in the other byte order
     # swapped into a native copy, reversed or repeated axes). refused: a GpuError raised before such a copy
@@ -248,8 +249,8 @@ def _gpu_ready(a, refused=None, stream=None):
     # goes on, it is checked first (GpuError, nothing queued, when it is being captured, or is the legacy default stream
     # beside a capture that forbids it: a wait queued there would invalidate the capture), and made to wait, on the GPU,
     # for the copy (an event recorded after it, waited for on stream; for the per-thread default stream without CuPy, on
-    # the host)
-    _, typestr, shape, strides = _cuda_data(a)
+    # the host). cd: _cuda_data(a), when the caller has it
+    _, typestr, shape, strides = cd if cd is not None else _cuda_data(a)
     module = type(a).__module__.split('.')[0]
     swap = not np.dtype(typestr).isnative
     reorder = any(n > 1 and s <= 0 for s, n in zip(strides, shape))
@@ -679,13 +680,18 @@ def _stream_handle(stream):
 # CuPy's memory pool), and gives them back before it returns, so that the library keeps no large GPU buffer between
 # such calls: the memory stays in that allocator's cache, where the caller's own allocations reuse it, and which the
 # allocator empties before it refuses a request. CPPZARR_GPU_LEND=0 turns it off (the library's own buffers, kept
-# between calls, as through 1.9.0). Memory with no allocator the wrapper knows borrows from another one: see "who
-# lends", below.
+# between calls, as through 1.9.0); it is read once a process, at its first GPU read or write (_lend_off). Memory with no
+# allocator the wrapper knows borrows from another one: see "who lends", below.
 # How much a call is lent: the most that the last 8 to 16 calls of its kind (read or write), allocator, device and size
 # of memory (a power of two) needed, which every call reports. A call of a kind whose calls needed less than _LEND_MIN
 # keeps its buffers in the library's slots (small calls: a lent one-chunk read took 2-3% longer), which one lookup
-# decides (_lend_small: by the kind, the type of the memory's object and its size), before anything else is looked for;
-# a first call of a kind and size is lent nothing and frees the buffers it makes at its end. The block is taken on the
+# decides (_lend_small: by the kind, the type of the memory's object and its size class, not its device: a size class
+# found small on one GPU is small on the others until a call there needs _LEND_MIN or more), before anything else is
+# looked for. Lending off, a small call, and memory no allocator could lend to (neither PyTorch's nor CuPy's, with no
+# lender, torch or cupy in the process) are decided inline by _read_gpu and write_zarr, which call the binding
+# themselves with no _Lend; anything else is _lent_call's (the slow path): a first call of its kind, a call lent a
+# block, a small call that failed (its run once more). A small call reports what it needed only when that is _LEND_MIN
+# or more (_lend_grew). A first call of a kind and size is lent nothing and frees the buffers it makes at its end. The block is taken on the
 # stream the call runs on, after the wrapper's capture checks, before the GIL is let go, with the thread's capture mode
 # relaxed: a block freed on that stream is handed out again by the allocator at once, while work queued there may still
 # use it, and the library's work starts after that work. No block while the calling thread's current stream of that
@@ -699,6 +705,33 @@ _lend_refused = {}
 _lend_lost = set()
 _lend_torch_native = []
 _lend_cupy_streams = {}
+# CPPZARR_GPU_LEND, read once a process, at its first GPU read or write (None: not read yet; True: lending is off). Tests
+# set _lend_off = None to have it read again
+_lend_off = None
+
+
+def _lend_env():
+    global _lend_off
+    _lend_off = os.environ.get('CPPZARR_GPU_LEND', '') == '0'
+    return _lend_off
+
+
+def _lend_lose_of(mem):
+    # Work that may still run lost on the device of GPU memory mem: its lending paused, when the device can be found
+    # (never raises)
+    try:
+        d = _lend_device(mem)
+        if d is not None:
+            _lend_lost.add(d)
+    except Exception:
+        pass
+
+
+def _lend_grew(small, needed):
+    # A call of a kind kept small needed _LEND_MIN or more: learnt, and its kind is lent from the next call on
+    key = _lend_small.get(small)
+    if key is not None:
+        _lend_learn(key, needed, small)
 
 
 def _lend_standard_allocator(module):
@@ -1014,21 +1047,6 @@ def _lend_device_of(mem):
         return None
 
 
-def _lend_quick_device(mem):
-    # The device of a call's memory for the small-call key, with no lookup: a tensor's or an array's, 0 for other memory
-    # when the process sees one GPU, else None (such memory's small calls share their key across GPUs: a size class found
-    # small on one is small on the others, and a lookup on every small call would cost more than the key saves)
-    try:
-        module = type(mem).__module__.split('.')[0]
-        if module == 'torch':
-            return mem.device.index
-        if module == 'cupy':
-            return mem.device.id
-    except Exception:
-        return None
-    return 0 if _lend_one_gpu() else None
-
-
 def _lend_stream_captured(h, device):
     # Whether stream h (a handle; 0 the legacy default stream) on device is being captured into a CUDA graph by any
     # thread, or cannot be used beside a capture (the legacy default stream beside a blocking stream's), or cannot be
@@ -1123,7 +1141,7 @@ class _Lend:
                  'thread', 'expires', 'done')
 
     def __init__(self, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None):
-        # (small: the call's key in _lend_small, as _lent_call made it; CPPZARR_GPU_LEND=0 is _lent_call's to look at)
+        # (small: the call's key in _lend_small, as its caller made it; CPPZARR_GPU_LEND=0 is the caller's to look at)
         self.mode, self.ptr, self.bytes, self.held, self.key, self.device, self.small = -1, 0, 0, None, None, None, None
         self.asked, self.refusals, self.nbytes, self.stream = [], 0, nbytes, 0
         self.want, self.turn, self.queued, self.seconds = 0, None, False, None
@@ -1166,8 +1184,8 @@ class _Lend:
         want = max(hint[1], hint[2]) if hint else 0
         if hint is not None and want < _LEND_MIN:
             self.mode = 1
-            # (the next such call decided by one lookup: _lent_call)
-            self.small = small if small is not None else (kind, type(mem), _lend_quick_device(mem), bits)
+            # (the next such call decided by one lookup, inline: _read_gpu, write_zarr)
+            self.small = small if small is not None else (kind, type(mem), bits)
             if len(_lend_small) > 256:
                 _lend_small.clear()
             _lend_small[self.small] = self.key
@@ -1484,43 +1502,29 @@ def _lend_called(call, mode, ptr, nbytes, state):
     return r
 
 
-def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=None, lend_on=None):
-    # call(lend, ptr, bytes, holder) -> (error, needed, used): one GPU read or write of the library, lent GPU memory as
-    # above for GPU memory mem (a read's first output, or the data) of nbytes, on stream (a handle); raises _LibraryError
-    # with the library's error. check_capture: the calling thread's current stream may be being captured (a read given
-    # stream=). recheck: the wrapper's own stream and capture checks of the call, run again after a wait in line (they
-    # raise). lend_on: CPPZARR_GPU_LEND is not 0, as the caller read it (None: read here). A call whose outcome is not
-    # known (see _lend_called) keeps its block for the life of the process, as after an error that says its work may
-    # still run
-    if lend_on is None:
-        lend_on = os.environ.get('CPPZARR_GPU_LEND', '') != '0'
+def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None, got=None):
+    # The slow path of a GPU read or write with lending on (its callers decide CPPZARR_GPU_LEND=0 and the small calls
+    # themselves, inline: see _read_gpu): call(lend, ptr, bytes, holder) -> (error, needed, used), one GPU read or write
+    # of the library, lent GPU memory as above for GPU memory mem (a read's first output, or the data) of nbytes, on
+    # stream (a handle); raises _LibraryError with the library's error. check_capture: the calling thread's current stream
+    # may be being captured (a read given stream=). recheck: the wrapper's own stream and capture checks of the call, run
+    # again after a wait in line (they raise). small: the call's key in _lend_small, as its caller made it. got: the
+    # (error, needed) of a small call that failed, made by the caller (its run once more is this function's). A call
+    # whose outcome is not known (see _lend_called) keeps its block for the life of the process, as after an error that
+    # says its work may still run
     state = [False]
-    if not lend_on:
-        # (no lending: the library's own buffers, kept between calls, with nothing of the wrapper's lending around the
-        # call; its holder still tells the caller how it ended, for the outs or the data)
-        err, _, _ = call(-1, 0, 0, [])
-        if err:
-            raise _LibraryError(err)
-        return
-    lend, err = None, None
+    lend = None
     try:
-        small = (kind, type(mem), _lend_quick_device(mem), max(int(nbytes), 1).bit_length())
-        key = _lend_small.get(small)
-        if key is not None:
-            # (a small call, kept on the library's slots: decided by this lookup alone)
-            err, needed, _ = _lend_called(call, 1, 0, 0, state)
-            _lend_learn(key, needed, small)
-            if not err:
-                if _lend_lost:
-                    _lend_lost.discard(_lend_device(mem))
-                return
         lend = _Lend(mem, kind, nbytes, stream, check_capture, recheck, small)
-        if err is None:
+        if got is None:
             if lend.mode == 0:
                 lend.admit()
             err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
             lend.learn(needed)
             err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
+        else:
+            err, needed = got
+            state[0] = _work_may_run(err)
         if (err and lend.mode >= 0 and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and
                 not _work_may_run(err)):
             # (once more, in its turn: see "the line", above; a small call kept on the slots is lent this time)
@@ -1736,14 +1740,40 @@ def _lost_unknown(holder, e):
     return holder is not None and len(holder) == 1
 
 
+def _check_outs(outs):
+    # A GPU read given no stream: the current stream of each library and device among its outs checked (GpuError, see
+    # _check_current_stream), before anything asks or queues on them; again after a wait in line for GPU memory
+    checked = set()
+    for out in outs:
+        key = _library_key(out)
+        if key is not None and key in checked:
+            continue
+        checked.add(key)
+        refused = _check_current_stream(out, 'read')
+        if refused is not None:
+            raise refused
+
+
+def _check_given(handle, mem, what):
+    # The stream given to a GPU read or write that lends (what: 'read on given', 'write on given'), checked before anything
+    # is lent or queued: one being captured by any thread raises GpuError as the library would, with nothing taken from
+    # the capture's pool; again after a wait in line. With CPPZARR_GPU_LEND=0 the library alone checks it, as through
+    # 1.9.0
+    device = _lend_device(mem)
+    if device is not None:
+        _gpu_library_call('the stream given could not be checked', lambda: _check_named_stream(handle, device, what), relaxed=True)
+
+
 def _read_gpu(requests, order, num_threads, stream):
     # requests: (file_name, start_coords, end_coords, out) with out GPU memory: one GPU batch for
     # each order the outputs have (C or F)
     _find_nvcomp()
-    lend_on = os.environ.get('CPPZARR_GPU_LEND', '') != '0'
+    off = _lend_off
+    if off is None:
+        off = _lend_env()
+    # (each order's group: its requests, its first output, which its GPU memory is lent for, and its outputs' bytes
+    # (counted only with lending on))
     groups = {}
-    # (each group's first output, which its GPU memory is lent for, and its outputs' bytes)
-    firsts, sizes = {}, {}
     for file_name, start, end, out in requests:
         ptr, typestr, shape, c, f = _cuda_array(out)
         if order == 'C' and not c or order == 'F' and not f:
@@ -1751,68 +1781,103 @@ def _read_gpu(requests, order, num_threads, stream):
         if order is None and not (c or f):
             raise Exception('out must be C- or F-contiguous')
         o = order or ('C' if c else 'F')
-        groups.setdefault(o, []).append((file_name, [int(v) for v in (start if start is not None else [0, 0, 0])],
-                                         [int(v) for v in (end if end is not None else [0, 0, 0])], ptr, typestr, list(shape)))
-        firsts.setdefault(o, out)
-        sizes[o] = sizes.get(o, 0) + math.prod(shape) * (2 if typestr == 'bfloat16' else int(typestr[2:]))
+        g = groups.get(o)
+        if g is None:
+            g = groups[o] = [[], out, 0]
+        g[0].append((file_name, [int(v) for v in (start if start is not None else [0, 0, 0])],
+                     [int(v) for v in (end if end is not None else [0, 0, 0])], ptr, typestr, list(shape)))
+        if not off:
+            g[2] += math.prod(shape) * (2 if typestr == 'bfloat16' else int(typestr[2:]))
+    # (outs: what the binding keeps when the read's work may still write into the outs: all of them, the arrays made for
+    # gpu=True included)
+    outs = [out for _, _, _, out in requests]
     if stream is None:
         # (the first out's stream, its library's current one or what its __cuda_array_interface__ names; the others'
         # work waited for first, on the GPU. None of the outs' current streams may be being captured, nor be the legacy
-        # default stream beside a capture that forbids it: checked before anything asks or queues on them)
-        outs = [out for _, _, _, out in requests]
-
-        def check_outs():
-            checked = set()
-            for out in outs:
-                key = _library_key(out)
-                if key is not None and key in checked:
-                    continue
-                checked.add(key)
-                refused = _check_current_stream(out, 'read')
-                if refused is not None:
-                    raise refused
-        check_outs()
+        # default stream beside a capture that forbids it: checked before anything asks or queues on them; _check_outs,
+        # written out here as it runs at every call)
+        checked = set()
+        for out in outs:
+            key = _library_key(out)
+            if key is not None and key in checked:
+                continue
+            checked.add(key)
+            refused = _check_current_stream(out, 'read')
+            if refused is not None:
+                raise refused
         handle = _gpu_library_call('the stream to read on could not be found', lambda: _default_read_stream(outs), relaxed=True)
     else:
-        handle, check_outs = _stream_handle(stream), None
-        if lend_on:
-            # (the stream given, checked before anything is lent or queued: one being captured by any thread raises
-            # GpuError as the library would, with nothing taken from the capture's pool; again after a wait in line.
-            # With CPPZARR_GPU_LEND=0 the library alone checks it, as through 1.9.0)
-            device = _lend_device(requests[0][3])
-
-            def check_outs():
-                if device is not None:
-                    _gpu_library_call('the stream given could not be checked',
-                                      lambda: _check_named_stream(handle, device, 'read on given'), relaxed=True)
-            check_outs()
+        handle = _stream_handle(stream)
+        if not off:
+            _check_given(handle, outs[0], 'read on given')
     # (last: the holder of the last library call begun, where the binding puts the marker before it enters the library
     # and the outcome after it: anything that escapes with the marker alone leaves the outs kept here (_lost_unknown);
     # with an outcome, the binding has kept them itself when it says the work may still run)
     last = [None]
-    # (keep_outs: what the binding keeps when the read's work may still write into the outs: all of them, the arrays
-    # made for gpu=True included)
-    keep_outs = [out for _, _, _, out in requests]
-
-    def run(reqs, o, lend, ptr, nbytes, holder):
-        threads = _threads(num_threads)
-        last[0] = holder
-        return pybind11_read_zarr_gpu(reqs, o, threads, handle, lend, ptr, nbytes, holder=holder, keep=keep_outs,
-                                      kept=_kept_after_lost_work)
+    threads = _threads(num_threads)
     try:
-        for o, reqs in groups.items():
-            # (check_outs: run again after a wait in line for GPU memory, see _lent_call)
-            _lent_call(lambda lend, ptr, nbytes, holder: run(reqs, o, lend, ptr, nbytes, holder), firsts[o], 'r', sizes[o], handle,
-                       stream is not None, check_outs, lend_on)
+        for o, (reqs, mem, nbytes) in groups.items():
+            # GPU memory lent to the call (see "GPU memory lent to GPU reads and writes"), decided here with nothing else
+            # looked for: off (CPPZARR_GPU_LEND=0: the binding called as through 1.9.0, lend -1), or a call of a kind known
+            # to need less than _LEND_MIN (one lookup: lend 1, the library's own kept buffers). Anything else, and a small
+            # call that failed, is the slow path's (_lent_call)
+            small = failed = None
+            if off:
+                lend = -1
+            else:
+                small = ('r', type(mem), nbytes.bit_length())
+                lend = 1 if small in _lend_small else None
+                if (lend is None and not _lend_lenders and 'torch' not in sys.modules and 'cupy' not in sys.modules and
+                        type(mem).__module__.split('.')[0] not in ('torch', 'cupy')):
+                    # (memory no allocator could lend to: neither PyTorch's nor CuPy's, with no lender, torch or cupy in
+                    # the process: the library's own buffers, lend -1, as _lent_call would make it)
+                    lend = -1
+            if lend is not None:
+                holder = last[0] = []
+                err, needed, _ = pybind11_read_zarr_gpu(reqs, o, threads, handle, lend, 0, 0, holder, outs, _kept_after_lost_work)
+                if not err:
+                    if lend == 1:
+                        if needed >= _LEND_MIN:
+                            _lend_grew(small, needed)
+                        if _lend_lost:
+                            _lend_lost.discard(_lend_device(mem))
+                    elif _lend_lost and not off:
+                        # (memory no allocator could lend to, decided above: its GPU's pause ends, as in _lent_call)
+                        _lend_lost.discard(_lend_device(mem))
+                    continue
+                if lend < 0:
+                    if not off and _work_may_run(err):
+                        # (lending on: its GPU paused, as _lent_call would)
+                        _lend_lose_of(mem)
+                    raise _LibraryError(err)
+                failed = (err, needed)
+            _lent_slow_read(reqs, o, threads, handle, outs, mem, nbytes, small, failed, stream, last)
     except _LibraryError as e:
         # (when the read's GPU work may still write into the outs, the binding has kept them for the life of the process
-        # (keep_outs), so that no pool hands their memory on)
+        # (outs), so that no pool hands their memory on)
         _raise_gpu_error(e)
         raise RuntimeError(str(e)) from None
     except BaseException as e:
         if _lost_unknown(last[0], e):
-            _kept_after_lost_work.extend(keep_outs)
+            _kept_after_lost_work.extend(outs)
         raise
+
+
+def _lent_slow_read(reqs, o, threads, handle, outs, mem, nbytes, small, failed, stream, last):
+    # _read_gpu's slow path (_lent_call) for one order group. recheck: the wrapper's own stream and capture checks, run
+    # again after a wait in line: given no stream, the current stream of each library among the outs; given one, that
+    # stream
+    if stream is None:
+        def recheck():
+            _check_outs(outs)
+    else:
+        def recheck():
+            _check_given(handle, outs[0], 'read on given')
+
+    def run(lend, ptr, nb, holder):
+        last[0] = holder
+        return pybind11_read_zarr_gpu(reqs, o, threads, handle, lend, ptr, nb, holder, outs, _kept_after_lost_work)
+    _lent_call(run, mem, 'r', nbytes, handle, stream is not None, recheck, small, failed)
 
 
 # The phrases of an error after which a GPU read's or write's work may still run (a timeout, or a CUDA error while
@@ -2576,7 +2641,9 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # missing chunks read as zeros; False writes them too.
     file_name = _path(file_name)
     given = data
-    gpu = _cuda_data(data) is not None
+    # (cd: the GPU data's interface, read once; again only for a copy _gpu_ready makes)
+    cd = _cuda_data(data)
+    gpu = cd is not None
     if gpu:
         # (raised before the wrapper's first GPU work, if it does any)
         legacy = _check_current_stream(data, 'write')
@@ -2664,42 +2731,75 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     if gpu:
         # (the arguments checked, the data copied on the GPU if need be: swapped into this machine's byte order, or
         # with reversed or repeated axes; the copy has the data's shape)
-        data = _gpu_library_call('the data could not be prepared on the GPU', lambda: _gpu_ready(data, legacy, stream),
+        data = _gpu_library_call('the data could not be prepared on the GPU', lambda: _gpu_ready(data, legacy, stream, cd),
                                  relaxed=True)
-        ptr, typestr, shape, strides = _cuda_data(data)
+        if data is not given:
+            cd = _cuda_data(data)
+        ptr, typestr, shape, strides = cd
         if not np.dtype(typestr).isnative:
             raise Exception("The GPU data is not in this machine's byte order")
         handle = _gpu_library_call("the stream to write on could not be found",
                                    lambda: _stream_handle(stream if stream is not None else _stream_of(data, 'the data')))
-
-        lend_on = os.environ.get('CPPZARR_GPU_LEND', '') != '0'
-
-        def recheck():
-            _check_current_stream(given, 'write')
-            if stream is not None and lend_on:
-                # (the stream given, being captured by any thread: GpuError as the library would raise it, nothing lent;
-                # with CPPZARR_GPU_LEND=0 the library alone checks it)
-                device = _lend_device(data)
-                if device is not None:
-                    _gpu_library_call('the stream given could not be checked',
-                                      lambda: _check_named_stream(handle, device, 'write on given'), relaxed=True)
-        if stream is not None and lend_on:
-            recheck()
+        off = _lend_off
+        if off is None:
+            off = _lend_env()
+        if stream is not None and not off:
+            # (the stream given, being captured by any thread: GpuError as the library would raise it, nothing lent; with
+            # CPPZARR_GPU_LEND=0 the library alone checks it)
+            _check_given(handle, data, 'write on given')
         # (last: see _read_gpu; keep_data: what the binding keeps when the write's work may still read the data, the data
         # given and any copy made of it here)
         last = [None]
         keep_data = [given] if data is given else [given, data]
-
-        def run(lend, lptr, nbytes, holder):
-            threads = _threads(num_threads)
-            last[0] = holder
-            return pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords, cname, clevel,
-                                           order, chunks, dimension_separator, crop, zarr_format, shards or [], threads,
-                                           handle, bool(uuid), bool(sparse), lend, lptr, nbytes, holder=holder, keep=keep_data,
-                                           kept=_kept_after_lost_work)
+        threads = _threads(num_threads)
+        nbytes = math.prod(shape) * (2 if typestr == 'bfloat16' else int(typestr[2:]))
         try:
-            _lent_call(run, data, 'w', math.prod(shape) * (2 if typestr == 'bfloat16' else int(typestr[2:])), handle, recheck=recheck,
-                       lend_on=lend_on)
+            # (GPU memory lent to the write: off, or a small call, decided inline as in _read_gpu; else the slow path)
+            small = failed = None
+            if off:
+                lend = -1
+            else:
+                small = ('w', type(data), nbytes.bit_length())
+                lend = 1 if small in _lend_small else None
+                if (lend is None and not _lend_lenders and 'torch' not in sys.modules and 'cupy' not in sys.modules and
+                        type(data).__module__.split('.')[0] not in ('torch', 'cupy')):
+                    # (no allocator could lend: see _read_gpu)
+                    lend = -1
+            if lend is not None:
+                holder = last[0] = []
+                err, needed, _ = pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords,
+                                                         cname, clevel, order, chunks, dimension_separator, crop, zarr_format,
+                                                         shards or [], threads, handle, bool(uuid), bool(sparse), lend, 0, 0, holder,
+                                                         keep_data, _kept_after_lost_work)
+                if not err:
+                    if lend == 1:
+                        if needed >= _LEND_MIN:
+                            _lend_grew(small, needed)
+                        if _lend_lost:
+                            _lend_lost.discard(_lend_device(data))
+                    elif _lend_lost and not off:
+                        # (memory no allocator could lend to, decided above: its GPU's pause ends, as in _lent_call)
+                        _lend_lost.discard(_lend_device(data))
+                    return
+                if lend < 0:
+                    if not off and _work_may_run(err):
+                        # (lending on: its GPU paused, as _lent_call would)
+                        _lend_lose_of(data)
+                    raise _LibraryError(err)
+                failed = (err, needed)
+
+            def recheck():
+                _check_current_stream(given, 'write')
+                if stream is not None:
+                    _check_given(handle, data, 'write on given')
+
+            def run(lend, lptr, nb, holder):
+                last[0] = holder
+                return pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords, cname,
+                                               clevel, order, chunks, dimension_separator, crop, zarr_format, shards or [], threads,
+                                               handle, bool(uuid), bool(sparse), lend, lptr, nb, holder, keep_data,
+                                               _kept_after_lost_work)
+            _lent_call(run, data, 'w', nbytes, handle, recheck=recheck, small=small, got=failed)
         except _LibraryError as e:
             # (when the write's GPU work may still read the data, the binding has kept it (keep_data) for the life of the
             # process, so that no pool hands its memory on)

@@ -465,7 +465,8 @@ of one can be refused memory a call of the other holds (it then runs once more, 
 
 The library keeps the GPU buffers (and pinned host memory) of other calls for the next call: calls that need
 less than 64 MiB (a few chunks), calls on other GPU memory where the process uses neither allocator on that GPU or
-whose memory is in a CUDA context of its own, every call with CPPZARR_GPU_LEND=0, C++ calls that lend it no memory
+whose memory is in a CUDA context of its own, every call with CPPZARR_GPU_LEND=0 (read once a process, at its first
+GPU read or write), C++ calls that lend it no memory
 (`GpuZarrScratch` in `gpureadzarr.h`), and the MATLAB functions; pinned host memory is kept in every case. C++
 callers and the MATLAB functions keep the library's own buffers; in a process whose Python calls borrow, they cannot
 use what those calls leave in PyTorch's or CuPy's cache and can fail for want of GPU memory sooner than before. Set

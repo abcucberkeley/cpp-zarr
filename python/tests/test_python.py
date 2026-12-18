@@ -2000,7 +2000,8 @@ def test_lend_line(tmp, libs=None):
     pause after an error that says work may still run is per GPU; a call whose outcome is not known (KeyboardInterrupt
     after its library call) keeps its block, and a read's outs and a write's data are kept then; a call whose give()
     raises still leaves the line, so that the next call does not wait for its limit; who lends to memory known only by its interface (no
-    lender: none, and torch and cupy not imported; the GPU's lenders, the last first); a small call decided by one lookup;
+    lender: none, and torch and cupy not imported; the GPU's lenders, the last first); a small call decided by one lookup,
+    and memory no allocator could lend to decided inline;
     16 threads x 200 calls of random sizes and holds all end, the line empty after, and gc.collect() finds nothing."""
     code = r"""
 import gc, json, os, sys, threading, time, random
@@ -2230,14 +2231,30 @@ _boot, _wait = wr._lend_bootstrap, wr._lend_wait_seconds
 wr._lend_bootstrap = lambda d: (looks.__setitem__('boot', looks['boot'] + 1), _boot(d))[1]
 wr._lend_wait_seconds = lambda k, n: (looks.__setitem__('wait', looks['wait'] + 1), _wait(k, n))[1]
 modes = []
-def small_call(mode, ptr, nbytes, holder=None):
-    modes.append(mode)
-    return '', 2 * MiB, 0
+def bind_args(a, k):
+    # (a stand-in binding's lend, ptr, bytes, holder, keep, kept: by keyword through 1.9.0's wrapper, positional since)
+    if 'holder' in k:
+        return tuple(a[-3:]) + (k['holder'], k['keep'], k['kept'])
+    return tuple(a[-6:])
+def small_bind(*a, **k):
+    lend, ptr, nb, holder, keep, kept = bind_args(a, k)
+    modes.append(lend)
+    holder.append(None)
+    r = ('', 2 * MiB, 0)
+    holder.append(False)
+    holder.append(r)
+    return r
+class Cai1M:
+    def __init__(self):
+        self.__cuda_array_interface__ = {'data': (1 << 30, False), 'shape': (512, 1024), 'typestr': '<u2', 'version': 3}
+_rb0, _nv0 = wr.pybind11_read_zarr_gpu, wr._find_nvcomp
+wr.pybind11_read_zarr_gpu, wr._find_nvcomp = small_bind, (lambda: None)
 for i in range(3):
-    wr._lent_call(small_call, Cai(), 'r', 1 * MiB, 0)
+    wr._read_gpu([('none.zarr', None, None, Cai1M())], None, 1, None)
 d_after = devs['n']
 for i in range(20):
-    wr._lent_call(small_call, Cai(), 'r', 1 * MiB, 0)
+    wr._read_gpu([('none.zarr', None, None, Cai1M())], None, 1, None)
+wr.pybind11_read_zarr_gpu, wr._find_nvcomp = _rb0, _nv0
 res['small'] = {'modes': sorted(set(modes)), 'device lookups': (d_after, devs['n']), 'looks': looks,
                 'ok': set(modes) == {1} and devs['n'] == d_after and looks == {'boot': 0, 'wait': 0}}
 wr._lend_bootstrap, wr._lend_wait_seconds = _boot, _wait
@@ -2276,7 +2293,8 @@ class Mem:
         self.shape, self.ndim, self.dtype = (8, 8, 8), 3, __import__('numpy').dtype('<u2')
 def binding(how):
     def b(*a, **k):
-        holder = k['holder']
+        _, _, _, holder, keep_, kept_ = bind_args(a, k)
+        k = {'holder': holder, 'keep': keep_, 'kept': kept_}
         if how == 'argument':
             raise RuntimeError('out must have the shape of the region read (a stand-in)')
         if how == 'interrupt-before':
@@ -2304,6 +2322,7 @@ for how, lend0 in [(h, False) for h in want_outs] + [('interrupt-lost', True), (
     wr.pybind11_read_zarr_gpu = wr.pybind11_write_zarr_gpu = binding(how)
     if lend0:
         os.environ['CPPZARR_GPU_LEND'] = '0'
+    wr._lend_off = None
     for what in ('read', 'write'):
         m = Mem()
         k0 = len(wr._kept_after_lost_work)
@@ -2320,8 +2339,192 @@ for how, lend0 in [(h, False) for h in want_outs] + [('interrupt-lost', True), (
         outs[f'{what} {how}{" LEND=0" if lend0 else ""}'] = (g, any(x is m for x in wr._kept_after_lost_work[k0:]))
         del wr._kept_after_lost_work[k0:]
     os.environ.pop('CPPZARR_GPU_LEND', None)
+    wr._lend_off = None
 wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp = _rb, _wb, _nv
 res['outs kept'] = {'got': outs, 'ok': all(v[1] == want_outs[k.split(' ')[1]] for k, v in outs.items())}
+# 16. the lean call path: through _read_gpu and write_zarr with stand-in bindings and stand-in tensors (no GPU): A1 a
+# kind found small after two calls: its third call makes no _Lend and calls the binding once, lend 1, no block; A2
+# CPPZARR_GPU_LEND read once a process (_lend_env), until _lend_off is set to None; A3 a small call that fails "Not
+# enough GPU memory" runs once more lent (lend 1, then 0 with a block); A4 a small call that needed 64 MiB or more makes
+# its kind's next call go through _Lend, and one that needed less does not call _lend_learn; A5 a kind small on device 0
+# is small on device 1; A6 write_zarr reads the data's interface once, twice when _gpu_ready copies it
+reset(10 * NEED)
+wr._lend_lenders.clear()
+wr._lend_lost.clear()
+class TT:
+    __module__ = 'torch'
+    is_cuda = True
+    def __init__(self, dev=0, shape=(64, 64, 64), strides=None):
+        self.device, self.dtype, self.shape, self.ndim = Dev(dev), 'torch.uint16', shape, len(shape)
+        self._st = strides if strides is not None else (shape[1] * shape[2], shape[2], 1)
+    def stride(self):
+        return self._st
+    def data_ptr(self):
+        return 1 << 31
+    def contiguous(self):
+        return TT(self.device.index, self.shape)
+lean_calls, lean = [], {'need': 2 * MiB, 'fail': 0}
+def lean_bind(*a, **k):
+    lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+    lean_calls.append((lend, ptr))
+    holder.append(None)
+    if lean['fail']:
+        lean['fail'] -= 1
+        r = ('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): a stand-in', lean['need'], 0)
+    else:
+        r = ('', lean['need'], 0)
+    holder.append(False)
+    holder.append(r)
+    return r
+inits, learns, envs, cds = {'n': 0}, {'n': 0}, {'n': 0}, {'n': 0}
+_init0, _learn0, _cd0 = wr._Lend.__init__, wr._lend_learn, wr._cuda_data
+def init_counted(self, *a, **k):
+    inits['n'] += 1
+    _init0(self, *a, **k)
+def learn_counted(*a, **k):
+    learns['n'] += 1
+    return _learn0(*a, **k)
+def cd_counted(a):
+    cds['n'] += 1
+    return _cd0(a)
+saved_l = (wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of,
+           getattr(wr, '_lend_env', None))
+wr.pybind11_read_zarr_gpu = wr.pybind11_write_zarr_gpu = lean_bind
+wr._find_nvcomp = lambda: None
+wr._check_current_stream = lambda a, what: None
+wr._stream_of = lambda a, what='out': None
+wr._Lend.__init__, wr._lend_learn, wr._cuda_data = init_counted, learn_counted, cd_counted
+ldir = __import__('tempfile').mkdtemp()
+def rd(mem):
+    wr._read_gpu([(os.path.join(ldir, 'none.zarr'), None, None, mem)], None, 1, None)
+def wt(mem, name='w.zarr'):
+    wr.write_zarr(os.path.join(ldir, name), mem, chunks=[64, 64, 64])
+lres = {}
+def lean_check(name, f):
+    try:
+        lres[name] = f()
+    except Exception as e:
+        lres[name] = {'error': f'{type(e).__name__}: {e}'[:300], 'ok': False}
+def a1():
+    got = {}
+    for what, call in (('read', rd), ('write', wt)):
+        for i in range(2):
+            call(TT())
+        inits['n'] = 0
+        del lean_calls[:]
+        call(TT())
+        got[what] = (inits['n'], list(lean_calls))
+    return {'got': got, 'ok': all(v == (0, [(1, 0)]) for v in got.values())}
+lean_check('A1 a small kind: no _Lend, one binding call lend 1', a1)
+def a2():
+    envs['n'] = 0
+    env0 = wr._lend_env
+    def env_counted():
+        envs['n'] += 1
+        return env0()
+    wr._lend_env = env_counted
+    try:
+        wr._lend_off = None
+        rd(TT()); rd(TT())
+        once = envs['n']
+        os.environ['CPPZARR_GPU_LEND'] = '0'
+        del lean_calls[:]
+        rd(TT())
+        set_late = list(lean_calls)
+        wr._lend_off = None
+        del lean_calls[:]
+        rd(TT())
+        read_again = list(lean_calls)
+    finally:
+        os.environ.pop('CPPZARR_GPU_LEND', None)
+        wr._lend_env = env0
+        wr._lend_off = None
+    return {'env reads': once, 'set after': set_late, 'after reset': read_again,
+            'ok': once == 1 and set_late == [(1, 0)] and read_again == [(-1, 0)]}
+lean_check('A2 CPPZARR_GPU_LEND read once a process', a2)
+def a3():
+    lean['fail'] = 1
+    del lean_calls[:]
+    rd(TT())
+    lean['fail'] = 0
+    return {'calls': lean_calls[:], 'ok': len(lean_calls) == 2 and lean_calls[0] == (1, 0) and lean_calls[1][0] == 0 and lean_calls[1][1] > 0}
+lean_check('A3 a small call short of memory runs once more lent', a3)
+def a4():
+    sh = (64, 64, 32)
+    for i in range(2):
+        rd(TT(shape=sh))
+    learns['n'] = 0
+    for i in range(5):
+        rd(TT(shape=sh))
+    quiet = learns['n']
+    lean['need'] = 100 * MiB
+    rd(TT(shape=sh))
+    lean['need'] = 2 * MiB
+    inits['n'] = 0
+    rd(TT(shape=sh))
+    return {'learns by 5 small calls': quiet, '_Lend after a big need': inits['n'], 'ok': quiet == 0 and inits['n'] == 1}
+lean_check('A4 a small call learns only from 64 MiB', a4)
+def a5():
+    sh = (64, 32, 32)
+    for i in range(2):
+        rd(TT(0, sh))
+    inits['n'] = 0
+    del lean_calls[:]
+    rd(TT(1, sh))
+    return {'inits': inits['n'], 'calls': lean_calls[:], 'ok': inits['n'] == 0 and lean_calls == [(1, 0)]}
+lean_check('A5 a kind small on device 0 is small on device 1', a5)
+def a6():
+    cds['n'] = 0
+    wt(TT(shape=(32, 32, 32)), 'a6.zarr')
+    plain = cds['n']
+    cds['n'] = 0
+    wt(TT(shape=(32, 32, 32), strides=(0, 32, 1)), 'a6c.zarr')
+    copied = cds['n']
+    return {'plain': plain, 'copied': copied, 'ok': plain == 1 and copied == 2}
+lean_check('A6 write_zarr reads the data interface once', a6)
+def a7():
+    # (memory known only by its interface, no lender, torch or cupy in the process: decided inline, lend -1, no _Lend;
+    # a lost read still pauses its GPU, as the slow path did)
+    lenders7 = dict(wr._lend_lenders)
+    wr._lend_lenders.clear()
+    try:
+        inits['n'] = 0
+        del lean_calls[:]
+        rd(Mem())
+        wr.write_zarr(os.path.join(ldir, 'a7.zarr'), Mem(), chunks=[8, 8, 8])
+        got = (inits['n'], list(lean_calls))
+        def lost7(*a, **k):
+            lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+            holder.append(None)
+            r = ('GPU: the GPU did not finish this read within 1 s: its work may still write into out', 2 * MiB, 0)
+            holder.append(True)
+            holder.append(r)
+            return r
+        wr._lend_lost.clear()
+        wr.pybind11_read_zarr_gpu = lost7
+        try:
+            rd(Mem())
+            e7 = 'no error'
+        except Exception as e:
+            e7 = type(e).__name__
+        finally:
+            wr.pybind11_read_zarr_gpu = lean_bind
+        paused7 = 0 in wr._lend_lost
+        wr._lend_lost.clear()
+        del wr._kept_after_lost_work[:]
+        if hasattr(wr, '_lend_kept'):
+            del wr._lend_kept[:]
+    finally:
+        wr._lend_lenders.update(lenders7)
+    return {'_Lend made, binding calls': got, 'lost': (e7, paused7), 'imported': [m for m in ('torch', 'cupy') if m in sys.modules],
+            'ok': got == (0, [(-1, 0), (-1, 0)]) and e7 != 'no error' and paused7}
+lean_check('A7 interface-only memory with no lender: inline, lend -1', a7)
+(wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of) = saved_l[:5]
+if saved_l[5] is not None:
+    wr._lend_env = saved_l[5]
+wr._Lend.__init__, wr._lend_learn, wr._cuda_data = _init0, _learn0, _cd0
+for k_, v_ in lres.items():
+    res['lean ' + k_] = v_
 # 11b. without the NVIDIA driver (ctypes asked for a name that does not exist in place of libcuda.so.1, as on a machine
 # with none): 200 calls on memory known only by its interface leave nothing for the collector (each ctypes.CDLL that
 # fails leaves a class in a reference cycle; the driver is tried once a process, here by a first call before the count),

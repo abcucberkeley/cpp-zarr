@@ -99,7 +99,7 @@ int main(){
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its GPU work (default 30 + 1 per 50 MB; `0`: none, turn waits too; entry waits keep the default) |
 | `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | a GPU read's parts: at least 32 MB, about 64 MB; a GPU write's (256); smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU reads' file threads (128); GPUDirect Storage (`src/gpureadzarr.h`) |
-| `CPPZARR_GPU_LEND` | `0`: no GPU call borrows from PyTorch or CuPy |
+| `CPPZARR_GPU_LEND` | `0`: no GPU call borrows from PyTorch or CuPy (read at the first GPU call) |
 | `CPPZARR_GPU_PROFILE` | `1`: each GPU call's times and GPU buffer sizes (stderr) |
 
 For measurements (comments in `src/parallelreadzarr.cpp`): `CPPZARR_OUTPUT_HUGE`, `CPPZARR_OUTPUT_JUDGE`,
