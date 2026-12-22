@@ -27,8 +27,8 @@
 //      start, and the error's text; once started a 1000 is the caller's, but once more right after another start failed
 //      in the process (Api's nvStale, then taken)
 //   V4 the texts hold the words callers and other tests match; noMemoryText names the start's share
-//   V5 NvStartGuard: holds the lock of a part not started (a second taker waits until it is let go), and none once the
-//      part has started
+//   V5 NvStartGuard, startReady: the lock held for a part not started (a second taker waits until it is let go), and none
+//      taken, nor the driver called, once the part has started
 //   V6 lz4's decompressor and compressor are kept as cannot start together
 //   V7 a call that waited at the guard for a start that failed holds nothing and finds the codec cannot start
 //   V8 nvStaleRetry: a 1000 right after a failed start is tried once more by calls that are no start
@@ -106,11 +106,24 @@
 //   B1 Lent's part: the most one part wanted at its planned size, with 8 KiB for the alignment; a part cut for want of
 //      GPU memory does not count (a call that ran only cut parts reports 0); at most needed; a block of that size at an
 //      odd address holds the part, one of the part's bytes alone does not
+// And one call at a time growing GPU memory in a context (Ctx's growM), against a stand-in driver that keeps the kernels'
+// memory as the real one does (Area below: a launch takes it back when it was lost, or answers out of memory):
+//   L1 a second taker of the growth lock waits while it is held; gives up after its 0.2 s, its
+//      release then letting go of nothing; an exception lets the lock go
+//   L2 a growing reservation's driver calls, in order: the launch with nothing to do, the free memory, the allocations
+//   L3 a reservation with nothing to grow or start: no driver call, and the lock, held by another thread, not asked for
+//   L5 the kernels' memory lost and no room for it: NoGpuMemory with area, no allocation tried
+//   L6 launchKernel: out of memory once, then launched; twice: NoGpuMemory with area; with the lock held already it is not
+//      taken again and stays held; another status is the error of before
+//   L8 the start's reserve is asked under the lock: another call starts the codec while this one waits for the lock, and
+//      this one, with less free than the start needs, has its buffers; not started meanwhile, it is short; the lock not had
+//      in time: StartBusy with a start needed, and without one the buffers are made
 // And how often and how long a call waits for the others (RoomTurn, CallWaits):
 //   L10 mayWait: a call with its turn that asks at chunks 5, 7, 5, 7, 5, 7 (a call that goes back and forth, which no real
 //      one does) may wait at the first 5 and the first 7, then never; without its turn once
 //   L11 one call's waits share one limit, 0.6 s: the first had after 0.4 s, the second, for a call that does not end, gives
-//      up 0.2 s later; with no time left and no other call under way a wait still succeeds
+//      up 0.2 s later; with no time left and no other call under way a wait still succeeds; the same with a wait for the
+//      growth lock between two for the turn; and with the limit 0 the lock's wait ends after its default, the turn's does not
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -212,6 +225,17 @@ Api& table(){
     t.cuStreamQuery = +[](CUstream s) -> CUresult { driverCalls++; return busy.count(s) ? 600 : 0; };
     return t;
 }
+// A part's plan (GrowPlan) with its own guard and waits: the decompressors dec and the compressor comp it uses
+struct Plan {
+    NvStartGuard g;
+    CallWaits w;
+    GrowPlan p;
+    explicit Plan(const bool* dec = nullptr, const int comp = -1, const double own = 10, const double dflt = 10)
+        : p{dec, comp, (CUstream)(uintptr_t)0x61, own, dflt, w, g} {}
+};
+CUresult launchOk(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream,
+                  void**, void**){ return 0; }
+const bool lz4Only[NCodecs] = {false, true, false, false, false}, zstdOnly[NCodecs] = {true, false, false, false, false};
 bool wasFreed(const uint64_t p, const CUcontext in){
     for(const Freed &f : freed) if(f.p == p && f.ctx == in) return true;
     return false;
@@ -435,6 +459,7 @@ int main(){
         t2.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult { allocs++; *p = nextPtr; nextPtr += 0x1000; return 0; };
         t2.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
         t2.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        t2.cuLaunchKernel = &launchOk;
         const size_t mb = (size_t)1 << 20;
         const size_t need[2] = {8*mb, 4*mb}, have[2] = {8*mb, 4*mb}, small[2] = {0, 0};
         auto thrown2 = [&](const std::function<void()> &f, uint64_t &n, uint64_t &fb, uint64_t &x){
@@ -460,14 +485,14 @@ int main(){
         std::vector<uint64_t> dev, host;
         bool freedR = false;
         allocs = 0;
-        const bool t3 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, false, dev, host, freedR, 16*mb); }, n, fb, x);
+        const bool t3 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, false, dev, host, freedR, Plan(lz4Only).p); }, n, fb, x);
         const bool ok3 = t3 && allocs == 0 && !p0 && !p1 && x == 16*mb;
         freeBytes = 40*mb;
-        const bool t4 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, false, dev, host, freedR, 16*mb); }, n, fb, x);
+        const bool t4 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, false, dev, host, freedR, Plan(lz4Only).p); }, n, fb, x);
         const bool ok4 = !t4 && allocs == 2 && p0 && p1;
         infos = 0;
         freeBytes = 10*mb;
-        const bool t5 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, true, dev, host, freedR, 16*mb); }, n, fb, x);
+        const bool t5 = thrown2([&](){ reserveDevice(&t2, c2, pp, hh, need, 2, true, dev, host, freedR, Plan(lz4Only).p); }, n, fb, x);
         const bool ok5 = t5 && infos == 1 && n == 16*mb && x == 16*mb && allocs == 2 && dev.empty();
         check(ok1 && ok2 && ok3 && ok4 && ok5, "V1 checkGpuMemory and reserveDevice with extra: asked also when nothing grows ("+std::to_string(ok1)+
               "), the sized shortfall with extra ("+std::to_string(ok2)+std::to_string(ok3)+"), made with room ("+std::to_string(ok4)+
@@ -490,6 +515,7 @@ int main(){
         };
         t3.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
         t3.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        t3.cuLaunchKernel = &launchOk;
         const size_t mb = (size_t)1 << 20;
         const CUdeviceptr old = 0xE100;
         struct Out { bool threw; CUdeviceptr p; size_t h; std::vector<uint64_t> dev, later; };
@@ -504,7 +530,7 @@ int main(){
             bool freed = false;
             refuse = fail;
             sizes.clear();
-            try{ reserveDevice(&t3, c, pp, hh, need, 1, tight, o.dev, host, freed); }
+            try{ reserveDevice(&t3, c, pp, hh, need, 1, tight, o.dev, host, freed, Plan().p); }
             catch(const NoGpuMemory &){ o.threw = true; }
             refuse = false;
             o.later = c.laterDev;
@@ -613,43 +639,69 @@ int main(){
     }
     // V5
     {
+        static int launches = 0;
+        static Api t6{};
+        t6.cuGetErrorString = +[](CUresult, const char** s6) -> CUresult { *s6 = "a stand-in error"; return 0; };
+        t6.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { launches++; *f = (size_t)1 << 30; *tot = (size_t)80 << 30; return 0; };
+        t6.cuLaunchKernel = +[](CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
+                                CUstream, void**, void**) -> CUresult { launches++; return 0; };
         Ctx c;
-        const bool dec[NCodecs] = {true, false, false, false, false};
         std::atomic<int> took{0};
         bool held1 = false, none = false;
         {
-            NvStartGuard g1;
-            g1.take(c, dec, LZ4);
-            held1 = g1.holds();
-            std::thread other([&](){ NvStartGuard g2; g2.take(c, dec, -1); took = g2.holds() ? 1 : 2; });
+            Plan p1(zstdOnly, LZ4);
+            startReady(&t6, c, p1.p);
+            held1 = p1.g.holds();
+            // (as a call whose part asked for the start before it was made: it waits, finds it made, and lets the lock go)
+            std::thread other([&](){
+                Plan p2(zstdOnly);
+                const uint64_t extra = growBegin(&t6, c, p2.p);
+                const bool held = p2.g.holds();
+                growEnd(c, p2.p);
+                took = held && !extra && !p2.g.holds() ? 2 : 1;
+            });
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             const bool waited = took.load() == 0;
             c.nvDec[Zstd] = NvStarted;
-            g1.release();
+            // (the compressor of the same part has not started: kept until it has)
+            growEnd(c, p1.p);
+            const bool kept = p1.g.holds();
+            c.nvComp[LZ4] = NvStarted;
+            growEnd(c, p1.p);
             other.join();
-            held1 = held1 && waited && took.load() == 2 && !g1.holds();
+            held1 = held1 && waited && kept && took.load() == 2 && !p1.g.holds();
         }
         {
-            NvStartGuard g3;
-            g3.take(c, dec, -1);
-            none = !g3.holds();
+            Plan p3(zstdOnly);
+            launches = 0;
+            startReady(&t6, c, p3.p);
+            none = !p3.g.holds() && launches == 0;
         }
-        check(held1 && none, "V5 NvStartGuard holds a part not started (a second taker waits, and holds nothing once it has started), none of a "
-              "started one");
+        check(held1 && none, "V5 the guard holds the lock for a part not started (a second taker waits, and holds nothing once it has started), "
+              "none for a started one, with no driver call");
     }
     // V7: a call that waited at the guard for another's start that failed holds nothing and finds the codec cannot start
     {
         Ctx c;
-        const bool dec[NCodecs] = {true, false, false, false, false};
+        const bool* const dec = zstdOnly;
+        static Api t7{};
+        t7.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)1 << 30; *tot = (size_t)80 << 30; return 0; };
+        t7.cuLaunchKernel = &launchOk;
         std::atomic<int> got{-2};
         std::atomic<bool> held2{true};
         {
-            NvStartGuard g1;
-            g1.take(c, dec, -1);
-            std::thread other([&](){ NvStartGuard g2; g2.take(c, dec, -1); held2 = g2.holds(); got = nvCannotNow(c, dec, -1); });
+            Plan p1(dec);
+            startReady(&t7, c, p1.p);
+            std::thread other([&](){
+                Plan p2(dec);
+                startReady(&t7, c, p2.p);
+                growEnd(c, p2.p);
+                held2 = p2.g.holds();
+                got = nvCannotNow(c, dec, -1);
+            });
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             c.nvDec[Zstd] = NvCannotStart;
-            g1.release();
+            p1.g.release();
             other.join();
         }
         bool isComp = true;
@@ -880,6 +932,7 @@ int main(){
         };
         t4.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
         t4.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        t4.cuLaunchKernel = &launchOk;
         const size_t mb = (size_t)1 << 20;
         struct Out { bool threw; uint64_t need; size_t sum; int tries; std::vector<size_t> made; };
         auto reserve = [&](const bool marked, const size_t freeB){
@@ -896,7 +949,7 @@ int main(){
             tries = 0;
             made.clear();
             freeBytes = freeB;
-            try{ reserveDevice(&t4, c, pp, hh, need, 2, false, dev, host, freedR); }
+            try{ reserveDevice(&t4, c, pp, hh, need, 2, false, dev, host, freedR, Plan().p); }
             catch(const NoGpuMemory &e){ o.threw = true; o.need = e.need; }
             freeBytes = (size_t)1 << 30;
             o.tries = tries;
@@ -1298,6 +1351,7 @@ int main(){
         };
         t4.cuMemFree = +[](CUdeviceptr p) -> CUresult { frees++; live.erase(p); return 0; };
         t4.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        t4.cuLaunchKernel = &launchOk;
         const size_t mb = (size_t)1 << 20;
         CUdeviceptr q[3] = {0, 0, 0};
         size_t h[3] = {0, 0, 0};
@@ -1312,7 +1366,7 @@ int main(){
             Got g;
             allocsNow = 0;
             refuseAt = at;
-            try{ reserveDevice(&t4, c, pp, hh, need, 3, tight, dev, host, freedU); }
+            try{ reserveDevice(&t4, c, pp, hh, need, 3, tight, dev, host, freedU, Plan().p); }
             catch(const NoGpuMemory &e){ g = {true, e.need, e.freeB, e.extra, e.setup}; }
             refuseAt = 0;
             return g;
@@ -1625,6 +1679,226 @@ int main(){
         check(r1 && s1 > 0.35 && s1 < 0.5 && !r2 && s2 > 0.1 && s2 < 0.3 && sum > 0.55 && sum < 0.7 && r3 && s3 < 0.1 && clear,
               "L11 a call's waits share one limit of 0.6 s: had after "+std::to_string(s1)+" s, given up after "+std::to_string(s2)+" s more ("+
               std::to_string(sum)+" in all), and with no time left had at once with no other call under way ("+std::to_string(s3)+" s)");
+        // (with a wait for the growth lock between two for the turn; then the limit 0)
+        double lockS = 0, turnS = 0, zeroLock = 0, zeroTurn = 0;
+        bool l1 = true, l2 = true, z1 = true, z2 = false;
+        {
+            std::unique_lock<std::mutex> busyLock(c.growM);
+            RoomTurn t(a);
+            c.inFlight++;
+            std::thread ends([&](){ std::this_thread::sleep_for(std::chrono::milliseconds(200)); c.inFlight--; });
+            t.wait(c, 0.6);
+            ends.join();
+            {
+                NvStartGuard g;
+                lockS = secondsOf([&](){ l1 = g.take(c, t.waits, 0.6, 30); });
+            }
+            c.inFlight++;
+            turnS = secondsOf([&](){ l2 = t.wait(c, 0.6); });
+            c.inFlight--;
+        }
+        {
+            std::unique_lock<std::mutex> busyLock(c.growM);
+            RoomTurn t(a);
+            {
+                NvStartGuard g;
+                zeroLock = secondsOf([&](){ z1 = g.take(c, t.waits, 0, 0.3); });
+            }
+            c.inFlight++;
+            std::thread ends([&](){ std::this_thread::sleep_for(std::chrono::milliseconds(700)); c.inFlight--; });
+            zeroTurn = secondsOf([&](){ z2 = t.wait(c, 0); });
+            ends.join();
+        }
+        check(!l1 && lockS > 0.3 && lockS < 0.5 && !l2 && turnS < 0.1 && !z1 && zeroLock > 0.25 && zeroLock < 0.4 && z2 && zeroTurn > 0.6,
+              "L11 the growth lock in the same limit: after 0.2 s for the turn given up after "+std::to_string(lockS)+" s, the next turn after "+
+              std::to_string(turnS)+"; with the limit 0 the lock after its default of 0.3 ("+std::to_string(zeroLock)+"), the turn never (had after "+
+              std::to_string(zeroTurn)+")");
+    }
+    // The growth lock (L1 to L8), against a driver that keeps the kernels' memory
+    {
+        const size_t mb = (size_t)1 << 20;
+        struct Area {
+            size_t freeB, size;
+            bool there;
+            std::vector<std::string> log;
+            std::vector<int> answers;     // (the next launches' answers, before the model's)
+            int grid = 0;                 // (the last launch's blocks)
+        };
+        static Area m{};
+        static Api t8{};
+        t8.cuGetErrorString = +[](CUresult, const char** s8) -> CUresult { *s8 = "a stand-in error"; return 0; };
+        t8.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { m.log.push_back("free"); *f = m.freeB; *tot = (size_t)80 << 30; return 0; };
+        t8.cuMemAlloc = +[](CUdeviceptr* p, size_t n) -> CUresult {
+            m.log.push_back("alloc "+std::to_string(n >> 20));
+            if(n > m.freeB) return (CUresult)2;
+            m.freeB -= n;
+            *p = nextPtr;
+            nextPtr += 0x1000;
+            return 0;
+        };
+        t8.cuMemFree = +[](CUdeviceptr) -> CUresult { m.log.push_back("release"); return 0; };
+        t8.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        t8.cuLaunchKernel = +[](CUfunction, unsigned int gx, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
+                                CUstream, void**, void**) -> CUresult {
+            m.log.push_back("launch");
+            m.grid = (int)gx;
+            if(!m.answers.empty()){
+                const int r = m.answers.front();
+                m.answers.erase(m.answers.begin());
+                return (CUresult)r;
+            }
+            if(m.there) return 0;
+            if(m.freeB < m.size) return (CUresult)2;
+            m.freeB -= m.size;
+            m.there = true;
+            return 0;
+        };
+        auto fresh = [&](const size_t freeMiB, const bool there){ m = Area{freeMiB*mb, 250*mb, there, {}, {}, 0}; };
+        auto logged = [&](){ std::string t; for(const auto &l : m.log) t += (t.empty() ? "" : ", ")+l; return t; };
+        auto seconds = [](const std::chrono::steady_clock::time_point t0){
+            return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        };
+        // (a reservation of 4 and 8 MiB where nothing is there, or of nothing: what it threw, if anything)
+        struct Got { bool memory = false, busy = false; uint64_t need = 0, extra = 0; bool area = false; std::string log, busyWhy; bool holds = false; };
+        auto reserve = [&](Ctx &c, Plan &p, const bool grows){
+            CUdeviceptr q[2] = {0, 0};
+            size_t h[2] = {0, 0};
+            CUdeviceptr* const pp[2] = {&q[0], &q[1]};
+            size_t* const hh[2] = {&h[0], &h[1]};
+            const size_t need[2] = {grows ? 4*mb : 0, grows ? 8*mb : 0};
+            std::vector<uint64_t> dev, host;
+            bool freedR = false;
+            Got g;
+            try{ reserveDevice(&t8, c, pp, hh, need, 2, false, dev, host, freedR, p.p); }
+            catch(const NoGpuMemory &e){ g.memory = true; g.need = e.need; g.extra = e.extra; g.area = e.area; }
+            catch(const StartBusy &e){ g.busy = true; g.busyWhy = e.what(); }
+            g.log = logged();
+            g.holds = p.g.holds();
+            return g;
+        };
+        // L1
+        {
+            Ctx c;
+            bool second = true, let = false, later = false, still = false;
+            double waited = 0;
+            {
+                NvStartGuard g1;
+                CallWaits w1;
+                g1.take(c, w1, 10, 10);
+                std::thread other([&](){
+                    NvStartGuard g2;
+                    CallWaits w2;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    second = g2.take(c, w2, 0.2, 10);
+                    waited = seconds(t0);
+                    // (let go after it was not had: nothing happens, the first still holds it)
+                    g2.release();
+                    still = !g2.holds() && !c.growM.try_lock();
+                });
+                other.join();
+                still = still && g1.holds();
+            }
+            try{
+                NvStartGuard g3;
+                CallWaits w3;
+                g3.take(c, w3, 10, 10);
+                throw Fail("an error");
+            }
+            catch(const Fail&){
+                let = c.growM.try_lock();
+                if(let) c.growM.unlock();
+            }
+            {
+                NvStartGuard g4;
+                CallWaits w4;
+                later = g4.take(c, w4, 0.2, 10) && w4.lock == 0 && g4.take(c, w4, 0.2, 10);
+            }
+            check(!second && waited > 0.18 && waited < 0.35 && still && let && later, "L1 a second taker of the growth lock gives up after "+std::to_string(waited)+
+                  " s of its 0.2, and its release lets go of nothing ("+std::to_string(still)+"); an exception lets the lock go ("+std::to_string(let)+"); free, it is had at once ("+std::to_string(later)+")");
+        }
+        // L2, L3
+        {
+            Ctx c;
+            fresh(100, true);
+            Plan p;
+            const Got g = reserve(c, p, true);
+            check(!g.memory && g.log == "launch, free, alloc 4, alloc 8" && g.holds, "L2 a growing reservation's driver calls: "+g.log);
+            p.g.release();
+            fresh(100, true);
+            std::unique_lock<std::mutex> busyLock(c.growM);
+            Plan p2(zstdOnly, -1, 0.2, 0.2);
+            c.nvDec[Zstd] = NvStarted;
+            std::atomic<bool> held{true};
+            Got g2;
+            std::thread other([&](){ g2 = reserve(c, p2, false); held = p2.g.holds(); });
+            other.join();
+            check(!g2.memory && !g2.busy && g2.log.empty() && !held && p2.w.lock == 0,
+                  "L3 a reservation with nothing to grow or start, the lock held by another: driver calls '"+g2.log+"', waited "+std::to_string(p2.w.lock)+" s");
+        }
+        // L5
+        {
+            Ctx c;
+            c.sms = 80;
+            fresh(100, false);
+            Plan p;
+            const Got g = reserve(c, p, true);
+            const std::string text = noMemoryText(a, &cb, "read", NoGpuMemory(g.need, 100*mb, false, false, 0, g.area), false, false, false);
+            check(g.memory && g.area && g.need == 260*mb && !g.extra && g.log == "launch, free" &&
+                  text.find("Not enough GPU memory for this read (260 MiB more needed, 100 MiB free, for the GPU kernels' own memory): ") != std::string::npos,
+                  "L5 the kernels' memory lost and no room for it: "+g.log+"; "+text.substr(0, 130));
+        }
+        // L6
+        {
+            Ctx c;
+            void* args[1] = {nullptr};
+            auto run = [&](const std::vector<int> &answers, const bool heldBefore, std::string &err, bool &area, bool &holds){
+                fresh(100, true);
+                m.answers = answers;
+                Plan p(nullptr, -1, 0.5, 0.5);
+                if(heldBefore) p.g.take(c, p.w, 1, 1);
+                err.clear();
+                area = false;
+                try{ launchKernel(&t8, c, p.p, nullptr, 7, args, "cuLaunchKernel (test)"); }
+                catch(const NoGpuMemory &e){ area = e.area; err = "memory"; }
+                catch(const Fail &e){ err = e.what(); }
+                holds = p.g.holds();
+                return (int)std::count(m.log.begin(), m.log.end(), std::string("launch"));
+            };
+            std::string e1, e2, e3, e4, e5;
+            bool a1, a2, a3, a4, a5, h1, h2, h3, h4, h5;
+            const int n1 = run({2, 0}, false, e1, a1, h1), n2 = run({2, 2}, false, e2, a2, h2), n3 = run({2, 0}, true, e3, a3, h3),
+                      n4 = run({400}, false, e4, a4, h4), n5 = run({0}, false, e5, a5, h5);
+            const bool free = c.growM.try_lock();
+            if(free) c.growM.unlock();
+            check(n1 == 2 && e1.empty() && !h1 && n2 == 2 && e2 == "memory" && a2 && !h2 && n3 == 2 && e3.empty() && h3 && n4 == 1 && !a4 && !h4 &&
+                  e4 == gpuText("cuLaunchKernel (test): a stand-in error") && n5 == 1 && e5.empty() && m.grid == 7 && free,
+                  "L6 launchKernel: out of memory once "+std::to_string(n1)+" launches '"+e1+"'; twice "+std::to_string(n2)+" '"+e2+"' area "+
+                  std::to_string(a2)+"; the lock held before "+std::to_string(n3)+" '"+e3+"', still held "+std::to_string(h3)+"; another status "+
+                  std::to_string(n4)+" '"+e4+"'; launched at once "+std::to_string(n5));
+        }
+        // L8
+        {
+            auto beside = [&](const bool starts, const double own, const bool* dec){
+                Ctx c;
+                c.sms = 80;
+                fresh(20, true);
+                std::unique_lock<std::mutex> busyLock(c.growM);
+                Got g;
+                std::thread other([&](){ Plan p(dec, -1, own, own); g = reserve(c, p, true); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if(starts) c.nvDec[Zstd] = NvStarted;
+                if(own > 1) busyLock.unlock();
+                other.join();
+                return g;
+            };
+            const Got started = beside(true, 10, zstdOnly), not1 = beside(false, 10, zstdOnly), late = beside(false, 0.2, zstdOnly),
+                      lateGrow = beside(false, 0.2, nullptr);
+            check(!started.memory && !started.busy && not1.memory && not1.extra == 56*mb && not1.need == 68*mb && late.busy && !late.memory && late.log.empty() &&
+                  late.busyWhy.find("another GPU call's first use of nvCOMP on this GPU was still under way after 0.2") == 0 &&
+                  !lateGrow.busy && !lateGrow.memory && lateGrow.log == "free, alloc 4, alloc 8" && !lateGrow.holds,
+                  "L8 the reserve asked under the lock: the codec started meanwhile "+started.log+"; not started short of "+std::to_string(not1.need >> 20)+
+                  " MiB; the lock not had: '"+late.busyWhy+"', and with nothing to start "+lateGrow.log);
+        }
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;

@@ -144,15 +144,15 @@ struct Ctx {
     // then dropped the context's kernel memory (3.1 MiB a multiprocessor), and the caller's own kernels fail to launch
     // if other code takes that memory first. So a first use is made only with nvStartNeed free beyond the call's
     // buffers (nvStartExtra; a call that still finds less after making room does that codec's work on the CPU, see
-    // nvShortUntil), one at a time per codec (NvStartGuard), and one that fails all the same is tried once more and then
+    // nvShortUntil), with no other call growing GPU memory in the context meanwhile (growM), and one that fails all the same is tried once more and then
     // kept (nvStartRetry): calls in this context then do without that part of nvCOMP, as where it is not installed. A
     // first use also waits, inside nvCOMP and outside CPPZARR_GPU_TIMEOUT, for the GPU work under way in its context.
     std::atomic<int> nvDec[NCodecs]{}, nvComp[NCodecs]{};
     // (until when calls here do not ask again whether nvCOMP's start has room: 1 s after one found it short;
     // steady_clock nanoseconds since its epoch)
     std::atomic<int64_t> nvShortUntil{0};
-    // (one first use at a time of each part of nvCOMP: the decompressors, then the compressors; see NvStartGuard)
-    std::mutex nvStartM[2*NCodecs];
+    // (held by a call while it grows GPU buffers here and while it starts a part of nvCOMP: see NvStartGuard)
+    std::mutex growM;
     // (a caller that passed lent memory was asked to give its allocator's cache back for the start here of this part of
     // nvCOMP: its decompressors, then its compressors; once each, see giveBackKinds)
     std::atomic<bool> nvGiveBackAsked[2*NCodecs]{};
@@ -542,8 +542,11 @@ struct NoGpuMemory : Fail {
     bool setup, host;   // (host: what had no room was pinned host memory of the setup, see ckSetupHost)
     // (extra: the part of need that nvCOMP's start in the context must find free, nvStartExtra; 0: none)
     uint64_t extra;
-    NoGpuMemory(const uint64_t n, const uint64_t f, const bool s = false, const bool h = false, const uint64_t x = 0)
-        : Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory"), need(n), freeB(f), setup(s), host(h), extra(x) {}
+    // (what had no room was the memory the driver keeps for the context's kernels, see kernelArea: need is about its size,
+    // and smaller parts do not help it)
+    bool area;
+    NoGpuMemory(const uint64_t n, const uint64_t f, const bool s = false, const bool h = false, const uint64_t x = 0, const bool ar = false)
+        : Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory"), need(n), freeB(f), setup(s), host(h), extra(x), area(ar) {}
 };
 }  // namespace
 
@@ -842,36 +845,6 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
     return true;
 }
 
-// GPU buffers of a call's slot made together, before any of the GPU work that uses them is queued: n buffers p[i] of
-// *have[i] bytes that need[i] are asked of (0: not needed). Throws NoGpuMemory when the GPU lacks the memory, before
-// it makes any when the driver's count of free memory says so. tight (a call short of GPU memory, with none of its
-// GPU work queued): the buffers that are too small are let go first and freed, with the
-// buffers of the context's idle slots, when no other call is under way (freeOrKeep; freed: whether they were); not in
-// a context marked "cannot tell" (keepsBuffers: they stay, and grow as growDeviceLater says).
-// Nothing is asked of the driver when every buffer is big enough, as in every call after the first of its size, and
-// extra is 0. extra: as checkGpuMemory's (the tight frees only when a buffer must grow: the reserve alone is made room
-// for by the call's ladder).
-static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, size_t* const* have, const size_t* need, const size_t n,
-                                 const bool tight, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freed,
-                                 const uint64_t extra = 0){
-    bool grows = false;
-    for(size_t i = 0; i < n; i++) grows = grows || need[i] > *have[i];
-    if(!grows && !extra) return;
-    if(tight && grows){
-        for(size_t i = 0; i < n && !keepsBuffers(c); i++){
-            if(need[i] <= *have[i] || !*p[i]) continue;
-            dev.push_back((uint64_t)*p[i]);
-            *p[i] = 0;
-            *have[i] = 0;
-        }
-        freed = freeOrKeep(a, c, dev, host, nullptr, nullptr, true);
-    }
-    size_t has[16] = {};
-    for(size_t i = 0; i < n && i < 16; i++) has[i] = *have[i];
-    checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra, &c);
-    for(size_t i = 0; i < n; i++) if(need[i]) growDeviceLater(a, *p[i], *have[i], need[i], dev, tight, &c);
-}
-
 // ---------------------------------------------------------------- nvCOMP's start in a context (see Ctx's nvDec)
 enum : int { NvNotUsed = 0, NvStarted = 1, NvCannotStart = 2 };
 
@@ -894,13 +867,6 @@ static inline uint64_t nvStartExtra(const Ctx &c, const bool* dec, const int com
         zstd = zstd || k == Zstd;
     }
     return any ? nvStartNeed(c, zstd) : 0;
-}
-// For a part whose buffers need no reservation (lent memory, or its slot's buffers hold it), and again where its
-// nvCOMP work is queued: NoGpuMemory(extra, free, ..., extra) when the device has less than extra free
-static inline void nvStartRoom(const Api* a, const uint64_t extra){
-    if(!extra) return;
-    const uint64_t freeB = freeGpuMemory(a);
-    if(freeB && freeB < extra) throw NoGpuMemory(extra, freeB, false, false, extra);
 }
 // Why a context's first use of nvCOMP does not happen in a call (for "nvCOMP is not available (...)"), after the call
 // made room: freeB bytes free on the device, start of them needed for nvCOMP's start and need in all with the call's
@@ -982,7 +948,7 @@ static inline bool nvStaleRetry(const Api* a, const int status){
     return status == 1000 /* nvcompErrorCudaError */ && a->nvStale.exchange(false);
 }
 // The first of the parts of nvCOMP a call needs in c (dec[k], comp as for nvStartExtra) that cannot start there, or -1
-// (as NvStartGuard's take may have waited for another call's start that failed); *isComp: whether it is the compressor
+// (as the call may have waited at the growth lock for another call's start that failed); *isComp: whether it is the compressor
 static inline int nvCannotNow(const Ctx &c, const bool* dec, const int comp, bool* isComp = nullptr){
     for(int k = 0; dec && k < NCodecs; k++){
         if(dec[k] && c.nvDec[k].load() == NvCannotStart){ if(isComp) *isComp = false; return k; }
@@ -999,33 +965,195 @@ static inline bool nvShortNow(const Ctx &c){
     return until && nvClockNow() < until;
 }
 static inline void nvShortFor(Ctx &c, const double seconds){ c.nvShortUntil.store(nvClockNow()+(int64_t)(seconds*1e9)); }
-// One first use at a time of each part of nvCOMP in a context, so that two calls do not both count on the same free
-// memory for its start: take() locks Ctx::nvStartM of each decompressor asked for (dec[k]) and of the compressor
-// (comp), in that order, that has not started in c, and keeps a lock only while that part still has not once the lock
-// is held (a call that waited for another's start then finds it made, and holds nothing). Held from the reserve's last
-// check through the nvCOMP call that starts the part (its state then set by nvStartRetry), and let go before any wait
-// for other calls (release(), or the guard's end). A warm call takes none (relaxed loads only). (In an unnamed
-// namespace, as RoomTurn is.)
+// For a part whose buffers need no reservation (lent memory, or its slot's buffers hold it), and again where its
+// nvCOMP work is queued: NoGpuMemory(extra, free, ..., extra) when the device has less than extra free
+static inline void nvStartRoom(const Api* a, const uint64_t extra){
+    if(!extra) return;
+    const uint64_t freeB = freeGpuMemory(a);
+    if(freeB && freeB < extra) throw NoGpuMemory(extra, freeB, false, false, extra);
+}
+// ---------------------------------------------------------------- growing: one call at a time in a context
 namespace {
+// The seconds one call has waited so far: for its turn (RoomTurn), and for the lock of its context's growth (lock)
+struct CallWaits {
+    double turn = 0, lock = 0;
+};
+// The time limit of a call's wait at its context's entry gate (roomGate) and for its growth lock (NvStartGuard): the call's
+// own (CPPZARR_GPU_TIMEOUT, else dflt), and dflt when that is "no limit" (0): neither wait is ever without one, as neither
+// fails a call, and the call that holds the gate up may wait without a limit itself (its own RoomTurn wait under
+// CPPZARR_GPU_TIMEOUT=0)
+static inline double gateSeconds(const double own, const double dflt){
+    return own > 0 ? own : dflt;
+}
+// One call at a time that grows GPU memory in a context (Ctx's growM), so that what a call finds free is still there for
+// it: held from a look at the kernels' memory (kernelArea) and at the free memory through the call's allocations, and
+// through the nvCOMP call that starts the last codec of a part whose decompressor or compressor has not started there
+// (its state then set by nvStartRetry). Never taken by a warm call (both questions are answered by sizes and relaxed
+// loads), and never held across a wait for other calls or for GPU work (RoomTurn, roomGate, waitFor, waitForStreams), nor
+// while the contexts' lock or the context's (ctxMutex, Ctx::m: freeOrKeep takes both) is taken: its holder waits only
+// inside the driver or nvCOMP, never for a lock of the library, so that no cycle of waits is possible. It covers the
+// library's own calls alone, not the caller's allocations or those of PyTorch or CuPy. (In an unnamed namespace, as
+// RoomTurn is.)
 struct NvStartGuard {
-    std::unique_lock<std::mutex> held[2*NCodecs];
-    void take(Ctx &c, const bool* dec, const int comp){
-        for(int i = 0; i < 2*NCodecs; i++){
-            const int k = i < NCodecs ? i : i-NCodecs;
-            const bool want = i < NCodecs ? dec && dec[k] : comp == k;
-            std::atomic<int> &state = i < NCodecs ? c.nvDec[k] : c.nvComp[k];
-            if(!want || held[i].owns_lock() || state.load(std::memory_order_relaxed) != NvNotUsed) continue;
-            held[i] = std::unique_lock<std::mutex>(c.nvStartM[i]);
-            if(state.load() != NvNotUsed) held[i].unlock();
+    std::unique_lock<std::mutex> held;
+    // True once the lock is held (at once when it is already); false when the call's waits (w, this one among them) came to
+    // own seconds first (0, no limit: when its waits for this lock came to dflt). It looks first and gives up after, as
+    // RoomTurn's wait. (Polled, 1 ms apart: std::timed_mutex would need a newer glibc than the wheels promise.)
+    bool take(Ctx &c, CallWaits &w, const double own, const double dflt){
+        if(held.owns_lock()) return true;
+        held = std::unique_lock<std::mutex>(c.growM, std::try_to_lock);
+        if(held.owns_lock()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const double limit = gateSeconds(own, dflt), before = w.lock+(own > 0 ? w.turn : 0);
+        double took = 0;
+        while(!held.owns_lock() && before+took <= limit){
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            took = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+            if(held.try_lock()) break;
         }
+        w.lock += took;
+        return held.owns_lock();
     }
-    void release(){ for(auto &l : held) if(l.owns_lock()) l.unlock(); }
-    bool holds() const {
-        for(const auto &l : held) if(l.owns_lock()) return true;
-        return false;
+    // (nothing where the lock is not held here, as after a take that ran out of time)
+    void release(){ if(held.owns_lock()) held.unlock(); }
+    bool holds() const { return held.owns_lock(); }
+};
+// What a call's part needs to grow its buffers or start nvCOMP: the parts of nvCOMP it uses (dec, comp: as for
+// nvStartExtra), its stream, its time limit (own) and the default one (dflt), its waits so far, and its guard. (The
+// start's reserve is asked anew under the lock, not handed down: another call may have started the codec meanwhile.)
+struct GrowPlan {
+    const bool* dec;
+    int comp;
+    CUstream s;
+    double own, dflt;
+    CallWaits &w;
+    NvStartGuard &g;
+};
+// Thrown where a part needs nvCOMP's start and the growth lock was not had in time (seconds: how long the call waited for
+// it): nothing of the part is queued. Not NoGpuMemory: the memory may well be there, and the call's ladder would wait anew
+struct StartBusy : std::runtime_error {
+    explicit StartBusy(const double seconds) : std::runtime_error(why(seconds)) {}
+    static std::string why(const double seconds){
+        char t[32];
+        std::snprintf(t, sizeof t, "%.3g", seconds);
+        return std::string("another GPU call's first use of nvCOMP on this GPU was still under way after ")+t+" s (it waits for the GPU "
+               "work under way there)";
     }
 };
 }  // namespace
+// The driver keeps the memory its kernels run in (one block a context; measured: 3.13 MiB a multiprocessor, 250 MiB on a
+// TITAN V, 338 on an A100) until an enlargement of it fails for want of memory (nvCOMP's start, a module's load): it then
+// drops the whole block, and every kernel's launch in the context answers "out of memory" until one finds that much free.
+// kernelArea launches a kernel that does nothing on stream s, which takes the block back where it was lost (0.03 ms with it
+// there): whether it is there now; other errors are thrown. Such a launch queues nothing when it fails, and harms nothing
+// queued before it.
+static inline bool kernelArea(const Api* a, const Ctx &c, CUstream s){
+    uint64_t z[7] = {0, 0, 0, 0, 0, 0, 0};
+    void* args[7] = {&z[0], &z[1], &z[2], &z[3], &z[4], &z[5], &z[6]};
+    const CUresult r = a->cuLaunchKernel(c.resolve, 1, 1, 1, 256, 1, 1, 0, s, args, nullptr);
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) return false;
+    ck(a, r, "cuLaunchKernel (a kernel with nothing to do)");
+    return true;
+}
+// About what that block takes in c, for an error's text and the call's ladder: 3.25 MiB a multiprocessor, and 0.5 more once
+// zstd's decompressor has started there
+static inline uint64_t kernelAreaNeed(const Ctx &c){
+    const bool more = c.nvDec[Zstd].load() == NvStarted;
+    return (uint64_t)std::max(c.sms, 1)*((uint64_t(3328) << 10)+(more ? uint64_t(512) << 10 : 0));
+}
+static inline NoGpuMemory noKernelArea(const Api* a, const Ctx &c){
+    return NoGpuMemory(kernelAreaNeed(c), freeGpuMemory(a), false, false, 0, true);
+}
+// Every kernel of the library is launched here (grid blocks of 256 threads on g's stream; what: for the error). A launch
+// that finds no memory has lost the kernels' block (kernelArea): the same launch once more under the growth lock, when the
+// call that lost it is through (launched without the lock when that is not had in time), and then the call is short of
+// GPU memory like one whose buffers have no room (NoGpuMemory's area), so that it keeps none of its own. The work queued
+// before it on the stream is untouched, and the launch takes its place in the stream's order.
+static inline void launchKernel(const Api* a, Ctx &c, const GrowPlan &g, CUfunction f, const unsigned grid, void** args, const char* what){
+    CUresult r = a->cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, g.s, args, nullptr);
+    if(!r) return;
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
+        const bool held = g.g.holds();
+        if(!held) g.g.take(c, g.w, g.own, g.dflt);
+        r = a->cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, g.s, args, nullptr);
+        if(!held) g.g.release();
+        if(r == 2) throw noKernelArea(a, c);
+    }
+    ck(a, r, what);
+}
+// Whether a call of nvCOMP that returned status is to be made once more: nvStartRetry's answer for a first use; and where the
+// codec has started, for a CUDA error (1000), which nvCOMP also gives when the kernels' block is lost: yes once the block
+// is back (kernelArea, under the growth lock), else NoGpuMemory (area). At most one call more either way
+static inline bool nvCallAgain(const Api* a, Ctx &c, const GrowPlan &g, std::atomic<int> &state, const int status, const char* what){
+    const bool started = state.load() == NvStarted;
+    const bool again = nvStartRetry(a, state, status, false, what);
+    if(status != 1000 /* nvcompErrorCudaError */ || !started) return again;
+    const bool held = g.g.holds();
+    // (the lock not had in time: meant to go on without it, as launchKernel does; release then lets go of nothing)
+    if(!held) g.g.take(c, g.w, g.own, g.dflt);
+    const bool there = kernelArea(a, c, g.s);
+    if(!held) g.g.release();
+    if(!there) throw noKernelArea(a, c);
+    return true;
+}
+// Before a call grows a buffer in c or starts a part of nvCOMP there: the growth lock taken and the kernels' memory looked at
+// (kernelArea; gone and no room for it: NoGpuMemory, area). Returns the start's reserve, asked under the lock. The lock not
+// had in time: StartBusy when a start is needed; else the call goes on without it, as any other allocation may meet it.
+// The guard stays held: the caller lets it go once its buffers are made, or the last start is.
+static inline uint64_t growBegin(const Api* a, Ctx &c, const GrowPlan &g){
+    const double before = g.w.lock;
+    if(!g.g.take(c, g.w, g.own, g.dflt)){
+        if(nvStartExtra(c, g.dec, g.comp)) throw StartBusy(g.w.lock-before);
+        return 0;
+    }
+    if(!kernelArea(a, c, g.s)) throw noKernelArea(a, c);
+    return nvStartExtra(c, g.dec, g.comp);
+}
+// For a part whose buffers need no reservation (lent memory, or its slot's buffers hold it): nothing once its parts of
+// nvCOMP have started in c (relaxed loads); else growBegin, and NoGpuMemory(extra, free, ..., extra) when the device has
+// less than the start's reserve free
+static inline void startReady(const Api* a, Ctx &c, const GrowPlan &g){
+    if(!nvStartExtra(c, g.dec, g.comp)) return;
+    nvStartRoom(a, growBegin(a, c, g));
+}
+// The guard let go once nothing of the plan is left to start (its buffers made)
+static inline void growEnd(const Ctx &c, const GrowPlan &g){
+    if(g.g.holds() && !nvStartExtra(c, g.dec, g.comp)) g.g.release();
+}
+// GPU buffers of a call's slot made together, before any of the GPU work that uses them is queued: n buffers p[i] of
+// *have[i] bytes that need[i] are asked of (0: not needed). Throws NoGpuMemory when the GPU lacks the memory, before
+// it makes any when the driver's count of free memory says so. tight (a call short of GPU memory, with none of its
+// GPU work queued): the buffers that are too small are let go first and freed, with the
+// buffers of the context's idle slots, when no other call is under way (freeOrKeep; freed: whether they were); not in
+// a context marked "cannot tell" (keepsBuffers: they stay, and grow as growDeviceLater says).
+// Nothing is asked of the driver, and no lock taken, when every buffer is big enough, as in every call after the first of
+// its size, and nothing of nvCOMP is left to start. g: the part's plan: its start's reserve (nvStartExtra) is counted with
+// the buffers (as checkGpuMemory's extra; the tight frees only when a buffer must grow: the reserve alone is made room for
+// by the call's ladder), and its guard is taken after those frees and left held (growBegin, growEnd).
+static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, size_t* const* have, const size_t* need, const size_t n,
+                                 const bool tight, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freed,
+                                 const GrowPlan &g){
+    bool grows = false;
+    for(size_t i = 0; i < n; i++) grows = grows || need[i] > *have[i];
+    if(!grows){
+        startReady(a, c, g);
+        return;
+    }
+    if(tight){
+        for(size_t i = 0; i < n && !keepsBuffers(c); i++){
+            if(need[i] <= *have[i] || !*p[i]) continue;
+            dev.push_back((uint64_t)*p[i]);
+            *p[i] = 0;
+            *have[i] = 0;
+        }
+        freed = freeOrKeep(a, c, dev, host, nullptr, nullptr, true);
+    }
+    const uint64_t extra = growBegin(a, c, g);
+    size_t has[16] = {};
+    for(size_t i = 0; i < n && i < 16; i++) has[i] = *have[i];
+    checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra, &c);
+    for(size_t i = 0; i < n; i++) if(need[i]) growDeviceLater(a, *p[i], *have[i], need[i], dev, tight, &c);
+}
 
 // ---------------------------------------------------------------- GPU memory lent to a call (GpuZarrScratch)
 // 4 KiB aligned (the buffers laid out in lent memory)
@@ -1178,10 +1306,6 @@ static inline bool lentMemoryOk(const Api* a, const void* base, const uint64_t b
 // again, once it has its turn, at a later part (while it works on one part the gate is down: calls that started since
 // can hold what its next, bigger part needs). All of a call's waits together share one time limit (CallWaits).
 namespace {
-// The seconds one call has waited so far: for its turn (RoomTurn), and for the lock of its context's growth (lock)
-struct CallWaits {
-    double turn = 0, lock = 0;
-};
 struct RoomTurn {
     const Api* a;
     Ctx* c = nullptr;
@@ -1267,13 +1391,6 @@ static inline void roomGate(const Ctx &c, const double seconds){
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
-// The entry gate's time limit: the call's own (CPPZARR_GPU_TIMEOUT, else dflt), and dflt when that is "no limit" (0): a
-// call never waits at the gate without one, as the gate never fails a call and the call that holds it up may wait
-// without a limit itself (its own RoomTurn wait under CPPZARR_GPU_TIMEOUT=0).
-static inline double gateSeconds(const double own, const double dflt){
-    return own > 0 ? own : dflt;
-}
-
 }  // namespace
 
 // Where the work of a slot set aside may still run, asked of each valid context with one as context() asks of its own
@@ -1352,7 +1469,7 @@ static inline std::string setupGiveBack(const Api* a, const Ctx &c, const bool s
 // of it for nvCOMP's start on this GPU)"). lent: the call had a GpuZarrScratch with keep false (in Python, a read into or a
 // write from PyTorch or CuPy memory, which the wrapper may run once more with memory from that library's allocator), and
 // lentBytes bytes lent (0: none). e.setup: the call's setup had no room (see setupWithRoom): "(M MiB of GPU memory free, for
-// its setup)"; e.host, its pinned host memory: "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)".
+// its setup)"; e.area, the kernels' memory (kernelArea): "(N MiB more needed, F MiB free, for the GPU kernels' own memory)"; e.host, its pinned host memory: "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)".
 // scratched: the call passed lent memory (a GpuZarrScratch, keep or not): a setup's error then ends with setupGiveBack's
 // words, at most once a second in c. In a context marked "cannot tell", which frees nothing whatever other calls do,
 // keptWordsMarked in place of the words on other calls and gpu_release_buffers(), and no free advised (no
@@ -1375,7 +1492,8 @@ static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* w
                              : std::to_string((e.need+((1 << 20)-1)) >> 20)+" MiB more needed"+
                                (e.extra ? " ("+std::to_string((e.extra+((1 << 20)-1)) >> 20)+" MiB of it for nvCOMP's start on this GPU)"
                                         : std::string())+", "+std::to_string(e.freeB >> 20)+" MiB free"+
-                               (smallest ? std::string(", for its smallest part") : std::string()))+
+                               (e.area ? std::string(", for the GPU kernels' own memory") :
+                                smallest ? std::string(", for its smallest part") : std::string()))+
                     (lent && lentBytes ? ", "+std::to_string(lentBytes >> 20)+" MiB lent to it" : std::string())+"): ";
     t += freed ? "cpp-zarr freed its own kept GPU buffers first"
                : marked ? keptWordsMarked()

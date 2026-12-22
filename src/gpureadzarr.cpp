@@ -196,14 +196,14 @@ void growHost(const Api* a, Slot &s, const size_t need, const size_t keep, std::
 // first). tight (a read short of GPU memory, with none of its GPU work queued): the buffers that are
 // too small are let go first and freed, with the buffers of the context's idle slots,
 // when no other call is under way (freeOrKeep; freed: whether they were). Nothing is asked of the driver when every
-// buffer is big enough, as for every part of a read after the first of its size, and extra is 0. extra: what nvCOMP's
-// start in the context must find free beyond the buffers (nvStartExtra), checked with them (NoGpuMemory's extra).
+// buffer is big enough, as for every part of a read after the first of its size, and nothing of nvCOMP is left to start.
+// g: as reserveDevice's (the start's reserve checked with the buffers, its guard taken after the tight frees and left held).
 void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size_t total, const size_t keep, const size_t dec,
                  const size_t work, const size_t temp, const bool tight, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
-                 bool &freed, const uint64_t extra = 0){
+                 bool &freed, const GrowPlan &g){
     const size_t need[4] = {total, dec, work, temp};
     if(total <= slot.compBytes && dec <= slot.decBytes && work <= slot.workBytes && temp <= slot.tempBytes){
-        nvStartRoom(a, extra);
+        startReady(a, cx, g);
         return;
     }
     if(tight && !keepsBuffers(cx)){
@@ -226,6 +226,7 @@ void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size
         }
         freed = freeOrKeep(a, cx, dev, host, nullptr, nullptr, true);
     }
+    const uint64_t extra = growBegin(a, cx, g);
     const size_t have[4] = {slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes};
     checkGpuMemory(a, need, have, 4, tight, extra, &cx);
     growComp(a, cf, slot, total, keep, cx.copyStream, dev, tight, &cx);
@@ -1067,10 +1068,10 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     }();
     const int readers = std::max(threads, minReaders);
     // The time limit of the read's own GPU work (CPPZARR_GPU_TIMEOUT, see gpuTimeout; set once the outputs' bytes are
-    // known), and an event recorded on the stream as the call starts: the clock starts once the work the caller
+    // known; timeoutDflt: the limit it has by default), and an event recorded on the stream as the call starts: the clock starts once the work the caller
     // queued before the call is done. lostWhy: why the read's GPU work may still run when the call returns (a
     // timeout, or a wait that ended in a CUDA error), which then starts its error.
-    double timeout = 30.0;
+    double timeout = 30.0, timeoutDflt = 30.0;
     CUevent callerDone = nullptr;
     std::string lostWhy;
     // (whether the read has queued work on its slots' streams: without, an error waits for nothing; ownWork: whether
@@ -1359,7 +1360,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 for(auto v : r.rshape) n *= v;
                 outAll += n;
             }
-            timeout = gpuTimeout(a, 30.0+(double)outAll/50e6);
+            timeoutDflt = 30.0+(double)outAll/50e6;
+            timeout = gpuTimeout(a, timeoutDflt);
         }
         // A part's slot, taken for the read: its stream waits for after (the caller's work, or the fills) first. Its stream
         // is made the first time, as setup: short of GPU memory with no part of the read in flight, room is made for it
@@ -1403,8 +1405,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 CUdeviceptr o = (CUdeviceptr)rout[i];
                 int tsv = (int)r.outTs;
                 void* args[] = {&o, &elems, &tsv, &lo, &hi};
-                ck(a, a->cuLaunchKernel(cx->fill, (unsigned)std::max<uint64_t>(1, std::min<uint64_t>((elems+255)/256, 32*(uint64_t)cx->sms)), 1, 1,
-                                        256, 1, 1, 0, s, args, nullptr), "cuLaunchKernel (fill)");
+                NvStartGuard guard;
+                launchKernel(a, *cx, {nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard}, cx->fill,
+                             (unsigned)std::max<uint64_t>(1, std::min<uint64_t>((elems+255)/256, 32*(uint64_t)cx->sms)), args, "cuLaunchKernel (fill)");
             }
         }
 
@@ -1722,8 +1725,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(lent.room() > room && pending.back().lentNeed){ room = lent.room(); want = pending.back().lentNeed; }
                 if(want > 0 && room > 0 && room < want) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)room/(double)want*0.9));
                 cap = std::max<uint64_t>(cap, minPart);
-                // (not for its setup, nor for nvCOMP's start alone: a smaller part does not help them)
-                if(!e.setup && !startOnly && nc > 1 && all > minPart && cutPart(pi, cap)){
+                // (not for its setup, nor the kernels' own memory, nor nvCOMP's start alone: a smaller part does not help them)
+                if(!e.setup && !e.area && !startOnly && nc > 1 && all > minPart && cutPart(pi, cap)){
                     partCap = cap;
                     return;
                 }
@@ -1808,8 +1811,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // two questions: the wait passed over above, still once a part)
                 if(skipped && !startShortOnly && waitTurn()) return;
                 noMemory = true;
-                throw Fail(noMemoryText(a, cx, "read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra), freedIdle,
-                                        !e.setup && !startOnly, nr > 1, lending, lent.room(), asked));
+                throw Fail(noMemoryText(a, cx, "read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra, e.area), freedIdle,
+                                        !e.setup && !e.area && !startOnly, nr > 1, lending, lent.room(), asked));
             };
             // runs of the part's chunks in each file (gaps up to 64 KiB read too), laid out in the
             // staging buffer; a chunk's at becomes its place there
@@ -2128,8 +2131,29 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // free beyond its buffers, else it is short of GPU memory, and nvCOMP's start is not tried: see Ctx's nvDec)
             bool decNeed[NCodecs];
             for(int k = 0; k < NCodecs; k++) decNeed[k] = !sin[k].empty();
-            const uint64_t startExtra = nvStartExtra(*cx, decNeed, -1);
+            // (one call at a time grows GPU memory or starts nvCOMP in the context: the guard, taken where a buffer must grow or
+            // a decompressor has not started, and held through the decompression that starts the last of them; see growBegin)
             NvStartGuard startGuard;
+            const GrowPlan grow{decNeed, -1, s, timeout, timeoutDflt, turn.waits, startGuard};
+            // The part's chunks of the decompressors off names decoded on the host after all, as for a decompressor that could
+            // not start before this read, for want of nvCOMP for the reason why (said once on stderr; with CPPZARR_GPU_STRICT
+            // the read fails): the part, and those after it, planned again. None of its GPU work is queued, or it has ended
+            auto toHost = [&](const std::string &why, const std::function<bool(int)> &off){
+                startGuard.release();
+                if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and chunks of "+P.regions[P.chunks[c0].region].z->get_fileName()+
+                                      " would be decompressed on the CPU: nvCOMP is not available ("+why+")");
+                a->noteNoNvcomp(why);
+                for(int k = 0; k < NCodecs; k++) if(off(cx->nvDec[k].load())) gpuCodec[k] = false;
+                hostRoute = true;
+                lent.give(pending.back().id);
+                for(size_t i = 0; i < nc; i++){
+                    P.chunks[c0+i].at = asWas[i].first;
+                    P.chunks[c0+i].bytes = asWas[i].second;
+                }
+                stats = statsWas;
+                replan(pi);
+                partCap = 0;
+            };
             try{
                 // (the slot's pinned buffer for the part's checks, made the first time as setup: see ckSetup)
                 if(!slot.small){
@@ -2155,17 +2179,17 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(at){
                     layOut(v, at, lendNeed, 4);
                     if(cf){ v.p[0] = slot.comp; v.b[0] = slot.compBytes; }
-                    nvStartRoom(a, startExtra);
+                    startReady(a, *cx, grow);
                 }
                 // (in a context marked "cannot tell", which frees nothing, a call lent no room uses and grows the slot's own
                 // buffers as with keep: buffers of its own would stay in the context's list for the context's life, call after call)
                 else if(!scratch || scratch->keep || cx->cannotTell.load()){
-                    reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, startExtra);
+                    reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow);
                     slotView();
                 }
                 else if(total <= slot.compBytes && decB <= slot.decBytes && workB <= slot.workBytes && tempBytes <= slot.tempBytes){
                     slotView();
-                    nvStartRoom(a, startExtra);
+                    startReady(a, *cx, grow);
                 }
                 else{
                     // (buffers of the read's own, by its slot: kept for its later parts, freed at its end)
@@ -2173,45 +2197,31 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     CUdeviceptr* const p[4] = {&m.p[0], &m.p[1], &m.p[2], &m.p[3]};
                     size_t* const h[4] = {&m.b[0], &m.b[1], &m.b[2], &m.b[3]};
                     const size_t o = cf ? 1 : 0;
-                    reserveDevice(a, *cx, p+o, h+o, lendNeed+o, 4-o, tight, laterDev, laterHost, freedIdle, startExtra);
+                    reserveDevice(a, *cx, p+o, h+o, lendNeed+o, 4-o, tight, laterDev, laterHost, freedIdle, grow);
                     v = m;
                     if(cf){ v.p[0] = slot.comp; v.b[0] = slot.compBytes; }
                 }
-                // (one first use of each decompressor at a time in the context, held through the decompression below, and
-                // the reserve checked again under it: another call may have taken the memory, or started the codec)
-                if(startExtra){
-                    startGuard.take(*cx, decNeed, -1);
-                    if(startGuard.holds()) nvStartRoom(a, nvStartExtra(*cx, decNeed, -1));
-                }
+                growEnd(*cx, grow);
             }
             catch(const NoGpuMemory &e){
                 startGuard.release();
                 again(e, decNeed);
                 continue;
             }
+            // (a decompressor to start here, and the lock that needs not had within the read's time limit: this read does without
+            // the decompressors that have not started; the context keeps no mark of it, and the next call tries again)
+            catch(const StartBusy &e){
+                toHost(e.what(), [](const int st){ return st != NvStarted; });
+                continue;
+            }
             // (a decompressor whose start failed in another call, while this one waited for it at the guard or after this
-            // read planned its chunks for the GPU: its chunks are decoded on the host, as for one that could not start
-            // before this read, and the part is tried again. Relaxed loads while the part's decompressors have started)
+            // read planned its chunks for the GPU: on the host. Relaxed loads while the part's decompressors have started)
             bool unstarted = false;
             for(int k = 0; k < NCodecs; k++) unstarted = unstarted || (decNeed[k] && cx->nvDec[k].load(std::memory_order_relaxed) != NvStarted);
             if(unstarted){
                 const int cannot = nvCannotNow(*cx, decNeed, -1);
                 if(cannot >= 0){
-                    startGuard.release();
-                    const std::string why = nvCannotStartWhy(nvPartName(cannot, true));
-                    if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and chunks of "+P.regions[P.chunks[c0].region].z->get_fileName()+
-                                          " would be decompressed on the CPU: nvCOMP is not available ("+why+")");
-                    a->noteNoNvcomp(why);
-                    for(int k = 0; k < NCodecs; k++) if(cx->nvDec[k].load() == NvCannotStart) gpuCodec[k] = false;
-                    hostRoute = true;
-                    lent.give(pending.back().id);
-                    for(size_t i = 0; i < nc; i++){
-                        P.chunks[c0+i].at = asWas[i].first;
-                        P.chunks[c0+i].bytes = asWas[i].second;
-                    }
-                    stats = statsWas;
-                    replan(pi);
-                    partCap = 0;
+                    toHost(nvCannotStartWhy(nvPartName(cannot, true)), [](const int st){ return st == NvCannotStart; });
                     continue;
                 }
             }
@@ -2241,7 +2251,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 CUdeviceptr pin = inp, pout = outp;
                 uint64_t nn = n;
                 void* rargs[] = {&tin, &tout, &pin, &pout, (void*)&comp, (void*)&dec, &nn};
-                ck(a, a->cuLaunchKernel(cx->resolve, (unsigned)std::min<uint64_t>((n+255)/256, 1024), 1, 1, 256, 1, 1, 0, s, rargs, nullptr), "cuLaunchKernel (resolve)");
+                launchKernel(a, *cx, grow, cx->resolve, (unsigned)std::min<uint64_t>((n+255)/256, 1024), rargs, "cuLaunchKernel (resolve)");
                 NvcompOpts o{};
                 auto decompress = [&](){
                     return a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
@@ -2251,9 +2261,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 };
                 // (a context's first decompression with codec k is nvCOMP's start there: a CUDA error of it is tried once
                 // more (it queued nothing), and a second one kept, see nvStartRetry; so is one right after another start
-                // failed in the process)
+                // failed in the process, and one where the kernels' memory was lost, see nvCallAgain)
                 int dr = decompress();
-                if(nvStartRetry(a, cx->nvDec[k], dr, false, nvPartName(k, true))){
+                if(nvCallAgain(a, *cx, grow, cx->nvDec[k], dr, nvPartName(k, true))){
                     dr = decompress();
                     nvStartRetry(a, cx->nvDec[k], dr, true, nvPartName(k, true), nvPartner(*cx, k, true));
                 }
@@ -2261,8 +2271,10 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                                   nvcompCannotRunHint(dr, "decompress"));
                 CUdeviceptr pst = st, pgot = got, pcap = comp+where["cap"+kn], pck = ck_;
                 void* cargs[] = {&pst, &pgot, &pcap, &nn, &pck};
-                ck(a, a->cuLaunchKernel(cx->check, (unsigned)std::min<uint64_t>((n+255)/256, 1024), 1, 1, 256, 1, 1, 0, s, cargs, nullptr), "cuLaunchKernel (check)");
+                launchKernel(a, *cx, grow, cx->check, (unsigned)std::min<uint64_t>((n+255)/256, 1024), cargs, "cuLaunchKernel (check)");
             }
+            // (the part's decompressors have started)
+            startGuard.release();
             if(prof) a->cuEventRecord(q.ev[2], s);
             ck(a, a->cuMemcpyDtoHAsync(slot.small, checks, 16*NCodecs, s), "cuMemcpyDtoHAsync");
             // place every block, group by group
@@ -2283,8 +2295,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                                 &pgdims, &pgaxes, &phost, &pdec, &nd, &tsv, &sw, &wd};
                 const uint64_t nblk = b1-b0;
                 if(nblk > 0x7fffffffULL) throw Fail(CPPZARR_GPU_ERROR_PREFIX "Too many chunk blocks for one GPU read: read fewer regions at a time");
-                ck(a, a->cuLaunchKernel(ce < 0xffffffffULL ? cx->scatter32 : cx->scatter64, (unsigned)nblk, 1, 1, 256, 1, 1, 0, s, args, nullptr),
-                   "cuLaunchKernel (scatter)");
+                launchKernel(a, *cx, grow, ce < 0xffffffffULL ? cx->scatter32 : cx->scatter64, (unsigned)nblk, args, "cuLaunchKernel (scatter)");
             }
             if(prof) a->cuEventRecord(q.ev[3], s);
             ck(a, a->cuEventCreate(&q.done, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
@@ -2349,7 +2360,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         }
     }
     catch(const NoGpuMemory &e){
-        // (GPU memory for something other than a part's buffers, which smaller parts do not help)
+        // (GPU memory for something other than a part's buffers, which smaller parts do not help; or the kernels' own memory,
+        // lost while the part's work was being queued: fail waits for what is queued, and the read keeps no GPU buffer)
         noMemory = true;
         errString = noMemoryText(a, cx, "read", e, freedIdle, false, regionsIn.size() > 1, lending, lent.room(), asked);
         fail();

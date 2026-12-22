@@ -551,29 +551,30 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
     // A part's (or the slabs') GPU buffers in slot i, of the sizes need[0..n) (the slot's fields ptr, have): lent memory when
     // they fit it, else the slot's own (made and kept, see reserveDevice), or with lending the slot's own when they hold
     // them already, else the write's own (made for it alone, freed at its end). Throws NoGpuMemory as reserveDevice.
-    // extra: what nvCOMP's start in the context must find free beyond them (nvStartExtra; see Ctx's nvComp).
+    // g: as reserveDevice's (what nvCOMP's start in the context must find free beyond them, and the guard, taken where a
+    // buffer must grow or the compressor has not started, and left held; see Ctx's nvComp).
     auto partBuffers = [&](PartBufs &v, uint64_t &lentNeed, const size_t i, CUdeviceptr* const* ptr, size_t* const* have,
-                           const size_t* need, const size_t n, const uint64_t extra = 0, const bool planned = true){
+                           const size_t* need, const size_t n, const GrowPlan &g, const bool planned = true){
         lentNeed = lentBytes(need, n);
         lent.want(i+1, lentNeed, planned);
         const CUdeviceptr at = scratch ? lent.take(i+1, lentNeed) : 0;
         if(at){
             layOut(v, at, need, n);
-            nvStartRoom(a, extra);
+            startReady(a, *cx, g);
             return;
         }
         bool holds = true;
         for(size_t k = 0; k < n; k++) holds = holds && need[k] <= *have[k];
         // (in a context marked "cannot tell", which frees nothing, the slot's own as with keep: see gpuReadZarr's parts)
         if(!scratch || scratch->keep || holds || cx->cannotTell.load()){
-            reserveDevice(a, *cx, ptr, have, need, n, tight, laterDev, laterHost, freedIdle, extra);
+            reserveDevice(a, *cx, ptr, have, need, n, tight, laterDev, laterHost, freedIdle, g);
             for(size_t k = 0; k < n; k++){ v.p[k] = *ptr[k]; v.b[k] = *have[k]; }
             v.from = 0;
             return;
         }
         CUdeviceptr* const mp[7] = {&mine[i].p[0], &mine[i].p[1], &mine[i].p[2], &mine[i].p[3], &mine[i].p[4], &mine[i].p[5], &mine[i].p[6]};
         size_t* const mh[7] = {&mine[i].b[0], &mine[i].b[1], &mine[i].b[2], &mine[i].b[3], &mine[i].b[4], &mine[i].b[5], &mine[i].b[6]};
-        reserveDevice(a, *cx, mp, mh, need, n, tight, laterDev, laterHost, freedIdle, extra);
+        reserveDevice(a, *cx, mp, mh, need, n, tight, laterDev, laterHost, freedIdle, g);
         v = mine[i];
     };
     auto report = [&](){
@@ -590,7 +591,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
     // returns (a timeout, or a wait that ended in a CUDA error), which then starts its error
     uint64_t dataBytes = ts;
     for(uint64_t d = 0; d < nDims; d++) dataBytes *= writeShape[d];
-    const double timeout = gpuTimeout(a, 30.0+(double)dataBytes/50e6);
+    const double timeoutDflt = 30.0+(double)dataBytes/50e6, timeout = gpuTimeout(a, timeoutDflt);
     CUevent callerDone = nullptr;
     std::string lostWhy;
     // (whether the write has queued work on its slots' streams: without, an error waits for nothing; allDone: all of
@@ -685,7 +686,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         // roomGate)
         if(cx->roomWanted.load() > 0){
             const auto tg = std::chrono::steady_clock::now();
-            roomGate(*cx, gateSeconds(timeout, 30.0+(double)dataBytes/50e6));
+            roomGate(*cx, gateSeconds(timeout, timeoutDflt));
             gateWaited = std::chrono::duration<double>(std::chrono::steady_clock::now()-tg).count();
             // (a capture begun on its stream meanwhile is refused before anything is recorded there)
             checkCallerStream(a, (CUstream)stream, "write");
@@ -867,11 +868,11 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         const uint64_t saxisAt = al16(8*geo.size()), geoBytes = saxisAt+al16(4*saxis.size());
 
         // Puts chunks together (cz_gather): nch chunks of chunkElems elements, their origins, places
-        // in out and current contents in base at corg, cout and cbase, the geometry at geoAt
+        // in out and current contents in base at corg, cout and cbase, the geometry at geoAt; on g's stream
         auto gather = [&](const CUdeviceptr geoAt, const CUdeviceptr corg, const CUdeviceptr cout, const CUdeviceptr cbase,
                           const CUdeviceptr base, const CUdeviceptr out, const CUdeviceptr nonzero, const uint64_t nch,
                           const uint64_t chunkElems, const uint64_t be, const uint64_t nblocks, const uint64_t bstride,
-                          const uint64_t pstride, int shuf, int split, int fillpast, const CUstream s){
+                          const uint64_t pstride, int shuf, int split, int fillpast, const GrowPlan &g){
             if(!nch) return;
             CUdeviceptr pin = (CUdeviceptr)(uintptr_t)data, pistride = geoAt, pwstart = geoAt+8*nd1, pwshape = geoAt+16*nd1;
             CUdeviceptr pashape = geoAt+24*nd1, psdims = geoAt+32*nd1, psaxis = geoAt+saxisAt;
@@ -884,8 +885,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             void* args[] = {&pin, &pistride, &pwstart, &pwshape, &pashape, &psdims, &psaxis, &pcorg, &pcout, &pcbase, &pbase, &pout,
                             &pnz, &ce, &bel, &nb, &bs, &ps, &pieces, &ndv, &tsv, &shuf, &split, &fillpast, &lo, &hi};
             const bool small = chunkElems+1024 < 0xffffffffULL;
-            ck(a, a->cuLaunchKernel(small ? cx->gather32 : cx->gather64, (unsigned)(nch*(uint64_t)pieces), 1, 1, 256, 1, 1, 0, s,
-                                    args, nullptr), "cuLaunchKernel (gather)");
+            launchKernel(a, *cx, g, small ? cx->gather32 : cx->gather64, (unsigned)(nch*(uint64_t)pieces), args, "cuLaunchKernel (gather)");
         };
 
         // ---- the region copied to host memory in F order, in slabs along its last axis (each
@@ -919,17 +919,21 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             PartBufs v;
             uint64_t vNeed = 0;
             const uint64_t per0 = per;
+            NvStartGuard guard;
+            const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard};
             for(;;){
                 const size_t need[3] = {(size_t)tabBytes, (size_t)(per*plane*ts), 16};
                 CUdeviceptr* const ptr[3] = {&sl.din, &sl.unc, &sl.work};
                 size_t* const have[3] = {&sl.dinBytes, &sl.uncBytes, &sl.workBytes};
                 try{
-                    partBuffers(v, vNeed, 0, ptr, have, need, 3, 0, per == per0);
+                    partBuffers(v, vNeed, 0, ptr, have, need, 3, grow, per == per0);
+                    guard.release();
                     // (after a wait for its turn: its frees made and its slabs' buffers made, the gate let down)
                     turn.lowerGate();
                     break;
                 }
                 catch(const NoGpuMemory &e){
+                    guard.release();
                     lent.give(1);
                     if(!tight){
                         tight = true;
@@ -946,7 +950,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                         freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
                         continue;
                     }
-                    if(per > 1){
+                    // (not for the kernels' own memory: thinner slabs do not help it)
+                    if(per > 1 && !e.area){
                         per = (per+1)/2;
                         continue;
                     }
@@ -988,7 +993,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 memcpy(sl.hin+cbaseAt, &none, 8);
                 ownWork = true;
                 ck(a, a->cuMemcpyHtoDAsync(din, sl.hin, tabBytes, s), "cuMemcpyHtoDAsync");
-                gather(din, din+corgAt, din+coutAt, din+cbaseAt, din, unc, work, 1, plane*k, plane*k, 1, 0, 0, 0, 0, 0, s);
+                gather(din, din+corgAt, din+coutAt, din+cbaseAt, din, unc, work, 1, plane*k, plane*k, 1, 0, 0, 0, 0, 0, grow);
                 // (the slab put together, waited for with the write's time limit before its copy to host memory,
                 // which is pageable: a copy into pageable memory waits inside the driver, with no limit, for the
                 // work before it on the stream, and returns once it is done)
@@ -1264,31 +1269,40 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             // so that they are not made bigger part by part: a bigger buffer of pinned host memory took
             // longer than the part's GPU work)
             const uint64_t storedMax = std::max<uint64_t>(16, nch*al16(std::max<uint64_t>(sB+16, L.kind == 2 ? outSlot : 0)));
-            // (nvCOMP's own memory. A part that is the context's first use of the compressor: one such start at a time in
-            // the context, the guard held through the compression below, and the reserve checked first; see Ctx's nvComp)
+            // (nvCOMP's own memory. One call at a time grows GPU memory or starts nvCOMP in the context: a part that is the
+            // context's first use of the compressor takes the guard for its sizing, which may be the start, lets it go
+            // before the part's buffers are made room for (a tight part's frees must not hold it), and takes it again with
+            // them, held through the compression below; the reserve is checked each time; see growBegin and Ctx's nvComp)
             size_t tb = 0;
             NvStartGuard startGuard;
-            uint64_t startExtra = 0;
+            const GrowPlan grow{nullptr, nst ? L.codec : -1, s, timeout, timeoutDflt, turn.waits, startGuard};
+            // The write goes through host memory for want of the compressor (why), when none of its parts is begun yet (else
+            // it fails with late); with CPPZARR_GPU_STRICT it fails
+            auto toHost = [&](const std::string &why, const std::string &late){
+                startGuard.release();
+                if(envOn("CPPZARR_GPU_STRICT"))
+                    throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and the chunks of "+Zarr.get_fileName()+" would be "
+                               "compressed on the CPU: nvCOMP is not available ("+why+")");
+                if(&p != &parts.front() || parts.front().begun) throw Fail(gpuText(late));
+                a->noteNoNvcomp(why);
+                throw ToHost{why};
+            };
+            // (a compressor whose start failed in another call, while this one waited at the guard or after this
+            // write chose the GPU's route: as for one that could not start before it. A relaxed load once the compressor
+            // has started)
+            auto cannot = [&](){
+                if(nst && cx->nvComp[L.codec].load(std::memory_order_relaxed) != NvStarted && nvCannotNow(*cx, nullptr, L.codec) >= 0)
+                    toHost(nvCannotStartWhy(nvPartName(L.codec, false)), nvStartFailedText(nvPartName(L.codec, false)));
+            };
+            // (the lock not had within the write's time limit, with the compressor to start: this write does without it; the
+            // context keeps no mark of it, and the next call tries again)
+            auto busyLock = [&](const StartBusy &e){
+                toHost(e.what(), std::string("nvCOMP's ")+nvPartName(L.codec, false)+" could not be used for the rest of this write: "+e.what());
+            };
             if(nst){
-                startExtra = nvStartExtra(*cx, nullptr, L.codec);
-                if(startExtra) startGuard.take(*cx, nullptr, L.codec);
-                // (a compressor whose start failed in another call, while this one waited at the guard or after this
-                // write chose the GPU's route: the write goes through host memory, as for one that could not start before
-                // it, when none of its parts is filed yet. A relaxed load once the compressor has started)
-                if(cx->nvComp[L.codec].load(std::memory_order_relaxed) != NvStarted){
-                    if(nvCannotNow(*cx, nullptr, L.codec) >= 0){
-                        startGuard.release();
-                        const std::string why = nvCannotStartWhy(nvPartName(L.codec, false));
-                        if(envOn("CPPZARR_GPU_STRICT"))
-                            throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and the chunks of "+Zarr.get_fileName()+" would be "
-                                       "compressed on the CPU: nvCOMP is not available ("+why+")");
-                        if(&p != &parts.front() || parts.front().begun) throw Fail(gpuText(nvStartFailedText(nvPartName(L.codec, false))));
-                        a->noteNoNvcomp(why);
-                        throw ToHost{why};
-                    }
-                    startExtra = nvStartExtra(*cx, nullptr, L.codec);
-                    nvStartRoom(a, startExtra);
-                }
+                try{ startReady(a, *cx, grow); }
+                catch(const StartBusy &e){ busyLock(e); }
+                cannot();
                 auto ask = [&](){
                     return a->nv.compTempSize6[L.codec] ? a->nv.compTempSize6[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen, s)
                                                         : a->nv.compTempSize5[L.codec](nst, L.maxLen, opts, &tb, nst*L.maxLen);
@@ -1299,7 +1313,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 const bool starts = a->nv.compTempSize6[L.codec] && L.codec == Zstd;
                 int tr = ask();
                 if(starts){
-                    if(nvStartRetry(a, cx->nvComp[L.codec], tr, false, nvPartName(L.codec, false))){
+                    if(nvCallAgain(a, *cx, grow, cx->nvComp[L.codec], tr, nvPartName(L.codec, false))){
                         tr = ask();
                         nvStartRetry(a, cx->nvComp[L.codec], tr, true, nvPartName(L.codec, false), nvPartner(*cx, L.codec, false));
                     }
@@ -1307,7 +1321,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 // (a sizing that is no start: a 1000 right after a start failed in the process, once more)
                 else if(nvStaleRetry(a, tr)) tr = ask();
                 if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
-                startExtra = nvStartExtra(*cx, nullptr, L.codec);
+                startGuard.release();
             }
             // (and stage B's tables, for as many pieces as the stored chunks can come to: each chunk's header and
             // block starts, and its streams, or its bytes as they are, in pieces of 64 KiB; and the chunks put
@@ -1320,7 +1334,10 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                                         nst ? std::max<size_t>(tb, 16) : 0, (size_t)storedMax, (size_t)std::max<uint64_t>(opsMax, 16)};
                 CUdeviceptr* const ptr[7] = {&sl.din, &sl.unc, &sl.work, &sl.comp, &sl.temp, &sl.packed, &sl.dops};
                 size_t* const have[7] = {&sl.dinBytes, &sl.uncBytes, &sl.workBytes, &sl.compBytes, &sl.tempBytes, &sl.packedBytes, &sl.dopsBytes};
-                partBuffers(p.bufs, p.lentNeed, &sl == slots[0] ? 0 : 1, ptr, have, need, 7, startExtra, !partCap);
+                try{ partBuffers(p.bufs, p.lentNeed, &sl == slots[0] ? 0 : 1, ptr, have, need, 7, grow, !partCap); }
+                catch(const StartBusy &e){ busyLock(e); }
+                growEnd(*cx, grow);
+                cannot();
             }
             const CUdeviceptr din = p.bufs.p[0], unc = p.bufs.p[1], work = p.bufs.p[2], cmp = p.bufs.p[3], temp = p.bufs.p[4];
             growPinnedLater(a, sl.hout, sl.houtBytes, storedMax, 0, laterHost);
@@ -1336,15 +1353,14 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             ck(a, a->cuMemcpyHtoDAsync(din, sl.hin, inBytes, s), "cuMemcpyHtoDAsync");
             ck(a, a->cuMemsetD8Async(work+p.resAt[2], 0, 4*nch, s), "cuMemsetD8Async");
             gather(din, din+corgAt, din+coutAt, din+cbaseAt, din+p.baseAt, unc, work+p.resAt[2], nch, celems, L.be,
-                   L.nblocks, L.bstride, L.pstride, L.shuffle ? 1 : 0, L.split ? 1 : 0, sharded ? 0 : 1, s);
+                   L.nblocks, L.bstride, L.pstride, L.shuffle ? 1 : 0, L.split ? 1 : 0, sharded ? 0 : 1, grow);
             if(prof) a->cuEventRecord(p.ev[3], s);
             if(nst){
                 CUdeviceptr tin = din+inoffAt, tout = din+outoffAt, pin = work, pout = work+al16(8*nst);
                 CUdeviceptr punc = unc, pcomp = cmp;
                 unsigned long long nn = nst;
                 void* rargs[] = {&tin, &tout, &pin, &pout, &punc, &pcomp, &nn};
-                ck(a, a->cuLaunchKernel(cx->resolve, (unsigned)std::min<uint64_t>((nst+255)/256, 1024), 1, 1, 256, 1, 1, 0, s, rargs, nullptr),
-                   "cuLaunchKernel (resolve)");
+                launchKernel(a, *cx, grow, cx->resolve, (unsigned)std::min<uint64_t>((nst+255)/256, 1024), rargs, "cuLaunchKernel (resolve)");
                 auto compress = [&](){
                     return a->nv.compressAsync[L.codec]((const void* const*)(uintptr_t)pin, (const size_t*)(uintptr_t)(din+inlenAt),
                                                         L.maxLen, nst, (void*)(uintptr_t)temp, p.bufs.b[4],
@@ -1353,12 +1369,14 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 };
                 // (as for the sizing above: the compressor's first compression in the context, lz4's start)
                 int cr = compress();
-                if(nvStartRetry(a, cx->nvComp[L.codec], cr, false, nvPartName(L.codec, false))){
+                if(nvCallAgain(a, *cx, grow, cx->nvComp[L.codec], cr, nvPartName(L.codec, false))){
                     cr = compress();
                     nvStartRetry(a, cx->nvComp[L.codec], cr, true, nvPartName(L.codec, false), nvPartner(*cx, L.codec, false));
                 }
                 if(cr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start compressing (status "+std::to_string(cr)+", "+a->nvcompPath+")"+
                                   nvcompCannotRunHint(cr, "compress"));
+                // (the compressor has started)
+                startGuard.release();
             }
             if(prof) a->cuEventRecord(p.ev[4], s);
             if(workEnd > p.resAt[0]) ck(a, a->cuMemcpyDtoHAsync(sl.hres, work+p.resAt[0], workEnd-p.resAt[0], s), "cuMemcpyDtoHAsync");
@@ -1514,6 +1532,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 }
             }
             const CUdeviceptr din = p.bufs.p[0], dops = p.bufs.p[6], packed = p.bufs.p[5];
+            NvStartGuard guard;
+            const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard};
             growPinnedLater(a, sl.hout, sl.houtBytes, std::max<uint64_t>(total, 16), 0, laterHost);
             ck(a, a->cuMemcpyHtoDAsync(dops, sl.hops, opsBytes, s), "cuMemcpyHtoDAsync");
             if(np){
@@ -1521,13 +1541,13 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 CUdeviceptr comp = p.bufs.p[3], unc = p.bufs.p[1], ptab = dops+tabAt, out = packed;
                 void* args[] = {&ps, &pd, &pnn, &pp, &pk, &comp, &unc, &ptab, &out};
                 if(np > 0x7fffffffULL) throw Fail(CPPZARR_GPU_ERROR_PREFIX "Too many chunks in one part of a GPU write: set CPPZARR_GPU_WRITE_PART_MB lower");
-                ck(a, a->cuLaunchKernel(cx->pack, (unsigned)np, 1, 1, 256, 1, 1, 0, s, args, nullptr), "cuLaunchKernel (pack)");
+                launchKernel(a, *cx, grow, cx->pack, (unsigned)np, args, "cuLaunchKernel (pack)");
             }
             if(na){
                 // (blosc stores these unshuffled: put together again in order, into their place)
                 const CUdeviceptr geoAt = din;
                 gather(geoAt, dops+corgAt, dops+coutAt, dops+cbaseAt, din+p.baseAt, packed, dops+nzAt, na, celems, celems,
-                       1, 0, 0, 0, 0, sharded ? 0 : 1, s);
+                       1, 0, 0, 0, 0, sharded ? 0 : 1, grow);
             }
             if(prof) a->cuEventRecord(p.ev[5], s);
             if(total) ck(a, a->cuMemcpyDtoHAsync(sl.hout, packed, total, s), "cuMemcpyDtoHAsync");
@@ -1757,6 +1777,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     return;
                 }
                 catch(const NoGpuMemory &e){
+                    // (the kernels' own memory lost with some of the part's work queued: not begun again, the write fails)
+                    if(parts[k].begun) throw;
                     // (its count in lent memory given back: it counts again as it is tried again)
                     lent.give((tight ? one : k%2)+1);
                     const bool first = !tight;
@@ -1817,8 +1839,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     if(lent.room() > room && parts[k].lentNeed){ room = lent.room(); want = parts[k].lentNeed; }
                     if(want > 0 && room > 0 && room < want) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)room/(double)want*0.9));
                     cap = std::max<uint64_t>(cap, minPart);
-                    // (not for its setup, nor for nvCOMP's start alone: a smaller part does not help them)
-                    if(!e.setup && !startOnly && all > minPart && cutPart(k, cap)){
+                    // (not for its setup, nor the kernels' own memory, nor nvCOMP's start alone: a smaller part does not help them)
+                    if(!e.setup && !e.area && !startOnly && all > minPart && cutPart(k, cap)){
                         partCap = cap;
                         continue;
                     }
@@ -1898,8 +1920,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     // the two questions: the wait passed over above, still once a part)
                     if(skipped && !startShortOnly && waitTurn()) continue;
                     noMemory = true;
-                    throw Fail(noMemoryText(a, cx, "write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra), freedIdle,
-                                            !e.setup && !startOnly, false, lending, lent.room(), asked));
+                    throw Fail(noMemoryText(a, cx, "write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra, e.area), freedIdle,
+                                            !e.setup && !e.area && !startOnly, false, lending, lent.room(), asked));
                 }
             }
         };
@@ -1959,7 +1981,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         }
     }
     catch(const NoGpuMemory &e){
-        // (GPU memory for something other than a part's buffers, which smaller parts do not help)
+        // (GPU memory for something other than a part's buffers, which smaller parts do not help; or the kernels' own memory,
+        // lost while the write's work was being queued: release waits for what is queued, and the write keeps no GPU buffer)
         noMemory = true;
         std::string err = noMemoryText(a, cx, "write", e, freedIdle, false, false, lending, lent.room(), asked);
         release();
