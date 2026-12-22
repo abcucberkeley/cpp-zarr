@@ -112,9 +112,15 @@
 //      release then letting go of nothing; an exception lets the lock go
 //   L2 a growing reservation's driver calls, in order: the launch with nothing to do, the free memory, the allocations
 //   L3 a reservation with nothing to grow or start: no driver call, and the lock, held by another thread, not asked for
+//   L4 the module before zstd's first decompression refused for want of memory: a launch at once, no allocation, the sized
+//      error with the start's reserve, nothing marked; the next try loads it, then allocates; a third loads nothing; not
+//      loaded for lz4; loaded with no fall of the free memory: the whole reserve kept
 //   L5 the kernels' memory lost and no room for it: NoGpuMemory with area, no allocation tried
 //   L6 launchKernel: out of memory once, then launched; twice: NoGpuMemory with area; with the lock held already it is not
 //      taken again and stays held; another status is the error of before
+//   L7 the load answers another error: marked as not to be had, the reserve as before, the reservation made
+//   L9 nvStartNeed before and after the module on 80 multiprocessors: 56 and 16 MiB for zstd's decompressor, 16 for the
+//      others; 80 and 40 for every codec where modules load eagerly
 //   L8 the start's reserve is asked under the lock: another call starts the codec while this one waits for the lock, and
 //      this one, with less free than the start needs, has its buffers; not started meanwhile, it is short; the lock not had
 //      in time: StartBusy with a start needed, and without one the buffers are made
@@ -235,6 +241,7 @@ struct Plan {
 };
 CUresult launchOk(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream,
                   void**, void**){ return 0; }
+CUresult loadOk(CUmodule* m, const void*, unsigned int, int*, void**){ *m = (CUmodule)(uintptr_t)0x71; return 0; }
 const bool lz4Only[NCodecs] = {false, true, false, false, false}, zstdOnly[NCodecs] = {true, false, false, false, false};
 bool wasFreed(const uint64_t p, const CUcontext in){
     for(const Freed &f : freed) if(f.p == p && f.ctx == in) return true;
@@ -645,6 +652,7 @@ int main(){
         t6.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { launches++; *f = (size_t)1 << 30; *tot = (size_t)80 << 30; return 0; };
         t6.cuLaunchKernel = +[](CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
                                 CUstream, void**, void**) -> CUresult { launches++; return 0; };
+        t6.cuModuleLoadDataEx = &loadOk;
         Ctx c;
         std::atomic<int> took{0};
         bool held1 = false, none = false;
@@ -687,6 +695,7 @@ int main(){
         static Api t7{};
         t7.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)1 << 30; *tot = (size_t)80 << 30; return 0; };
         t7.cuLaunchKernel = &launchOk;
+        t7.cuModuleLoadDataEx = &loadOk;
         std::atomic<int> got{-2};
         std::atomic<bool> held2{true};
         {
@@ -1723,6 +1732,8 @@ int main(){
             std::vector<std::string> log;
             std::vector<int> answers;     // (the next launches' answers, before the model's)
             int grid = 0;                 // (the last launch's blocks)
+            size_t module = 38;           // (what a module's load enlarges it by, MiB)
+            int refuse = 0;               // (the next load's error)
         };
         static Area m{};
         static Api t8{};
@@ -1753,7 +1764,20 @@ int main(){
             m.there = true;
             return 0;
         };
-        auto fresh = [&](const size_t freeMiB, const bool there){ m = Area{freeMiB*mb, 250*mb, there, {}, {}, 0}; };
+        t8.cuModuleLoadDataEx = +[](CUmodule* p, const void* ptx, unsigned int, int*, void**) -> CUresult {
+            m.log.push_back("load");
+            if(!std::strstr(static_cast<const char*>(ptx), "vprintf")) return (CUresult)218;
+            int r = m.refuse;
+            m.refuse = 0;
+            if(!r && m.freeB < (m.module << 20)) r = 2;
+            if(r == 2 && m.there){ m.there = false; m.freeB += m.size; }
+            if(r) return (CUresult)r;
+            m.freeB -= m.module << 20;
+            m.size += m.module << 20;
+            *p = (CUmodule)(uintptr_t)0x71;
+            return 0;
+        };
+        auto fresh = [&](const size_t freeMiB, const bool there){ m = Area{freeMiB*mb, 250*mb, there, {}, {}, 0, 38, 0}; };
         auto logged = [&](){ std::string t; for(const auto &l : m.log) t += (t.empty() ? "" : ", ")+l; return t; };
         auto seconds = [](const std::chrono::steady_clock::time_point t0){
             return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
@@ -1835,6 +1859,67 @@ int main(){
             check(!g2.memory && !g2.busy && g2.log.empty() && !held && p2.w.lock == 0,
                   "L3 a reservation with nothing to grow or start, the lock held by another: driver calls '"+g2.log+"', waited "+std::to_string(p2.w.lock)+" s");
         }
+        // L4
+        {
+            Ctx c;
+            c.sms = 80;
+            fresh(100, true);
+            m.refuse = 2;
+            Plan p(zstdOnly);
+            const Got g1 = reserve(c, p, true);
+            const bool ok1 = g1.memory && !g1.area && g1.extra == 56*mb && g1.need == 68*mb && c.startMod == StartModNotYet && !c.startModule &&
+                             g1.log == "launch, free, free, load, launch, free" && m.there && c.nvDec[Zstd] == NvNotUsed;
+            p.g.release();
+            m.log.clear();
+            const Got g2 = reserve(c, p, true);
+            const bool ok2 = !g2.memory && c.startMod == StartModLoaded && c.startModule && nvStartExtra(c, zstdOnly, -1) == 16*mb && g2.holds &&
+                             g2.log == "launch, free, free, load, free, alloc 4, alloc 8";
+            p.g.release();
+            m.log.clear();
+            const Got g3 = reserve(c, p, true);
+            const bool ok3 = !g3.memory && g3.log == "launch, free, alloc 4, alloc 8";
+            Ctx l, n;
+            l.sms = n.sms = 80;
+            fresh(100, true);
+            Plan pl(lz4Only);
+            const Got g4 = reserve(l, pl, true);
+            const bool ok4 = !g4.memory && l.startMod == StartModNotYet && g4.log == "launch, free, alloc 4, alloc 8";
+            fresh(100, true);
+            m.module = 0;
+            Plan pn(zstdOnly);
+            const Got g5 = reserve(n, pn, true);
+            const bool ok5 = !g5.memory && n.startMod == StartModNoGrowth && nvStartExtra(n, zstdOnly, -1) == 56*mb;
+            check(ok1 && ok2 && ok3 && ok4 && ok5, "L4 the module's load refused: "+g1.log+" ("+std::to_string(g1.need >> 20)+" MiB, "+
+                  std::to_string(g1.extra >> 20)+" of it the start's); again: "+g2.log+"; a third: "+g3.log+"; lz4: "+g4.log+
+                  "; no fall of the free memory "+std::to_string(ok5));
+        }
+        // L7
+        {
+            Ctx c;
+            c.sms = 80;
+            fresh(100, true);
+            m.refuse = 209;
+            Plan p(zstdOnly);
+            const Got g = reserve(c, p, true);
+            check(!g.memory && c.startMod == StartModNone && !c.startModule && nvStartExtra(c, zstdOnly, -1) == 56*mb &&
+                  g.log == "launch, free, free, load, alloc 4, alloc 8", "L7 the module's load answers another error: "+g.log+"; the reserve "+
+                  std::to_string(nvStartExtra(c, zstdOnly, -1) >> 20)+" MiB");
+        }
+        // L9
+        {
+            std::string got;
+            for(const bool eager : {false, true}){
+                Ctx c;
+                c.sms = 80;
+                c.eager = eager;
+                for(const int mod : {(int)StartModNotYet, (int)StartModNone, (int)StartModNoGrowth, (int)StartModLoaded}){
+                    c.startMod = mod;
+                    got += std::to_string(nvStartNeed(c, true) >> 20)+"/"+std::to_string(nvStartNeed(c, false) >> 20)+" ";
+                }
+            }
+            check(got == "56/16 56/16 56/16 16/16 80/80 80/80 80/80 40/40 ", "L9 nvStartNeed, zstd's decompressor and the others (MiB; module not tried, "
+                  "not to be had, no fall seen, loaded; lazy, then eager loading): "+got);
+        }
         // L5
         {
             Ctx c;
@@ -1882,6 +1967,7 @@ int main(){
                 Ctx c;
                 c.sms = 80;
                 fresh(20, true);
+                c.startMod = StartModNone;
                 std::unique_lock<std::mutex> busyLock(c.growM);
                 Got g;
                 std::thread other([&](){ Plan p(dec, -1, own, own); g = reserve(c, p, true); });

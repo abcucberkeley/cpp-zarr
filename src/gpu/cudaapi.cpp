@@ -153,6 +153,7 @@ bool loadDriver(Api &a, std::string &why){
     if(ok){
         if(!get(lib, a.cuThreadExchangeStreamCaptureMode, "cuThreadExchangeStreamCaptureMode")) a.cuThreadExchangeStreamCaptureMode = nullptr;
         if(!get(lib, a.cuStreamIsCapturing, "cuStreamIsCapturing")) a.cuStreamIsCapturing = nullptr;
+        if(!get(lib, a.cuModuleGetLoadingMode, "cuModuleGetLoadingMode")) a.cuModuleGetLoadingMode = nullptr;
         if(!get(lib, a.cuStreamBeginCapture, "cuStreamBeginCapture_v2")) a.cuStreamBeginCapture = nullptr;
         if(!get(lib, a.cuStreamEndCapture, "cuStreamEndCapture")) a.cuStreamEndCapture = nullptr;
         if(!get(lib, a.cuGraphInstantiate, "cuGraphInstantiateWithFlags")) a.cuGraphInstantiate = nullptr;

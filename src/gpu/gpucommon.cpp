@@ -3,6 +3,7 @@
 #include <cstring>
 #include <map>
 #include "kernels_ptx.h"
+#include "start_ptx.h"
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -196,11 +197,34 @@ Ctx& context(const Api* a, CUcontext c){
     ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
     a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
     x->device = dev;
+    // (how the driver loads modules, for nvCOMP's start: see nvStartNeed. One that cannot say: as eager)
+    int mode = 0;
+    x->eager = !a->cuModuleGetLoadingMode || a->cuModuleGetLoadingMode(&mode) || mode != 2 /* CU_MODULE_LAZY_LOADING */;
     // (the table setAsideOnDevice reads first, without loadMutex: set once, by the first context)
     const Api* none = nullptr;
     queryApi.compare_exchange_strong(none, a);
     ctxs.push_back(std::move(x));
     return *ctxs.back();
+}
+
+bool growForStart(const Api* a, Ctx &c, CUstream s){
+    const uint64_t before = freeGpuMemory(a);
+    const CUresult r = a->cuModuleLoadDataEx(&c.startModule, cppzarrStartPtx, 0, nullptr, nullptr);
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
+        // (the driver dropped the kernels' memory for it: taken back at once, before other code takes that room. Whether it
+        // came back is asked anew by the call's next try, and by every launch)
+        c.startModule = nullptr;
+        kernelArea(a, c, s);
+        return false;
+    }
+    if(r){
+        c.startModule = nullptr;
+        c.startMod = StartModNone;
+        return true;
+    }
+    const uint64_t after = freeGpuMemory(a), least = (uint64_t)std::max(c.sms, 1)*(uint64_t(256) << 10);
+    c.startMod = before && after && before >= after+least ? StartModLoaded : StartModNoGrowth;
+    return true;
 }
 
 void releaseGpuBuffers(const Api* a){

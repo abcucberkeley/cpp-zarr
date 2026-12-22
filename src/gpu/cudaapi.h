@@ -100,6 +100,9 @@ struct Api {
     // gpucommon.h)
     CUresult (*cuThreadExchangeStreamCaptureMode)(int*) = nullptr;
     CUresult (*cuStreamIsCapturing)(CUstream, int*) = nullptr;
+    // Whether the driver loads a module's kernels at their first use (2, lazy) or all at once (1, eager,
+    // as with CUDA_MODULE_LOADING=EAGER); null when the driver lacks it (see Ctx's eager)
+    CUresult (*cuModuleGetLoadingMode)(int*) = nullptr;
     // (for tests; null when the driver lacks them: a capture begun in a mode and ended, its graph instantiated,
     // launched and destroyed)
     CUresult (*cuStreamBeginCapture)(CUstream, int) = nullptr;

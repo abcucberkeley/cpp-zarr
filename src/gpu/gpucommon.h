@@ -144,13 +144,25 @@ struct Ctx {
     // then dropped the context's kernel memory (3.1 MiB a multiprocessor), and the caller's own kernels fail to launch
     // if other code takes that memory first. So a first use is made only with nvStartNeed free beyond the call's
     // buffers (nvStartExtra; a call that still finds less after making room does that codec's work on the CPU, see
-    // nvShortUntil), with no other call growing GPU memory in the context meanwhile (growM), and one that fails all the same is tried once more and then
-    // kept (nvStartRetry): calls in this context then do without that part of nvCOMP, as where it is not installed. A
-    // first use also waits, inside nvCOMP and outside CPPZARR_GPU_TIMEOUT, for the GPU work under way in its context.
+    // nvShortUntil), with no other call growing GPU memory in the context meanwhile (growM), zstd's
+    // decompressor's after a module of the library's own took its share of that memory (startMod), and one that fails all
+    // the same is tried once more and then kept (nvStartRetry): calls in this context then do without that part of nvCOMP,
+    // as where it is not installed. A first use also waits, inside nvCOMP and outside CPPZARR_GPU_TIMEOUT, for the GPU
+    // work under way in its context, and so does that module's load.
     std::atomic<int> nvDec[NCodecs]{}, nvComp[NCodecs]{};
     // (until when calls here do not ask again whether nvCOMP's start has room: 1 s after one found it short;
     // steady_clock nanoseconds since its epoch)
     std::atomic<int64_t> nvShortUntil{0};
+    // A module of the library's own (start_ptx.h) loaded before zstd's decompressor starts here (before any part of nvCOMP
+    // does where eager): it enlarges the kernels' memory by what that start would, so that the start then takes nothing,
+    // and one refused for want of memory can be tried again, as nvCOMP's own start cannot (growForStart). Kept for the
+    // context's life: unloaded, that memory shrinks again. startMod: StartModNotYet, or how the load went. Changed under
+    // growM.
+    CUmodule startModule = nullptr;
+    std::atomic<int> startMod{0};
+    // (the driver loads all of a module's kernels at once, not each at its first use: the first use of any part of nvCOMP
+    // then takes what zstd's decompressor's does, and more; see nvStartNeed. Set by context())
+    bool eager = false;
     // (held by a call while it grows GPU buffers here and while it starts a part of nvCOMP: see NvStartGuard)
     std::mutex growM;
     // (a caller that passed lent memory was asked to give its allocator's cache back for the start here of this part of
@@ -179,6 +191,15 @@ void ck(const Api* a, CUresult r, const char* what);
 // frees a context's buffers only in that context's own calls and in releaseGpuBuffers, which leaves such a context
 // alone, and it never destroys or resets a context.
 Ctx& context(const Api* a, CUcontext c);
+
+// The library's module that enlarges c's kernel memory for nvCOMP's start loaded (Ctx's startMod, not yet asked; under c's
+// growth lock, c current, s a stream of the call's). Refused for want of memory: the kernels' memory, which the driver
+// dropped for it, taken back at once (kernelArea), nothing marked, and false: the caller throws NoGpuMemory (growModule;
+// not thrown here: it is a type of each file's own, see its unnamed namespace), and the next try loads it again. Another
+// error: StartModNone, and the start goes on as without the module. Loaded: StartModLoaded
+// when the device's free memory fell by at least 0.25 MiB a multiprocessor, else StartModNoGrowth (a driver whose load
+// does not enlarge that memory, or other kernels had enlarged it already): nvStartNeed then asks for as much as before.
+bool growForStart(const Api* a, Ctx &c, CUstream s);
 
 // Whether any context of CUDA device ordinal (as the process numbers its devices) still has GPU work of a GPU read or
 // write that may still run. Under the contexts' lock (ctxMutex), for each context of that device: one marked "cannot
@@ -647,8 +668,9 @@ static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, c
 // the buffers (nvStartExtra: nvCOMP's start at a context's first use of it), counted with them and thrown with them
 // (NoGpuMemory's extra); with extra the driver is asked also when no buffer must grow. c: the call's context; marked
 // "cannot tell", each buffer counted at the size it grows to there (grownBytesIn: at least twice the one it outgrows,
-// which it keeps until the new one is made), so that the check, the allocation and the error's figure agree.
-static inline void checkGpuMemory(const Api* a, const size_t* need, const size_t* have, const size_t n, const bool exact,
+// which it keeps until the new one is made), so that the check, the allocation and the error's figure agree. Returns the
+// bytes the buffers need at the least.
+static inline uint64_t checkGpuMemory(const Api* a, const size_t* need, const size_t* have, const size_t n, const bool exact,
                                   const uint64_t extra = 0, const Ctx* c = nullptr){
     uint64_t more = 0, least = 0;
     for(size_t i = 0; i < n; i++){
@@ -656,10 +678,11 @@ static inline void checkGpuMemory(const Api* a, const size_t* need, const size_t
         more += grownBytesIn(need[i], have[i], exact, c);
         least += grownBytesIn(need[i], have[i], true, c);
     }
-    if(!more && !extra) return;
+    if(!more && !extra) return 0;
     const uint64_t freeB = freeGpuMemory(a);
     // (with the bytes it needs at the least)
     if(freeB && more+extra > freeB) throw NoGpuMemory(least+extra, freeB, false, false, extra);
+    return least;
 }
 static inline void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, const size_t keep,
                                    std::vector<uint64_t> &host, const size_t least = 1 << 20){
@@ -847,14 +870,19 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
 
 // ---------------------------------------------------------------- nvCOMP's start in a context (see Ctx's nvDec)
 enum : int { NvNotUsed = 0, NvStarted = 1, NvCannotStart = 2 };
+// Ctx's startMod: not tried; loaded, the kernels' memory enlarged; it cannot be loaded here; loaded, with no enlargement seen
+enum : int { StartModNotYet = 0, StartModLoaded = 1, StartModNone = 2, StartModNoGrowth = 3 };
 
 // What a context's first use of nvCOMP must find free on the device beyond the call's buffers: 16 MiB (a first use takes
 // 2; with up to 5.9 MiB counted free one failed), and when zstd's decompressor is among the first uses 0.5 MiB for each
 // multiprocessor more (it takes 0.445 to 0.459: 56 MiB on a TITAN V's 80, 70 on an A100's 108, 90 on a B200's 148). Device memory outside every
 // cache: nvCOMP's start is the driver's allocation, which memory lent from PyTorch's or CuPy's allocator cannot serve.
+// The multiprocessors' share is no longer asked for once the library's module took it (growForStart, StartModLoaded).
+// Where the driver loads modules eagerly (Ctx's eager), any codec's first use loads all of nvCOMP's kernels (58 MiB on a
+// TITAN V with nvCOMP 6.1, 20 of them after the module): the share for every codec, and 24 MiB more.
 static inline uint64_t nvStartNeed(const Ctx &c, const bool zstdDecompressor){
-    const uint64_t base = uint64_t(16) << 20, perSm = uint64_t(512) << 10;
-    return base+(zstdDecompressor ? perSm*(uint64_t)std::max(c.sms, 1) : 0);
+    const uint64_t base = uint64_t(c.eager ? 40 : 16) << 20, perSm = uint64_t(512) << 10;
+    return base+((zstdDecompressor || c.eager) && c.startMod.load() != StartModLoaded ? perSm*(uint64_t)std::max(c.sms, 1) : 0);
 }
 // The reserve of a part in c: dec[k], whether it decompresses with codec k (nullptr: none); comp, the codec it compresses
 // with (-1: none). nvStartNeed once for the part when any of those has not started in c, with the multiprocessors'
@@ -1056,9 +1084,10 @@ static inline bool kernelArea(const Api* a, const Ctx &c, CUstream s){
     return true;
 }
 // About what that block takes in c, for an error's text and the call's ladder: 3.25 MiB a multiprocessor, and 0.5 more once
-// zstd's decompressor has started there
+// zstd's decompressor has started there or the module before it is loaded
 static inline uint64_t kernelAreaNeed(const Ctx &c){
-    const bool more = c.nvDec[Zstd].load() == NvStarted;
+    const int mod = c.startMod.load();
+    const bool more = c.nvDec[Zstd].load() == NvStarted || mod == StartModLoaded || mod == StartModNoGrowth;
     return (uint64_t)std::max(c.sms, 1)*((uint64_t(3328) << 10)+(more ? uint64_t(512) << 10 : 0));
 }
 static inline NoGpuMemory noKernelArea(const Api* a, const Ctx &c){
@@ -1109,12 +1138,22 @@ static inline uint64_t growBegin(const Api* a, Ctx &c, const GrowPlan &g){
     if(!kernelArea(a, c, g.s)) throw noKernelArea(a, c);
     return nvStartExtra(c, g.dec, g.comp);
 }
+// Between the check of the free memory (extra, the start's reserve, among it) and the allocations it was made for (need
+// bytes at the least): the library's module loaded (growForStart), where a start is to come that it serves and it was not
+// tried here yet. Refused for want of memory: NoGpuMemory(need+extra, free, ..., extra)
+static inline void growModule(const Api* a, Ctx &c, const GrowPlan &g, const uint64_t need, const uint64_t extra){
+    if(!extra || c.startMod.load() != StartModNotYet) return;
+    if((c.eager || (g.dec && g.dec[Zstd] && c.nvDec[Zstd].load() == NvNotUsed)) && !growForStart(a, c, g.s))
+        throw NoGpuMemory(need+extra, freeGpuMemory(a), false, false, extra);
+}
 // For a part whose buffers need no reservation (lent memory, or its slot's buffers hold it): nothing once its parts of
-// nvCOMP have started in c (relaxed loads); else growBegin, and NoGpuMemory(extra, free, ..., extra) when the device has
-// less than the start's reserve free
+// nvCOMP have started in c (relaxed loads); else growBegin, NoGpuMemory(extra, free, ..., extra) when the device has
+// less than the start's reserve free, and growModule
 static inline void startReady(const Api* a, Ctx &c, const GrowPlan &g){
     if(!nvStartExtra(c, g.dec, g.comp)) return;
-    nvStartRoom(a, growBegin(a, c, g));
+    const uint64_t extra = growBegin(a, c, g);
+    nvStartRoom(a, extra);
+    growModule(a, c, g, 0, extra);
 }
 // The guard let go once nothing of the plan is left to start (its buffers made)
 static inline void growEnd(const Ctx &c, const GrowPlan &g){
@@ -1129,7 +1168,8 @@ static inline void growEnd(const Ctx &c, const GrowPlan &g){
 // Nothing is asked of the driver, and no lock taken, when every buffer is big enough, as in every call after the first of
 // its size, and nothing of nvCOMP is left to start. g: the part's plan: its start's reserve (nvStartExtra) is counted with
 // the buffers (as checkGpuMemory's extra; the tight frees only when a buffer must grow: the reserve alone is made room for
-// by the call's ladder), and its guard is taken after those frees and left held (growBegin, growEnd).
+// by the call's ladder), and its guard is taken after those frees and left held (growBegin, growEnd). In between, a
+// first start's module (growModule), so that what it takes is taken before the buffers.
 static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, size_t* const* have, const size_t* need, const size_t n,
                                  const bool tight, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freed,
                                  const GrowPlan &g){
@@ -1151,7 +1191,8 @@ static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, si
     const uint64_t extra = growBegin(a, c, g);
     size_t has[16] = {};
     for(size_t i = 0; i < n && i < 16; i++) has[i] = *have[i];
-    checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra, &c);
+    const uint64_t least = checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra, &c);
+    growModule(a, c, g, least, extra);
     for(size_t i = 0; i < n; i++) if(need[i]) growDeviceLater(a, *p[i], *have[i], need[i], dev, tight, &c);
 }
 
