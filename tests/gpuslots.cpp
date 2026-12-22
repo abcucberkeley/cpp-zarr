@@ -118,7 +118,10 @@
 //   L5 the kernels' memory lost and no room for it: NoGpuMemory with area, no allocation tried
 //   L6 launchKernel: out of memory once, then launched; twice: NoGpuMemory with area; with the lock held already it is not
 //      taken again and stays held; another status is the error of before
-//   L7 the load answers another error: marked as not to be had, the reserve as before, the reservation made
+//   L7 the load answers another error, the kernels' memory lost with it: taken back at once (a launch), the module marked
+//      as not to be had, the reserve as before, the reservation made. Other code has that room first: the sized error with
+//      the start's reserve, no allocation, the codec not marked; again: the error for the kernels' own memory; the room
+//      given back: the reservation made, without a load
 //   L9 nvStartNeed before and after the module on 80 multiprocessors: 56 and 16 MiB for zstd's decompressor, 16 for the
 //      others; 80 and 40 for every codec where modules load eagerly
 //   L12 nvCallAgain for a codec that has started, the kernels' memory lost: launched under the lock, then "again", or
@@ -1754,6 +1757,7 @@ int main(){
             int grid = 0;                 // (the last launch's blocks)
             size_t module = 38;           // (what a module's load enlarges it by, MiB)
             int refuse = 0;               // (the next load's error)
+            size_t taken = 0;             // (what other code takes as a load fails, bytes)
         };
         static Area m{};
         static Api t8{};
@@ -1790,14 +1794,15 @@ int main(){
             int r = m.refuse;
             m.refuse = 0;
             if(!r && m.freeB < (m.module << 20)) r = 2;
-            if(r == 2 && m.there){ m.there = false; m.freeB += m.size; }
+            if(r && m.there){ m.there = false; m.freeB += m.size; }
+            if(r) m.freeB -= m.taken;
             if(r) return (CUresult)r;
             m.freeB -= m.module << 20;
             m.size += m.module << 20;
             *p = (CUmodule)(uintptr_t)0x71;
             return 0;
         };
-        auto fresh = [&](const size_t freeMiB, const bool there){ m = Area{freeMiB*mb, 250*mb, there, {}, {}, 0, 38, 0}; };
+        auto fresh = [&](const size_t freeMiB, const bool there){ m = Area{freeMiB*mb, 250*mb, there, {}, {}, 0, 38, 0, 0}; };
         auto logged = [&](){ std::string t; for(const auto &l : m.log) t += (t.empty() ? "" : ", ")+l; return t; };
         auto seconds = [](const std::chrono::steady_clock::time_point t0){
             return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
@@ -1921,9 +1926,30 @@ int main(){
             m.refuse = 209;
             Plan p(zstdOnly);
             const Got g = reserve(c, p, true);
-            check(!g.memory && c.startMod == StartModNone && !c.startModule && nvStartExtra(c, zstdOnly, -1) == 56*mb &&
-                  g.log == "launch, free, free, load, alloc 4, alloc 8", "L7 the module's load answers another error: "+g.log+"; the reserve "+
-                  std::to_string(nvStartExtra(c, zstdOnly, -1) >> 20)+" MiB");
+            const bool okThere = m.there;
+            Ctx d;
+            d.sms = 80;
+            fresh(100, true);
+            m.refuse = 209;
+            m.taken = 200*mb;
+            Plan q(zstdOnly);
+            const Got g1 = reserve(d, q, true);
+            const bool ok1 = g1.memory && !g1.area && g1.extra == 56*mb && g1.need == 68*mb && g1.log == "launch, free, free, load, launch, free" &&
+                             d.startMod == StartModNone && !d.startModule && d.nvDec[Zstd] == NvNotUsed && !m.there;
+            q.g.release();
+            m.log.clear();
+            const Got g2 = reserve(d, q, true);
+            const bool ok2 = g2.memory && g2.area && g2.log == "launch, free" && d.nvDec[Zstd] == NvNotUsed;
+            q.g.release();
+            m.log.clear();
+            m.freeB += m.taken;
+            const Got g3 = reserve(d, q, true);
+            const bool ok3 = !g3.memory && g3.log == "launch, free, alloc 4, alloc 8" && m.there && g3.extra == 0;
+            check(!g.memory && okThere && c.startMod == StartModNone && !c.startModule && nvStartExtra(c, zstdOnly, -1) == 56*mb &&
+                  g.log == "launch, free, free, load, launch, alloc 4, alloc 8" && ok1 && ok2 && ok3, "L7 the module's load answers another error: "+g.log+
+                  "; the kernels' memory "+(okThere ? "there" : "NOT there")+", the reserve "+std::to_string(nvStartExtra(c, zstdOnly, -1) >> 20)+
+                  " MiB; that room taken by other code: "+(g1.memory ? "short of "+std::to_string(g1.need >> 20)+" MiB" : std::string("NOT short"))+": "+
+                  g1.log+"; again: "+(g2.area ? "the kernels' own memory" : "NOT the kernels' own memory")+": "+g2.log+"; given back: "+g3.log);
         }
         // L9
         {

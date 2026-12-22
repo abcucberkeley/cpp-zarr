@@ -210,17 +210,13 @@ Ctx& context(const Api* a, CUcontext c){
 bool growForStart(const Api* a, Ctx &c, CUstream s){
     const uint64_t before = freeGpuMemory(a);
     const CUresult r = a->cuModuleLoadDataEx(&c.startModule, cppzarrStartPtx, 0, nullptr, nullptr);
-    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
-        // (the driver dropped the kernels' memory for it: taken back at once, before other code takes that room. Whether it
-        // came back is asked anew by the call's next try, and by every launch)
-        c.startModule = nullptr;
-        kernelArea(a, c, s);
-        return false;
-    }
     if(r){
+        // (out of memory, the driver dropped the kernels' memory for it; after another error it may have: taken back at once,
+        // before other code takes that room. Not had, the call is short of memory after either error: nothing of nvCOMP may
+        // start without it. Whether it came back is asked anew by the call's next try, and by every launch)
         c.startModule = nullptr;
-        c.startMod = StartModNone;
-        return true;
+        if(r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */) c.startMod = StartModNone;
+        return kernelArea(a, c, s) && r != 2;
     }
     const uint64_t after = freeGpuMemory(a), least = (uint64_t)std::max(c.sms, 1)*(uint64_t(256) << 10);
     c.startMod = before && after && before >= after+least ? StartModLoaded : StartModNoGrowth;

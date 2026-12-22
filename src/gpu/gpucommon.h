@@ -193,12 +193,14 @@ void ck(const Api* a, CUresult r, const char* what);
 Ctx& context(const Api* a, CUcontext c);
 
 // The library's module that enlarges c's kernel memory for nvCOMP's start loaded (Ctx's startMod, not yet asked; under c's
-// growth lock, c current, s a stream of the call's). Refused for want of memory: the kernels' memory, which the driver
-// dropped for it, taken back at once (kernelArea), nothing marked, and false: the caller throws NoGpuMemory (growModule;
-// not thrown here: it is a type of each file's own, see its unnamed namespace), and the next try loads it again. Another
-// error: StartModNone, and the start goes on as without the module. Loaded: StartModLoaded
-// when the device's free memory fell by at least 0.25 MiB a multiprocessor, else StartModNoGrowth (a driver whose load
-// does not enlarge that memory, or other kernels had enlarged it already): nvStartNeed then asks for as much as before.
+// growth lock, c current, s a stream of the call's). A load that failed: the kernels' memory, which the driver drops where
+// memory was short, and may after another error, taken back at once (kernelArea). Short of memory: nothing marked, and
+// false: the caller throws NoGpuMemory (growModule; not thrown here: it is a type of each file's own, see its unnamed
+// namespace), and the next try loads it again. Another error: StartModNone, and the start goes on as without the module,
+// but false there too where the kernels' memory was not had back; the next try then loads nothing, and starts once it is.
+// Loaded: StartModLoaded when the device's free memory fell by at least 0.25 MiB a multiprocessor, else StartModNoGrowth
+// (a driver whose load does not enlarge that memory, or other kernels had enlarged it already): nvStartNeed then asks for
+// as much as before.
 bool growForStart(const Api* a, Ctx &c, CUstream s);
 
 // Whether any context of CUDA device ordinal (as the process numbers its devices) still has GPU work of a GPU read or
