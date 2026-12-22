@@ -737,7 +737,13 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
     scratch.bytes = scratchBytes;
     scratch.keep = lend >= 0 && (lend & 1);
     scratch.nothingCached = lend >= 0 && (lend & 4);
-    {
+    // (holder: the marker, as for pybind11_write_zarr_gpu, put in before the GIL is released: taking it once more just
+    // before the library made every read of several at once wait there for the others' Python. The arrays are opened and
+    // the arguments checked after that, without the GIL, so the marker is taken off again when one of them is refused:
+    // "not entered" stays an empty holder. No Python code runs from the marker to the library, or to its removal)
+    if (!holder.is_none() && PyList_Append(holder.ptr(), Py_None)) throw pybind11::error_already_set();
+    bool entered = false;
+    try {
         pybind11::gil_scoped_release release;
         std::vector<std::string> names;
         for (const auto &q : requests) names.push_back(std::get<0>(q));
@@ -765,13 +771,7 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
             }
             regions.push_back({&Z, start, end, reinterpret_cast<void*>(static_cast<uintptr_t>(std::get<3>(q)))});
         }
-        // (holder: the marker, as for pybind11_write_zarr_gpu, once the arguments are checked and before the library is
-        // entered)
-        // (no Python code runs from here to the library, as for pybind11_write_zarr_gpu)
-        if (!holder.is_none()) {
-            pybind11::gil_scoped_acquire gil;
-            holder.attr("append")(pybind11::none());
-        }
+        entered = true;
         try {
             r = gpuReadZarr(regions, order == "C", reinterpret_cast<void*>(static_cast<uintptr_t>(stream)), (int)numThreads, err, false,
                             lend >= 0 ? &scratch : nullptr);
@@ -779,6 +779,14 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
             keepOnEscape(keep, kept);
             throw;
         }
+    } catch (...) {
+        // (the GIL is back: release's destructor has run. Should the removal fail, the marker stays, the careful side:
+        // outcome not known)
+        if (!entered && !holder.is_none()) {
+            const Py_ssize_t n = PyList_Size(holder.ptr());
+            if (n < 1 || PyList_SetSlice(holder.ptr(), n-1, n, nullptr)) PyErr_Clear();
+        }
+        throw;
     }
     if (r && err.empty()) err = "The GPU read failed";
     return endGpuCall(r ? err : std::string(), scratch, holder, keep, kept);

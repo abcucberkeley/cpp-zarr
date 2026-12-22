@@ -2508,9 +2508,10 @@ def _work_may_run(err):
 
 def _held_outcome(holder):
     # What a binding's holder says once the call has raised instead of returning: None, the library was not entered (the
-    # binding refused its arguments, or the call never began: nothing runs); True, the library was entered and the
-    # outcome is not known (the marker alone: an error escaping the library, or the binding's own after it), or the
-    # outcome the binding put after the marker (a bool) says its work may still run; False, it says the work ended
+    # binding refused its arguments, a read's taking its marker off again, or the call never began: nothing runs); True,
+    # the library was entered and the outcome is not known (the marker alone: an error escaping the library, or the
+    # binding's own after it), or the outcome the binding put after the marker (a bool) says its work may still run;
+    # False, it says the work ended
     if not holder:
         return None
     if len(holder) < 2:
@@ -2520,13 +2521,14 @@ def _held_outcome(holder):
 
 def _lend_called(call, mode, ptr, nbytes, state):
     # One library call of _lent_call: call(mode, ptr, nbytes, holder) -> (error, needed, used), the binding putting a
-    # marker (None) in holder (a list) before it enters the library, and the result after it, before it returns. state[0]
-    # (lost) is True while the call's outcome is not known; once the call returns, whether its error says its work may
-    # still run. When the call raises instead: lost as holder says (_held_outcome; not entered: False). state[1] (said):
-    # whether the library's own error said so, for the block's release: a returned error, or the outcome the binding
-    # stored (holder[1], after the marker and before the result: see endGpuCall in cppzarr.cpp) when an exception was
-    # raised as it returned (an interrupt that came during the library call is raised at the interpreter's first check
-    # after the binding); not with the marker alone (an exception that escaped the library: outcome not known)
+    # marker (None) in holder (a list) before it enters the library (a read's before its arguments are checked, and off
+    # again when one is refused), and the result after it, before it returns. state[0] (lost) is True while the call's
+    # outcome is not known; once the call returns, whether its error says its work may still run. When the call raises
+    # instead: lost as holder says (_held_outcome; not entered: False). state[1] (said): whether the library's own error
+    # said so, for the block's release: a returned error, or the outcome the binding stored (holder[1], after the marker
+    # and before the result: see endGpuCall in cppzarr.cpp) when an exception was raised as it returned (an interrupt
+    # that came during the library call is raised at the interpreter's first check after the binding); not with the
+    # marker alone (an exception that escaped the library: outcome not known)
     holder = []
     try:
         state[0], state[1], state[2], state[3], state[4] = True, False, 0, False, False

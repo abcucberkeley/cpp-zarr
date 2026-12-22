@@ -1985,6 +1985,7 @@ print(json.dumps(res))
     # (the wrapper's line of lent GPU calls, with stand-ins for the allocators: no GPU needed)
     ok = ok and test_lend_default(tmp)
     ok = ok and test_lend_off_asks_nothing(tmp)
+    ok = ok and test_read_marker(tmp)
     ok = ok and test_lend_line(tmp)
     gpu_ok, why = cppzarr.gpu_available()
     libs = []
@@ -2252,6 +2253,69 @@ print(json.dumps(res))
     except (subprocess.TimeoutExpired, ValueError, IndexError, KeyError) as e:
         good, said = False, f'{e!r} {getattr(locals().get("run"), "stderr", "")[-600:]}'
     print(f"GPU calls lend nothing unless CPPZARR_GPU_LEND is 1, and their out-of-memory error names it  {'OK' if good else f'FAIL ({said})'}")
+    return good
+
+
+def test_read_marker(tmp):
+    """The marker the GPU read's binding puts in its holder before the library is entered, and the GIL: a request it refuses
+    (a missing array, a shape or a data type not the region's) raises its error and leaves the holder empty, whatever was
+    in it before staying; a call that enters the library, with no GPU to be seen, leaves the marker, False and the result.
+    And the read gives the GIL up once: beside a Python thread that never lets it go of itself, a call that returns at
+    once waits one switch interval for it, as the same call without a holder does, not two (it took the GIL again just
+    before the library, to put the marker in: of several reads at once each waited there for the others' Python). A child
+    process, no GPU"""
+    code = """
+import json, os, sys, threading, time
+import numpy as np
+import cppzarr
+from cppzarr import cppzarrwrappers as wr
+read, write = wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu
+p, q = os.path.join(sys.argv[1], 'marker.zarr'), os.path.join(sys.argv[1], 'marker_w.zarr')
+cppzarr.write_zarr(p, np.zeros((8, 8, 8), np.uint16), chunks=[8, 8, 8])
+A, N = 1 << 30, [8, 8, 8]
+good = (p, [0, 0, 0], N, A, '<u2', N)
+res = {}
+def held(name, reqs, words, before=()):
+    h = list(before)
+    try: got = read(reqs, 'C', 1, 0, -1, 0, 0, h, [], []); said = 'no exception'
+    except RuntimeError as e: said = str(e)
+    res[name] = [words in said and h == list(before), said[:200], repr(h)[:200]]
+held('missing array', [(p + 'x', [0, 0, 0], N, A, '<u2', N)], 'marker.zarrx')
+held('wrong shape', [(p, [0, 0, 0], N, A, '<u2', [8, 8, 9])], 'out must have the shape of the region read, (8, 8, 8)')
+held('wrong type', [(p, [0, 0, 0], N, A, '<f4', N)], 'out has data type <f4')
+held('the second of two', [good, (p, [0, 0, 0], N, A, '<u2', [8, 8, 9])], 'out must have the shape', before=(1, 2))
+def rd(h): return read([good], 'C', 1, 0, -1, 0, 0, h, [], [])
+def wrt(h): return write(q, A, '<u2', N, [128, 16, 2], [0, 0, 0], N, 'zstd', 1, 'C', N, '.', False, 2, [], 1, 0, True, True, -1, 0, 0, h, [], [])
+for name, call in (('entered, read', rd), ('entered, write', wrt)):
+    h = []; r = call(h)
+    res[name] = [len(h) == 3 and h[0] is None and h[1] is False and h[2] == r and r[0].startswith('GPU: '), r[0][:200], repr(h)[:200]]
+# (the same call with no holder waits once. Medians of 7 in turn, so that a loaded machine slows both; 1000 regions, so that
+# the library does not return before the other thread has seen the GIL free. On a loaded machine it still can, the other
+# thread not on a CPU then, and that call waits not at all: so one wait counts as an interval at least)
+stop = threading.Event()
+def spin():
+    while not stop.is_set(): pass
+old, interval = sys.getswitchinterval(), 0.1; sys.setswitchinterval(interval)
+t = threading.Thread(target=spin, daemon=True); t.start()
+took = {'holder': [], 'none': []}
+for _ in range(7):
+    for name in took:
+        at = time.perf_counter(); read([good] * 1000, 'C', 1, 0, -1, 0, 0, [] if name == 'holder' else None, [], [])
+        took[name].append(time.perf_counter() - at)
+sys.setswitchinterval(old); stop.set(); t.join(10)
+a, b = (sorted(took[k])[3] for k in ('holder', 'none'))
+res['the GIL given up once'] = [a < 1.5 * max(b, interval), f'{a:.3f} s with a holder, {b:.3f} s with none, a switch interval {interval} s', '']
+print(json.dumps(res))
+"""
+    try:
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES='')
+        run = subprocess.run([sys.executable, '-c', code, tmp], env=env, capture_output=True, text=True, timeout=300)
+        r = json.loads(run.stdout.strip().splitlines()[-1])
+        bad = {k: v[1:] for k, v in r.items() if not v[0]}
+        good, said = run.returncode == 0 and not bad and len(r) == 7, bad or r['the GIL given up once'][1]
+    except (subprocess.TimeoutExpired, ValueError, IndexError, KeyError) as e:
+        good, said = False, f'{e!r} {getattr(locals().get("run"), "stderr", "")[-600:]}'
+    print(f"the GPU read's marker and the GIL  {'OK' if good else 'FAIL'} ({said})")
     return good
 
 
