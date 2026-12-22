@@ -747,7 +747,11 @@ _lend_tight = {}
 # it holds (split by smaller blocks), and then it asks the device, is refused, and runs the collector before it refuses
 # (on a TITAN V 20 to 30 ms a request, 2 or 3 collections: a lent 256 MiB zstd read into CuPy memory with 98 MiB free
 # was asked for its part's block and refused at every call, 1.11 to 1.12 times as long as with CPPZARR_GPU_LEND=0). The
-# run once more still asks whatever the pool holds (as the sibling library cpp-tiff does)
+# run once more and the give-back (caches_back) do not ask it either where it must refuse: they have the pool give its
+# free blocks on that GPU back to the device (_lend_cupy_free_all), what a refusal does first, without its collections
+# (the same read, the pool still asked for the call's whole need in its run once more and refused, 22 to 40 ms a
+# request: 1.10 to 1.12 times as long as with CPPZARR_GPU_LEND=0; given back so, 1.015 to 1.017; as the sibling library
+# cpp-tiff does). Arrays held only by reference cycles are then left to Python's own collections
 _lend_cupy_back = {}
 # (device: the generation at which work was last lost there, its lending paused until the library says the device is
 # clear; see _lend_clear)
@@ -1000,8 +1004,8 @@ def _lend_cupy_stream(cupy, h, device):
 
 def _lend_alloc(m, n, device, stream):
     # A block of n bytes of allocator m ('torch' or 'cupy') on device, on stream (a handle): (what holds it, its pointer);
-    # raises when the allocator refuses. (The wrapper's only requests of an allocator, with _lend_free, _lend_rooms and
-    # _lend_capturing: a test puts stand-ins for them)
+    # raises when the allocator refuses. (The wrapper's only requests of an allocator, with _lend_free, _lend_rooms,
+    # _lend_cupy_free_all and _lend_capturing: a test puts stand-ins for them)
     if m == 'torch':
         import torch
         p = int(torch.cuda.caching_allocator_alloc(n, device, stream))
@@ -1026,6 +1030,26 @@ def _lend_free(m, held):
     if m == 'torch':
         import torch
         torch.cuda.caching_allocator_delete(held)
+
+
+def _lend_cupy_free_all(device):
+    # CuPy's pool (the allocator's, as _lend_rooms asks it) gives the free blocks it caches on device back to the device:
+    # its free_all_blocks(), that device current, with the thread's capture mode relaxed as for a request. What a
+    # request the pool must refuse does before it refuses, without the two collections of Python's garbage collector it
+    # also runs (see _lend_cupy_back); the run once more and caches_back use it in place of such a request. Like a
+    # refusal it waits for the GPU work under way in that device's context. CuPy as already imported, never imported
+    # here; nothing when it cannot be done
+    cupy = sys.modules.get('cupy')
+    if cupy is None:
+        return
+    mode = pybind11_gpu_relax_capture_mode()
+    try:
+        with cupy.cuda.Device(device):
+            cupy.cuda.get_allocator().__self__.free_all_blocks()
+    except Exception:
+        pass
+    finally:
+        pybind11_gpu_restore_capture_mode(mode)
 
 
 def _lend_sizes(n, below=None, least=0):
@@ -1079,10 +1103,10 @@ def _lend_sizes(n, below=None, least=0):
 # allocators' caches back is
 # made again at once, every time, outside its run once more and never seen by its caller: when no GPU of the process is
 # paused after lost work and the give-back was not made before for that GPU and part (a setup: not in the last second
-# on that GPU), it first waits at the head of the line until no other lent call is under way and asks each allocator of
-# its chain for the device's whole memory, which the allocator refuses after emptying its cache on that GPU
-# (caches_back), then for its block whole; else it is made again with no give-back, and the library does that work on
-# the CPU. Work lost while a call waits: a refusal frees the allocator's cache, and freeing GPU memory waits for the
+# on that GPU), it first waits at the head of the line until no other lent call is under way and has each allocator of
+# its chain empty its cache on that GPU (caches_back: PyTorch's asked for the device's whole memory, which it refuses
+# after emptying its cache; CuPy's pool made to free its free blocks), then asks for its block whole; else it is made
+# again with no give-back, and the library does that work on the CPU. Work lost while a call waits: a refusal frees the allocator's cache, and freeing GPU memory waits for the
 # work of its CUDA context, the set-aside work of a call whose error says its work may still run among it (for ever,
 # if its kernel hangs). So at the head of the line, a call whose GPU is paused asks no allocator for anything, in every
 # branch (its own buffers, as a call begun while its GPU is paused); the give-back is made only with no other lent call
@@ -1618,9 +1642,21 @@ class _Lend:
                             # (the library asked for the caches back, for nvCOMP's start or a setup: given back first, when
                             # no other lent call is under way and no work was lost since the give-back was decided)
                             self.caches_back()
-                        # (what it needed, asked of each of its allocators: a refusal gives that one's cache back)
+                        # (what it needed, asked of each of its allocators: a refusal gives that one's cache back. Not
+                        # CuPy's pool where it must refuse: the CuPy rule says so (_lend_cupy_askable: the device has
+                        # less free and no block of as much came back to it) and its room, the device's free memory and
+                        # the pool's free blocks (_lend_rooms), is less than that too (a pool that caches more may give
+                        # it, from its own blocks; one that cannot say is asked). Its free blocks on that GPU are then
+                        # given back without a request (_lend_cupy_free_all), which would run the collector twice before
+                        # it refused (22 to 40 ms on a TITAN V), and the call goes on as after a refusal, with nothing
+                        # noted)
                         if want:
                             for m in self.chain:
+                                if (m == 'cupy' and not _lend_cupy_askable(m, self.device, want) and
+                                        (_lend_rooms(('cupy',), self.device)['cupy'] or want) < want):
+                                    if not self.capturing(m):
+                                        _lend_cupy_free_all(self.device)
+                                    continue
                                 if self.take_from(m, want):
                                     break
                         break
@@ -1721,8 +1757,8 @@ class _Lend:
         # After "Not enough GPU memory" with no work left running: the call's block given back, its turn waited for at
         # the head of the line until no other lent call is under way, then what it needed asked for whole of each of
         # its allocators (a refusal gives that allocator's cache back to the GPU, where the library's own buffers can
-        # use it); it runs once more with that block or with none, the line held to its end (given none after an error
-        # that named nvCOMP's start, _lent_call runs it lending nothing, lend -1, as CPPZARR_GPU_LEND=0 does). give_back (the generation of losses when the give-back was
+        # use it; CuPy's pool, where it must refuse, gives its free blocks back unasked: see line_up); it runs once more
+        # with that block or with none, the line held to its end (given none after an error that named nvCOMP's start, _lent_call runs it lending nothing, lend -1, as CPPZARR_GPU_LEND=0 does). give_back (the generation of losses when the give-back was
         # decided): before that, at the head of the line, each allocator gives its cache on that GPU back to the device
         # (caches_back), unless work was lost meanwhile (see "the line", above)
         self.give()
@@ -1738,12 +1774,18 @@ class _Lend:
         self.line_up(0 if self.device in _lend_lost else (max(int(needed), 1) + (1 << 20) - 1) >> 20 << 20, whole=True)
 
     def caches_back(self):
-        # Each allocator the call borrows from, asked once for as much as the device holds in all, which it must refuse:
-        # it gives what it caches on that GPU back to the device first, where nvCOMP's start (or a setup) finds it. A
-        # refusal frees that GPU's cache alone and waits for no other GPU's work (measured on A100s and TITAN Vs). Not
-        # through take: the refusal is not noted in _lend_refused, so the block asked for next is not held back
+        # Each allocator the call borrows from gives what it caches on that GPU back to the device, where nvCOMP's start
+        # (or a setup) finds it: PyTorch's asked once for as much as the device holds in all, which it must refuse,
+        # emptying its cache first (one more out-of-memory event, num_ooms); CuPy's pool made to free its free blocks
+        # there (_lend_cupy_free_all), which a request it must refuse would do too, besides two collections of Python's
+        # garbage collector. Either frees that GPU's cache alone and waits for no other GPU's work (measured on A100s
+        # and TITAN Vs). Not through take: nothing is noted in _lend_refused, so the block asked for next is not held
+        # back
         for m in self.chain:
             if self.capturing(m):
+                continue
+            if m == 'cupy':
+                _lend_cupy_free_all(self.device)
                 continue
             mode = pybind11_gpu_relax_capture_mode()
             try:

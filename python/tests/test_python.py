@@ -2015,6 +2015,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_nvcomp(tmp, rng, libs)
         ok = ok and test_gpu_nvcomp_start(tmp, libs)
         ok = ok and test_gpu_nvcomp_start_unlent(tmp, libs)
+        ok = ok and test_gpu_lend_cupy_unasked(tmp, libs)
         ok = ok and test_gpu_memory(tmp, libs)
         ok = ok and test_gpu_lending(tmp, libs)
         ok = ok and test_gpu_lending_pressure(tmp, libs)
@@ -6730,6 +6731,120 @@ os._exit(0)
                           f"CPPZARR_GPU_LEND=0 {off['kind']}  {'OK' if ok else 'FAIL'}")
     print(f"nvCOMP start, the run once more lending nothing (a read needs {need} MiB, a write's part {part}; {hosts} lent calls right on "
           f"the host)  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_lend_cupy_unasked(tmp, libs):
+    """A lent GPU read into CuPy memory with the device held by live CuPy arrays, below what one of the read's parts
+    needs with nvCOMP's start beside it (Linux, nvCOMP, CuPy; each level a child process that never imports PyTorch, so
+    that CuPy's pool alone lends, and nvCOMP has not started in its context): a 256 MiB zstd read (512^3 uint16, chunks
+    128^3) at nvCOMP's start reserve (16 MiB and half a MiB a multiprocessor) plus 24 and plus 42 MiB free (80 and 98
+    MiB on a TITAN V), 3 reads each. Each fails its first run with "Not enough GPU memory ... nvCOMP's start", and the
+    wrapper runs it once more (_Lend.again). There it used to ask CuPy's pool for the read's whole need (304 MiB on a
+    TITAN V), which the pool had to refuse (the device had less free and no block of that size had come back to it),
+    after two collections of Python's garbage collector (22 to 40 ms a refusal on a TITAN V: 1.10 to 1.12 times as long
+    as with CPPZARR_GPU_LEND=0), and the give-back for nvCOMP's start asked it for the device's whole memory. Now the
+    pool is not asked: its free blocks are given back by its free_all_blocks(). The process's allocator is a MemoryPool
+    of the test's own that counts its free_all_blocks() calls, and the wrapper's requests of CuPy's pool (_lend_alloc)
+    are counted with whether they were given. Checked, each read: right; the run once more reached; no request of
+    CuPy's pool refused; free_all_blocks() called at least once. (The collector's runs during each read are shown, not
+    checked.) Without nvCOMP (no start to lack room for) or CuPy, skipped."""
+    if not sys.platform.startswith('linux') or 'cupy' not in libs or cppzarr.gpu_nvcomp_version()[0] is None:
+        why = 'not Linux' if not sys.platform.startswith('linux') else 'no CuPy' if 'cupy' not in libs else 'no nvCOMP'
+        print(f'a lent read into CuPy memory short of nvCOMP\'s start: CuPy\'s pool not asked where it must refuse  skipped ({why})')
+        return True
+    shape = (512, 512, 512)
+    path = os.path.join(tmp, 'gpu_lend_cupy_unasked.zarr')
+    x = (np.arange(shape[0], dtype=np.uint32)[:, None, None] * 3 + np.arange(shape[1], dtype=np.uint32)[None, :, None] * 5 +
+         np.arange(shape[2], dtype=np.uint32)[None, None, :] * 7)
+    x = (x % 3000).astype(np.uint16) + np.random.default_rng(1).integers(0, 16, shape, dtype=np.uint8)
+    cppzarr.write_zarr(path, x, chunks=[128] * 3, cname='zstd', clevel=1, order='C', num_threads=4)
+    np.save(os.path.join(tmp, 'gpu_lend_cupy_unasked.npy'), x)
+    del x
+    code = r"""
+import gc, json, os, sys
+import numpy as np, cupy, cppzarr
+from cppzarr import cppzarrwrappers as wr
+path, ref, extra, n = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+MiB = 1 << 20
+class Pool(cupy.cuda.MemoryPool):
+    frees = 0
+    def free_all_blocks(self, stream=None):
+        Pool.frees += 1
+        return super().free_all_blocks(stream=stream)
+pool = Pool()
+cupy.cuda.set_allocator(pool.malloc)
+asks = []
+_alloc = wr._lend_alloc
+def alloc(m, nb, device, stream):
+    ok = False
+    try:
+        r = _alloc(m, nb, device, stream)
+        ok = True
+        return r
+    finally:
+        if m == 'cupy':
+            asks.append((nb >> 20, ok))
+wr._lend_alloc = alloc
+agains = []
+_again = wr._Lend.again
+def again(self, needed, give_back=None):
+    agains.append(int(needed) >> 20)
+    return _again(self, needed, give_back)
+wr._Lend.again = again
+gcs = [0]
+gc.callbacks.append(lambda phase, info: gcs.__setitem__(0, gcs[0] + (phase == 'start')))
+want = np.load(ref)
+dev = cupy.cuda.Device(0)
+start = 16 + dev.attributes['MultiProcessorCount'] // 2
+level = start + extra
+out = cupy.empty(want.shape, cupy.uint16)
+out.fill(0)
+dev.synchronize()
+# (live CuPy arrays, 1 GiB down to 2 MiB, until less than level + 2 MiB is free: the pool caches nothing)
+held, step = [], 1 << 30
+while step >= 2 * MiB:
+    if dev.mem_info[0] < (level << 20) + step:
+        step //= 2
+        continue
+    held.append(cupy.empty(step, cupy.uint8))
+dev.synchronize()
+res = {'level': level, 'free': dev.mem_info[0] >> 20, 'calls': []}
+for i in range(n):
+    a0, f0, g0, r0 = len(asks), Pool.frees, gcs[0], len(agains)
+    try:
+        cppzarr.read_zarr(path, out=out, num_threads=4)
+        got = 'right' if np.array_equal(cupy.asnumpy(out), want) else 'WRONG'
+    except Exception as e:
+        got = f'{type(e).__name__}: {str(e)[:300]}'
+    res['calls'].append({'got': got, 'asks': asks[a0:], 'frees': Pool.frees - f0, 'collections': gcs[0] - g0,
+                         'again': agains[r0:]})
+    out.fill(0)
+    dev.synchronize()
+res['gave back'] = sorted(str(k) for k in wr._lend_gave_back)
+print(json.dumps(res), flush=True)
+os._exit(0)
+"""
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_STRICT', 'CPPZARR_GPU_LEND', 'CPPZARR_GPU_PROFILE')}
+    good = True
+    for extra in (24, 42):
+        try:
+            c = subprocess.run([sys.executable, '-c', code, path, os.path.join(tmp, 'gpu_lend_cupy_unasked.npy'), str(extra), '3'],
+                               env=env, capture_output=True, text=True, timeout=600)
+            r = json.loads(c.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+            print(f"  start + {extra} MiB: the child failed ({type(e).__name__}): {(c.stderr[-800:] if 'c' in dir() else '')}  FAIL")
+            good = False
+            continue
+        for i, k in enumerate(r['calls']):
+            refused = [a for a in k['asks'] if not a[1]]
+            ok = k['got'] == 'right' and bool(k['again']) and not refused and k['frees'] >= 1
+            good = good and ok
+            print(f"  {r['level']} MiB ({r['free']} MiB free) read {i}: {k['got'][:200]}; run once more for {k['again']} MiB"
+                  f"{'' if k['again'] else ' (NOT REACHED: the fill missed)'}; CuPy's pool asked {k['asks']} (refused {len(refused)}); "
+                  f"free_all_blocks() {k['frees']}; collections {k['collections']}  {'OK' if ok else 'FAIL'}")
+        print(f"  given back {r['gave back']}")
+    print(f"a lent read into CuPy memory short of nvCOMP's start: CuPy's pool not asked where it must refuse  {'OK' if good else 'FAIL'}")
     return good
 
 

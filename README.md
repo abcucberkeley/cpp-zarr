@@ -525,7 +525,9 @@ CPPZARR_GPU_PROFILE=1 says how long a call waited there). A call that borrows an
 library's buffers among them, is run once more in its turn: it waits at the head of the line until no other
 borrowing call is under way on that GPU, asks the allocators it borrows from for as much memory as it needed, and
 runs with it, the line held: the allocator hands over what it caches (other calls' borrowed memory
-among it), and gives back to the device what it caches when it must refuse; given none, it runs with none. Where the
+among it), and gives back to the device what it caches when it must refuse (CuPy's pool, where the device has less
+free and no block of that size came back to the pool, is not asked: it is made to give back its free blocks on that
+GPU, as below); given none, it runs with none. Where the
 error counted nvCOMP's start ("N MiB of it for nvCOMP's start", below) and it gets none, it runs borrowing nothing, as
 with `CPPZARR_GPU_LEND=0`: where only nvCOMP's start lacks room, that codec's work on the CPU, and the sized error where
 the buffers do not fit alone; the library then keeps its own buffers after the call, as such calls do. A call that borrows whose setup (the
@@ -569,12 +571,13 @@ borrows from) give what they cache on that GPU back to the device, and runs once
 each nvCOMP codec (its decompressor, its compressor), GPU and process, and never while a call's timed-out work may
 still run on any GPU of the process (cpp-zarr's, or the sibling library cpp-tiff's, whose wrapper says so), nor while
 any CUDA context of the process is marked "cannot tell" (above): then the codec's work goes to the CPU. Here, and for a
-call's setup (below), cpp-zarr makes an allocator empty its cache on purpose (the run once more above can do so too,
-when the allocator refuses what the call needed): it asks for the device's whole memory, which the allocator refuses
-after emptying its cache on that GPU only (on an A100 0.04 s for PyTorch's with 1 GiB cached and 0.11 s for CuPy's with
-512 MiB in its pool, 0.7 s for PyTorch's with 24 GiB; it waits for the GPU work under way on that GPU, not on others),
-and it counts as one more out-of-memory event in `torch.cuda.memory_stats()['num_ooms']` and runs the out-of-memory
-observers registered with PyTorch. Where memory that other code holds still leaves too little, the call does the codec's
+call's setup (below), cpp-zarr makes an allocator empty its cache on that GPU only, on purpose (the run once more above
+can do so too): it asks PyTorch's for the device's whole memory, which it refuses after emptying its cache (on an A100
+0.04 s with 1 GiB cached, 0.7 s with 24 GiB), and this counts as one more out-of-memory event in
+`torch.cuda.memory_stats()['num_ooms']` and runs the out-of-memory observers registered with PyTorch; CuPy's pool it
+makes free its free blocks there (its `free_all_blocks()` with that GPU current), with no request it must refuse (which
+would also run Python's garbage collector twice: on a TITAN V 22 to 40 ms). Either waits for the GPU work under way on
+that GPU, not on others. Where memory that other code holds still leaves too little, the call does the codec's
 work on the CPU as above; where the device has the start's room but not the call's buffers beside it, the run once more
 lends it those (or, when its allocators have none to give, borrows nothing, as with `CPPZARR_GPU_LEND=0`: where only
 nvCOMP's start lacks room, that codec's work on the CPU, and the sized error where the buffers do not fit alone).
