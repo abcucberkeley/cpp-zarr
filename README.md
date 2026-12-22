@@ -456,7 +456,9 @@ makes it smaller. A call borrows what the last calls of its kind (read or write)
 it runs on: the first call of a new kind or size borrows nothing and makes and frees its buffers itself (once
 slower), and so does the part of a call that needs more than it was lent. It is taken as the call starts and
 given back as it ends, also while another thread captures a CUDA graph (the allocator is asked with the thread's
-capture mode relaxed); a call whose own thread's current stream is being captured borrows nothing. When the GPU is
+capture mode relaxed); a call whose own thread's current stream is being captured borrows nothing. A small call whose
+need only the free memory and the cache together would hold borrows nothing either: it works in what is free, one part at
+a time, about as fast as with CPPZARR_GPU_LEND=0, and leaves the cache as it is. When the GPU is
 short of memory, calls that borrow wait for one another in the order they came, each up to its time limit, so that
 every call gets the memory in its turn: a call whose allocator cannot give it what it needs waits in the Python
 wrapper, one line per GPU, and calls that start while one waits take nothing and wait behind it; the first in line
