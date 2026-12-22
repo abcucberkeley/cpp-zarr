@@ -30,7 +30,9 @@
 //   A8, A8k X marked "cannot tell" (each a process: a marked context frees nothing): the sized error with the marked
 //      words and no free advised (no scratch; lent no room)
 //   A9 X marked after a read of the first 4 chunks: right, in parts cut to what the slots kept, the slots not grown
-//   W1 a zstd write of 256^3 (8 chunks of 128^3): the sized error "for its smallest part"
+//   W1 a zstd write of 256^3 (8 chunks of 128^3): the sized error "for its smallest part"; with nvCOMP and 1 GiB free,
+//      each tight try refused at no less than half the size of the one before (8, 4, 2, 1 chunks: cut by halves, as the
+//      free figure says yes; through the commit before this test, 8, 3, 1)
 //   W2 the same lent no room (the setting of the sibling library's bug): the sized error with the lending words
 //   W3 lent a block of what it needed: right, nothing allocated on the thread
 //   W4 the first 1, then 3 reservations refused: right both times
@@ -56,7 +58,9 @@
 //      going twice: at the third try the part fits once the other has ended, but its one same-plan retry was spent at the
 //      second: the read waits for its turn (alone: at once) and reads right there (with the change before this test,
 //      which spent the retry and did not wait, it failed with the sized error, its free figure above its need)
-//   D2 A1 and W1 with each reservation's second allocation refused: right or the sized error, no memory lost
+//   D2 A1 and W1 with each reservation's second allocation refused: right or the sized error, no memory lost; the
+//      write's refused sizes are of different buffers (its second to be made, which changes as parts are cut and kept
+//      buffers come to fit), not of plans: no plan or rise counted for it, the time, refusal and query limits as for all
 //   (D1, run by name only: 100 reads and 100 writes, each allocation refused with chance 0.3, a third with a scratch
 //   lent no room; then 30 in a marked process: every call back within 20 s, right or a GPU error that is not "its work
 //   may still", the context sane after each)
@@ -321,13 +325,14 @@ int refuseCase(const std::string &name, const std::string &dir){
     const HookSpec always;
     GpuZarrScratch lend0;
     lend0.keep = false;
-    auto report = [&](const bool ok, const std::string &what, const Run &o){
+    // (plan false: the refused sizes tell no plan, see D2; the time, refusal and query limits still hold)
+    auto report = [&](const bool ok, const std::string &what, const Run &o, const bool plan = true){
         std::string why;
         const bool s = sane(why);
         // (a write's case says so in its line: "a write", "X marked, a write". Without nvCOMP a zstd write goes through host
         // memory, as the slabs do: every refusal is of the slabs' table, of one size, which tells no plan)
         const bool write = what.find("write") != std::string::npos;
-        check(ok && s && bar(o, 20, what.find("slabs") == std::string::npos && !(write && !nv), write), tag+": "+what+" ["+runText(o)+"]"+(s ? "" : " NOT SANE: "+why)+
+        check(ok && s && bar(o, 20, plan && what.find("slabs") == std::string::npos && !(write && !nv), write), tag+": "+what+" ["+runText(o)+"]"+(s ? "" : " NOT SANE: "+why)+
               (o.r ? "; "+o.err.substr(0, 400) : std::string()));
     };
     if(name == "A1" || name == "A2"){
@@ -348,8 +353,19 @@ int refuseCase(const std::string &name, const std::string &dir){
         std::string e2;
         const bool right = writeRight(sBig, {128, 128, 128}, src, vBig, lentNone ? &lend0 : nullptr, e2);
         const bool back = freeBack();
-        report(sizedError(o, "write") && words && right && back, std::string("a write ")+(lentNone ? "lent no room " : "")+"refused at every reservation: "
-               "the sized error"+(words ? "" : " (NOT the expected words)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+
+        // (its tight tries, from planAt on, each refused at the part's tables, whose size grows with its chunks: with the
+        // free figure saying yes each cut halves the part, so that each try's refused size is at least half the one
+        // before (the tables' fixed share makes it a little more): 8, 4, 2, 1 chunks. A cut that took a part within its
+        // cap a chunk further, as the write's cutPart did through the commit before this test, gave 8, 3, 1)
+        // (only with the write's first part in the GPU's free memory, about 1 GiB here: with less, the first try asks
+        // for the whole need and the cut goes by the free figure, not by halves; skipped and said so, as A3, A4, W3)
+        const bool roomy = f0 >= (uint64_t(1) << 30);
+        if(nv && !roomy) std::printf("note  %s: the halves check skipped: %s of GPU memory free, it needs 1 GiB\n", tag.c_str(), mib(f0).c_str());
+        bool halves = true;
+        for(size_t i = planAt(true)+1; nv && roomy && i < o.sizes.size(); i++) halves = halves && 2*o.sizes[i] >= o.sizes[i-1];
+        report(sizedError(o, "write") && words && right && back && halves, std::string("a write ")+(lentNone ? "lent no room " : "")+"refused at every reservation: "
+               "the sized error"+(words ? "" : " (NOT the expected words)")+(nv && roomy ? halves ? ", each tight try half the one before or more" :
+               ", a tight try below half the one before (NOT so)" : "")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+
                (back ? "" : "; free memory NOT back"), o);
     }
     else if(name == "W6"){
@@ -507,8 +523,10 @@ int refuseCase(const std::string &name, const std::string &dir){
         A->cuCtxSetCurrent(SX);
         const bool rightW = !q.r && cpuReadsAs(wp, sBig, vBig);
         back = freeBack();
+        // (the write's refused sizes are of whichever buffer is its second to be made, which changes as its parts are cut
+        // and its slot's kept buffers come to fit: no plan is told by them, and the rule on their rises does not apply)
         report((rightW || sizedError(q, "write")) && back, std::string("a write, each reservation's second allocation refused: ")+(rightW ? "right" : q.r ? "the sized error" : "WRONG")+
-               (back ? "" : "; free memory NOT back"), q);
+               (back ? "" : "; free memory NOT back"), q, false);
     }
     else if(name == "C1" || name == "C2" || name == "C3"){
         // Another call coming and going in X at every try: X's count of calls under way raised before the call, lowered at

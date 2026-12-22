@@ -1679,10 +1679,12 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             return n;
         };
         // Cuts part k so that it puts together at most cap bytes (one chunk at least, and whole shards in a crop write
-        // of a sharded array); what is left of it becomes the part after it. False when it cannot be cut.
+        // of a sharded array); what is left of it becomes the part after it. False, the part as it is, when it puts
+        // together at most cap bytes already (as the read's), or cannot be cut.
         auto cutPart = [&](const size_t k, const uint64_t cap){
             const int64_t f0 = parts[k].f0, f1 = parts[k].f1;
             const uint64_t all = partBytesOf(parts[k]);
+            if(all <= cap) return false;
             uint64_t acc = 0;
             int64_t mid = -1;
             for(int64_t f = f0; f+1 < f1; f++){
