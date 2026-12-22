@@ -55,6 +55,19 @@
 //      zstd read in X lent a block, short of its start: no words (the host route at once; strict: the strict text); once
 //      the kernel and that work have ended, a first lz4 read in X short of its start: the words, "lz4 decompressor"
 //   N7b N7's write given a scratch with keep true and no block: the words ("lz4 compressor"), then N7's second call
+// And a caller that says its allocators cache nothing (GpuZarrScratch's nothingCached, item 10; the sibling library
+// cpp-tiff's C24 design), the device filled so that a zstd read's smallest part fits and nvCOMP's start beside it does
+// not (x2Level: its buffers and half the start, measured; X2d at about 40 MiB, X2c at 6):
+//   X2a a first zstd read with nothingCached, no block, keep false: one call, right on the host, no words, needed under
+//      64 MiB, startShort set (strict: the strict text, no words); then a call without it (keep true): the words (the
+//      asked-once state not used up)
+//   X2b the same with keep true
+//   X2c a first zstd write with nothingCached, 6 MiB free (the compressor's start needs 16): through host memory in one
+//      call, right, startShort set; then the words for a write without it
+//   X2d within the short second a read with nothingCached asks the free memory as often as one with no scratch (the
+//      small array)
+//   X2e a read without it (keep true, no block): the words, then the call again: right on the host, needed under 64
+//      MiB (the CPU route's need from the turn on, not the GPU route's plan), startShort set
 // And a context marked "cannot tell" (markCannotTell, as when an exception escaped a call there), which frees nothing:
 //   M1 8 zstd reads and 8 zstd writes in X, marked, each given a scratch with keep false and no memory (lent no room):
 //      all right, and the device's free memory after the third read (write) stays within 16 MiB of it at every later
@@ -75,6 +88,7 @@
 // refused on the calling thread while cuMemGetInfo reports room, and every read, write and slab ladder bounded
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -439,6 +453,78 @@ bool asksBack(const std::string &err, const std::string &kind, const char* what 
 }
 bool anyWords(const std::string &err){ return err.find("gives that back to the device and calls once more") != std::string::npos; }
 bool shortNowX(){ A->cuCtxSetCurrent(SX); return nvShortNow(context(A, SX)); }
+// A read of a whole array with a scratch of no block, keep and nothingCached as given (GpuZarrScratch's item 10); its
+// needed and startShort in *needed, *cpu
+uint8_t startReadNC(const std::string &path, const std::vector<uint64_t> &sh, const CUdeviceptr out, const bool keep, const bool nothing,
+                    std::string &err, uint64_t* needed = nullptr, bool* cpu = nullptr){
+    zarr Z(path);
+    const std::vector<uint64_t> zero{0, 0, 0};
+    Z.set_chunkInfo(zero, sh);
+    std::vector<GpuRegion> regions{{&Z, zero, sh, (void*)(uintptr_t)out}};
+    GpuZarrScratch sc;
+    sc.keep = keep;
+    sc.nothingCached = nothing;
+    const uint8_t r = gpuReadZarr(regions, false, nullptr, 4, err, false, &sc);
+    if(needed) *needed = sc.needed;
+    if(cpu) *cpu = sc.startShort;
+    A->cuCtxSetCurrent(SX);
+    return r;
+}
+// A write (chunks 128^3) with a scratch of no block, keep false and nothingCached as given
+uint8_t startWriteNC(const std::string &path, const char* cname, const std::vector<uint64_t> &sh, const CUdeviceptr data, const bool nothing,
+                     std::string &err, uint64_t* needed = nullptr, bool* cpu = nullptr){
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    try{
+        zarr Zw(path, {128, 128, 128}, 0, 1, cname, "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        Zw.write_zarray();
+        zarr Z(path);
+        const std::vector<uint64_t> zero{0, 0, 0};
+        Z.set_chunkInfo(zero, sh);
+        GpuZarrScratch sc;
+        sc.keep = false;
+        sc.nothingCached = nothing;
+        const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, sh, sh, {1, sh[0], sh[0]*sh[1]}, 16, false, false, true, nullptr, &sc);
+        err = Z.get_errString();
+        if(needed) *needed = sc.needed;
+        if(cpu) *cpu = sc.startShort;
+        A->cuCtxSetCurrent(SX);
+        return r;
+    }
+    catch(const std::string &e){ err = e; A->cuCtxSetCurrent(SX); return 1; }
+}
+// The free memory for X2's reads of the array at path: its smallest part's buffers fit, nvCOMP's start beside them does
+// not (the buffers and half the start). A probe with nothingCached (which leaves the asked-once state as it is) with
+// about 40 MiB free gets the sized error "N MiB more needed (S MiB of it for nvCOMP's start ...": the level is N-S+S/2
+// MiB (on a TITAN V the zstd read's smallest part needs about 140 MiB beside the start's 56); the fill freed after
+std::string probeWhy;
+uint64_t x2Level(const std::string &path, const std::vector<uint64_t> &sh, const CUdeviceptr out){
+    const uint64_t mbB = (uint64_t)1 << 20;
+    fillTo(40*mbB);
+    std::string err;
+    const uint8_t r = startReadNC(path, sh, out, false, true, err);
+    freeFill();
+    unsigned long long n = 0, x = 0;
+    const size_t at = err.find(" MiB more needed (");
+    if(r && at != std::string::npos){
+        size_t b = at;
+        while(b > 0 && std::isdigit((unsigned char)err[b-1])) b--;
+        n = std::strtoull(err.c_str()+b, nullptr, 10);
+        x = std::strtoull(err.c_str()+at+18, nullptr, 10);
+    }
+    probeWhy = r ? err.substr(0, 110) : std::string("the probe read worked");
+    if(!n || !x || x > n) return 40*mbB;
+    return (n-x+x/2)*mbB;
+}
+// The driver table's cuMemGetInfo counted (the library's free-memory queries, freeGpuMemory)
+std::atomic<uint64_t> infoCalls{0};
+CUresult (*realInfoC)(size_t*, size_t*) = nullptr;
+CUresult countedInfo(size_t* f, size_t* t){ infoCalls++; return realInfoC(f, t); }
+void countInfo(const bool on){
+    Api* w = const_cast<Api*>(A);
+    if(on){ realInfoC = w->cuMemGetInfo; w->cuMemGetInfo = &countedInfo; }
+    else if(realInfoC) w->cuMemGetInfo = realInfoC;
+}
 
 int startCase(const std::string &name, const bool strict, const std::string &dir){
     if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
@@ -908,6 +994,87 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         fs::remove_all(wy, ec);
         fs::remove_all(wx, ec);
     }
+    else if(name == "X2a" || name == "X2b"){
+        // (GpuZarrScratch's item 10: a call whose caller says its allocators cache nothing, no block, keep false (X2a) or
+        // true (X2b), with about 40 MiB free (under the start's reserve): one call, the CPU route, no words, the host
+        // route's need reported; a call after it without nothingCached is still asked (the asked-once state untouched))
+        const bool keep = name == "X2b";
+        const uint64_t lv = x2Level(startPath(dir, "zstd"), sBig, out);
+        std::printf("note  %s: the level %s (probe: %s)\n", tag.c_str(), mib(lv).c_str(), probeWhy.c_str());
+        const uint64_t f = fillTo(lv);
+        uint64_t needed = 0;
+        bool cpu = false;
+        r = startReadNC(startPath(dir, "zstd"), sBig, out, keep, true, err, &needed, &cpu);
+        if(!strict) check(!r && holdsX(out, vBig) && decState(Zstd) == NvNotUsed && !anyWords(err) && needed < 64*mbB && cpu,
+                          tag+": a first zstd read with nothingCached, no block, keep "+(keep ? "true" : "false")+", "+mib(f)+" free (need "+
+                          mib(needZ)+"): one call, right, on the host, needed "+mib(needed)+", startShort "+std::to_string(cpu)+
+                          (r ? ": "+err.substr(0, 160) : std::string()));
+        else check(r && err.find(strictWords) != std::string::npos && !anyWords(err), tag+": the same read fails with the strict text, no words: "+
+                   err.substr(0, 160));
+        // (keep true: a call with keep false where the device has the start's room gets the sized error without the words,
+        // "lend the call more", GpuZarrScratch's item 9)
+        r = startReadNC(startPath(dir, "zstd"), sBig, out, true, false, err);
+        check(r && asksBack(err, "zstd decompressor"), tag+": a call after it without nothingCached (keep true) gets the words: ..."+
+              err.substr(err.size() > 120 ? err.size()-120 : 0));
+        freeFill();
+    }
+    else if(name == "X2c"){
+        // (a write with nothingCached, no block: through host memory in one call. 6 MiB free, as N4: the compressor's start
+        // needs 16 MiB, and with 40 free a part's buffers alone would not fit)
+        const std::string wp = dir+"/st_wx2c"+(strict ? "_s" : "")+".zarr";
+        const uint64_t f = fillTo(6*mbB);
+        uint64_t needed = 0;
+        bool cpu = false;
+        r = startWriteNC(wp, "zstd", sBig, src, true, err, &needed, &cpu);
+        if(!strict) check(!r && cpuReadsAs(wp, sBig, vBig) && compState(Zstd) == NvNotUsed && !anyWords(err) && cpu,
+                          tag+": a first zstd write with nothingCached, no block, "+mib(f)+" free: one call, through host memory, right, needed "+
+                          mib(needed)+", startShort "+std::to_string(cpu)+(r ? ": "+err.substr(0, 160) : std::string()));
+        else check(r && err.find(strictWords) != std::string::npos && !anyWords(err), tag+": the same write fails with the strict text, no words: "+
+                   err.substr(0, 160));
+        r = startWriteNC(wp, "zstd", sBig, src, false, err);
+        check(r && asksBack(err, "zstd compressor", "write"), tag+": a write after it without nothingCached gets the words: ..."+
+              err.substr(err.size() > 120 ? err.size()-120 : 0));
+        freeFill();
+        std::error_code ec;
+        fs::remove_all(wp, ec);
+    }
+    else if(name == "X2d"){
+        // (within the short second a call with nothingCached asks the free memory as often as a call with no scratch)
+        // (the small array: three calls well within the second)
+        const uint64_t f = fillTo(40*mbB);
+        r = startReadNC(startPath(dir, "small"), sSmall, outS, true, true, err);
+        const bool first = strict ? r != 0 : !r;
+        const bool inSecond = shortNowX();
+        countInfo(true);
+        infoCalls = 0;
+        const uint8_t r1 = startReadNC(startPath(dir, "small"), sSmall, outS, true, true, err);
+        const uint64_t withBit = infoCalls.load();
+        infoCalls = 0;
+        const uint8_t r2 = startRead(startPath(dir, "small"), sSmall, outS, 0, 0, err);
+        const uint64_t noScratch = infoCalls.load();
+        countInfo(false);
+        const bool still = shortNowX();
+        check(first && inSecond && still && (strict ? r1 && r2 : !r1 && !r2) && withBit == noScratch,
+              tag+": "+mib(f)+" free, within the short second ("+std::to_string(inSecond)+std::to_string(still)+"): a read with nothingCached "
+              "asked the free memory "+std::to_string(withBit)+" times, one with no scratch "+std::to_string(noScratch));
+        freeFill();
+    }
+    else if(name == "X2e"){
+        // (the CPU route's need alone: a call without nothingCached, keep true, no block, after its words, made again. Keep
+        // true: with keep false and the start's room on the device, the call gets the sized error without the words)
+        const uint64_t lv = x2Level(startPath(dir, "zstd"), sBig, out);
+        std::printf("note  %s: the level %s (probe: %s)\n", tag.c_str(), mib(lv).c_str(), probeWhy.c_str());
+        const uint64_t f = fillTo(lv);
+        uint64_t n1 = 0, n2 = 0;
+        bool cpu = false;
+        r = startReadNC(startPath(dir, "zstd"), sBig, out, true, false, err, &n1);
+        const bool words = r && asksBack(err, "zstd decompressor");
+        r = startReadNC(startPath(dir, "zstd"), sBig, out, true, false, err, &n2, &cpu);
+        if(!strict) check(words && !r && holdsX(out, vBig) && n2 < 64*mbB && cpu, tag+": "+mib(f)+" free: the words (needed "+mib(n1)+"), the call "
+                          "again: right on the host, needed "+mib(n2)+" (under 64 MiB), startShort "+std::to_string(cpu)+(r ? ": "+err.substr(0, 160) : std::string()));
+        else check(words && r && err.find(strictWords) != std::string::npos, tag+": the words, then the strict text: "+err.substr(0, 160));
+        freeFill();
+    }
     else{ std::printf("FAIL  no start case %s\n", name.c_str()); return 1; }
     (void)need16;
     return failures ? 1 : 0;
@@ -925,7 +1092,8 @@ void startCases(const std::string &dir){
     char self[4096] = {0};
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
-    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1", "M2", "M3"}){
+    for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1", "M2", "M3",
+                            "X2a", "X2b", "X2c", "X2d", "X2e"}){
         if(!nv && name[0] != 'M') continue;
         for(const bool strict : {false, true}){
             if(!nv && strict) continue;

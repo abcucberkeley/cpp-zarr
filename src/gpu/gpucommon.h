@@ -1122,6 +1122,13 @@ struct Lent {
         leave(owner);
         for(int k = 0; k < 2; k++) if(wantOwner[k] == owner){ wantOwner[k] = 0; wantBytes[k] = 0; }
     }
+    // The call turned to another route (to the CPU for want of nvCOMP's start): needed and part count from the parts in
+    // flight now on (none, where the call turns), no longer what the parts of the route it left wanted (the sibling
+    // library cpp-tiff's Lent::restart)
+    void restart(){
+        needed = wantBytes[0]+wantBytes[1] ? wantBytes[0]+wantBytes[1]+8192 : 0;
+        part = 0;
+    }
     void note(){ used = std::max<uint64_t>(used, (ownerLo ? endLo-lo : 0)+(ownerHi ? hi-startHi : 0)); }
 };
 }  // namespace

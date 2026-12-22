@@ -249,8 +249,8 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    of 0, or of 1 with an error that does not say that work may still run, nothing of the library uses it. After an
 //    error that says "its work may still write into out" (a write: "read the data"), that work may still use the
 //    block too: keep it alive and do not reuse it, as out.
-// 5. needed, used and least are set on every return, errors included. {nullptr, 0, keep = true} is a call that behaves as
-//    with no scratch and reports needed.
+// 5. needed, used, least and startShort are set on every return, errors included. {nullptr, 0, keep = true} is a
+//    call that behaves as with no scratch and reports needed.
 // 6. A block that is not device memory of the outputs' context fails the call before anything is queued (its context
 //    found as the outputs' is: memory of PyTorch's expandable segments or CuPy's async pool counts as the device's
 //    primary context).
@@ -270,6 +270,20 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    context has set-aside work (nor is any context marked), gets the setup's error with "; its setup takes memory from
 //    the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and calls once more (asked
 //    at most once a second for this GPU)" after it, at most once a second for each context.
+// 10. nothingCached (in, keep or not): no allocator the caller borrows from caches free GPU memory on this GPU now, so
+//    that a give-back would free nothing (the sibling library cpp-tiff's field and meaning). The call is then asked for
+//    nothing: where nvCOMP's start or a slot's setup finds too little GPU memory it goes on as a call with no scratch
+//    does: within the short second after a start was found short, the CPU route at once (a read is not planned for
+//    nvCOMP to reach the question of item 9); a start found short once room is made, the CPU route for the codecs not
+//    started (a write: through host memory) and the short second, with no sized error for a caller with keep false and
+//    the asked-once state of item 9 untouched (a later call without it is still asked); a setup's error without the
+//    give-back words. Nothing else changes: the block, keep, needed, used and least, the ladder. And whatever the caller
+//    says, a call that turns to the CPU for want of nvCOMP's start reports as needed what that route needed from the
+//    turn on, not the GPU route's plan: no block gives the start its memory (item 8).
+// 11. startShort (out, keep or not): the call did a codec's work on the CPU because nvCOMP's start found too little GPU
+//    memory (a read's chunks decoded on the host, a write compressed through host memory), within the short second
+//    too (the sibling library cpp-tiff's field and meaning). A caller that said nothingCached can then look at its
+//    allocators again: one whose cache has filled since should be asked for the give-back by its next call.
 struct GpuZarrScratch {
     void* base = nullptr;
     uint64_t bytes = 0;
@@ -277,6 +291,10 @@ struct GpuZarrScratch {
     uint64_t needed = 0;
     uint64_t used = 0;
     uint64_t least = 0;
+    // (in: the caller's word that no allocator it borrows from caches free GPU memory on this GPU now: item 10)
+    bool nothingCached = false;
+    // (out: the call did a codec's work on the CPU because nvCOMP's start found too little GPU memory: item 11)
+    bool startShort = false;
 };
 // gpuReadZarr with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream, const int threads,

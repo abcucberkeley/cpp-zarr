@@ -1050,6 +1050,84 @@ def _lend_cupy_free_all(device):
         pass
     finally:
         pybind11_gpu_restore_capture_mode(mode)
+        # (the pool's cache there has changed: its answer is looked for again, see _lend_nothing_cached)
+        _lend_nothing_stale(device)
+
+
+# Whether the allocators a call borrows from cache free GPU memory on its GPU (the sibling library cpp-tiff's design,
+# its bit and meaning). device: (the bit, when, the allocators asked) of the wrapper's last answer; see
+# _lend_nothing_cached. A fresh process whose GPU had less free than nvCOMP's start needs made every read beyond its
+# first twice (the sized error with the give-back words, then the call again lending nothing) and asked its allocators
+# for blocks the device could not give: lent reads took 1.12 to 1.64 times as long as with CPPZARR_GPU_LEND=0 at 64 and
+# 98 MiB free on a TITAN V
+_LEND_NOTHING_CACHED = 4
+_lend_nothing = {}
+
+
+def _lend_torch_cached(torch, device):
+    # What PyTorch caches free on device that torch.cuda.empty_cache() would give back: its reserved memory less its
+    # active blocks and less its inactive split ones (free parts of segments still in use, which empty_cache() keeps),
+    # from one call (memory_reserved() and memory_allocated() each build and sort every statistic; see _lend_rooms).
+    # Reserved less allocated alone counts those split parts: a process whose tensors leave part of a segment free
+    # (PyTorch's 2 and 20 MiB segments) never says 0 there, though a give-back would free nothing
+    st = torch.cuda.memory_stats_as_nested_dict(device)
+    g = lambda k: st.get(k, {}).get('all', {}).get('current', 0)
+    return max(0, g('reserved_bytes') - g('active_bytes') - g('inactive_split_bytes'))
+
+
+def _lend_cached(m, device):
+    # What allocator m caches free on device, as its library counts it, or None when it cannot say (its library not
+    # loaded, or it raised): no driver call, nothing imported. (A test puts a stand-in for it)
+    try:
+        if m == 'torch':
+            torch = sys.modules.get('torch')
+            return _lend_torch_cached(torch, device) if torch is not None else None
+        cupy = sys.modules.get('cupy')
+        if cupy is None:
+            return None
+        with cupy.cuda.Device(device):
+            return cupy.cuda.get_allocator().__self__.free_bytes()
+    except Exception:
+        return None
+
+
+def _lend_nothing_cached(device, first):
+    # The bit a lent or small call's lend carries (GpuZarrScratch::nothingCached): 4 when every allocator a call on
+    # device borrows from (first, and the device's other lenders) is loaded and says it caches nothing free there now,
+    # else 0 (one that cannot say counts as caching). The library then asks the call for no give-back where nvCOMP's
+    # start or a setup is short of GPU memory, and treats it there as a call with no scratch. The answer is kept for a
+    # second at most (PyTorch's statistics take about 0.1 ms), is "no" from the moment the wrapper gives a block back to
+    # an allocator there (_Lend.give), and is looked for again at the next call after a refusal, a pool's
+    # free_all_blocks() or a give-back of the caches there (_lend_nothing_stale), and at once after a call that turned to
+    # the CPU for want of nvCOMP's start (_lend_nothing_refresh). On a small call: one lookup and one clock read
+    e = _lend_nothing.get(device)
+    now = time.monotonic()
+    if e is not None and now - e[1] < 1.0 and first in e[2]:
+        return e[0]
+    return _lend_nothing_look(device, first, now)
+
+
+def _lend_nothing_look(device, first, now):
+    # The answer of _lend_nothing_cached looked for now, and kept
+    chain = (first,) + tuple(m for m in (_lend_lenders.get(device) or ()) if m != first)
+    bit = _LEND_NOTHING_CACHED if all(_lend_cached(m, device) == 0 for m in chain) else 0
+    _lend_nothing[device] = (bit, now, chain)
+    return bit
+
+
+def _lend_nothing_stale(device):
+    # The allocators' caches on device changed (a refusal emptied one, a pool freed its free blocks, the caches were
+    # given back): the next call there looks again rather than going by an answer up to a second old
+    _lend_nothing.pop(device, None)
+
+
+def _lend_nothing_refresh(device, first):
+    # A call on device that did a codec's work on the CPU for want of GPU memory for nvCOMP's start (the binding's fifth
+    # value, GpuZarrScratch's startShort): the kept answer dropped and the allocators asked again at once, so that an
+    # answer kept from before the caller's own code filled a cache (up to a second) does not keep the next call from
+    # being asked for the give-back (a delay of one call; the sibling library cpp-tiff's helper of the same name)
+    _lend_nothing.pop(device, None)
+    _lend_nothing_cached(device, first)
 
 
 def _lend_sizes(n, below=None, least=0):
@@ -1797,6 +1875,8 @@ class _Lend:
             # (given after all: handed back at once)
             _lend_free(m, held)
             del held
+        # (the caches there emptied: see _lend_nothing_cached)
+        _lend_nothing_stale(self.device)
 
     def take_any(self, sizes):
         # The first block of sizes the allocator gives, on the call's stream; False when it gives none
@@ -1840,6 +1920,8 @@ class _Lend:
                     d.pop(k, None)
                 d[n] = (now, self.room)
                 self.refusals += 1
+                # (the refusal emptied that allocator's cache there: see _lend_nothing_cached)
+                _lend_nothing_stale(self.device)
                 _lend_tight[(m, self.device)] = min(n, _lend_tight.get((m, self.device), n))
             return False
         finally:
@@ -1860,6 +1942,23 @@ class _Lend:
     def learn(self, needed, least=0):
         _lend_learn(self.key, needed, self.small, least)
 
+    def sent(self):
+        # The lend the binding is called with: the mode, and for a call with a scratch the bit that says the allocators
+        # it borrows from cache nothing on its GPU (_lend_nothing_cached)
+        if self.mode < 0 or self.device is None or self.frm is None:
+            return self.mode
+        return self.mode | _lend_nothing_cached(self.device, self.frm)
+
+    def learnt(self, err, needed, state):
+        # What a lent call's return teaches: its needed, unless its error carries the give-back words (the call is made
+        # again at once, and that return is the one learnt: the first return's need is the GPU route's plan, which kept
+        # the kind lent and its allocator asked for that block for the next 8 to 16 calls); and after a turn to the CPU
+        # for want of nvCOMP's start, the allocators looked at again (_lend_nothing_refresh)
+        if not (err and _GIVE_BACK in err):
+            self.learn(needed, state[2])
+        if state[3] and self.device is not None and self.frm is not None:
+            _lend_nothing_refresh(self.device, self.frm)
+
     def give(self, lost=False, said=False):
         # The block back to its allocator, or (lost: the call's work may still use it) kept: for the life of the process,
         # unless the library's own error said so (said), then entered for its release (see _lend_clear)
@@ -1874,6 +1973,8 @@ class _Lend:
         n, self.held, self.ptr, self.bytes = self.bytes, None, 0, 0
         if held is not None and not lost:
             _lend_free(self.by, held)
+            # (that allocator caches a block there now: see _lend_nothing_cached)
+            _lend_nothing[self.device] = (0, time.monotonic(), self.chain)
             if self.by == 'cupy' and n:
                 back = _lend_cupy_back.get(self.device)
                 if back is None:
@@ -1916,7 +2017,7 @@ def _lend_called(call, mode, ptr, nbytes, state):
     # raised as it returned (an interrupt that came during the library call is raised at the interpreter's first check
     # after the binding); not with the marker alone (an exception that escaped the library: outcome not known)
     holder = []
-    state[0], state[1], state[2] = True, False, 0
+    state[0], state[1], state[2], state[3] = True, False, 0, False
     try:
         r = call(mode, ptr, nbytes, holder)
     except BaseException:
@@ -1926,6 +2027,8 @@ def _lend_called(call, mode, ptr, nbytes, state):
     state[0] = state[1] = _work_may_run(r[0])
     # (state[2]: the call's least, GpuZarrScratch's, the binding's fourth value; 0 from one that gives three)
     state[2] = r[3] if len(r) > 3 else 0
+    # (state[3]: whether it did a codec's work on the CPU for want of nvCOMP's start, GpuZarrScratch's startShort, the fifth value)
+    state[3] = len(r) > 4 and bool(r[4])
     return r[0], r[1], r[2]
 
 
@@ -1943,15 +2046,15 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
     # (_lend_lose), in the finally: also when an exception (an interrupt) was raised as the binding returned such an
     # outcome; so is a run once more that lent nothing (lend -1). A call that ended otherwise, while its GPU has a pause or kept
     # entries, asks whether it is clear (_lend_done), in the finally
-    state = [False, False, 0]
+    state = [False, False, 0, False]
     lend = None
     try:
         lend = _Lend(mem, kind, nbytes, stream, check_capture, recheck, small, codec)
         if got is None:
             if lend.mode == 0:
                 lend.admit()
-            err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
-            lend.learn(needed, state[2])
+            err, needed, _ = _lend_called(call, lend.sent(), lend.ptr, lend.bytes, state)
+            lend.learnt(err, needed, state)
             err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
         else:
             err, needed = got
@@ -1979,8 +2082,8 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
                 # its buffers freed at its end (kept in a context marked "cannot tell"))
                 lend.give()
                 lend.mode = -1
-            err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
-            lend.learn(needed, state[2])
+            err, needed, _ = _lend_called(call, lend.sent(), lend.ptr, lend.bytes, state)
+            lend.learnt(err, needed, state)
             err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
             err, needed = _lend_give_back(call, lend, mem, err, needed, state)
             # (what was asked of the allocators, also when it then ran lending nothing; not after a block the library
@@ -2047,8 +2150,11 @@ def _lend_give_back(call, lend, mem, err, needed, state):
             lend.again(needed, give_back=gen)
         else:
             lend.again(needed)
+        # (the call made again is sent its mode without the bit (nothingCached): it was asked for the give-back, so it
+        # plans nvCOMP's start as a lender's. The give-back has just emptied the allocators' caches, so that a fresh look
+        # would say they cache nothing and send it the CPU route for the start (the sibling library cpp-tiff's finding))
         err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
-        lend.learn(needed, state[2])
+        lend.learnt(err, needed, state)
         err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
     return err, needed
 
@@ -2378,7 +2484,8 @@ def _read_gpu(requests, order, num_threads, stream):
                 lend = -1
             else:
                 small = ('r', type(mem), nbytes.bit_length())
-                lend = 1 if small in _lend_small else None
+                key = _lend_small.get(small)
+                lend = 1 if key is not None else None
                 if (lend is None and not _lend_lenders and 'torch' not in sys.modules and 'cupy' not in sys.modules and
                         type(mem).__module__.split('.')[0] not in ('torch', 'cupy')):
                     # (memory no allocator could lend to: neither PyTorch's nor CuPy's, with no lender, torch or cupy in
@@ -2386,8 +2493,12 @@ def _read_gpu(requests, order, num_threads, stream):
                     lend = -1
             if lend is not None:
                 holder = last[0] = []
-                got = pybind11_read_zarr_gpu(reqs, o, threads, handle, lend, 0, 0, holder, outs, _kept_after_lost_work)
+                # (a small call: with the bit of _lend_nothing_cached, the kind's allocator and device as its key says)
+                got = pybind11_read_zarr_gpu(reqs, o, threads, handle, lend if lend < 0 else lend | _lend_nothing_cached(key[2], key[1]),
+                                             0, 0, holder, outs, _kept_after_lost_work)
                 err, needed = got[0], got[1]
+                if lend > 0 and len(got) > 4 and got[4]:
+                    _lend_nothing_refresh(key[2], key[1])
                 if not err:
                     if lend == 1 and needed >= _LEND_MIN:
                         _lend_grew(small, needed, got[3] if len(got) > 3 else 0)
@@ -3362,7 +3473,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                 lend = -1
             else:
                 small = ('w', type(data), nbytes.bit_length(), codec)
-                lend = 1 if small in _lend_small else None
+                key = _lend_small.get(small)
+                lend = 1 if key is not None else None
                 if (lend is None and not _lend_lenders and 'torch' not in sys.modules and 'cupy' not in sys.modules and
                         type(data).__module__.split('.')[0] not in ('torch', 'cupy')):
                     # (no allocator could lend: see _read_gpu)
@@ -3371,9 +3483,12 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                 holder = last[0] = []
                 got = pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords,
                                               cname, clevel, order, chunks, dimension_separator, crop, zarr_format,
-                                              shards or [], threads, handle, bool(uuid), bool(sparse), lend, 0, 0, holder,
+                                              shards or [], threads, handle, bool(uuid), bool(sparse),
+                                              lend if lend < 0 else lend | _lend_nothing_cached(key[2], key[1]), 0, 0, holder,
                                               keep_data, _kept_after_lost_work)
                 err, needed = got[0], got[1]
+                if lend > 0 and len(got) > 4 and got[4]:
+                    _lend_nothing_refresh(key[2], key[1])
                 if not err:
                     if lend == 1 and needed >= _LEND_MIN:
                         _lend_grew(small, needed, got[3] if len(got) > 3 else 0)

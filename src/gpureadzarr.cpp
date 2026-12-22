@@ -1038,7 +1038,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
 
 static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
                                std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end){
-    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; }
+    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; scratch->startShort = false; }
     std::string why;
     const Api* a = api(&why);
     if(!a){
@@ -1125,6 +1125,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // numbers.
     Lent lent;
     const bool lending = scratch && !scratch->keep;
+    // (asked: a call that passed lent memory, keep or not, and may be asked or answered as one for nvCOMP's start or a
+    // setup: not one whose caller says its allocators cache nothing, which is treated there as a call with no scratch
+    // (GpuZarrScratch's item 10); lending still decides the block and its layout. startShortCpu: chunks decoded on
+    // the CPU for want of nvCOMP's start, within the short second too (the scratch's startShort, item 11))
+    const bool asked = scratch && !scratch->nothingCached;
+    bool startShortCpu = false;
     std::vector<std::pair<Slot*, PartBufs>> mine;
     uint64_t partIds = 0, ownMade = 0;
     auto mineOf = [&](Slot* sl) -> PartBufs& {
@@ -1151,6 +1157,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         scratch->needed = lent.needed;
         scratch->used = lent.used;
         scratch->least = lent.part;
+        scratch->startShort = startShortCpu;
     };
     // A part's end: waits for its GPU work, with a time limit (timeout, from the end of the caller's work before
     // the call: nvCOMP never finished on some damaged data, and a call that waited for it would never return),
@@ -1278,7 +1285,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             ckSetup(a, a->cuEventCreate(&e, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
             callerDone = e;
         }, [](std::vector<uint64_t>&){}, turn, gpuTimeout(a, 30.0), "read", regionsIn.size() > 1, laterDev, laterHost, freedIdle, noMemory,
-           lending, lent.room(), scratch != nullptr);
+           lending, lent.room(), asked);
         ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
         after = callerDone;
         // (the codecs the chunks are planned for: every one until nvCOMP has been asked for, then the
@@ -1371,7 +1378,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             Slot* sl = q.slot;
             setupWithRoom(a, *cx, [&](){ slotStream(a, *sl, after); }, [&](std::vector<uint64_t> &dev){ dropDevice(*sl, dev); }, turn, timeout,
-                          "read", nr > 1, laterDev, laterHost, freedIdle, noMemory, lending, lent.room(), scratch != nullptr);
+                          "read", nr > 1, laterDev, laterHost, freedIdle, noMemory, lending, lent.room(), asked);
         };
         // regions with chunks that were not found start as the fill value: on the stream of the first part's slot,
         // taken for them, and every part's slot's stream waits for them (a part places its chunks over a fill)
@@ -1469,7 +1476,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(st == NvCannotStart) why = nvCannotStartWhy(nvPartName(k, true));
                 // (a read that may still ask its caller to give its allocator's cache back for the start (giveBackOpen) is
                 // planned for nvCOMP within the second too, so that it reaches that question)
-                else if(st == NvNotUsed && nvShortNow(*cx) && !giveBackOpen(a, *cx, scratch != nullptr, codec, -1)){
+                else if(st == NvNotUsed && nvShortNow(*cx) && !giveBackOpen(a, *cx, asked, codec, -1)){
                     const uint64_t need = nvStartNeed(*cx, codec[Zstd] && cx->nvDec[Zstd].load() == NvNotUsed), freeB = freeGpuMemory(a);
                     if(!freeB || freeB >= need) continue;
                     why = nvStartShortWhy(need, need, freeB);
@@ -1485,6 +1492,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                                       " would be decompressed on the CPU: nvCOMP is not available ("+why+")");
                 a->noteNoNvcomp(why);
                 hostRoute = true;
+                // (within the short second: on the CPU for want of nvCOMP's start, GpuZarrScratch's item 11)
+                if(startShort) startShortCpu = true;
             }
         }
         auto staged = [&](const Chunk &c){
@@ -1590,7 +1599,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     Slot* sl = pending.back().slot;
                     if(swapped) slotStream(a, *sl, after);
                     else setupWithRoom(a, *cx, [&](){ slotStream(a, *sl, after); }, [&](std::vector<uint64_t> &dev){ dropDevice(*sl, dev); }, turn,
-                                       timeout, "read", nr > 1, laterDev, laterHost, freedIdle, noMemory, lending, lent.room(), scratch != nullptr);
+                                       timeout, "read", nr > 1, laterDev, laterHost, freedIdle, noMemory, lending, lent.room(), asked);
                 }
             }
             Pending &q = pending.back();
@@ -1756,15 +1765,15 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 judge();
                 // (the memory came back meanwhile: the part again, a few times at most)
                 if(e.extra && nowFree >= need && startTries++ < 3) return;
-                if(startShortOnly && !(lending && nowFree >= e.extra)){
+                if(startShortOnly && !(lending && asked && nowFree >= e.extra)){
                     // (b) a caller that passed lent memory is first asked, once for each part of nvCOMP and context, to give
                     // its allocator's cache back (giveBackKinds): the sized error with the give-back words, the short second
                     // not started, so that the call made once more asks the driver again
-                    const std::string kinds = giveBackKinds(a, *cx, scratch != nullptr, dec, -1);
+                    const std::string kinds = giveBackKinds(a, *cx, asked, dec, -1);
                     if(!kinds.empty()){
                         noMemory = true;
                         throw Fail(noMemoryText(a, cx, "read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra), freedIdle,
-                                                !e.setup && !startOnly, nr > 1, lending, lent.room(), scratch != nullptr)+giveBackWords(kinds));
+                                                !e.setup && !startOnly, nr > 1, lending, lent.room(), asked)+giveBackWords(kinds));
                     }
                     const std::string why = nvStartShortWhy(need, e.extra, nowFree);
                     // (the second without making room again only when the start alone has no room)
@@ -1778,13 +1787,19 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     startShort = true;
                     for(int k = 0; k < NCodecs; k++) if(cx->nvDec[k].load() != NvStarted) gpuCodec[k] = false;
                     hostRoute = true;
+                    startShortCpu = true;
                     replan(pi);
+                    // (what the read reports as needed is this route's from here on, not the GPU route's plan nor what the
+                    // part that found the start short wanted: no block gives nvCOMP's start its memory, and a caller told
+                    // of the GPU route's need asked its allocator, about once a second while the start stayed short, for a
+                    // block the device could not give (GpuZarrScratch's item 10; the sibling library cpp-tiff's toHostDecode))
+                    lent.restart();
                     partCap = 0;
                     return;
                 }
                 noMemory = true;
                 throw Fail(noMemoryText(a, cx, "read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra), freedIdle,
-                                        !e.setup && !startOnly, nr > 1, lending, lent.room(), scratch != nullptr));
+                                        !e.setup && !startOnly, nr > 1, lending, lent.room(), asked));
             };
             // runs of the part's chunks in each file (gaps up to 64 KiB read too), laid out in the
             // staging buffer; a chunk's at becomes its place there
@@ -2324,7 +2339,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     catch(const NoGpuMemory &e){
         // (GPU memory for something other than a part's buffers, which smaller parts do not help)
         noMemory = true;
-        errString = noMemoryText(a, cx, "read", e, freedIdle, false, regionsIn.size() > 1, lending, lent.room(), scratch != nullptr);
+        errString = noMemoryText(a, cx, "read", e, freedIdle, false, regionsIn.size() > 1, lending, lent.room(), asked);
         fail();
         errString = gpuCallError(errString, lostWhy);
         if(callerDone) a->cuEventDestroy(callerDone);

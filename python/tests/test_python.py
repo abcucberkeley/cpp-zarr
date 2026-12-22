@@ -2051,7 +2051,10 @@ def test_lend_line(tmp, libs=None):
     lender: none, and torch and cupy not imported; the GPU's lenders, the last first); a small call decided by one lookup,
     and memory no allocator could lend to decided inline; a binding that fails the same way every time (the sized error,
     the give-back words, the setup's, a block refused) ends in a few library calls;
-    16 threads x 200 calls of random sizes and holds all end, the line empty after, and gc.collect() finds nothing."""
+    16 threads x 200 calls of random sizes and holds all end, the line empty after, and gc.collect() finds nothing; and
+    (start 1 to start 7) the bit 4 of lend where the allocators cache nothing (GpuZarrScratch's nothingCached), kept a
+    second, cleared by a give, looked for again after a refusal and after a call that turned to the CPU for nvCOMP's
+    start, and a return with the give-back words not learnt."""
     code = r"""
 import gc, json, os, sys, threading, time, random
 os.environ.pop('CPPZARR_GPU_LEND', None)
@@ -2107,6 +2110,22 @@ wr._lend_alloc, wr._lend_free = alloc, free
 wr._lend_rooms = lambda chain, device: {m: budget[m] - used[m] for m in chain}
 wr._lend_capturing = lambda m, device: False
 wr._lend_stream_captured = lambda h, device: False
+# (the allocators' caches as the wrapper asks them for the bit of _lend_nothing_cached (GpuZarrScratch::nothingCached):
+# cached[(m, device)] in bytes, None (it cannot say) where not set, so that every case before 'start 1' sends no bit;
+# creads counts the questions, bits the answers that set the bit)
+cached, creads, bits = {}, {'n': 0}, {'nonzero': 0, 'calls': 0}
+def cached_known(m, device):
+    creads['n'] += 1
+    return cached.get((m, device))
+wr._lend_cached = cached_known
+_nc0 = getattr(wr, '_lend_nothing_cached', None)
+if _nc0 is not None:
+    def nc_counted(device, first):
+        b = _nc0(device, first)
+        bits['calls'] += 1
+        bits['nonzero'] += bool(b)
+        return b
+    wr._lend_nothing_cached = nc_counted
 wr._lend_torch_native[:] = [True]
 class Dev:
     def __init__(self, i):
@@ -3065,6 +3084,174 @@ else:
     del wr._lend_total
 for k_, v_ in gres.items():
     res['give back ' + k_] = v_
+# 17b. nothing cached (the sibling library cpp-tiff's C24 design; stand-in bindings, no GPU): the bit 4 of lend
+# (GpuZarrScratch::nothingCached) where every allocator of a call's chain on its GPU says it caches nothing there, a
+# return with the give-back words not learnt, and the binding's fifth value (startShort). Each case on GPUs of its own.
+# start 1: allocators that say 0: lend 4 on a first call, 5 on a small one (through _lent_call, and inline through
+# _read_gpu); one that cannot say, or says 3 MiB: 0 and 1. start 2: a block given back to the allocator clears the bit at
+# once; a second later, 0 cached: set again; 20 small calls within a second ask the allocator once; after a refusal
+# (which empties the cache) the next call asks again at once (the wrapper's own refresh). start 3: the words (needed
+# 155 MiB) then the call again (32 MiB): the next call is small. start 4: two GPUs: a block given back on one leaves the
+# other's bit. start 5: no call before start 1 sent the bit (the stand-in allocators cannot say what they cache there).
+# start 6: a call sent the bit that took the CPU route for nvCOMP's start (startShort) while its allocator caches 8 MiB
+# after all: the next call within the second is sent no bit. start 7: after the give-back words (the call sent the bit),
+# the call made again is sent its mode without the bit
+sres = {}
+bits_before = dict(bits)
+creads_before = creads['n']
+def s_check(name, f):
+    try:
+        sres[name] = f()
+    except Exception as e:
+        sres[name] = {'error': f'{type(e).__name__}: {e}'[:300], 'ok': False}
+def cbind(results, lends):
+    # (a stand-in binding: results (error, needed, startShort) in turn, the last one again; lends: the lend values sent)
+    left = list(results)
+    def call(mode, ptr, nbytes, holder=None):
+        lends.append(mode)
+        err, need, cpu = left.pop(0) if len(left) > 1 else left[0]
+        r = (err, need, 0, need // 2, cpu)
+        if holder is not None:
+            holder.append(None)
+            holder.append(wr._work_may_run(err))
+            holder.append(r)
+        return r
+    return call
+def clent(dev, results, lends, nb=64 * MiB):
+    try:
+        wr._lent_call(cbind(results, lends), T(dev), 'r', nb, 0)
+        return ''
+    except Exception as e:
+        return f'{type(e).__name__}: {e}'[:200]
+def s1():
+    reset(10 * NEED)
+    got = {}
+    for dev, c in ((31, 0), (32, None), (33, 3 * MiB)):
+        cached[('torch', dev)] = c
+        lends = []
+        errs = [clent(dev, [('', 2 * MiB, False)], lends) for _ in range(3)]
+        got[str(c)] = (lends, errs)
+    # (inline: _read_gpu with a stand-in binding and tensor, as block 16)
+    saved1 = (wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of, wr._check_library_stream, wr._lend_off)
+    ilends = []
+    def ibind(*a, **k):
+        lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+        ilends.append(lend)
+        holder.append(None)
+        r = ('', 2 * MiB, 0, MiB, False)
+        holder.append(False)
+        holder.append(r)
+        return r
+    wr.pybind11_read_zarr_gpu, wr._find_nvcomp = ibind, (lambda: None)
+    wr._check_current_stream = lambda a, what: None
+    wr._stream_of = lambda a, what='out': None
+    wr._check_library_stream = lambda module, device, what: None
+    wr._lend_off = False
+    wr._lend_small.clear()
+    cached[('torch', 34)] = 0
+    try:
+        for _ in range(4):
+            rd(TT(34))
+    finally:
+        (wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of, wr._check_library_stream,
+         wr._lend_off) = saved1
+    return {'got': got, 'inline': ilends,
+            'ok': got['0'] == ([4, 5, 5], ['', '', '']) and got['None'] == ([0, 1, 1], ['', '', '']) and
+                  got[str(3 * MiB)] == ([0, 1, 1], ['', '', '']) and ilends == [4, 5, 5, 5]}
+s_check('start 1 the bit: 4 and 5 where nothing is cached, else 0 and 1', s1)
+def s2():
+    reset(10 * NEED)
+    cached[('torch', 35)] = 0
+    lends = []
+    # (the first call learns 100 MiB; the second is lent a block of it (the bit as kept), and gives it back; the third,
+    # at once: no bit; a second later: the bit again)
+    e1 = clent(35, [('', 100 * MiB, False)], lends)
+    e2 = clent(35, [('', 100 * MiB, False)], lends)
+    e3 = clent(35, [('', 100 * MiB, False)], lends)
+    time.sleep(1.05)
+    e4 = clent(35, [('', 100 * MiB, False)], lends)
+    # (20 small calls within a second: the allocator asked once)
+    cached[('torch', 36)] = 0
+    r0 = creads['n']
+    lends2 = []
+    for _ in range(20):
+        clent(36, [('', 2 * MiB, False)], lends2)
+    reads = creads['n'] - r0
+    # (a refusal empties the cache: the next call looks again at once. 6 MiB cached first: no bit; a call that learns
+    # 100 MiB; then the allocator has 10 MiB to give: refused, the cache emptied (0), and the call sent the bit)
+    reset(10 * MiB)
+    cached[('torch', 37)] = 6 * MiB
+    lends3 = []
+    e5 = clent(37, [('', 100 * MiB, False)], lends3)
+    cached[('torch', 37)] = 0
+    e6 = clent(37, [('', 100 * MiB, False)], lends3)
+    refused = [x for x in asks if not x[2]]
+    reset(10 * NEED)
+    return {'given back': (lends, [e1, e2, e3, e4]), 'small reads': (lends2[:3], reads), 'refusal': (lends3, [e5, e6], len(refused)),
+            'ok': lends == [4, 4, 0, 4] and not any((e1, e2, e3, e4)) and set(lends2[1:]) == {5} and reads == 1 and
+                  lends3 == [0, 4] and not e5 and not e6 and len(refused) >= 1}
+s_check('start 2 cleared by a give, refreshed after a second and after a refusal', s2)
+def s3():
+    reset(10 * NEED)
+    cached[('torch', 38)] = 0
+    tot0 = getattr(wr, '_lend_total', None)
+    wr._lend_total = lambda m, device: TOTAL
+    lends = []
+    try:
+        e1 = clent(38, [(SIZED + WORDS.format('zstd decompressor'), 155 * MiB, False), ('', 32 * MiB, True)], lends)
+        e2 = clent(38, [('', 32 * MiB, False)], lends)
+    finally:
+        if tot0 is not None:
+            wr._lend_total = tot0
+        else:
+            del wr._lend_total
+    return {'lends': lends, 'errors': [e1, e2], 'ok': not e1 and not e2 and len(lends) == 3 and lends[2] in (1, 5)}
+s_check('start 3 a return with the give-back words is not learnt', s3)
+def s4():
+    reset(10 * NEED)
+    cached[('torch', 39)] = 0
+    cached[('torch', 40)] = 0
+    l39, l40 = [], []
+    clent(39, [('', 2 * MiB, False)], l39)
+    clent(40, [('', 100 * MiB, False)], l40)
+    clent(40, [('', 100 * MiB, False)], l40)
+    clent(40, [('', 100 * MiB, False)], l40)
+    clent(39, [('', 2 * MiB, False)], l39)
+    return {'gpu 39': l39, 'gpu 40': l40, 'ok': l39 == [4, 5] and l40 == [4, 4, 0]}
+s_check('start 4 two GPUs: a give on one leaves the other\'s bit', s4)
+def s6():
+    reset(10 * NEED)
+    cached[('torch', 41)] = 0
+    lends = []
+    e1 = clent(41, [('', 2 * MiB, False)], lends)
+    # (the caller's own code fills the cache within the second; the next call, sent the bit as kept, takes the CPU
+    # route for nvCOMP's start)
+    cached[('torch', 41)] = 8 * MiB
+    e2 = clent(41, [('', 2 * MiB, True)], lends)
+    e3 = clent(41, [('', 2 * MiB, False)], lends)
+    return {'lends': lends, 'errors': [e1, e2, e3], 'ok': lends == [4, 5, 1] and not any((e1, e2, e3))}
+s_check('start 6 a turn to the CPU for the start looks at the caches at once', s6)
+def s7():
+    # (a call sent the bit whose return carries the give-back words: the call made again after the give-back is sent its
+    # mode without the bit, though the allocator still says it caches nothing)
+    reset(10 * NEED)
+    cached[('torch', 42)] = 0
+    tot0 = getattr(wr, '_lend_total', None)
+    wr._lend_total = lambda m, device: TOTAL
+    lends = []
+    try:
+        e1 = clent(42, [(SIZED + WORDS.format('zstd decompressor'), 155 * MiB, False), ('', 155 * MiB, False)], lends)
+    finally:
+        if tot0 is not None:
+            wr._lend_total = tot0
+        else:
+            del wr._lend_total
+    return {'lends': lends, 'errors': [e1], 'ok': not e1 and lends[:2] == [4, 0]}
+s_check('start 7 the call made again after a give-back is sent no bit', s7)
+sres['start 5 nothing before start 1 sent the bit'] = {'bits before': bits_before, 'allocators asked before': creads_before,
+                                                      'ok': bits_before['nonzero'] == 0 and bits_before['calls'] > 0}
+for k_, v_ in sres.items():
+    res[k_] = v_
 # 18. blocks kept after lost work, released once the library says the GPU is clear (stand-ins, no GPU; since L6 the
 # library's answer, aside[device], decides, not the call's memory or when it began). K1 a lent call whose binding says
 # its work may still write into out: its block kept (the budget still counts it), one entry; once that work has ended, a
@@ -6515,6 +6702,7 @@ with (cupy.cuda.Device(dev) if lib == 'cupy' else torch.cuda.device(dev)):
         res['small kinds'] = len(wr._lend_small)
         fill(need // 2)
         read('first', 'szstd', out)
+        read('second', 'szstd', out)
 res['gave back'] = sorted(str(k) for k in getattr(wr, '_lend_gave_back', ()))
 print(json.dumps(res), flush=True)
 os._exit(0)
@@ -6571,14 +6759,22 @@ os._exit(0)
                   f"+{oo('first')}, cached {cm('first')} MiB; lz4 {g('lz4')[:80]} +{oo('lz4')}; again +{oo('again')}; notes {len(notes)}; "
                   f"given back {r['gave back']}{'' if lz4_short else ' (the lz4 read began with 16 MiB or more free: the FILL missed)'}  {'OK' if ok else 'FAIL'}")
         elif mode == 'live':
-            ok = (g('first') == 'right' and host('first') and len(notes) == 1 and oo('first') == 1 and g('next') == 'right' and
-                  oo('next') == 0 and r['gave back'] == ["(0, 'zstd decompressor')"])
+            # (live tensors: PyTorch caches nothing that torch.cuda.empty_cache() would free (the free parts of its
+            # segments are not given back), so the wrapper says nothingCached and the library asks no give-back: the
+            # read on the host at once, no request made (num_ooms +0), nothing given back)
+            ok = (g('first') == 'right' and host('first') and len(notes) == 1 and oo('first') == 0 and g('next') == 'right' and
+                  oo('next') == 0 and r['gave back'] == [])
             print(f"{label}: live tensors, {r.get('free')} MiB free: first {g('first')[:160]} {'on the host' if host('first') else 'NOT on the host'}, "
                   f"num_ooms +{oo('first')}, next +{oo('next')}, notes {len(notes)}, given back {r['gave back']}  {'OK' if ok else 'FAIL'}")
         elif mode == 'small':
-            ok = r.get('small kinds', 0) >= 1 and g('first') == 'right' and nv('first') and "(0, 'zstd decompressor')" in r['gave back']
+            # (the at-ease reads found nothing cached and kept that answer for up to a second: the first read after the
+            # fill may take the CPU route on it (startShort, the wrapper then looks again at once), so that the give-back
+            # and nvCOMP come at the latest with the second, one call later)
+            ok = (r.get('small kinds', 0) >= 1 and g('first') == 'right' and g('second') == 'right' and (nv('first') or nv('second')) and
+                  "(0, 'zstd decompressor')" in r['gave back'])
             print(f"{label}: a kind small on lz4 reads ({r.get('small kinds')} small kinds), {r.get('free')} MiB free: its first zstd read "
-                  f"{g('first')[:160]} {'nvCOMP' if nv('first') else 'NOT nvCOMP'}'s, num_ooms +{oo('first')}, given back {r['gave back']}  "
+                  f"{g('first')[:160]} {'nvCOMP' if nv('first') else 'NOT nvCOMP'}'s, second {g('second')[:80]} "
+                  f"{'nvCOMP' if nv('second') else 'NOT nvCOMP'}'s, num_ooms +{oo('first')} +{oo('second')}, given back {r['gave back']}  "
                   f"{'OK' if ok else 'FAIL'}")
         else:
             ok = ('may still' in r.get('set aside', '') and g('first') == 'right' and host('first') and oo('first') == 0 and
@@ -6746,9 +6942,14 @@ def test_gpu_lend_cupy_unasked(tmp, libs):
     as with CPPZARR_GPU_LEND=0), and the give-back for nvCOMP's start asked it for the device's whole memory. Now the
     pool is not asked: its free blocks are given back by its free_all_blocks(). The process's allocator is a MemoryPool
     of the test's own that counts its free_all_blocks() calls, and the wrapper's requests of CuPy's pool (_lend_alloc)
-    are counted with whether they were given. Checked, each read: right; the run once more reached; no request of
-    CuPy's pool refused; free_all_blocks() called at least once. (The collector's runs during each read are shown, not
-    checked.) Without nvCOMP (no start to lack room for) or CuPy, skipped."""
+    are counted with whether they were given. Since C24 (the sibling library cpp-tiff's design) a pool that caches
+    nothing on that GPU makes the wrapper say so to the library (GpuZarrScratch's nothingCached), which then does the
+    call as one that lends nothing: so each level runs twice, the pool caching a freed 2 MiB block first ("cached") and
+    caching nothing ("nothing"). Checked: cached, the first read: right; the run once more reached; no request of CuPy's
+    pool refused; free_all_blocks() called at least once; its later reads (the pool emptied by then): right, no request
+    refused. Nothing cached, each read: right, no run once more, CuPy's pool not asked, free_all_blocks() not called.
+    (The collector's runs during each read are shown, not checked.) Without nvCOMP (no start to lack room for) or CuPy,
+    skipped."""
     if not sys.platform.startswith('linux') or 'cupy' not in libs or cppzarr.gpu_nvcomp_version()[0] is None:
         why = 'not Linux' if not sys.platform.startswith('linux') else 'no CuPy' if 'cupy' not in libs else 'no nvCOMP'
         print(f'a lent read into CuPy memory short of nvCOMP\'s start: CuPy\'s pool not asked where it must refuse  skipped ({why})')
@@ -6765,7 +6966,7 @@ def test_gpu_lend_cupy_unasked(tmp, libs):
 import gc, json, os, sys
 import numpy as np, cupy, cppzarr
 from cppzarr import cppzarrwrappers as wr
-path, ref, extra, n = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+path, ref, extra, n, cache = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == '1'
 MiB = 1 << 20
 class Pool(cupy.cuda.MemoryPool):
     frees = 0
@@ -6808,8 +7009,12 @@ while step >= 2 * MiB:
         step //= 2
         continue
     held.append(cupy.empty(step, cupy.uint8))
+if cache:
+    # (a block freed into the pool: it caches 2 MiB there, the device's free memory as it was)
+    x = cupy.empty(2 * MiB, cupy.uint8)
+    del x
 dev.synchronize()
-res = {'level': level, 'free': dev.mem_info[0] >> 20, 'calls': []}
+res = {'level': level, 'free': dev.mem_info[0] >> 20, 'cached': pool.free_bytes() >> 20, 'calls': []}
 for i in range(n):
     a0, f0, g0, r0 = len(asks), Pool.frees, gcs[0], len(agains)
     try:
@@ -6828,22 +7033,28 @@ os._exit(0)
     env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_STRICT', 'CPPZARR_GPU_LEND', 'CPPZARR_GPU_PROFILE')}
     good = True
     for extra in (24, 42):
-        try:
-            c = subprocess.run([sys.executable, '-c', code, path, os.path.join(tmp, 'gpu_lend_cupy_unasked.npy'), str(extra), '3'],
-                               env=env, capture_output=True, text=True, timeout=600)
-            r = json.loads(c.stdout.strip().splitlines()[-1])
-        except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
-            print(f"  start + {extra} MiB: the child failed ({type(e).__name__}): {(c.stderr[-800:] if 'c' in dir() else '')}  FAIL")
-            good = False
-            continue
-        for i, k in enumerate(r['calls']):
-            refused = [a for a in k['asks'] if not a[1]]
-            ok = k['got'] == 'right' and bool(k['again']) and not refused and k['frees'] >= 1
-            good = good and ok
-            print(f"  {r['level']} MiB ({r['free']} MiB free) read {i}: {k['got'][:200]}; run once more for {k['again']} MiB"
-                  f"{'' if k['again'] else ' (NOT REACHED: the fill missed)'}; CuPy's pool asked {k['asks']} (refused {len(refused)}); "
-                  f"free_all_blocks() {k['frees']}; collections {k['collections']}  {'OK' if ok else 'FAIL'}")
-        print(f"  given back {r['gave back']}")
+        for cache in ('1', '0'):
+            try:
+                c = subprocess.run([sys.executable, '-c', code, path, os.path.join(tmp, 'gpu_lend_cupy_unasked.npy'), str(extra), '3', cache],
+                                   env=env, capture_output=True, text=True, timeout=600)
+                r = json.loads(c.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+                print(f"  start + {extra} MiB: the child failed ({type(e).__name__}): {(c.stderr[-800:] if 'c' in dir() else '')}  FAIL")
+                good = False
+                continue
+            for i, k in enumerate(r['calls']):
+                refused = [a for a in k['asks'] if not a[1]]
+                if cache == '1' and i == 0:
+                    ok = k['got'] == 'right' and bool(k['again']) and not refused and k['frees'] >= 1 and r['cached'] >= 2
+                elif cache == '1':
+                    ok = k['got'] == 'right' and not refused
+                else:
+                    ok = k['got'] == 'right' and not k['again'] and not k['asks'] and k['frees'] == 0
+                good = good and ok
+                print(f"  {r['level']} MiB ({r['free']} MiB free, {'cached ' + str(r['cached']) + ' MiB' if cache == '1' else 'nothing cached'}) "
+                      f"read {i}: {k['got'][:200]}; run once more for {k['again']} MiB; CuPy's pool asked {k['asks']} (refused {len(refused)}); "
+                      f"free_all_blocks() {k['frees']}; collections {k['collections']}  {'OK' if ok else 'FAIL'}")
+            print(f"  given back {r['gave back']}")
     print(f"a lent read into CuPy memory short of nvCOMP's start: CuPy's pool not asked where it must refuse  {'OK' if good else 'FAIL'}")
     return good
 
