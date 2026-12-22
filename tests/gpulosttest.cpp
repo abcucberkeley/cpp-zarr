@@ -337,9 +337,24 @@ uint64_t fillTo(const uint64_t target){
     }
     return freeNow();
 }
+// The driver may count as free what no allocation gets (8 to 10 MiB on one A100, up to 3 on a TITAN V), and refuse the fill's
+// last blocks above its target. A case that needs less free than a start takes (limit) then takes that part off the driver
+// table's cuMemGetInfo until the fill is freed: the library is told what can be had
+CUresult (*realInfoF)(size_t*, size_t*) = nullptr;
+uint64_t notHad = 0;
+CUresult hadInfo(size_t* f, size_t* t){
+    const CUresult r = realInfoF(f, t);
+    if(!r) *f -= std::min<size_t>(*f, (size_t)notHad);
+    return r;
+}
+// The free memory, and what is taken off it, for a test's line
+std::string freeSaid(const uint64_t f){
+    return std::to_string(f >> 20)+" MiB free"+(notHad ? " ("+std::to_string(notHad >> 20)+" MiB more that the driver counts and no allocation gets are not told)" : std::string());
+}
 void freeFill(){
     for(const CUdeviceptr p : fillBlocks) A->cuMemFree(p);
     fillBlocks.clear();
+    if(realInfoF){ const_cast<Api*>(A)->cuMemGetInfo = realInfoF; realInfoF = nullptr; notHad = 0; }
 }
 // A read of a whole array into out, lent block (bytes; 0: none), in the calling thread (X's memory: the call makes X current)
 uint8_t startRead(const std::string &path, const std::vector<uint64_t> &sh, const CUdeviceptr out, const CUdeviceptr block,
@@ -460,6 +475,45 @@ bool haveNvcomp(){
     std::string v, w;
     return gpuZarrNvcompVersion(v, w, false);
 }
+// The filled device's free memory in 2 MiB blocks that an allocation gets, at most most bytes; what is over keep of it
+// stays allocated, as part of the fill
+uint64_t canHave(const uint64_t most, const uint64_t keep){
+    const uint64_t b = (uint64_t)2 << 20;
+    std::vector<CUdeviceptr> got;
+    CUdeviceptr p = 0;
+    while((got.size()+1)*b <= most && !A->cuMemAlloc(&p, b)) got.push_back(p);
+    while(!got.empty() && got.size()*b > keep){ fillBlocks.push_back(got.back()); got.pop_back(); }
+    for(const CUdeviceptr q : got) A->cuMemFree(q);
+    return got.size()*b;
+}
+// After a fill to target: where limit or more is still counted free, the part that no allocation gets is measured and
+// taken off (above). The free memory the library is told; limit or more when that cannot be had
+uint64_t tellHad(const uint64_t target, const uint64_t limit){
+    uint64_t f = freeNow();
+    if(f < limit) return f;
+    const uint64_t had = canHave(f, target);
+    f = freeNow();
+    if(f < limit || f <= had) return f;
+    notHad = f-had;
+    Api* w = const_cast<Api*>(A);
+    realInfoF = w->cuMemGetInfo;
+    w->cuMemGetInfo = &hadInfo;
+    std::printf("note  the fill left %s counted free, of which %s can be allocated: the library is told those\n", std::to_string(f >> 20).c_str(),
+                std::to_string(had >> 20).c_str());
+    return freeNow();
+}
+// fillTo for a case that needs target bytes that can be allocated (all but 2 MiB of them) and less than limit counted free:
+// where the driver keeps some of target back, filled again to that much more
+uint64_t fillBelow(const uint64_t target, const uint64_t limit){
+    uint64_t to = target;
+    for(int n = 0; n < 5; n++){
+        const uint64_t f = fillTo(to), had = canHave(std::min(f, target), target);
+        if(had+((uint64_t)2 << 20) >= target) break;
+        freeFill();
+        to += target-had;
+    }
+    return tellHad(target, limit);
+}
 // The driver table's cuMemGetInfo, made to report 1 GiB more than is free (so that the library tries a start that fails)
 CUresult (*realInfo)(size_t*, size_t*) = nullptr;
 CUresult moreInfo(size_t* f, size_t* t){
@@ -479,7 +533,7 @@ std::string mib(const uint64_t b){ return std::to_string(b >> 20)+" MiB"; }
 // are part of target), then allocated together and freed again; when one is refused, or they leave less free than before,
 // the fill is freed and made again, 5 times at most. why: "" or the reason it could not be done, the fill freed
 uint64_t fillSure(const uint64_t target, const std::vector<uint64_t> &sizes, std::string &why){
-    uint64_t f = 0;
+    uint64_t f = 0, to = target;
     for(int n = 1; n <= 5; n++){
         std::vector<CUdeviceptr> got;
         uint64_t held = 0;
@@ -487,7 +541,7 @@ uint64_t fillSure(const uint64_t target, const std::vector<uint64_t> &sizes, std
             CUdeviceptr p = 0;
             if(!A->cuMemAlloc(&p, b)){ got.push_back(p); held += b; }
         }
-        fillTo(target-std::min(target, held));
+        fillTo(to-std::min(to, held));
         for(const CUdeviceptr p : got) A->cuMemFree(p);
         got.clear();
         f = freeNow();
@@ -501,10 +555,15 @@ uint64_t fillSure(const uint64_t target, const std::vector<uint64_t> &sizes, std
         for(const CUdeviceptr p : got) A->cuMemFree(p);
         const uint64_t after = freeNow();
         if(!e && after >= f){ why.clear(); return f; }
+        // (where the driver keeps part of it back, that much more is left)
+        uint64_t all = 0;
+        for(const uint64_t b : sizes) all += b;
+        const uint64_t had = canHave(all, all);
         why = "fill "+std::to_string(n)+" left "+mib(f)+" free by the driver's count, of which "+std::to_string(got.size())+" of "+
               std::to_string(sizes.size())+" blocks could be allocated (CUDA error "+std::to_string(e)+"), "+mib(after)+" free after them";
         std::printf("note  %s: filled again\n", why.c_str());
         freeFill();
+        to += all-had;
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     return f;
@@ -736,16 +795,16 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
     else if(name == "N3"){
         const struct { const char* kind; int codec; } ks[] = {{"lz4", LZ4}, {"zlib", Deflate}, {"gzip", Gzip}};
         for(const auto &k : ks){
-            const uint64_t f = fillTo(6*mbB);
+            const uint64_t f = fillBelow(6*mbB, need16);
             r = startRead(startPath(dir, k.kind), sBig, out, block, blockBytes, err);
             check(r && asksBack(err, nvPartName(k.codec, true)) && decState(k.codec) == NvNotUsed,
                   tag+": the first "+k.kind+" read lent a block gets the give-back words: ..."+err.substr(err.size() > 160 ? err.size()-160 : 0));
             r = startRead(startPath(dir, k.kind), sBig, out, block, blockBytes, err);
             // (gzip's chunks can also be zlib streams: the gzip codec's are gzip streams here)
             if(!strict) check(!r && holdsX(out, vBig) && decState(k.codec) == NvNotUsed && reason().find(shortWords) != std::string::npos,
-                              tag+": the first "+k.kind+" read with "+mib(f)+" free is right, decoded on the host"+(r ? ": "+err.substr(0, 120) : std::string()));
+                              tag+": the first "+k.kind+" read with "+freeSaid(f)+" is right, decoded on the host"+(r ? ": "+err.substr(0, 120) : std::string()));
             else check(r && err.find(strictWords) != std::string::npos && err.find(shortWords) != std::string::npos,
-                       tag+": the first "+k.kind+" read with "+mib(f)+" free fails with the strict text: "+err.substr(0, 120));
+                       tag+": the first "+k.kind+" read with "+freeSaid(f)+" fails with the strict text: "+err.substr(0, 120));
             r = again(startPath(dir, k.kind), sBig, out, block);
             check(!r && holdsX(out, vBig) && decState(k.codec) == NvStarted, tag+": "+k.kind+", the fill freed: right, decoded by nvCOMP"+
                   (r ? ": "+err.substr(0, 120) : std::string()));
@@ -755,15 +814,15 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         const struct { const char* cname; int codec; } ks[] = {{"zstd", Zstd}, {"lz4", LZ4}};
         for(const auto &k : ks){
             const std::string wp = dir+"/st_w_"+k.cname+(strict ? "_s" : "")+".zarr";
-            const uint64_t f = fillTo(6*mbB);
+            const uint64_t f = fillBelow(6*mbB, need16);
             r = startWrite(wp, k.cname, sBig, src, block, blockBytes, err);
             check(r && asksBack(err, nvPartName(k.codec, false), "write") && compState(k.codec) == NvNotUsed,
                   tag+": the first "+k.cname+" write lent a block gets the give-back words: ..."+err.substr(err.size() > 160 ? err.size()-160 : 0));
             r = startWrite(wp, k.cname, sBig, src, block, blockBytes, err);
             if(!strict) check(!r && cpuReadsAs(wp, sBig, vBig) && compState(k.codec) == NvNotUsed && reason().find(shortWords) != std::string::npos,
-                              tag+": the first "+k.cname+" write with "+mib(f)+" free is written through host memory, right"+(r ? ": "+err.substr(0, 120) : std::string()));
+                              tag+": the first "+k.cname+" write with "+freeSaid(f)+" is written through host memory, right"+(r ? ": "+err.substr(0, 120) : std::string()));
             else check(r && err.find(strictWords) != std::string::npos && err.find("would be compressed on the CPU") != std::string::npos,
-                       tag+": the first "+k.cname+" write with "+mib(f)+" free fails with the strict text: "+err.substr(0, 120));
+                       tag+": the first "+k.cname+" write with "+freeSaid(f)+" fails with the strict text: "+err.substr(0, 120));
             freeFill();
             std::this_thread::sleep_for(std::chrono::milliseconds(1100));
             r = startWrite(wp, k.cname, sBig, src, block, blockBytes, err);
@@ -1011,8 +1070,12 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         const std::vector<uint16_t> want(vBig.begin(), vBig.begin()+128*128*128);
         const std::string wo = dir+"/st_k_o.zarr", wp = dir+"/st_k_p.zarr";
         for(const bool write : {true, false}){
-            // (the slots' buffers there, of a larger write and read with the other codec)
-            const bool warm = !startWrite(wo, other, sBig, src, 0, 0, err) && !startRead(wo, sBig, out, 0, 0, err);
+            // (the slots' buffers there, of a larger write and read with the other codec. Before zstd's write, whose one
+            // chunk takes 287 MiB of buffers on a TITAN V and 650 on an A100, a write of the 512^3 array: the 256^3 one
+            // keeps 177, and the call would rightly fail for want of its buffers)
+            const bool wide = write && codec == Zstd;
+            const bool warm = (!wide || (!startRead(startPath(dir, "none"), sNone, outN, 0, 0, err) && !startWrite(wo, other, sNone, outN, 0, 0, err))) &&
+                              !startWrite(wo, other, sBig, src, 0, 0, err) && !startRead(wo, sBig, out, 0, 0, err);
             auto call = [&](){
                 if(write) return startWrite(wp, cname, sh, src, 0, 0, err);
                 return startRead(wp, sh, out, 0, 0, err);
@@ -1021,13 +1084,16 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
             auto state = [&](){ return write ? compState(codec) : decState(codec); };
             const std::vector<uint16_t> none(want.size(), 0);
             if(!write) toDevice(SX, out, none.data(), none.size()*2);
-            const uint64_t f = fillTo(0);
+            const uint64_t kept = slotBytes(context(A, SX));
+            // (a real driver still counts some, 1.6 MiB on a TITAN V, that no allocation gets: not told, so that the library
+            // hears 0)
+            const uint64_t counted = fillTo(0), f = tellHad(0, 1);
             r = call();
             const int st = state();
             // (the call lets the slots' buffers go for the start: nvCOMP then has its room, or the CPU does the work)
             const bool first = r ? strict && err.find(strictWords) != std::string::npos : right();
             const std::string what = std::string("a first ")+cname+(write ? " write" : " read");
-            check(warm && first && st != NvCannotStart, tag+": "+what+" with all the free memory taken (the driver says "+std::to_string(f)+" bytes free) "+
+            check(warm && first && st != NvCannotStart, tag+": "+what+" with all the free memory taken ("+std::to_string(f)+" bytes free told, "+std::to_string(counted)+" counted by the driver; the slots keep "+mib(kept)+") "+
                   (r ? "fails" : "is right")+", nvCOMP's part not marked as one that cannot start (state "+std::to_string(st)+")"+
                   (warm ? "" : " (NOT WARM)")+(r ? ": "+err.substr(0, 200) : first ? "" : ": WRONG"));
             freeFill();
@@ -1121,9 +1187,9 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         ckd(A->cuStreamSynchronize(hog), "cuStreamSynchronize (hog)");
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
-        const uint64_t f2 = fillTo(6*mbB);
+        const uint64_t f2 = fillBelow(6*mbB, need16);
         r = startRead(startPath(dir, "lz4"), sBig, out, block, blockBytes, err);
-        check(r && asksBack(err, "lz4 decompressor"), tag+": once that work has ended, a first lz4 read in X lent a block with "+mib(f2)+" free gets "
+        check(r && asksBack(err, "lz4 decompressor"), tag+": once that work has ended, a first lz4 read in X lent a block with "+freeSaid(f2)+" gets "
               "the words: ..."+err.substr(err.size() > 120 ? err.size()-120 : 0));
         freeFill();
     }
@@ -1313,18 +1379,19 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         toDevice(SX, srcX, v1.data(), b1);
         ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
         if(ry || !bufs){ check(false, tag+": the measuring write failed: "+ey.substr(0, 120)); return 1; }
-        const uint64_t f = fillTo(bufs+8*mbB);
+        // (5 MiB more, though under bufs and the start's 16 together, are room enough for both: seen on a stand-in driver)
+        const uint64_t f = fillBelow(bufs+8*mbB, bufs+10*mbB);
         if(scratched){
             r = write1(wx, srcX, err);
-            check(r && asksBack(err, "lz4 compressor", "write") && compState(LZ4) == NvNotUsed, tag+": with a scratch kept, "+mib(f)+" free: the "
+            check(r && asksBack(err, "lz4 compressor", "write") && compState(LZ4) == NvNotUsed, tag+": with a scratch kept, "+freeSaid(f)+": the "
                   "give-back words: ..."+err.substr(err.size() > 120 ? err.size()-120 : 0));
         }
         r = write1(wx, srcX, err);
         if(!strict) check(!r && cpuReadsAs(wx, s1, v1) && compState(LZ4) == NvNotUsed && reason().find(shortWords) != std::string::npos,
-                          tag+": a first lz4 write lent nothing, of one chunk, with "+mib(f)+" free (its buffers "+mib(bufs)+") goes through host "
+                          tag+": a first lz4 write lent nothing, of one chunk, with "+freeSaid(f)+" (its buffers "+mib(bufs)+") goes through host "
                           "memory, right"+(r ? ": "+err.substr(0, 160) : ": "+reason().substr(0, 100)));
         else check(r && err.find(strictWords) != std::string::npos && err.find("would be compressed on the CPU") != std::string::npos,
-                   tag+": the same write with "+mib(f)+" free fails with the strict text: "+err.substr(0, 160));
+                   tag+": the same write with "+freeSaid(f)+" fails with the strict text: "+err.substr(0, 160));
         freeFill();
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
         r = write1(wx, srcX, err);
@@ -1366,14 +1433,15 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         // (the host route's smallest part, one chunk of 4 MiB and its other buffers, needs about 7 MiB: 8 can be had, or
         // the case fails with why not)
         std::string why;
-        const uint64_t f = fillSure(11*mbB, {4*mbB, 2*mbB, 2*mbB}, why);
-        check(why.empty() && f < 16*mbB, tag+": the device filled to "+mib(f)+" free, of which 8 MiB can be allocated"+(why.empty() ? "" : ": "+why));
+        uint64_t f = fillSure(11*mbB, {4*mbB, 2*mbB, 2*mbB}, why);
+        if(why.empty()) f = tellHad(11*mbB, need16);
+        check(why.empty() && f < 16*mbB, tag+": the device filled to "+freeSaid(f)+", of which 8 MiB can be allocated"+(why.empty() ? "" : ": "+why));
         if(why.empty()){
             uint64_t needed = 0;
             bool cpu = false;
             r = startWriteNC(wp, "zstd", sBig, src, true, err, &needed, &cpu);
             if(!strict) check(!r && cpuReadsAs(wp, sBig, vBig) && compState(Zstd) == NvNotUsed && !anyWords(err) && cpu,
-                              tag+": a first zstd write with nothingCached, no block, "+mib(f)+" free: one call, through host memory, right, needed "+
+                              tag+": a first zstd write with nothingCached, no block, "+freeSaid(f)+": one call, through host memory, right, needed "+
                               mib(needed)+", startShort "+std::to_string(cpu)+(r ? ": "+err.substr(0, 160) : std::string()));
             else check(r && err.find(strictWords) != std::string::npos && !anyWords(err), tag+": the same write fails with the strict text, no words: "+
                        err.substr(0, 160));
@@ -1423,7 +1491,6 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         freeFill();
     }
     else{ std::printf("FAIL  no start case %s\n", name.c_str()); return 1; }
-    (void)need16;
     return failures ? 1 : 0;
 }
 // Each start case in a process of its own, 300 s at most: their lines, counted
