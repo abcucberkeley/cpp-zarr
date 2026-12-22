@@ -11,9 +11,9 @@
 //   G1-G5 least, the smallest block worth lending (G5: G1 to G4 for a read): G1 a one-part write (one chunk read) with
 //      no block: least equals needed; G2 a write in 4 parts of 16 MB (the read in parts of 8 MB) at ease: least < needed
 //      <= 2 least - 8 KiB; G3 the same lent a block of exactly least with a quarter of a part free beside it: right, the
-//      block used, no GPU allocation; G4 no block with 0.85 of least free, or halfway to a one-chunk part's need when that
-//      is more (its first part cut): least within 5% of G2's. Without nvCOMP a write's slabs are one planned set: least
-//      is needed in G2, and in G4 the slabs are halved
+//      block used, no GPU allocation; G4 no block with 0.85 of least free, or an eighth of the way from least to a
+//      one-chunk part's need when that is more (its first part cut): least within 5% of G2's. Without nvCOMP a write's
+//      slabs are one planned set: least is needed in G2, and in G4 the slabs are halved
 //   L4 keep true with no block: the slots keep what a call with no scratch keeps
 //   L5 a small keep-true read, a lent read, the small read again: the slots' buffers as they were, and the second small
 //      read allocates nothing
@@ -689,8 +689,9 @@ int main(int argc, char** argv){
             }
             // G4: no block, the device filled below one part, so that its first part is cut: least is still the planned
             // part's (within 5% of G2's: its first part's, where G2's is the most of all its parts), not the cut one's. The
-            // level: 0.85 of least, or halfway between least and the need of a part of one chunk when that is more (a write
-            // with nvCOMP: its zstd compressor's work memory makes a one-chunk part need most of a 32-chunk one's)
+            // level: 0.85 of least, or an eighth of the way from least down to the need of a part of one chunk when that is
+            // more (a write with nvCOMP: its zstd compressor's work memory makes a one-chunk part need most of a 32-chunk
+            // one's)
             {
                 // (a write without nvCOMP: its slabs, halved when short, which are not planned and do not count)
                 uint64_t one = slabs ? 0 : g1.least;
@@ -701,7 +702,9 @@ int main(int argc, char** argv){
                     if(!write(&g0, err)) one = g0.least;
                     setEnv("CPPZARR_GPU_WRITE_PART_MB", "16");
                 }
-                const uint64_t level = std::max<uint64_t>(g2.least*85/100, (one+g2.least)/2);
+                // (an eighth of the way below least, not halfway: on an A100 a write's one-chunk part took up to 32 MiB
+                // more than its own figure in every other process (halfway left 28 MiB: 5 of 10 runs short by 4 MiB))
+                const uint64_t level = std::max<uint64_t>(g2.least*85/100, g2.least-(g2.least-std::min(one, g2.least))/8);
                 gpuReleaseBuffers();
                 std::vector<CUdeviceptr> fill = fillTo(level);
                 const int64_t f0 = freeMem();
