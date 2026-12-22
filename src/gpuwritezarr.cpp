@@ -648,7 +648,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         dropMine(0);
         dropMine(1);
         // (after a failure for want of GPU memory, with the idle slots' GPU buffers when they are freed now)
-        if(cx && tookSlots) freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, noMemory && lostWhy.empty());
+        if(cx && tookSlots) freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, noMemory && lostWhy.empty(), &ctxCall);
         report();
         if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
         if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }

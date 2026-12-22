@@ -716,6 +716,32 @@ static inline void keepLater(Ctx &c, std::vector<uint64_t> &dev, std::vector<uin
     moveAll(dev, c.laterDev);
     moveAll(host, c.laterHost);
 }
+namespace {
+// A GPU read or write counted as under way in its context (Ctx's inFlight), from enter to its end: counted out by its
+// end-of-call freeOrKeep (under c's lock, once its buffers are in c's lists or freed), else as it returns. Order at a
+// call's entry: its context made current, its stream checked, context() (which fails while set-aside work may run in
+// that context), the context's entry gate (roomGate; after a wait there the context is looked up again, as it may have
+// been reset), then enter, before the call takes a slot or queues any work in it. Counting after context() is safe: a
+// free in c is decided under c's lock (freeOrKeep), and a call has GPU work in c only once it has taken a slot, under
+// that lock: a call counted before the freer's test is seen, and one counted after it waits for a slot until the frees
+// are done.
+struct CtxCall {
+    Ctx* c = nullptr;
+    CtxCall(){}
+    CtxCall(const CtxCall&) = delete;
+    CtxCall& operator=(const CtxCall&) = delete;
+    void enter(Ctx &cx){
+        c = &cx;
+        c->inFlight++;
+    }
+    // (counted out now, once: at its end-of-call freeOrKeep in c, under c's lock)
+    void out(const Ctx &cx){
+        if(c == &cx){ c->inFlight--; c = nullptr; }
+    }
+    ~CtxCall(){ if(c) c->inFlight--; }
+};
+}  // namespace
+
 // Whether freeOrKeep would free now in context c: no slot of c is set aside, c is not marked "cannot tell" (work may run
 // there that no slot can be asked about: a free would wait for it, see Ctx's cannotTell), and no other call is under way
 // in c (calls that wait for the others' end for want of GPU memory do not count: see RoomTurn; calls in other contexts do
@@ -747,8 +773,22 @@ static inline bool freesNow(const Api*, const Ctx &c){
 // others' end for want of GPU memory (Ctx's waiting: see RoomTurn) do not count as under way: they have no GPU
 // work queued, and the GPU buffers of their slots are in c's list, freed here with the rest. Returns whether the
 // frees were made now.
+// ending: the call's CtxCall at its end-of-call freeOrKeep: the call is counted out under c's lock, when it keeps once
+// its buffers are in c's lists, when it frees once the frees are done, so that of calls ending together exactly one of
+// the last frees what they all kept (the decision counts the deciding call itself, <= 1: a call that decided before it,
+// and kept, is out by then), and a call waiting for its turn for want of GPU memory has it only once the memory is
+// back; without it two calls ending together could each see the other still under way and both keep (the sibling
+// library cpp-tiff's rule too). The call lets c's lock go only as it returns, after it is counted out: a call waiting
+// for its turn that then sees itself alone takes and lets go c's lock before it goes on (RoomTurn), so that its own
+// freeOrKeep does not find the lock still held and keep. When c's lock is busy (the try below), the call waits for it,
+// also with nothing of its own to give back, and frees there when it is then the last (decided as above, the call still
+// counted), under c's lock without the contexts' lock, as below.
 static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
-                              void (*more)(void*, std::vector<uint64_t>&) = nullptr, void* arg = nullptr, const bool idle = false){
+                              void (*more)(void*, std::vector<uint64_t>&) = nullptr, void* arg = nullptr, const bool idle = false,
+                              CtxCall* ending = nullptr){
+    // (self: whether the deciding call is still counted under way: a call already counted out that comes here again,
+    // after an exception past its end-of-call freeOrKeep, decides as one not under way)
+    const int self = ending && ending->c != &c ? 0 : 1;
     // (ctxMutex taken by hand and let go before the frees; c's lock held to the end)
     struct Held {
         std::mutex &m;
@@ -761,13 +801,24 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
     if(!gc.owns_lock()){
         ctxHeld.held = false;
         a->ctxMutex.unlock();
-        if(dev.empty() && host.empty()) return false;
+        if(dev.empty() && host.empty() && !ending) return false;
         gc.lock();
         keepLater(c, dev, host);
-        return false;
+        if(!ending) return false;
+        if(setAsideIn(c) || c.cannotTell.load() || c.inFlight.load()-c.waiting.load() > self){ ending->out(c); return false; }
+        moveAll(c.laterDev, dev);
+        moveAll(c.laterHost, host);
+        for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
+        for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
+        dev.clear();
+        host.clear();
+        ending->out(c);
+        return true;
     }
-    if(!freesNow(a, c)){
+    // (freesNow's test, with the deciding call counted as it is: see self)
+    if(setAsideIn(c) || c.cannotTell.load() || c.inFlight.load()-c.waiting.load() > self){
         keepLater(c, dev, host);
+        if(ending) ending->out(c);
         return false;
     }
     moveAll(c.laterDev, dev);
@@ -783,6 +834,9 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
     dev.clear();
     host.clear();
+    // (counted out once the frees are done, c's lock still held: a call that waits for its turn for want of GPU memory
+    // (RoomTurn), which goes by the calls counted, has it only once this memory is back)
+    if(ending) ending->out(c);
     return true;
 }
 
@@ -1104,10 +1158,13 @@ static inline bool lentMemoryOk(const Api* a, const void* base, const uint64_t b
 // gate up (Ctx's roomWanted): calls that start meanwhile in that context wait before they count as under way
 // (roomGate), so that the calls under way end and it sees itself alone, which calls started back to back in other
 // threads kept it from through 1.9.0, and so that they do not take the memory freed for it first. After its turn it
-// plans its remaining parts at their planned size again (the parts cut down before the wait would keep it slow).
-// The turn, the gate and freesNow are kept per context, together (a gate of one scope and a turn of another would let a
-// waiter starve behind another context's calls): a free waits for the GPU work of its own context alone (see Ctx's
-// inFlight), so calls in other contexts, on its GPU or others, go on.
+// plans its remaining parts at their planned size again (the parts cut down before the wait would keep it slow). Once
+// it is alone by the count, the call takes its context's lock and lets it go before it goes on: a call that ends is
+// counted out under that lock and lets it go only as it returns (freeOrKeep's ending), so that without it the waiter's
+// freeOrKeep, which only tries the lock, could find it still held and keep instead of freeing (the sibling library
+// cpp-tiff's rule too). The turn, the gate and freesNow are kept per context, together (a gate of one scope and a turn
+// of another would let a waiter starve behind another context's calls): a free waits for the GPU work of its own
+// context alone (see Ctx's inFlight), so calls in other contexts, on its GPU or others, go on.
 namespace {
 struct RoomTurn {
     const Api* a;
@@ -1154,6 +1211,11 @@ struct RoomTurn {
             if(late()) return lower();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        // (and c's lock taken and let go once: a call ending in c is counted out under that lock (freeOrKeep's ending)
+        // and lets it go only as it returns, so that the count may say this call is alone while the lock is still held;
+        // the freeOrKeep that follows, which only tries the lock, would then keep rather than free. No holder of c's
+        // lock waits for the turn, and no caller of wait holds c's lock or the contexts' lock)
+        { std::lock_guard<std::mutex> g(c->m); }
         return true;
     }
 };
@@ -1177,24 +1239,6 @@ static inline double gateSeconds(const double own, const double dflt){
     return own > 0 ? own : dflt;
 }
 
-// A GPU read or write counted as under way in its context (Ctx's inFlight), from enter to its end. Order at a call's
-// entry: its context made current, its stream checked, context() (which fails while set-aside work may run in that
-// context),
-// the context's entry gate (roomGate; after a wait there the context is looked up again, as it may have been reset),
-// then enter, before the call takes a slot or queues any work in it. Counting after context() is safe: a free in c is
-// decided under c's lock (freeOrKeep), and a call has GPU work in c only once it has taken a slot, under that lock: a
-// call counted before the freer's test is seen, and one counted after it waits for a slot until the frees are done.
-struct CtxCall {
-    Ctx* c = nullptr;
-    CtxCall(){}
-    CtxCall(const CtxCall&) = delete;
-    CtxCall& operator=(const CtxCall&) = delete;
-    void enter(Ctx &cx){
-        c = &cx;
-        c->inFlight++;
-    }
-    ~CtxCall(){ if(c) c->inFlight--; }
-};
 }  // namespace
 
 // Where the work of a slot set aside may still run, asked of each valid context with one as context() asks of its own

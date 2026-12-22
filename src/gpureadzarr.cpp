@@ -1228,7 +1228,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // slot of the context is set aside, and freeOrKeep keeps them in the context's list until no slot is)
         dropMine(nullptr);
         // (after a failure for want of GPU memory, with the idle slots' GPU buffers when they are freed now)
-        if(cx && tookSlot) freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, noMemory && lostWhy.empty());
+        if(cx && tookSlot) freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, noMemory && lostWhy.empty(), &ctxCall);
         report();
         if(pushed){ CUcontext c; a->cuCtxPopCurrent(&c); }
     };
@@ -2287,7 +2287,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // a new one, each read.
         // (and the buffers the read made for itself alone)
         dropMine(nullptr);
-        if(tookSlot) freeOrKeep(a, *cx, laterDev, laterHost, hostRoute || (nvAsked && !nvHave) ? trimSlots : nullptr, cx);
+        if(tookSlot) freeOrKeep(a, *cx, laterDev, laterHost, hostRoute || (nvAsked && !nvHave) ? trimSlots : nullptr, cx, false, &ctxCall);
         report();
         if(prof){
             uint64_t outBytes = 0;

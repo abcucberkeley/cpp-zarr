@@ -93,6 +93,15 @@
 //   U3 U2 200 times: the live allocations, the call's lists and the context's unchanged from round to round
 //   U4 U2 beside another call (under way 2), the second buffer an old 1 MiB one: not freed; the old buffer in the
 //      context's list once, also after 200 rounds
+// And the end of calls:
+//   K1 two calls in one context ending together, each counted out at its end-of-call freeOrKeep: the first keeps its
+//      buffers, the later frees both sets (through the commit before, both kept theirs in the context's list)
+//   K2 a call waiting for its turn gets it only once the ending call's frees (slow, 150 ms each) are done
+//   K3 a call counted out that comes to freeOrKeep again while another is under way keeps
+//   K4 the busy-lock branch: two ending calls each wait for c's lock; the first keeps, the later frees both sets
+//   K5 a call waiting for its turn while the ending call is counted out but still holds c's lock: the turn comes only
+//      once that lock is let go, and the waiter's freeOrKeep (idle) then frees the idle slot's GPU buffer (through the
+//      commit before, the turn came at once, the freeOrKeep found the lock held and kept)
 // And what a call lent GPU memory reports as the smallest block worth lending it (GpuZarrScratch's least):
 //   B1 Lent's part: the most one part wanted at its planned size, with 8 KiB for the alignment; a part cut for want of
 //      GPU memory does not count (a call that ran only cut parts reports 0); at most needed; a block of that size at an
@@ -143,6 +152,9 @@ unsigned long long nextId = 1;
 std::set<CUstream> busy;
 struct Freed { uint64_t p; CUcontext ctx; bool host; };
 std::vector<Freed> freed;
+// (K2: how long each cuMemFree takes, ms; how many frees were made, read from another thread)
+std::atomic<int> slowFreeMs{0};
+std::atomic<size_t> freedN{0};
 size_t freeBytes = (size_t)1 << 30;
 const CUcontext A = (CUcontext)(uintptr_t)0xA000, B = (CUcontext)(uintptr_t)0xB000, C = (CUcontext)(uintptr_t)0xC000;
 // (each context's stand-in device, 0 when not listed; and the driver calls the D cases count)
@@ -178,8 +190,12 @@ Api& table(){
         *static_cast<unsigned long long*>(out) = it->second;
         return 0;
     };
-    t.cuMemFree = +[](CUdeviceptr p) -> CUresult { freed.push_back({(uint64_t)p, current, false}); ids.erase(p); return 0; };
-    t.cuMemFreeHost = +[](void* p) -> CUresult { freed.push_back({(uint64_t)(uintptr_t)p, current, true}); return 0; };
+    t.cuMemFree = +[](CUdeviceptr p) -> CUresult {
+        // (K2: each free made slow, as a free waits for the context's GPU work)
+        if(const int ms = slowFreeMs.load()) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        freed.push_back({(uint64_t)p, current, false}); ids.erase(p); freedN++; return 0;
+    };
+    t.cuMemFreeHost = +[](void* p) -> CUresult { freed.push_back({(uint64_t)(uintptr_t)p, current, true}); freedN++; return 0; };
     t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = freeBytes; *tot = (size_t)80 << 30; return 0; };
     t.cuStreamQuery = +[](CUstream s) -> CUresult { driverCalls++; return busy.count(s) ? 600 : 0; };
     return t;
@@ -204,6 +220,13 @@ Slot& idleSlot(Ctx &c){
     std::lock_guard<std::mutex> g(c.m);
     s.busy = false;
     return s;
+}
+// (K1: a call's end-of-call freeOrKeep, given its CtxCall where the library takes it, else as through the commit
+// before: the same test for both)
+template<typename E> auto fokEnd(const Api* a, Ctx &c, std::vector<uint64_t> &d, std::vector<uint64_t> &h, E* e, int)
+    -> decltype(freeOrKeep(a, c, d, h, nullptr, nullptr, false, e)){ return freeOrKeep(a, c, d, h, nullptr, nullptr, false, e); }
+template<typename E> bool fokEnd(const Api* a, Ctx &c, std::vector<uint64_t> &d, std::vector<uint64_t> &h, E*, long){
+    return freeOrKeep(a, c, d, h);
 }
 std::string thrown(const Api* a, const CUcontext c, Ctx** got = nullptr){
     current = c;
@@ -1353,6 +1376,196 @@ int main(){
         check(one && two && cut && none && fits && tooSmall && l.part <= l.needed,
               "B1 a lent call's least: one planned part with the alignment's room ("+std::to_string(l.part >> 20)+" MiB of "+
               std::to_string(l.needed >> 20)+" needed), cut parts not counted, a block of that size holds the part");
+    }
+    // K1: two calls in one context ending together (both counted under way, each at its end-of-call freeOrKeep, then
+    // both returning): of the two, the later frees both calls' buffers. Through the commit before, each saw the other
+    // still under way (counted until it returned) and both kept theirs in the context's list
+    {
+        Ctx* pk = nullptr;
+        const std::string ek = thrown(a, C, &pk);
+        if(pk){
+            Ctx &ck = *pk;
+            {
+                std::lock_guard<std::mutex> g(ck.m);
+                ck.laterDev.clear();
+                ck.laterHost.clear();
+            }
+            const bool clear = !setAsideIn(ck) && !ck.cannotTell.load() && ck.inFlight.load() == 0;
+            freed.clear();
+            std::vector<uint64_t> d1{0xC1C1}, h1{0xC2C2}, d2{0xC3C3}, h2;
+            bool r1 = false, r2 = false;
+            {
+                CtxCall one, two;
+                one.enter(ck);
+                two.enter(ck);
+                r1 = fokEnd(a, ck, d1, h1, &one, 0);
+                r2 = fokEnd(a, ck, d2, h2, &two, 0);
+            }
+            const bool both = wasFreed(0xC1C1, C) && wasFreed(0xC2C2, C) && wasFreed(0xC3C3, C);
+            const size_t left = ck.laterDev.size()+ck.laterHost.size();
+            check(clear && !r1 && r2 && both && left == 0 && ck.inFlight.load() == 0,
+                  "K1 two calls ending together in one context: the first keeps, the later frees both calls' buffers ("+
+                  std::string(r1 ? "first freed" : "first kept")+", "+(r2 ? "later freed" : "later kept")+"; "+std::to_string(left)+
+                  " left in the context's lists, "+std::to_string(ck.inFlight.load())+" under way after)");
+        }
+        else check(false, "K1 context C: "+ek.substr(0, 80));
+    }
+    // K2: a call short of GPU memory waiting for its turn (RoomTurn) while the call it waits for ends and frees (150 ms a
+    // buffer, the waiter's in the context's list among them): its turn comes only once those frees are done, as when the
+    // ending call was counted to its return. With the first form of the change, which counted a freeing call out before
+    // its frees, the turn came with none of them made, and the waiter, its memory not back, failed
+    // K3: a call counted out at its end-of-call freeOrKeep that comes to freeOrKeep again (after an exception past it)
+    // while another call is under way: it keeps; the other call then ends and frees (with the first form: it freed, the
+    // other call's GPU work still under way)
+    // K4: the busy-lock branch (c's lock held by another thread 200 ms): the first of two ending calls waits for the
+    // lock and keeps, the later waits and frees both sets; nothing left counted
+    {
+        Ctx* pk = nullptr;
+        thrown(a, C, &pk);
+        if(pk){
+            Ctx &ck = *pk;
+            auto clearLists = [&](){ std::lock_guard<std::mutex> g(ck.m); ck.laterDev.clear(); ck.laterHost.clear(); };
+            // K2
+            clearLists();
+            {
+                std::lock_guard<std::mutex> g(ck.m);
+                ck.laterDev.push_back(0xC5C5);
+            }
+            freed.clear();
+            freedN = 0;
+            bool r = false;
+            std::atomic<long> freedAtTurn{-1};
+            std::atomic<bool> turned{false};
+            {
+                CtxCall w, o;
+                w.enter(ck);
+                o.enter(ck);
+                std::thread wt([&]{
+                    RoomTurn turn(a);
+                    const bool got = turn.wait(ck, 5.0);
+                    freedAtTurn = (long)freedN.load();
+                    turned = got;
+                });
+                while(ck.waiting.load() < 1) std::this_thread::yield();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                slowFreeMs = 150;
+                std::vector<uint64_t> dO{0xC6C6}, hO;
+                r = fokEnd(a, ck, dO, hO, &o, 0);
+                slowFreeMs = 0;
+                wt.join();
+            }
+            check(r && turned.load() && freedAtTurn.load() == 2,
+                  "K2 a call waiting for its turn gets it only once the ending call's frees are done ("+std::string(r ? "freed" : "kept")+"; turn "+
+                  (turned.load() ? "had" : "not had")+" with "+std::to_string(freedAtTurn.load())+" of 2 buffers freed)");
+            // K3
+            clearLists();
+            freed.clear();
+            {
+                CtxCall one, two;
+                one.enter(ck);
+                two.enter(ck);
+                std::vector<uint64_t> d1{0xC7C7}, h1, d2{0xC8C8}, h2, e1, eh1;
+                const bool r1 = fokEnd(a, ck, d1, h1, &one, 0);
+                const int after = ck.inFlight.load();
+                const bool again = fokEnd(a, ck, e1, eh1, &one, 0);
+                const bool early = wasFreed(0xC7C7, C);
+                const bool r2 = fokEnd(a, ck, d2, h2, &two, 0);
+                check(!r1 && after == 1 && !again && !early && r2 && wasFreed(0xC7C7, C) && wasFreed(0xC8C8, C),
+                      "K3 a call counted out that comes to freeOrKeep again while another is under way keeps; the other then frees both (first "+
+                      std::string(r1 ? "freed" : "kept")+", "+std::to_string(after)+" under way after it; again: "+(again ? "FREED" : "kept")+
+                      "; the other: "+(r2 ? "freed" : "kept")+")");
+            }
+            // K4
+            clearLists();
+            freed.clear();
+            {
+                CtxCall one, two;
+                one.enter(ck);
+                two.enter(ck);
+                std::vector<uint64_t> d1{0xC9C9}, h1{0xCACA}, d2{0xCBCB}, h2;
+                auto busyThen = [&](const std::function<bool()> &f, bool &res, bool &waited){
+                    std::atomic<bool> holding{false};
+                    std::thread th([&]{
+                        std::lock_guard<std::mutex> g(ck.m);
+                        holding = true;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    });
+                    while(!holding.load()) std::this_thread::yield();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    res = f();
+                    waited = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > 0.1;
+                    th.join();
+                };
+                bool r1 = true, w1 = false, r2 = false, w2 = false;
+                busyThen([&]{ return fokEnd(a, ck, d1, h1, &one, 0); }, r1, w1);
+                const size_t kept1 = ck.laterDev.size()+ck.laterHost.size();
+                const int in1 = ck.inFlight.load();
+                busyThen([&]{ return fokEnd(a, ck, d2, h2, &two, 0); }, r2, w2);
+                const bool all = wasFreed(0xC9C9, C) && wasFreed(0xCACA, C) && wasFreed(0xCBCB, C);
+                const size_t left = ck.laterDev.size()+ck.laterHost.size();
+                check(!r1 && w1 && kept1 == 2 && in1 == 1 && r2 && w2 && all && left == 0 && ck.inFlight.load() == 0,
+                      "K4 the busy-lock branch: the first waits and keeps ("+std::to_string(kept1)+" kept, "+std::to_string(in1)+" under way), the later "
+                      "waits and frees both sets ("+(r2 ? "freed" : "kept")+", "+std::to_string(left)+" left, "+std::to_string(ck.inFlight.load())+
+                      " under way)");
+            }
+        }
+        else check(false, "K2-K4 context C");
+    }
+    // K5: a call waiting for its turn (RoomTurn) in a context with an idle slot holding a GPU buffer; the call it waits
+    // for ends: counted out under c's lock (as freeOrKeep's ending does), which it lets go only as it returns, here 50
+    // ms later. The waiter, alone by the count from the count-out on, calls freeOrKeep(idle) after its turn, as a write
+    // short of memory for nvCOMP's start does: it must get its turn only once c's lock is free, and then free the idle
+    // slot's buffer. Through the commit before, the turn came while the lock was still held, freeOrKeep's try of it
+    // failed and it returned false with nothing freed
+    {
+        Ctx* pk = nullptr;
+        thrown(a, C, &pk);
+        if(pk){
+            Ctx &ck = *pk;
+            {
+                std::lock_guard<std::mutex> g(ck.m);
+                ck.laterDev.clear();
+                ck.laterHost.clear();
+            }
+            const int before = ck.inFlight.load();
+            Slot &idleK = idleSlot(ck);
+            const uint64_t idleKDec = (uint64_t)idleK.dec;
+            freed.clear();
+            std::atomic<bool> got{false}, res{false};
+            std::atomic<long> waitedMs{-1};
+            {
+                CtxCall o;
+                o.enter(ck);
+                std::thread wt([&]{
+                    CtxCall w;
+                    w.enter(ck);
+                    RoomTurn turn(a);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const bool g = turn.wait(ck, 5.0);
+                    waitedMs = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-t0).count();
+                    got = g;
+                    if(g){
+                        std::vector<uint64_t> dev, host;
+                        res = freeOrKeep(a, ck, dev, host, nullptr, nullptr, true);
+                    }
+                });
+                while(ck.waiting.load() < 1) std::this_thread::yield();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                {
+                    std::lock_guard<std::mutex> g(ck.m);
+                    o.out(ck);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                wt.join();
+            }
+            const bool idleFreed = wasFreed(idleKDec, C) && !idleK.dec;
+            check(before == 0 && got.load() && waitedMs.load() >= 60 && res.load() && idleFreed && ck.inFlight.load() == 0,
+                  "K5 a call waiting for its turn while the ending call, counted out, still holds c's lock: the turn comes once the lock "
+                  "is let go and its freeOrKeep frees the idle slot's buffer (turn "+std::string(got.load() ? "had" : "not had")+" after "+
+                  std::to_string(waitedMs.load())+" ms; "+(res.load() ? "freed" : "kept")+"; idle buffer "+(idleFreed ? "freed" : "still there")+
+                  "; "+std::to_string(ck.inFlight.load())+" under way after)");
+        }
+        else check(false, "K5 context C");
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;
