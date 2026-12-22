@@ -68,7 +68,8 @@ std::string nvcompPathSet;
 std::atomic<bool> tried{false};
 std::atomic<bool> loading{false};    // (api() is loading the driver, under loadMutex)
 Api loaded;
-const Api* result = nullptr;
+// (set once, under loadMutex, after loadedBy: read without it, since a load of nvCOMP holds it for as long as the file takes)
+std::atomic<const Api*> result{nullptr};
 std::string failure;
 // nvCOMP: 0 not tried yet, 1 loaded into `loaded`, 2 not found or not usable (nvFailure says why,
 // and is not changed once the state is 2)
@@ -93,7 +94,7 @@ struct ForkChildFlag {
         pthread_atfork(nullptr, nullptr, [](){
             forkChild.store(true, std::memory_order_relaxed);
             // (loading, or between api()'s marking it tried and starting: a load that failed has its reason)
-            if(loading.load() || (tried.load() && !result && failure.empty())) loadCutShort = true;
+            if(loading.load() || (tried.load() && !result.load() && failure.empty())) loadCutShort = true;
             new (&loadMutex) std::mutex();
         });
     }
@@ -361,6 +362,13 @@ void setNvcompLibrary(const std::string &path){
 }
 
 const Api* api(std::string* why){
+    // (loaded: no lock, so that no call waits here while another thread loads nvCOMP or cuFile under it. The Python binding
+    // asks with the GIL held around every lent call)
+    if(const Api* r = result.load(std::memory_order_acquire)){
+        if(sameProcess()) return r;
+        if(why) *why = forkMessage;
+        return nullptr;
+    }
     std::lock_guard<std::mutex> g(loadMutex);
     if(!tried){
         tried = true;
@@ -373,23 +381,25 @@ const Api* api(std::string* why){
             loaded.nvcomp = &nvcompOnce;
             loaded.noteNoNvcomp = &noteOnce;
             loaded.nvcompStatus = &nvcompStatus;
-            result = &loaded;
 #ifndef _WIN32
             loadedBy = getpid();
 #endif
+            result.store(&loaded, std::memory_order_release);
         }
     }
-    if(result && !sameProcess()){
+    // (another thread may have loaded it while this one waited)
+    const Api* r = result.load(std::memory_order_relaxed);
+    if(r && !sameProcess()){
         if(why) *why = forkMessage;
         return nullptr;
     }
-    if(!result && why) *why = loadCutShort ? std::string(forkMessage) : failure;
-    return result;
+    if(!r && why) *why = loadCutShort ? std::string(forkMessage) : failure;
+    return r;
 }
 
 const Api* apiIfLoaded(){
-    std::lock_guard<std::mutex> g(loadMutex);
-    return result && sameProcess() ? result : nullptr;
+    const Api* r = result.load(std::memory_order_acquire);
+    return r && sameProcess() ? r : nullptr;
 }
 
 CaptureRelaxed::CaptureRelaxed(const Api* api) : a(api) {

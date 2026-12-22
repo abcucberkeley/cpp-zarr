@@ -84,7 +84,7 @@ Pool& pool(){
 namespace {
 // (under Api's ctxMutex)
 std::vector<std::unique_ptr<Ctx>> ctxs;
-// (the driver table, once a context was set up: setAsideOnDevice's first look, without apiIfLoaded's lock; null again in a
+// (the driver table, once a context was set up: setAsideOnDevice's first look, a table with a context or none; null again in a
 // child made by fork(), where the parent's table, contexts and counts are not the child's: a child forked after its
 // parent used CUDA cannot use it, and one forked before sets up its own contexts)
 std::atomic<const Api*> queryApi{nullptr};
@@ -200,7 +200,7 @@ Ctx& context(const Api* a, CUcontext c){
     // (how the driver loads modules, for nvCOMP's start: see nvStartNeed. One that cannot say: as eager)
     int mode = 0;
     x->eager = !a->cuModuleGetLoadingMode || a->cuModuleGetLoadingMode(&mode) || mode != 2 /* CU_MODULE_LAZY_LOADING */;
-    // (the table setAsideOnDevice reads first, without loadMutex: set once, by the first context)
+    // (the table setAsideOnDevice reads first: set once, by the first context)
     const Api* none = nullptr;
     queryApi.compare_exchange_strong(none, a);
     ctxs.push_back(std::move(x));

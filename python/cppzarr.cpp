@@ -24,7 +24,8 @@
 
 // (the library's own, not in its installed headers, src/gpu/gpucommon.h: whether any CUDA context of a device still has
 // GPU work of a read or write that may still run: 1, 0, or -1 when it cannot tell; see pybind11_gpu_set_aside_on)
-namespace czcuda { struct Api; int setAsideOnDevice(const Api* a, int ordinal); }
+// apiIfLoaded (src/gpu/cudaapi.h): null until a call has loaded the driver
+namespace czcuda { struct Api; int setAsideOnDevice(const Api* a, int ordinal); const Api* apiIfLoaded(); }
 
 // The NumPy dtype for an array's data type: bfloat16 is ml_dtypes' type, the others
 // NumPy's own
@@ -898,7 +899,13 @@ PYBIND11_MODULE(cppzarr, m) {
 	m.def("pybind11_region_info", &pybind11_region_info, pybind11::arg("requests"),
 	      "Shapes, data types and storage orders of regions of zarr files, for arrays to read into");
 
-	m.def("pybind11_gpu_available", []() { std::string why; const bool ok = gpuReadAvailable(why); return std::make_pair(ok, why); },
+	m.def("pybind11_gpu_available", []() {
+	          // (the first call loads the driver)
+	          pybind11::gil_scoped_release release;
+	          std::string why;
+	          const bool ok = gpuReadAvailable(why);
+	          return std::make_pair(ok, why);
+	      },
 	      "Whether GPU reads can run here, and why not");
 
 	m.def("pybind11_gpu_nvcomp_version", []() -> pybind11::tuple {
@@ -913,10 +920,11 @@ PYBIND11_MODULE(cppzarr, m) {
 	          return pybind11::make_tuple(pybind11::none(), why);
 	      }, "The nvCOMP GPU reads and writes use, and if none, why");
 
-	m.def("pybind11_gpu_set_nvcomp", &gpuSetNvcompLibrary, pybind11::arg("path"),
+	// (without the GIL: another thread's first call may be loading nvCOMP or cuFile under the lock these wait for)
+	m.def("pybind11_gpu_set_nvcomp", &gpuSetNvcompLibrary, pybind11::arg("path"), pybind11::call_guard<pybind11::gil_scoped_release>(),
 	      "Where to load nvCOMP from, before it is first loaded");
 
-	m.def("pybind11_gpu_set_cufile", &gpuSetCufileLibrary, pybind11::arg("path"),
+	m.def("pybind11_gpu_set_cufile", &gpuSetCufileLibrary, pybind11::arg("path"), pybind11::call_guard<pybind11::gil_scoped_release>(),
 	      "Where to load cuFile (GPUDirect Storage) from, before the first GPU read");
 
 	m.def("pybind11_gpu_release_buffers", []() {
@@ -924,7 +932,15 @@ PYBIND11_MODULE(cppzarr, m) {
 	          gpuReleaseBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
-	m.def("pybind11_gpu_relax_capture_mode", &gpuZarrRelaxCaptureMode,
+	m.def("pybind11_gpu_relax_capture_mode", []() {
+	          // (a process's first call loads the driver, without the GIL. Later ones wait for no lock and keep it: made around
+	          // every lent call, and getting it back can take 5 ms beside a busy Python thread)
+	          if (!czcuda::apiIfLoaded()) {
+	              pybind11::gil_scoped_release release;
+	              return gpuZarrRelaxCaptureMode();
+	          }
+	          return gpuZarrRelaxCaptureMode();
+	      },
 	      "Set the calling thread's CUDA stream capture mode to relaxed; returns the mode it had, or -1 when nothing was changed");
 
 	m.def("pybind11_gpu_restore_capture_mode", &gpuZarrRestoreCaptureMode, pybind11::arg("mode"),

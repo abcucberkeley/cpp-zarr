@@ -19,10 +19,12 @@ import json
 import os
 import platform
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import numpy as np
 import cppzarr
@@ -2022,6 +2024,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_lending_contexts(tmp, libs)
         ok = ok and test_gpu_gate(tmp, libs)
         ok = ok and test_gpu_errors(tmp, rng, libs)
+        ok = ok and test_gpu_load_lock(tmp)
         ok = ok and test_gpu_capture(tmp, libs)
         ok = ok and test_gpu_read_streams(tmp, libs)
         ok = ok and test_gpu_byte_order(tmp, libs)
@@ -7192,6 +7195,84 @@ def test_gpu_error_without_gpu(tmp, why):
             good = False
             print(f'  a GPU {what} without a GPU raised {type(e).__name__}: {e}')
     print(f"GPU errors without a GPU (cppzarr.GpuError)  {'OK' if good else 'FAIL'}")
+    return good
+
+
+def test_gpu_load_lock(tmp):
+    """While one thread loads nvCOMP (its file a pipe that nobody writes to for 2 s), Python's other threads go on: the
+    calls made around every lent call and gpu_available() return at once, and the setters of nvCOMP's and cuFile's paths
+    wait without the GIL"""
+    if not sys.platform.startswith('linux'):
+        return True
+    # (every thread started before the load: glibc before 2.35 makes a thread's start wait for a library being loaded)
+    code = '''
+import json, threading, time
+from cppzarr import cppzarrwrappers as wr
+from cppzarr.cppzarr import pybind11_gpu_set_nvcomp, pybind11_gpu_set_cufile
+ok, why = wr.pybind11_gpu_available()
+loaded, stop, longest, took = [], [], [0.0], {}
+begin, go = threading.Event(), threading.Event()
+def tick():
+    # (from before the load on: begun beside the calls, it could start only once their stop was over)
+    t = time.perf_counter()
+    while not stop:
+        time.sleep(0.001)
+        n = time.perf_counter(); longest[0] = max(longest[0], n-t); t = n
+def timed(name, call):
+    go.wait()
+    t = time.perf_counter(); call()
+    took[name] = [round(time.perf_counter()-t, 3), bool(loaded)]
+def load():
+    begin.wait()
+    loaded.append(wr.pybind11_gpu_nvcomp_version())
+calls = {'capture mode': lambda: wr.pybind11_gpu_restore_capture_mode(wr.pybind11_gpu_relax_capture_mode()),
+         'gpu_available': wr.pybind11_gpu_available, 'set_nvcomp': lambda: pybind11_gpu_set_nvcomp('none'),
+         'set_cufile': lambda: pybind11_gpu_set_cufile('none')}
+threads = [threading.Thread(target=load)] + [threading.Thread(target=timed, args=c) for c in calls.items()]
+ticks = threading.Thread(target=tick)
+for t in threads + [ticks]: t.start()
+begin.set()
+time.sleep(0.5)
+waits = not loaded
+print('waiting', flush=True)
+go.set()
+for t in threads: t.join()
+stop.append(1); ticks.join()
+print(json.dumps({'gpu': [ok, why], 'waits': waits, 'longest': round(longest[0], 3), 'took': took, 'nvcomp': loaded[0]}))
+'''
+    pipe = os.path.join(tmp, 'gpu_load_lock_pipe')
+    os.mkfifo(pipe)
+    env = {k: v for k, v in os.environ.items() if k != 'CPPZARR_NVCOMP'}
+    env['CPPZARR_NVCOMP_LIBRARY'] = pipe
+    child = subprocess.Popen([sys.executable, '-c', code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    end = None
+    try:
+        said_waiting = bool(select.select([child.stdout], [], [], 60)[0])
+        time.sleep(2)
+        # (both ends, so that this opening never waits; what is written is no library, and the load of it ends)
+        end = os.open(pipe, os.O_RDWR)
+        os.write(end, b'x'*4096)
+        out, err = child.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        out, err = child.communicate()
+    finally:
+        # (on any other error or a Ctrl-C the child would wait on the pipe for good)
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+        if end is not None:
+            os.close(end)
+        os.remove(pipe)
+    try:
+        r = json.loads(out.strip().splitlines()[-1])
+        took = r['took']
+        good = (said_waiting and child.returncode == 0 and r['gpu'][0] and r['waits'] and r['longest'] < 0.5 and
+                all(took[k][0] < 0.5 and not took[k][1] for k in ('capture mode', 'gpu_available')))
+        said = f"Python's longest stop {r['longest']} s of the load's 2; {took}"
+    except (ValueError, IndexError, KeyError):
+        good, said = False, f'exit code {child.returncode}: {out[-300:]} {err[-600:]}'
+    print(f"Python goes on while another thread loads nvCOMP  {'OK' if good else 'FAIL'} ({said})")
     return good
 
 
