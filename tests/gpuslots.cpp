@@ -93,6 +93,10 @@
 //   U3 U2 200 times: the live allocations, the call's lists and the context's unchanged from round to round
 //   U4 U2 beside another call (under way 2), the second buffer an old 1 MiB one: not freed; the old buffer in the
 //      context's list once, also after 200 rounds
+// And what a call lent GPU memory reports as the smallest block worth lending it (GpuZarrScratch's least):
+//   B1 Lent's part: the most one part wanted at its planned size, with 8 KiB for the alignment; a part cut for want of
+//      GPU memory does not count (a call that ran only cut parts reports 0); at most needed; a block of that size at an
+//      odd address holds the part, one of the part's bytes alone does not
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1321,6 +1325,34 @@ int main(){
             freeOrKeep(&t4, c, d2, h2);
         }
         for(CUdeviceptr* p : pp) if(*p){ t4.cuMemFree(*p); *p = 0; }
+    }
+    // B1: what a call lent GPU memory reports as the smallest block worth lending it (Lent's part, GpuZarrScratch's
+    // least): the most one part wanted at its planned size, with the alignment's room; parts cut for want of GPU memory
+    // do not count, and it is at most needed
+    {
+        Lent l;
+        const uint64_t a = uint64_t(1223) << 20, b = uint64_t(1100) << 20, c = uint64_t(927) << 20;
+        l.want(1, a, true);                 // part 0 as planned
+        const bool one = l.part == a+8192 && l.needed == a+8192;
+        l.want(2, b, true);                 // part 1 beside it
+        const bool two = l.part == a+8192 && l.needed == a+b+8192;
+        l.give(1); l.give(2);
+        l.want(1, c, false);                // a part cut to fit: not its planned size
+        const bool cut = l.part == a+8192 && l.needed == a+b+8192;
+        Lent t;
+        t.want(1, c, false);                // a call that only ever ran cut parts reports none: the caller lends needed or nothing
+        const bool none = t.part == 0 && t.needed == c+8192;
+        // (a block of exactly part bytes, at any alignment, holds that part)
+        Lent k;
+        k.set(reinterpret_cast<const void*>(uintptr_t(0x10000123)), a+8192);
+        const bool fits = k.take(1, al4k(a)) != 0;
+        // (and one of the part's bytes alone, at that alignment, does not: the room is for the alignment)
+        Lent s;
+        s.set(reinterpret_cast<const void*>(uintptr_t(0x10000123)), a);
+        const bool tooSmall = s.take(1, al4k(a)) == 0;
+        check(one && two && cut && none && fits && tooSmall && l.part <= l.needed,
+              "B1 a lent call's least: one planned part with the alignment's room ("+std::to_string(l.part >> 20)+" MiB of "+
+              std::to_string(l.needed >> 20)+" needed), cut parts not counted, a block of that size holds the part");
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;

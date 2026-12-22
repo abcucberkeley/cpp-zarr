@@ -1012,6 +1012,10 @@ struct Lent {
     CUdeviceptr endLo = 0, startHi = 0;
     uint64_t ownerLo = 0, ownerHi = 0;
     uint64_t used = 0, needed = 0;
+    // (part: the most one part needed at its planned size, laid out, with the alignment's room: a block of that size runs
+    // the call one part at a time as planned; a smaller one holds no part until the call cuts its parts below what it
+    // makes with no block. GpuZarrScratch's least)
+    uint64_t part = 0;
     // (what each part in flight needs, laid out: the most of their sum is needed)
     uint64_t wantOwner[2] = {0, 0}, wantBytes[2] = {0, 0};
     void set(const void* base, const uint64_t bytes){
@@ -1022,13 +1026,15 @@ struct Lent {
     }
     bool has() const { return hi > lo; }
     uint64_t room() const { return hi-lo; }
-    // A part of owner needs n bytes (laid out): counted, beside the other part in flight, in needed
-    void want(const uint64_t owner, const uint64_t n){
+    // A part of owner needs n bytes (laid out): counted, beside the other part in flight, in needed; planned: the part
+    // is of its planned size (not cut for want of GPU memory): counted in part
+    void want(const uint64_t owner, const uint64_t n, const bool planned = true){
         int k = wantOwner[0] == owner ? 0 : wantOwner[1] == owner ? 1 : wantOwner[0] == 0 ? 0 : 1;
         wantOwner[k] = owner;
         wantBytes[k] = n;
         // (with the alignment inside a block of any alignment: up to 4 KiB at each end)
         needed = std::max<uint64_t>(needed, wantBytes[0]+wantBytes[1]+8192);
+        if(planned && n) part = std::max<uint64_t>(part, n+8192);
     }
     // Where n bytes for owner go in the block, or 0 when they do not fit beside the other part in it (a place owner
     // held before is let go first: its part has ended; what owner wants stays counted)

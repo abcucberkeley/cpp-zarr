@@ -8,6 +8,12 @@
 //   L2 5 warm reads and 5 warm writes with a block of what they needed: the values, used > 0 and needed <= bytes, the
 //      free memory as before, and no allocation or free of GPU memory (the library's table of driver functions counted)
 //   L3 a block too small (a third): the values, needed > bytes, the free memory as before
+//   G1-G5 least, the smallest block worth lending (G5: G1 to G4 for a read): G1 a one-part write (one chunk read) with
+//      no block: least equals needed; G2 a write in 4 parts of 16 MB (the read in parts of 8 MB) at ease: least < needed
+//      <= 2 least - 8 KiB; G3 the same lent a block of exactly least with a quarter of a part free beside it: right, the
+//      block used, no GPU allocation; G4 no block with 0.85 of least free, or halfway to a one-chunk part's need when that
+//      is more (its first part cut): least within 5% of G2's. Without nvCOMP a write's slabs are one planned set: least
+//      is needed in G2, and in G4 the slabs are halved
 //   L4 keep true with no block: the slots keep what a call with no scratch keeps
 //   L5 a small keep-true read, a lent read, the small read again: the slots' buffers as they were, and the second small
 //      read allocates nothing
@@ -615,6 +621,103 @@ int main(int argc, char** argv){
                       ok ? "the values" : err.c_str(), mib(s.needed).c_str(), mib(s.bytes).c_str(), mib(s.used).c_str(), okw ? "the values" : err.c_str(),
                       mib(w.needed).c_str(), mib(w.bytes).c_str(), mib(f1-f0).c_str());
         check(ok && okw && std::llabs(f1-f0) <= (int64_t)(2*MiB), t);
+    }
+
+    // ---- G1-G5: least, the smallest block worth lending a call (one part at its planned size, laid out)
+    if(want("G"))
+    {
+        // (the device filled to leave bytes free, in blocks of the driver's own; freed by the caller)
+        auto fillTo = [&](const uint64_t leave){
+            std::vector<CUdeviceptr> fill;
+            for(uint64_t step = uint64_t(1) << 30; step >= 2*MiB; ){
+                CUdeviceptr q = 0;
+                if((uint64_t)freeMem() < leave+step || realAlloc(&q, step)){ step /= 2; continue; }
+                fill.push_back(q);
+            }
+            return fill;
+        };
+        auto unfill = [&](std::vector<CUdeviceptr> &fill){ for(CUdeviceptr q : fill) realFree(q); fill.clear(); };
+        // (without nvCOMP a write compresses on the CPU and its GPU buffers are its slabs', one set planned as one part:
+        // its least is its need)
+        std::string nvv, nvwhy;
+        const bool nv = gpuZarrNvcompVersion(nvv, nvwhy);
+        for(const bool w : {true, false}){
+            const char* what = w ? "write" : "read";
+            gpuReleaseBuffers();
+            // G1: one part (a write of the default parts, 256 MB: one; a read of one chunk), no block: least is needed
+            GpuZarrScratch g1;
+            clearOut();
+            const bool ok1 = w ? !write(&g1, err) && wroteRight() : !read(&g1, err, sout, small);
+            std::snprintf(t, sizeof t, "G1 a one-part %s, no block: %s, least %s, needed %s", what, ok1 ? "right" : err.c_str(),
+                          mib(g1.least).c_str(), mib(g1.needed).c_str());
+            check(ok1 && g1.least > 0 && g1.least == g1.needed, t);
+            // G2: several parts (writes of 16 MB parts: 4; reads of 8 MB of stored bytes), at ease, no block: least is one
+            // part's need with the alignment's room, needed two in flight: least < needed <= 2 least - 8192 (a write
+            // without nvCOMP, its slabs: least is needed)
+            const bool slabs = w && !nv;
+            if(w) setEnv("CPPZARR_GPU_WRITE_PART_MB", "16");
+            gpuReleaseBuffers();
+            GpuZarrScratch g2;
+            clearOut();
+            const bool ok2 = w ? !write(&g2, err) && wroteRight() : !read(&g2, err) && right();
+            std::snprintf(t, sizeof t, "G2 a %s in parts, at ease, no block: %s, least %s, needed %s (%.3f times least)", what,
+                          ok2 ? "right" : err.c_str(), mib(g2.least).c_str(), mib(g2.needed).c_str(), g2.least ? (double)g2.needed/(double)g2.least : 0.0);
+            check(ok2 && g2.least > 8192 && (slabs ? g2.least == g2.needed : g2.least < g2.needed && g2.needed <= 2*g2.least-8192), t);
+            // G3: the same with a block of exactly least bytes, the device filled to a quarter of a part beside it (no part
+            // can be made beside the block): right, the block used, and no GPU allocation (no buffers of its own for a part)
+            {
+                gpuReleaseBuffers();
+                CUdeviceptr blk = 0;
+                ck(realAlloc(&blk, g2.least), "cuMemAlloc (block of least)");
+                std::vector<CUdeviceptr> fill = fillTo(g2.least/4);
+                const int64_t f0 = freeMem();
+                GpuZarrScratch g3;
+                g3.base = (void*)(uintptr_t)blk;
+                g3.bytes = g2.least;
+                clearOut();
+                countTable(true);
+                const uint8_t r3 = w ? write(&g3, err) : read(&g3, err);
+                const int al = allocs;
+                countTable(false);
+                unfill(fill);
+                realFree(blk);
+                const bool ok3 = !r3 && (w ? wroteRight() : right());
+                std::snprintf(t, sizeof t, "G3 the %s lent a block of least (%s) with %s free beside it: %s, used %s, needed %s, %d GPU allocations",
+                              what, mib(g2.least).c_str(), mib(f0).c_str(), r3 ? err.c_str() : ok3 ? "right" : "different values",
+                              mib(g3.used).c_str(), mib(g3.needed).c_str(), al);
+                check(ok3 && g3.used > 0 && g3.used <= g3.bytes && al == 0, t);
+            }
+            // G4: no block, the device filled below one part, so that its first part is cut: least is still the planned
+            // part's (within 5% of G2's: its first part's, where G2's is the most of all its parts), not the cut one's. The
+            // level: 0.85 of least, or halfway between least and the need of a part of one chunk when that is more (a write
+            // with nvCOMP: its zstd compressor's work memory makes a one-chunk part need most of a 32-chunk one's)
+            {
+                // (a write without nvCOMP: its slabs, halved when short, which are not planned and do not count)
+                uint64_t one = slabs ? 0 : g1.least;
+                if(w && !slabs){
+                    setEnv("CPPZARR_GPU_WRITE_PART_MB", "0.5");
+                    gpuReleaseBuffers();
+                    GpuZarrScratch g0;
+                    if(!write(&g0, err)) one = g0.least;
+                    setEnv("CPPZARR_GPU_WRITE_PART_MB", "16");
+                }
+                const uint64_t level = std::max<uint64_t>(g2.least*85/100, (one+g2.least)/2);
+                gpuReleaseBuffers();
+                std::vector<CUdeviceptr> fill = fillTo(level);
+                const int64_t f0 = freeMem();
+                GpuZarrScratch g4;
+                clearOut();
+                const uint8_t r4 = w ? write(&g4, err) : read(&g4, err);
+                unfill(fill);
+                const bool ok4 = !r4 && (w ? wroteRight() : right());
+                const double ratio = g2.least ? (double)g4.least/(double)g2.least : 0.0;
+                std::snprintf(t, sizeof t, "G4 the %s with %s free, below one part (%s; one chunk's part %s), no block: %s, least %s (%.3f times G2's), "
+                              "needed %s", what, mib(f0).c_str(), mib(g2.least).c_str(), mib(one).c_str(), r4 ? err.c_str() : ok4 ? "right" : "different values",
+                              mib(g4.least).c_str(), ratio, mib(g4.needed).c_str());
+                check(ok4 && (uint64_t)f0 < g2.least && one < g2.least && ratio >= 0.95 && ratio <= 1.0, t);
+            }
+            if(w) setEnv("CPPZARR_GPU_WRITE_PART_MB", "");
+        }
     }
 
     // ---- L4: keep true with no block keeps what a call with no scratch keeps

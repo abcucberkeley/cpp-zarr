@@ -474,10 +474,10 @@ static pybind11::str pyText(const std::string &s) {
 // the first function the caller's handler calls, before the handler's own bookkeeping. So, before anything that can
 // fail: when e says the call's work may still run (the phrases of src/gpu/gpucommon.h's saysWorkMayRun), keep's objects
 // (the outs, or the data) go into kept (the wrapper's list of memory kept while that work may run, see _lend_clear); then that
-// outcome goes into holder as a bool after the marker; then the result (e as text, needed, used), also into holder.
+// outcome goes into holder as a bool after the marker; then the result (e as text, needed, used, least: see GpuZarrScratch), also into holder.
 // holder, keep, kept: None for none
-static pybind11::tuple endGpuCall(const std::string &e, const uint64_t needed, const uint64_t used, const pybind11::object &holder,
-                                  const pybind11::object &keep, const pybind11::object &kept) {
+static pybind11::tuple endGpuCall(const std::string &e, const uint64_t needed, const uint64_t used, const uint64_t least,
+                                  const pybind11::object &holder, const pybind11::object &keep, const pybind11::object &kept) {
     const bool mayRun = e.find("its work may still write into out") != std::string::npos ||
                         e.find("its work may still read the data") != std::string::npos;
     // (PyList_Append under the GIL: this module does not declare Py_mod_gil_not_used, so a free-threaded Python turns
@@ -490,7 +490,7 @@ static pybind11::tuple endGpuCall(const std::string &e, const uint64_t needed, c
         }
     }
     if (!holder.is_none() && PyList_Append(holder.ptr(), mayRun ? Py_True : Py_False)) throw pybind11::error_already_set();
-    pybind11::tuple result = pybind11::make_tuple(pyText(e), needed, used);
+    pybind11::tuple result = pybind11::make_tuple(pyText(e), needed, used, least);
     if (!holder.is_none() && PyList_Append(holder.ptr(), result.ptr())) throw pybind11::error_already_set();
     return result;
 }
@@ -572,7 +572,7 @@ pybind11::tuple pybind11_write_zarr_gpu(const std::string &fileName, const uint6
         while (!e.empty() && e.back() == '\n') e.pop_back();
         if (e.empty()) e = "The GPU write failed";
     }
-    return endGpuCall(e, scratch.needed, scratch.used, holder, keep, kept);
+    return endGpuCall(e, scratch.needed, scratch.used, scratch.least, holder, keep, kept);
 }
 
 // A new array's metadata alone (.zarray or zarr.json), with no chunks, as a write of data of the data type dtype
@@ -774,7 +774,7 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
         }
     }
     if (r && err.empty()) err = "The GPU read failed";
-    return endGpuCall(r ? err : std::string(), scratch.needed, scratch.used, holder, keep, kept);
+    return endGpuCall(r ? err : std::string(), scratch.needed, scratch.used, scratch.least, holder, keep, kept);
 }
 
 PYBIND11_MODULE(cppzarr, m) {
@@ -846,7 +846,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	      pybind11::arg("stream") = 0, pybind11::arg("useUuid") = true, pybind11::arg("sparse") = true, pybind11::arg("lend") = -1,
 	      pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, pybind11::arg("holder") = pybind11::none(),
 	      pybind11::arg("keep") = pybind11::none(), pybind11::arg("kept") = pybind11::none(),
-	      "Write a zarr file from GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used), also "
+	      "Write a zarr file from GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used, the smallest block worth lending it), also "
 	      "appended to holder (a list) before it returns, after whether the write's work may still run; then keep's objects "
 	      "are appended to kept (a list)");
 
@@ -885,7 +885,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	      pybind11::arg("numThreads") = 0, pybind11::arg("stream") = 0, pybind11::arg("lend") = -1, pybind11::arg("scratchPtr") = 0,
 	      pybind11::arg("scratchBytes") = 0, pybind11::arg("holder") = pybind11::none(),
 	      pybind11::arg("keep") = pybind11::none(), pybind11::arg("kept") = pybind11::none(),
-	      "Read regions of zarr files into GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used), "
+	      "Read regions of zarr files into GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used, the smallest block worth lending it), "
 	      "also appended to holder (a list) before it returns, after whether the read's work may still run; then keep's objects "
 	      "are appended to kept (a list)");
 

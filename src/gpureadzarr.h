@@ -222,6 +222,12 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //  needed (out): the most GPU buffer memory the call wanted at one time, laid out as in a block, padding included:
 //    a block of this size would have held all of it (with GPUDirect Storage, less the stored bytes' buffer, below).
 //  used (out): the most of the block the call had in use at one time (0: none of it).
+//  least (out): the smallest block worth lending a call like this one: what one of its parts needed at its planned
+//    size, laid out, padding included (0: it planned none; with GPUDirect Storage, as needed, less the stored bytes'
+//    buffer, made beside the block). A block of this size runs the call one part at a time, as it runs with no block
+//    when the GPU has no room for two; a smaller one holds none of its parts as planned: the call then cuts its parts
+//    to fit it, or makes its own buffers beside it, from GPU memory the block has taken. So a caller lends needed, or
+//    a block of least or more, or nothing (the Python wrapper lends needed, least or nothing), never one below least.
 // The contract:
 // 1. No scratch (nullptr): as through 1.9; the library's own buffers, kept in its slots.
 // 2. With a scratch, a part's GPU buffers, its tables among them, are laid out in the block when they fit it,
@@ -243,7 +249,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    of 0, or of 1 with an error that does not say that work may still run, nothing of the library uses it. After an
 //    error that says "its work may still write into out" (a write: "read the data"), that work may still use the
 //    block too: keep it alive and do not reuse it, as out.
-// 5. needed and used are set on every return, errors included. {nullptr, 0, keep = true} is a call that behaves as
+// 5. needed, used and least are set on every return, errors included. {nullptr, 0, keep = true} is a call that behaves as
 //    with no scratch and reports needed.
 // 6. A block that is not device memory of the outputs' context fails the call before anything is queued (its context
 //    found as the outputs' is: memory of PyTorch's expandable segments or CuPy's async pool counts as the device's
@@ -270,6 +276,7 @@ struct GpuZarrScratch {
     bool keep = false;
     uint64_t needed = 0;
     uint64_t used = 0;
+    uint64_t least = 0;
 };
 // gpuReadZarr with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream, const int threads,

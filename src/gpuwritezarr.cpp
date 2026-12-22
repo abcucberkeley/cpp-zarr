@@ -458,7 +458,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         });
         return r;
     }
-    if(scratch){ scratch->needed = 0; scratch->used = 0; }
+    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; }
     std::string why;
     const Api* a = api(&why);
     if(!a){
@@ -518,6 +518,9 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
     // of GPU memory, and gives back its slots' GPU buffers as it ends; freedIdle: whether the library's idle buffers
     // were freed for it the last time it made room; turn: its wait for the other calls under way, once
     bool tight = false, noMemory = false, freedIdle = false, waited = false;
+    // (partCap: the size the write's parts are cut to while it is short of GPU memory, 0 while they are as planned: see
+    // the parts, below)
+    uint64_t partCap = 0;
     // (gateWaited: the seconds it waited at its entry for a call short of GPU memory, for the profile)
     double gateWaited = 0;
     // (droppedOwn: whether its slots' buffers were let go while no other call was under way: a write whose first shortfall
@@ -544,9 +547,9 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
     // them already, else the write's own (made for it alone, freed at its end). Throws NoGpuMemory as reserveDevice.
     // extra: what nvCOMP's start in the context must find free beyond them (nvStartExtra; see Ctx's nvComp).
     auto partBuffers = [&](PartBufs &v, uint64_t &lentNeed, const size_t i, CUdeviceptr* const* ptr, size_t* const* have,
-                           const size_t* need, const size_t n, const uint64_t extra = 0){
+                           const size_t* need, const size_t n, const uint64_t extra = 0, const bool planned = true){
         lentNeed = lentBytes(need, n);
-        lent.want(i+1, lentNeed);
+        lent.want(i+1, lentNeed, planned);
         const CUdeviceptr at = scratch ? lent.take(i+1, lentNeed) : 0;
         if(at){
             layOut(v, at, need, n);
@@ -571,6 +574,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         if(!scratch) return;
         scratch->needed = lent.needed;
         scratch->used = lent.used;
+        scratch->least = lent.part;
     };
     // The time limit of the write's own GPU work (CPPZARR_GPU_TIMEOUT: by default 30 s and 1 s per 50 MB of the
     // write's data, 0 for none), timed from when the work the caller queued on the stream before the call is done
@@ -904,7 +908,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 CUdeviceptr* const ptr[3] = {&sl.din, &sl.unc, &sl.work};
                 size_t* const have[3] = {&sl.dinBytes, &sl.uncBytes, &sl.workBytes};
                 try{
-                    partBuffers(v, vNeed, 0, ptr, have, need, 3);
+                    partBuffers(v, vNeed, 0, ptr, have, need, 3, 0, per == per0);
                     // (after a wait for its turn: its frees made and its slabs' buffers made, the gate let down)
                     turn.lowerGate();
                     break;
@@ -1300,7 +1304,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                                         nst ? std::max<size_t>(tb, 16) : 0, (size_t)storedMax, (size_t)std::max<uint64_t>(opsMax, 16)};
                 CUdeviceptr* const ptr[7] = {&sl.din, &sl.unc, &sl.work, &sl.comp, &sl.temp, &sl.packed, &sl.dops};
                 size_t* const have[7] = {&sl.dinBytes, &sl.uncBytes, &sl.workBytes, &sl.compBytes, &sl.tempBytes, &sl.packedBytes, &sl.dopsBytes};
-                partBuffers(p.bufs, p.lentNeed, &sl == slots[0] ? 0 : 1, ptr, have, need, 7, startExtra);
+                partBuffers(p.bufs, p.lentNeed, &sl == slots[0] ? 0 : 1, ptr, have, need, 7, startExtra, !partCap);
             }
             const CUdeviceptr din = p.bufs.p[0], unc = p.bufs.p[1], work = p.bufs.p[2], cmp = p.bufs.p[3], temp = p.bufs.p[4];
             growPinnedLater(a, sl.hout, sl.houtBytes, storedMax, 0, laterHost);
@@ -1670,7 +1674,6 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         // cut to the size that fit (partCap). A write whose smallest part still lacks the memory waits once for the
         // other calls under way to end (RoomTurn: their buffers are then freed for it), and fails with what it needs
         // after that. The files are the same whatever the parts (nvCOMP compresses each chunk's streams on their own).
-        uint64_t partCap = 0;
         const uint64_t minPart = std::min<uint64_t>(8000000, std::max<uint64_t>(1, maxBytes/4));
         size_t one = 0;                  // (tight: the slot every part uses)
         auto partBytesOf = [&](const Part &p){

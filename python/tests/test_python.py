@@ -2035,8 +2035,10 @@ def test_lend_line(tmp, libs=None):
     """The Python wrapper's line of lent GPU calls short of GPU memory, without a GPU (a child process): stand-ins in place
     of PyTorch's and CuPy's allocators (_lend_alloc, _lend_free, _lend_rooms, _lend_capturing), each with a byte budget,
     and of the library call (a sleep). Checked: calls that find no room wait in order of arrival and take nothing while a
-    call waits, never more blocks out than fit (reads and writes in one line); a call alone and refused takes the biggest
-    smaller block and holds the line to its end; the run once more after "Not enough GPU memory" is two library calls, the
+    call waits, never more blocks out than fit (reads and writes in one line); a call alone and refused takes the block
+    of one of its parts as the library planned it (least) and holds the line to its end; in a modelled near-full band
+    (a 256 MiB zstd write whose smallest part needs 650 MiB) one library call at every level where a call lent nothing
+    runs, no block that holds no part, and the whole need asked once while the allocator stays short; the run once more after "Not enough GPU memory" is two library calls, the
     second with the line held, and lent nothing (lend -1) when its allocator refused what the call needed after an error
     that counted nvCOMP's start (else lent with no block, as before); the limit of
     a wait (CPPZARR_GPU_TIMEOUT=0: 30 s, never none; a short one: the call goes on); a refusal not asked again at once;
@@ -2057,6 +2059,10 @@ from cppzarr import cppzarrwrappers as wr
 MiB = 1 << 20
 NEED = 100 * MiB
 res = {}
+import inspect
+# (the binding's values: four since it reports least, GpuZarrScratch's; three for a wrapper from before, so that the
+# band's cases (6b) show what that wrapper does)
+VALUES = 4 if 'least' in inspect.signature(wr._lend_sizes).parameters else 3
 # (the library's answer whether a device still has set-aside work, faked: aside[device], 0 when not there; asked counts
 # the questions. Since L6 the wrapper's pause ends, and what it kept goes back, only on 0)
 aside, asked = {}, []
@@ -2143,12 +2149,14 @@ def make_call(name, hold, need=NEED, fail_first=None, lost=False, ends=None):
         time.sleep(hold)
         with lock:
             log.append(('end', name, nbytes >> 20, time.monotonic(), n['runs']))
+        # (the fourth value: the call's least, one of its two parts; a wrapper from before it takes three)
         if lost:
-            r = ('GPU: the GPU did not finish this read within 1 s: its work may still write into out', need, 0)
+            r = ('GPU: the GPU did not finish this read within 1 s: its work may still write into out', need, 0, need // 2)
         elif fail_first is not None and n['runs'] == 1:
-            r = ('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): ' + fail_first, need, 0)
+            r = ('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): ' + fail_first, need, 0, need // 2)
         else:
-            r = ('', need, 0)
+            r = ('', need, 0, need // 2)
+        r = r[:VALUES]
         if holder is not None:
             holder.append(wr._work_may_run(r[0]))
             holder.append(r)
@@ -2175,6 +2183,7 @@ def reset(b_torch, b_cupy=0):
     budget['torch'], budget['cupy'] = b_torch, b_cupy
     log.clear(); asks.clear(); most['out'] = 0
     wr._lend_refused.clear()
+    getattr(wr, '_lend_tight', {}).clear()
     time.sleep(0.01)
 def starts(name=None):
     return [(e[1], e[2]) for e in log if e[0] == 'start' and (name is None or e[1] == name)]
@@ -2218,7 +2227,7 @@ th = [threading.Thread(target=lent, args=(f'd{i}', T())) for i in range(8)]
 [t.start() for t in th]; [t.join(30) for t in th]
 res['two'] = {'most': most['out'] >> 20, 'blocks': [s[1] for s in starts()],
               'ok': most['out'] == 2 * NEED and all(s[1] == NEED >> 20 for s in starts()) and len(starts()) == 8}
-# 3. alone and refused: the biggest smaller block; the line held to its end (a call that comes meanwhile starts after it)
+# 3. alone and refused: the block of one of its parts (least: half of its need here); the line held to its end (a call that comes meanwhile starts after it)
 reset(NEED // 2 + MiB)
 ta = threading.Thread(target=lent, args=('alone', T()), kwargs={'hold': 1.0}); ta.start()
 time.sleep(0.5)
@@ -2292,6 +2301,167 @@ for i in range(5):
     lent(f'r{i}', T(), hold=0.0)
 whole = [a for a in asks if a[1] == NEED >> 20]
 res['refusals'] = {'asks': asks[:12], 'ok': len(whole) == 1 and not whole[0][2]}
+# 6b. the near-full band: a call is lent its whole need, or one part's block as the library planned it (least), or
+# nothing, never a block that holds no part. The allocator's budget is the device's free memory (nothing cached), and
+# a stand-in library call models how the library uses a block: a part goes in it whole or not at all, and outside it
+# the call's own buffers come from what the block left of the device. The modelled call is a 256 MiB zstd write as
+# measured on an A100 with nvCOMP 6.1: whole need BW (two parts in flight), one planned part BP, the smallest cut part
+# BS (650 MiB, nearly all of it nvCOMP's own work memory). Through the release candidates of 1.10.0 the wrapper lent
+# the halves of its need down to 16 MiB: 612 MiB at every level from 652 to 1211 MiB free, where the call failed and
+# ran once more (two library calls), where with no block it ran once
+BW, BP, BS = 2447 * MiB, 1224 * MiB, 650 * MiB
+def band_call(runs, values=VALUES, delay=0.0):
+    def call(mode, ptr, nbytes, holder=None):
+        if holder is not None:
+            holder.append(None)
+        # (delay: the call makes its own buffers that much later, so that another call's block can come first)
+        time.sleep(delay)
+        with lock:
+            left = budget['torch'] - used['torch']
+        if nbytes >= BP:
+            err, needed = '', BW
+        elif left >= BS:
+            err, needed = '', BP
+        else:
+            err = (f'GPU: Not enough GPU memory for this write ({BS >> 20} MiB more needed, {left >> 20} MiB free, for its '
+                   f'smallest part' + (f', {nbytes >> 20} MiB lent to it' if nbytes else '') + '): a stand-in')
+            needed = BP
+        runs.append((mode, nbytes >> 20))
+        r = (err, needed, 0, BP)[:min(values, VALUES)]
+        if holder is not None:
+            holder.append(False)
+            holder.append(r)
+        return r
+    return call
+# (a write's codec in its hint's key, when the wrapper takes it)
+HAS_CODEC = 'codec' in inspect.signature(wr._lent_call).parameters
+def band_one(nb=256 * MiB, values=VALUES, delay=0.0, codec='zstd', call=None):
+    runs = []
+    try:
+        wr._lent_call(call(runs) if call else band_call(runs, values, delay), T(), 'w', nb, 0, **started_now(),
+                      **({'codec': codec} if HAS_CODEC else {}))
+        return runs, ''
+    except Exception as e:
+        return runs, f'{type(e).__name__}: {e}'[:160]
+band_keys = set(wr._lend_hints)
+band = {}
+# B0 the sizes asked: the need, then least, nothing else (least not known: the need alone)
+try:
+    got = [[n >> 20 for n in wr._lend_sizes(BW, least=BP)], [n >> 20 for n in wr._lend_sizes(779 * MiB, least=779 * MiB)],
+           [n >> 20 for n in wr._lend_sizes(BW, BW, least=BP)], [n >> 20 for n in wr._lend_sizes(100 * MiB)]]
+    band['B0 sizes'] = {'got': got, 'ok': got == [[2447, 1224], [779], [1224], [100]]}
+except TypeError as e:
+    band['B0 sizes'] = {'got': f'TypeError: {e}', 'ok': False}
+# (the kind's need learnt at ease: a first call of its kind is lent nothing)
+reset(10000 * MiB)
+band_one(); band_one(); band_one()
+# B1 a sweep of free memory: one library call wherever a call with no block runs (BS free or more), never a block
+# below BP; below BS the sized error, as with lending off
+rows, bad = [], []
+for lv in (600, 640, 648, 652, 660, 700, 800, 870, 966, 1100, 1211, 1228, 1232, 1300, 2000, 2440, 2460, 3000):
+    reset(lv * MiB)
+    runs, err = band_one()
+    given = [n for _, n, ok in asks if ok]
+    rows.append((lv, runs, given, err[:40]))
+    whole = BW >> 20 if lv * MiB >= BW else BP >> 20 if lv * MiB >= BP else 0
+    ok = (len(runs) == 1 and not err and given == ([whole] if whole else [])) if lv * MiB >= BS else (bool(err) and len(runs) <= 2)
+    if not ok or any(g < BP >> 20 for g in given):
+        bad.append(lv)
+band['B1 sweep'] = {'rows': rows, 'bad levels': bad, 'ok': not bad}
+# B2 tight for longer than a second (free just above BP): the whole need asked once, not once a second; each call lent
+# BP and run once; with the room back, the whole block at once
+reset(1240 * MiB)
+t0 = time.monotonic()
+calls = []
+for i in range(7):
+    runs, err = band_one()
+    calls.append((len(runs), runs[-1][1] if runs else None, err[:30]))
+    time.sleep(0.25)
+spent = time.monotonic() - t0
+tight_asks = [(n, ok) for _, n, ok in asks]
+budget['torch'] = 10000 * MiB
+asks.clear()
+time.sleep(1.1)
+back = [band_one(), band_one()]
+band['B2 tight'] = {'seconds': round(spent, 2), 'calls': calls, 'asks while tight': tight_asks, 'asks after': [(n, ok) for _, n, ok in asks],
+                    'ok': spent > 1.5 and all(c == (1, BP >> 20, '') for c in calls) and
+                    len([a for a in tight_asks if a[0] == BW >> 20]) == 1 and
+                    [(n, ok) for _, n, ok in asks] == [(BW >> 20, True), (BW >> 20, True)] and all(len(b[0]) == 1 and not b[1] for b in back)}
+# B3 a kind whose least is not known (a binding of three values; a size class of its own): the whole need or nothing
+reset(10000 * MiB)
+band_one(4096 * MiB, 3); band_one(4096 * MiB, 3)
+reset(2000 * MiB)
+runs, err = band_one(4096 * MiB, 3)
+band['B3 least not known'] = {'runs': runs, 'asks': list(asks), 'error': err[:40],
+                              'ok': len(runs) == 1 and not err and not [a for a in asks if a[2]]}
+# B4 a call that found the line empty and is about to ask for its block (C, a read that needs 400 MiB; its admit held
+# 0.4 s in _lend_refusals by a stand-in, a thread named race-C) while the modelled write A lines up (the allocator tight
+# for its need) and finds itself first in line: A must see C under way and wait for it. Missed, A alone takes its part's
+# block or none, C is given its block, and A, lent nothing, lacks that memory for its own buffers and runs once more
+# (red before the admit took the line's lock). The three outcomes of such a race: C given beside A lent nothing (1000
+# MiB free), C refused (it needs 1100), C given beside A lent its part's block (1700 MiB free): A runs once each time
+_refusals0 = wr._lend_refusals
+def slow_refusals(m, device, want):
+    if threading.current_thread().name == 'race-C':
+        time.sleep(0.4)
+    return _refusals0(m, device, want)
+wr._lend_refusals = slow_refusals
+race = {}
+try:
+    for case, free_mib, c_need in (('beside nothing', 1000, 400), ('C refused', 1000, 1100), ('beside its part', 1700, 400)):
+        reset(10000 * MiB)
+        # (C's kind learnt afresh for each case: its need, not the case before's)
+        wr._lend_hints.pop(('r', 'torch', 0, (5 * MiB).bit_length()), None)
+        for _ in range(2):
+            lent('race C warm', T(), kind='r', need=c_need * MiB, nb=5 * MiB, hold=0)
+        reset(free_mib * MiB)
+        # (the allocator tight for A's whole need: refused once, as at a near-full level)
+        getattr(wr, '_lend_tight', {})[('torch', 0)] = BW
+        got = {}
+        tc = threading.Thread(name='race-C', target=lambda: got.setdefault('C', lent('race C', T(), kind='r', need=c_need * MiB, nb=5 * MiB, hold=0.5)))
+        tc.start()
+        time.sleep(0.05)
+        got['A'] = band_one(delay=0.6)
+        tc.join(30)
+        a_runs, a_err = got['A']
+        given = [(n, ok) for _, n, ok in asks if ok]
+        race[case] = {'A runs': a_runs, 'A error': a_err[:60], 'C': got.get('C'), 'asks': [(n, ok) for _, n, ok in asks],
+                      'ok': len(a_runs) == 1 and not a_err and got.get('C', (0, 'x'))[1] == '' and
+                      (case != 'beside its part' or (BP >> 20) in [n for n, ok in given] or (BW >> 20) in [n for n, ok in given])}
+finally:
+    wr._lend_refusals = _refusals0
+band['B4 a call about to ask, seen by the head of the line'] = {'cases': race, 'ok': all(v['ok'] for v in race.values())}
+# B5 a write of another codec in the same size class: lz4 writes of 200 MiB at ease (each needing 1031 MiB, its parts
+# 516: no compressor's floor), then the first zstd write of that size near full (1100 MiB free; its parts need BP, its
+# smallest part BS). Its hint is its own (the codec in the key): a first call of its kind, lent nothing, it runs once on
+# its own buffers. With one key for both codecs it was lent the lz4 writes' 1031 MiB, which held no zstd part, and,
+# its own buffers short, ran once more
+def lz4_call(runs):
+    def call(mode, ptr, nbytes, holder=None):
+        if holder is not None:
+            holder.append(None)
+        runs.append((mode, nbytes >> 20))
+        r = ('', 1031 * MiB, nbytes, 516 * MiB)[:VALUES]
+        if holder is not None:
+            holder.append(False)
+            holder.append(r)
+        return r
+    return call
+for k_ in [k for k in wr._lend_hints if k[0] == 'w' and k[3] == (200 * MiB).bit_length()]:
+    wr._lend_hints.pop(k_, None)
+reset(10000 * MiB)
+for _ in range(3):
+    band_one(200 * MiB, codec='lz4', call=lz4_call)
+reset(1100 * MiB)
+runs, err = band_one(200 * MiB, codec='zstd')
+given = [n for _, n, ok in asks if ok]
+band['B5 another codec\'s hint'] = {'runs': runs, 'error': err[:60], 'given': given, 'codec in key': HAS_CODEC,
+                                    'ok': len(runs) == 1 and not err and all(g >= BP >> 20 for g in given)}
+for k_ in set(wr._lend_hints) - band_keys:
+    wr._lend_hints.pop(k_, None)
+for k_, v_ in band.items():
+    res['band ' + k_] = v_
+reset(10 * NEED)
 # 7. after a wait in line the call's own checks run again: a capture begun meanwhile raises their error, nothing taken
 reset(NEED)
 class Capturing(Exception):
@@ -2342,7 +2512,7 @@ res['who'] = {'none': none.mode, 'one': one.chain, 'both': both.chain, 'tensor':
               and cupy_chain == ('cupy', 'torch') and not any(m in sys.modules for m in ('torch', 'cupy'))}
 # 10. a small call decided by one lookup: no device lookup, no lenders, no limit asked
 small_key = ('r', 'torch', 0, (1 * MiB).bit_length())
-wr._lend_hints[small_key] = [1, 2 * MiB, 0]
+wr._lend_hints[small_key] = [1, 2 * MiB, 0, 0, 0]
 looks = {'boot': 0, 'wait': 0}
 _boot, _wait = wr._lend_bootstrap, wr._lend_wait_seconds
 wr._lend_bootstrap = lambda d: (looks.__setitem__('boot', looks['boot'] + 1), _boot(d))[1]
@@ -2646,6 +2816,35 @@ def a7():
     return {'_Lend made, binding calls': got, 'lost': (e7, paused7), 'imported': [m for m in ('torch', 'cupy') if m in sys.modules],
             'ok': got == (0, [(-1, 0), (-1, 0)]) and e7 != 'no error' and paused7}
 lean_check('A7 interface-only memory with no lender: inline, lend -1', a7)
+def a8():
+    # A8 a region written into an existing array: its hint (and small key) kept by the array's codec, which the library
+    # writes it with, not by cname (zstd by default): two arrays, blosc lz4 (v2) and blosc zstd in a v3 shard, each written
+    # a region with the default cname
+    import json as _json
+    got = {}
+    for name, meta, fname, want in (
+            ('lz4v2.zarr', {'zarr_format': 2, 'shape': [64, 64, 64], 'chunks': [64, 64, 64], 'dtype': '<u2', 'order': 'C',
+                            'fill_value': 0, 'filters': None, 'dimension_separator': '.',
+                            'compressor': {'id': 'blosc', 'cname': 'lz4', 'clevel': 1, 'shuffle': 1, 'blocksize': 0}}, '.zarray', 'lz4'),
+            ('zstdv3.zarr', {'zarr_format': 3, 'node_type': 'array', 'shape': [64, 64, 64], 'data_type': 'uint16', 'fill_value': 0,
+                             'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [64, 64, 64]}},
+                             'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+                             'codecs': [{'name': 'sharding_indexed', 'configuration': {'chunk_shape': [32, 32, 32], 'codecs': [
+                                 {'name': 'bytes', 'configuration': {'endian': 'little'}},
+                                 {'name': 'blosc', 'configuration': {'cname': 'zstd', 'clevel': 1, 'shuffle': 'shuffle', 'typesize': 2, 'blocksize': 0}}],
+                                 'index_codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}, {'name': 'crc32c'}]}}]},
+             'zarr.json', 'zstd')):
+        d = os.path.join(ldir, name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, fname), 'w') as f:
+            _json.dump(meta, f)
+        wr._lend_hints.clear(); wr._lend_small.clear()
+        wr.write_zarr(d, TT(), start_coords=[0, 0, 0])
+        keys = [k for k in list(wr._lend_hints) + list(wr._lend_small.values()) if k[0] == 'w']
+        got[name] = {'keys': [list(map(str, k)) for k in keys], 'want': want}
+    ok = all(v['keys'] and all(k[-1] == v['want'] for k in v['keys']) for v in got.values())
+    return {'got': got, 'ok': ok}
+lean_check('A8 a region of an existing array keyed by its codec', a8)
 (wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of) = saved_l[:5]
 if saved_l[5] is not None:
     wr._lend_env = saved_l[5]
@@ -3780,6 +3979,94 @@ for case in ('15d', '15e'):
         'ok': got_w.get('a') == (1, '') and got_w.get('b') == (1, '') and not t.queue and not t.flying}
 os.environ.pop('CPPZARR_GPU_TIMEOUT')
 used['torch'] = 0
+# 21. a lent call made on a thread that holds its GPU's line lock (as a signal handler or a finalizer run there between
+# two bytecodes would), on a device of its own (5: with the fault its lock stays held for the rest of the process): it
+# returns, as the lock is reentrant; with a plain lock it waited for itself for ever (the thread given 5 s)
+t5 = wr._lend_turn(5)
+nested = {}
+def holds_lock():
+    with t5.cond:
+        nested['r'] = lent('nested in the lock', T(5), hold=0.0)
+tn = threading.Thread(target=holds_lock, daemon=True)
+tn.start(); tn.join(5)
+res['nested in the line lock'] = {'returned': not tn.is_alive(), 'got': nested.get('r'),
+                                  'ok': not tn.is_alive() and nested.get('r') == (1, '')}
+# 22. a lent call made from inside the allocator's block request on the same thread (as PyTorch's out-of-memory
+# observers, CuPy's memory hooks or a finalizer could), on device 6: the block asked blind (admit), and as the head of
+# the line with the allocator tight (line_up): no wrapper lock is held across an allocator call, and the nested call
+# takes the outer for gone (_lend_prune: one call a thread), so both return, each with one library call, the line
+# empty after (the thread given 10 s)
+t6 = wr._lend_turn(6)
+_alloc22 = wr._lend_alloc
+inner = {}
+def alloc_calls_back(m, n, device, stream):
+    if device == 6 and inner.get('armed'):
+        inner['armed'] = False
+        inner['r'] = lent('nested in a block request', T(6), kind='r', hold=0.0, nb=3 * MiB)
+    return _alloc22(m, n, device, stream)
+nest = {}
+try:
+    wr._lend_alloc = alloc_calls_back
+    for path in ('blind', 'head of the line'):
+        reset(10 * NEED)
+        for _ in range(2):
+            lent('outer warm', T(6), kind='w', hold=0.0, nb=40 * MiB)
+        if path != 'blind':
+            getattr(wr, '_lend_tight', {})[('torch', 6)] = NEED
+        inner.clear()
+        inner['armed'] = True
+        got6 = {}
+        th6 = threading.Thread(target=lambda: got6.setdefault('outer', lent('outer', T(6), kind='w', hold=0.0, nb=40 * MiB)), daemon=True)
+        th6.start(); th6.join(10)
+        nest[path] = {'returned': not th6.is_alive(), 'outer': got6.get('outer'), 'inner': inner.get('r'),
+                      'left': (len(t6.queue), len(t6.flying)),
+                      'ok': not th6.is_alive() and got6.get('outer') == (1, '') and inner.get('r') == (1, '') and not t6.queue and not t6.flying}
+finally:
+    wr._lend_alloc = _alloc22
+res['nested in a block request'] = {'paths': nest, 'ok': len(nest) == 2 and all(v['ok'] for v in nest.values())}
+# 23. CuPy's pool, its free bytes split (device 7): the room the wrapper asks about (free memory and the pool's free
+# bytes, 1000 MiB) covers a call's block, but no chunk of the pool holds more than 40 MiB, and the device has 30 MiB
+# free. A lent call's first run and its place in the line ask the pool only for a block of a size the wrapper gave
+# back to it, or one the device has room for: 5 calls of a kind that needs 100 MiB (its part 50) ask nothing and run
+# once each, lent nothing (before: refused at every call, the pool running its collector each time). Then a block of
+# 100 MiB given back at ease (device room): the next call, the device short again, is lent it
+_alloc23, _free23 = wr._lend_alloc, wr._lend_free
+_devfree23 = getattr(wr, '_lend_device_free', None)
+pool = {'chunk': 40 * MiB, 'dev': 30 * MiB, 'asked': []}
+def frag_alloc(m, n, device, stream):
+    if device == 7 and m == 'cupy':
+        pool['asked'].append((n >> 20, n <= pool['chunk']))
+        if n > pool['chunk']:
+            raise RuntimeError('CUDA out of memory (a stand-in for a split pool)')
+    return _alloc23(m, n, device, stream)
+frag = {}
+try:
+    wr._lend_alloc = frag_alloc
+    if _devfree23 is not None:
+        wr._lend_device_free = lambda device: pool['dev'] if device == 7 else _devfree23(device)
+    reset(10 * NEED, 10 * NEED)
+    pool['chunk'], pool['dev'] = 10 * NEED, 10 * NEED
+    for _ in range(2):
+        lent('frag warm', C(7), kind='r', hold=0.0, nb=6 * MiB)
+    pool['chunk'], pool['dev'] = 40 * MiB, 30 * MiB
+    # (the block given back by the warm call since split by others: the wrapper's note of it dropped)
+    getattr(wr, '_lend_cupy_back', {}).clear()
+    del pool['asked'][:]
+    runs = [lent('frag', C(7), kind='r', hold=0.0, nb=6 * MiB) for _ in range(5)]
+    frag['split'] = {'runs': runs, 'asked': list(pool['asked']),
+                     'ok': all(r == (1, '') for r in runs) and not pool['asked']}
+    # (a block of 100 MiB given back at ease, then the device short again)
+    pool['chunk'], pool['dev'] = 10 * NEED, 10 * NEED
+    lent('frag ease', C(7), kind='r', hold=0.0, nb=6 * MiB)
+    pool['dev'] = 30 * MiB
+    del pool['asked'][:]
+    r = lent('frag back', C(7), kind='r', hold=0.0, nb=6 * MiB)
+    frag['given back'] = {'run': r, 'asked': list(pool['asked']), 'ok': r == (1, '') and pool['asked'] == [(NEED >> 20, True)]}
+finally:
+    wr._lend_alloc = _alloc23
+    if _devfree23 is not None:
+        wr._lend_device_free = _devfree23
+res['cupy pool split'] = {'cases': frag, 'ok': all(v['ok'] for v in frag.values())}
 # 13. (last: with the fault it leaves the line blocked for the rest of the process) S1: give() raises (its free fails): the call still leaves the line, and a later call does not wait for its limit
 os.environ['CPPZARR_GPU_TIMEOUT'] = '3'
 reset(NEED)
@@ -7351,7 +7638,7 @@ def test_gpu_lending_pressure(tmp, libs):
     the lent reads do as well as the kept ones (all right); small reads (under 64 MiB, kept on the library's buffers)
     with PyTorch's cache holding all but 2 MiB of the device: all 4 right (each run once more, lent memory from that
     cache); a first 64 MiB read with the device full and PyTorch's cache holding less than it needs, in 16 MiB pieces:
-    it works (run once more, the allocator having refused what it needed and lent half of it); with
+    it works (run once more, the allocator having refused what it needed); with
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, reads and writes lent blocks are right; the line's acceptance bar,
     suite-sized (all right lent, and at least as many as with CPPZARR_GPU_LEND=0): all lent at 400 MiB free, 4 threads on
     tensors and 4 on the same memory known only by its interface at 200, 4 on tensors and 4 on CuPy arrays at 200; and

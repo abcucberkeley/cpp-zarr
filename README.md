@@ -459,11 +459,15 @@ short of memory, calls that borrow wait for one another in the order they came, 
 every call gets the memory in its turn: a call whose allocator cannot give it what it needs waits in the Python
 wrapper, one line per GPU, and calls that start while one waits take nothing and wait behind it; the first in line
 asks again (its own allocator, then the GPU's other one that has lent) as the others give their memory back. A call
-that cannot have it even alone takes half of it, a quarter, ..., down to 16 MiB, or nothing, keeps its place at the
-head of the line to its end, and works in smaller parts that fit what it got (below). The wait has a limit:
+that cannot have it even alone takes the memory one of its parts needs as the library planned it (which every call
+reports: GpuZarrScratch's least), or nothing, never less (a smaller block would hold none of its parts and take memory
+its own buffers then lack), keeps its place at the head of the line to its end, and works in parts as planned (one at
+a time in what it got, the next one in buffers of its own when there is room beside it), or, lent nothing, as with
+CPPZARR_GPU_LEND=0 (in smaller parts that fit the free memory, below). The wait has a limit:
 CPPZARR_GPU_TIMEOUT if set above 0, else (also where it is 0) 30 s for a read and 30 s plus 1 s per 50 MB for a write;
-then the call goes on as it would have. For a second after the allocator refused a block (it empties
-its cache first) it is not asked for as much again unless more memory has come back; under an artificial cap
+then the call goes on as it would have. Once the allocator has refused a block (it empties its cache first), it
+is not asked for as much again until its room (the free memory and its cache) holds it, or it has given a block of as
+much since; under an artificial cap
 (`torch.cuda.set_per_process_memory_fraction`) calls can so be slower: set CPPZARR_GPU_LEND=0 there. A request
 of the wrapper's that PyTorch's allocator refuses counts there as an out-of-memory event: it adds to
 `torch.cuda.memory_stats()['num_ooms']`, runs the OOM observers registered with PyTorch, and PyTorch empties its own

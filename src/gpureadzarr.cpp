@@ -1038,7 +1038,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
 
 static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
                                std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end){
-    if(scratch){ scratch->needed = 0; scratch->used = 0; }
+    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; }
     std::string why;
     const Api* a = api(&why);
     if(!a){
@@ -1150,6 +1150,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         if(!scratch) return;
         scratch->needed = lent.needed;
         scratch->used = lent.used;
+        scratch->least = lent.part;
     };
     // A part's end: waits for its GPU work, with a time limit (timeout, from the end of the caller's work before
     // the call: nvCOMP never finished on some damaged data, and a call that waited for it would never return),
@@ -2115,7 +2116,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // (with GPUDirect Storage the stored bytes and tables stay in the slot's buffer, registered with cuFile)
                 const size_t lendNeed[4] = {cf ? 0 : (size_t)total, decB, workB, tempBytes};
                 q.lentNeed = lentBytes(lendNeed, 4);
-                lent.want(q.id, q.lentNeed);
+                lent.want(q.id, q.lentNeed, !partCap);
                 PartBufs &v = q.bufs;
                 auto slotView = [&](){
                     const CUdeviceptr p[4] = {slot.comp, slot.dec, slot.work, slot.temp};
