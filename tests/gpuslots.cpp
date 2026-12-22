@@ -121,6 +121,12 @@
 //   L7 the load answers another error: marked as not to be had, the reserve as before, the reservation made
 //   L9 nvStartNeed before and after the module on 80 multiprocessors: 56 and 16 MiB for zstd's decompressor, 16 for the
 //      others; 80 and 40 for every codec where modules load eagerly
+//   L12 nvCallAgain for a codec that has started, the kernels' memory lost: launched under the lock, then "again", or
+//      NoGpuMemory with area where it has no room; the lock let go after, but where it was held before
+//   L13 startGone takes that memory back under the lock and lets the lock go; launchKernel's second launch is under it
+//   L14 two waits for the lock share one limit
+//   L15 a device with nothing free, the buffers there: a codec's start is short of its reserve, not tried
+//   L16 the words of the error for the kernels' own memory, of a call alone and of one lent memory
 //   L8 the start's reserve is asked under the lock: another call starts the codec while this one waits for the lock, and
 //      this one, with less free than the start needs, has its buffers; not started meanwhile, it is short; the lock not had
 //      in time: StartBusy with a start needed, and without one the buffers are made
@@ -1974,6 +1980,105 @@ int main(){
                   "L6 launchKernel: out of memory once "+std::to_string(n1)+" launches '"+e1+"'; twice "+std::to_string(n2)+" '"+e2+"' area "+
                   std::to_string(a2)+"; the lock held before "+std::to_string(n3)+" '"+e3+"', still held "+std::to_string(h3)+"; another status "+
                   std::to_string(n4)+" '"+e4+"'; launched at once "+std::to_string(n5));
+        }
+        // L12 to L14 (whether the growth lock is held by the launching thread's call: asked from another thread)
+        {
+            static std::mutex* growth = nullptr;
+            static std::vector<bool> lockedAt;
+            const auto plainLaunch = t8.cuLaunchKernel;
+            static CUresult (*next)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
+                                    CUstream, void**, void**) = nullptr;
+            next = plainLaunch;
+            t8.cuLaunchKernel = +[](CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz, unsigned int bx, unsigned int by, unsigned int bz,
+                                    unsigned int sh, CUstream s, void** p, void** x) -> CUresult {
+                bool locked = true;
+                std::thread([&](){ if(growth->try_lock()){ locked = false; growth->unlock(); } }).join();
+                lockedAt.push_back(locked);
+                return next(f, gx, gy, gz, bx, by, bz, sh, s, p, x);
+            };
+            auto locks = [&](){ std::string t; for(const bool l : lockedAt) t += l ? '1' : '0'; return t; };
+            // (a codec that has started, nvCOMP answering 1000; the kernels' memory lost, freeMiB free; the lock held before or not)
+            auto again = [&](const size_t freeMiB, const bool heldBefore){
+                Ctx c;
+                c.sms = 80;
+                c.nvDec[LZ4] = NvStarted;
+                growth = &c.growM;
+                lockedAt.clear();
+                fresh(freeMiB, false);
+                t8.nvStale = false;
+                Plan p(lz4Only, -1, 0.5, 0.5);
+                if(heldBefore) p.g.take(c, p.w, 1, 1);
+                std::string t;
+                try{ t = nvCallAgain(&t8, c, p.p, c.nvDec[LZ4], 1000, "lz4 decompressor") ? "again" : "not again"; }
+                catch(const NoGpuMemory &e){ t = e.area ? "area" : "memory"; }
+                t += ", launches under the lock "+locks()+(m.there ? ", back" : ", not back")+(p.g.holds() ? ", held" : ", let go");
+                return t+(c.nvDec[LZ4] == NvStarted ? "" : ", STATE CHANGED");
+            };
+            const std::string a1 = again(300, false), a2 = again(100, false), a3 = again(300, true);
+            check(a1 == "again, launches under the lock 1, back, let go" && a2 == "area, launches under the lock 1, not back, let go" &&
+                  a3 == "again, launches under the lock 1, back, held", "L12 nvCallAgain, a codec that has started, the kernels' memory lost: room for it: "+
+                  a1+"; none: "+a2+"; the lock held before: "+a3);
+            // L13
+            std::string gone, relaunch;
+            {
+                Ctx c;
+                growth = &c.growM;
+                lockedAt.clear();
+                fresh(300, false);
+                Plan p(zstdOnly);
+                p.g.take(c, p.w, 1, 1);
+                startGone(&t8, c, p.p);
+                gone = locks()+(m.there ? " back" : " not back")+(p.g.holds() ? " held" : " let go");
+                lockedAt.clear();
+                fresh(300, true);
+                m.answers = {2, 0};
+                void* args[1] = {nullptr};
+                launchKernel(&t8, c, p.p, nullptr, 7, args, "cuLaunchKernel (test)");
+                relaunch = locks()+(p.g.holds() ? " held" : " let go");
+            }
+            check(gone == "1 back let go" && relaunch == "01 let go", "L13 startGone: the kernels' memory "+gone+"; launchKernel's second launch is under the lock: "+relaunch);
+            t8.cuLaunchKernel = plainLaunch;
+            // L14
+            Ctx c;
+            CallWaits w;
+            bool had = false, second = true;
+            double took = 0;
+            {
+                std::unique_lock<std::mutex> busyLock(c.growM);
+                std::thread other([&](){ NvStartGuard g; had = g.take(c, w, 0.6, 10); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                busyLock.unlock();
+                other.join();
+            }
+            {
+                std::unique_lock<std::mutex> busyLock(c.growM);
+                std::thread other([&](){
+                    NvStartGuard g;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    second = g.take(c, w, 0.6, 10);
+                    took = seconds(t0);
+                });
+                other.join();
+            }
+            check(had && !second && w.lock > 0.55 && w.lock < 0.75 && took < 0.45, "L14 two waits for the growth lock within one limit of 0.6 s: the first had, the "
+                  "second given up after "+std::to_string(took)+" s ("+std::to_string(w.lock)+" in all)");
+        }
+        // L15
+        {
+            Ctx c;
+            c.sms = 80;
+            fresh(0, true);
+            Plan p(lz4Only);
+            const Got g = reserve(c, p, false);
+            const std::string alone = noMemoryText(a, &cb, "read", NoGpuMemory(260*mb, 1, false, false, 0, true), false, false, false),
+                              lentT = noMemoryText(a, &cb, "read", NoGpuMemory(260*mb, 1, false, false, 0, true), false, false, false, true, 64*mb);
+            const bool words = alone.find("for the GPU kernels' own memory): this call's own GPU buffers are freed as it ends") != std::string::npos &&
+                               alone.find("could not free") == std::string::npos && lentT.find("ask that allocator") == std::string::npos &&
+                               lentT.find("torch.cuda.empty_cache()") != std::string::npos &&
+                               lentT.rfind("GPU: Not enough GPU memory for this read (260 MiB more needed, 0 MiB free, for the GPU kernels' own memory", 0) == 0;
+            check(g.memory && g.extra == 16*mb && g.log == "launch, free", "L15 nothing free on the device, the buffers there and lz4's decompressor to start: "+
+                  std::string(g.memory ? "short of " : "NOT short, ")+std::to_string(g.extra >> 20)+" MiB: "+g.log);
+            check(words, "L16 the error for the kernels' own memory: "+alone+" | lent: "+lentT);
         }
         // L8
         {

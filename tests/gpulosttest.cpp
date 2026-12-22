@@ -61,6 +61,10 @@
 //      right on the host, the decompressor not marked (strict: the strict text); with 34 MiB more: right, nvCOMP's
 //   K9 as K5 with reads whose buffers fit the free memory and not the start beside them: every read right, on the CPU (where
 //      others' buffers took the room between the two questions that tell one want from the other, a read failed)
+//   K10 all of the device's free memory taken, the slots' buffers there (of calls with zstd): a first lz4 write, then a first
+//      lz4 read, each right (strict: or the strict text), nvCOMP's part not marked as one that cannot start; the memory given
+//      back: nvCOMP's.
+//      K11 the same with zstd, after calls with lz4
 // A call given a GpuZarrScratch (keep or not) is first asked, once for each part of nvCOMP and context, to have its
 // caller's allocator give its cache back (case b, GpuZarrScratch's item 9: the sized error with the give-back words): in
 // N1, N3 and N4, whose calls are lent a block, the first call gets the words (out untouched), and the call made again is
@@ -316,15 +320,16 @@ std::vector<CUdeviceptr> fillBlocks;
 // The device filled with raw allocations in X until about target bytes are free; the free memory then
 uint64_t fillTo(const uint64_t target){
     uint64_t step = (uint64_t)1 << 30;
+    const uint64_t least = target ? (uint64_t)64 << 10 : 4096;
     for(int guard = 0; guard < 100000; guard++){
         const uint64_t f = freeNow();
         if(f <= target) break;
         const uint64_t want = f-target;
-        while(step > want && step > ((uint64_t)64 << 10)) step /= 2;
+        while(step > want && step > least) step /= 2;
         if(step > want) break;
         CUdeviceptr p = 0;
         if(A->cuMemAlloc(&p, step)){
-            if(step <= ((uint64_t)64 << 10)) break;
+            if(step <= least) break;
             step /= 2;
             continue;
         }
@@ -998,6 +1003,45 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         check(!r && holdsX(out, vBig) && decState(Zstd) == NvStarted, tag+": with "+mib(f)+" free: right, nvCOMP's"+(r ? ": "+err.substr(0, 200) : std::string()));
         freeFill();
     }
+    else if(name == "K10" || name == "K11"){
+        const char* const cname = name == "K10" ? "lz4" : "zstd";
+        const char* const other = name == "K10" ? "zstd" : "lz4";
+        const int codec = name == "K10" ? LZ4 : Zstd;
+        const std::vector<uint64_t> sh{128, 128, 128};
+        const std::vector<uint16_t> want(vBig.begin(), vBig.begin()+128*128*128);
+        const std::string wo = dir+"/st_k_o.zarr", wp = dir+"/st_k_p.zarr";
+        for(const bool write : {true, false}){
+            // (the slots' buffers there, of a larger write and read with the other codec)
+            const bool warm = !startWrite(wo, other, sBig, src, 0, 0, err) && !startRead(wo, sBig, out, 0, 0, err);
+            auto call = [&](){
+                if(write) return startWrite(wp, cname, sh, src, 0, 0, err);
+                return startRead(wp, sh, out, 0, 0, err);
+            };
+            auto right = [&](){ return write ? cpuReadsAs(wp, sh, want) : holdsX(out, want); };
+            auto state = [&](){ return write ? compState(codec) : decState(codec); };
+            const std::vector<uint16_t> none(want.size(), 0);
+            if(!write) toDevice(SX, out, none.data(), none.size()*2);
+            const uint64_t f = fillTo(0);
+            r = call();
+            const int st = state();
+            // (the call lets the slots' buffers go for the start: nvCOMP then has its room, or the CPU does the work)
+            const bool first = r ? strict && err.find(strictWords) != std::string::npos : right();
+            const std::string what = std::string("a first ")+cname+(write ? " write" : " read");
+            check(warm && first && st != NvCannotStart, tag+": "+what+" with all the free memory taken (the driver says "+std::to_string(f)+" bytes free) "+
+                  (r ? "fails" : "is right")+", nvCOMP's part not marked as one that cannot start (state "+std::to_string(st)+")"+
+                  (warm ? "" : " (NOT WARM)")+(r ? ": "+err.substr(0, 200) : first ? "" : ": WRONG"));
+            freeFill();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            if(!write) toDevice(SX, out, none.data(), none.size()*2);
+            r = call();
+            const bool again = !r && right();
+            check(again && state() == NvStarted, tag+": "+what+", the fill freed: "+(again ? "right" : "NOT right")+", nvCOMP's (state "+
+                  std::to_string(state())+")"+(r ? ": "+err.substr(0, 200) : std::string()));
+        }
+        std::error_code ec;
+        fs::remove_all(wo, ec);
+        fs::remove_all(wp, ec);
+    }
     else if(name == "N1b"){
         const uint64_t f = fillTo(needZ/2);
         r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
@@ -1396,7 +1440,7 @@ void startCases(const std::string &dir){
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
     for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1", "M2", "M3",
-                            "X2a", "X2b", "X2c", "X2d", "X2e", "K1", "K2", "K3", "K4", "K5", "K6", "K8", "K9"}){
+                            "X2a", "X2b", "X2c", "X2d", "X2e", "K1", "K2", "K3", "K4", "K5", "K6", "K8", "K9", "K10", "K11"}){
         if(!nv && name[0] != 'M') continue;
         for(const bool strict : {false, true}){
             if(!nv && strict) continue;

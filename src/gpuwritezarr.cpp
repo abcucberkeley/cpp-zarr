@@ -1288,6 +1288,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                                "compressed on the CPU: nvCOMP is not available ("+why+")");
                 if(&p != &parts.front() || parts.front().begun) throw Fail(gpuText(late));
                 a->noteNoNvcomp(why);
+                // (what the write reports as needed is the host route's from here on, as where the ladder turns to the CPU)
+                lent.restart();
                 throw ToHost{why};
             };
             // (a compressor whose start failed in another call, while this one waited at the guard or after this

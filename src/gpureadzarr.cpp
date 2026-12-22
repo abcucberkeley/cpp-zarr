@@ -2160,6 +2160,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 }
                 stats = statsWas;
                 replan(pi);
+                // (what the read reports as needed is this route's from here on, as where the ladder turns to the CPU)
+                lent.restart();
                 partCap = 0;
             };
             try{

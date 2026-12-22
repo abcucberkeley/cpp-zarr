@@ -81,6 +81,8 @@
 //      into the wait, then nvCOMP's start fails (status 1000, twice) with another call under way again, and the CPU
 //      route's bigger buffers are refused until a second wait lets that one go: right, 2 waits (where a call could not
 //      wait again at the part it had waited at, it failed with the sized error)
+//   C10 a zstd read and an lz4 write lent no room whose start fails (status 1000, twice): right, and what each reports as
+//      needed is the CPU route's, no more than the next call's, which starts on it
 //   D2 A1 and W1 with each reservation's second allocation refused: right or the sized error, no memory lost; the
 //      write's refused sizes are of different buffers (its second to be made, which changes as parts are cut and kept
 //      buffers come to fit), not of plans: no plan or rise counted for it, the time, refusal and query limits as for all
@@ -295,6 +297,7 @@ struct Comer {
     Ctx &c;
     const double delay;
     const int grants;
+    const bool perWait;
     std::mutex m;
     bool up = false;
     std::atomic<bool> granted{false}, stop{false};
@@ -302,17 +305,18 @@ struct Comer {
     int given = 0;
     std::vector<int> waitedAt;           // (the parts queued as each wait began)
     std::thread t;
-    Comer(Ctx &cx, const double d, const int g) : c(cx), delay(d), grants(g) {
+    Comer(Ctx &cx, const double d, const int g, const bool each = false) : c(cx), delay(d), grants(g), perWait(each) {
         set(true);
         t = std::thread([this](){
             bool in = false;
-            long seen = -1;
+            long seen = -1, had = -2;
             auto t0 = std::chrono::steady_clock::now();
             while(!stop){
                 if(c.roomWanted.load() > 0){
                     const long w = turnWaitsOf(c);
                     if(!in || w != seen){ in = true; seen = w; t0 = std::chrono::steady_clock::now(); waitedAt.push_back(queued.load()); }
-                    if(delay >= 0 && since(t0) >= delay && !granted.load() && given < grants){ given++; granted = true; set(false); }
+                    // (perWait: one a wait, none more to a call that keeps its turn)
+                    if(delay >= 0 && since(t0) >= delay && !granted.load() && given < grants && !(perWait && w == had)){ given++; had = w; granted = true; set(false); }
                 }
                 else in = false;
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -359,9 +363,9 @@ int refuseCase(const std::string &name, const std::string &dir){
     std::string err;
     const std::string pNone = startPath(dir, "none"), pZstd = startPath(dir, "zstd"), pSmall = startPath(dir, "small");
     const std::string wp = dir+"/rf_"+name+".zarr", ws = dir+"/rf_"+name+"_s.zarr";
-    // warm-up: the context, its slots' streams, nvCOMP's start (a read and a zstd write); then the slots cold. C8 and C9 are
+    // warm-up: the context, its slots' streams, nvCOMP's start (a read and a zstd write); then the slots cold. C8 to C10 are
     // about that start: their warm-up reads and writes uncompressed arrays, and leaves nvCOMP not started
-    if(name == "C8" || name == "C9"){
+    if(name == "C8" || name == "C9" || name == "C10"){
         std::string v, w;
         gpuZarrNvcompVersion(v, w);   // (loaded, not started)
         uint8_t r = rdx(pNone, sNone, outN, nullptr, nullptr, err);
@@ -385,7 +389,7 @@ int refuseCase(const std::string &name, const std::string &dir){
     // GPU that other processes use too it moves; then the checks of it are skipped, said once)
     const uint64_t f00 = freeNow();
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const uint64_t f0 = freeNow();
+    uint64_t f0 = freeNow();
     const bool shared = f0 > f00+(2ull << 20) || f00 > f0+(2ull << 20);
     if(shared) std::printf("note  %s: the free-memory checks skipped: the GPU's free memory moved by %lld MiB in 0.3 s while this process ran nothing (another process on this GPU)\n",
                            tag.c_str(), ((long long)f0-(long long)f00)/(1 << 20));
@@ -939,6 +943,11 @@ int refuseCase(const std::string &name, const std::string &dir){
         setenv("CPPZARR_GPU_TIMEOUT", "3", 1);
         Ctx &cx = context(A, SX);
         auto &nvt = const_cast<Api*>(A)->nv;
+        // (the library's module, which a zstd start loads first and which stays: loaded before the free memory is noted)
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        const bool grown = growForStart(A, cx, nullptr);
+        check(grown && cx.startMod != StartModNotYet, tag+": the module before zstd's start loaded (state "+std::to_string(cx.startMod.load())+")");
+        f0 = freeNow();
         for(const bool write : {false, true}){
             const std::vector<uint64_t> sh{128, 128, (uint64_t)(write ? 512 : 128)};
             std::vector<uint16_t> v = valuesOf(sh);
@@ -964,7 +973,7 @@ int refuseCase(const std::string &name, const std::string &dir){
             Run o;
             int given = 0, starts = 0, refusedAfter = 0;
             {
-                Comer other(cx, 0.05, 2);
+                Comer other(cx, 0.05, 2, true);
                 onStart = [&](){ starts++; other.part(); };
                 nvt.decompressAsync[Zstd] = &failStart;
                 nvt.compressAsync[LZ4] = &failStart;
@@ -994,6 +1003,48 @@ int refuseCase(const std::string &name, const std::string &dir){
                    (back ? "" : "; free memory NOT back"), o, false);
             fs::remove_all(rp, ec);
         }
+    }
+    else if(name == "C10"){
+        if(!nv){ std::printf("note  %s skipped: no nvCOMP\n", tag.c_str()); return 0; }
+        const std::vector<uint64_t> sh{128, 128, 128};
+        std::vector<uint16_t> v = valuesOf(sh);
+        CUdeviceptr buf = 0;
+        ckd(R.realAlloc(&buf, v.size()*2), "cuMemAlloc");
+        const std::string p = dir+"/rf_C10_r.zarr";   // (wp is rf_C10.zarr)
+        std::error_code ec;
+        std::string e0, e1, e2;
+        toDevice(SX, buf, v.data(), v.size()*2);
+        bool made = !wrx(p, sh, sh, buf, nullptr, e0, "zstd") && cpuReadsAs(p, sh, v);
+        Ctx &cx = context(A, SX);
+        auto &nvt = const_cast<Api*>(A)->nv;
+        const auto dec = nvt.decompressAsync[Zstd];
+        const auto comp = nvt.compressAsync[LZ4];
+        nvt.decompressAsync[Zstd] = &failStart;
+        nvt.compressAsync[LZ4] = &failStart;
+        for(const bool write : {true, false}){
+            uint64_t n1 = 0, n2 = 0;
+            auto call = [&](std::string &e, uint64_t &n){
+                GpuZarrScratch sc;
+                sc.keep = false;
+                sc.nothingCached = true;
+                if(!write) clearOut(buf, v.size()*2);
+                const uint8_t r = write ? wrx(wp, sh, sh, buf, &sc, e, "lz4") : rdx(p, sh, buf, nullptr, &sc, e);
+                n = sc.needed;
+                A->cuCtxSetCurrent(SX);
+                return !r && (write ? cpuReadsAs(wp, sh, v) : holdsX(buf, v));
+            };
+            const bool r1 = call(e1, n1);
+            const int st = write ? cx.nvComp[LZ4].load() : cx.nvDec[Zstd].load();
+            const bool r2 = call(e2, n2);
+            check(made && r1 && r2 && st == NvCannotStart && n1 && n1 <= n2, tag+": "+(write ? "an lz4 write" : "a zstd read")+" whose start failed (state "+
+                  std::to_string(st)+") is "+(r1 ? "right" : "NOT right: "+e1.substr(0, 160))+", needed "+std::to_string(n1)+" bytes, the next "+
+                  (r2 ? "" : "NOT right: "+e2.substr(0, 160)+" ")+std::to_string(n2));
+        }
+        nvt.decompressAsync[Zstd] = dec;
+        nvt.compressAsync[LZ4] = comp;
+        A->cuMemFree(buf);
+        fs::remove_all(p, ec);
+        fs::remove_all(wp, ec);
     }
     else if(name == "B1" || name == "B2"){
         // The held read: a small read on sB behind a kernel spinning 5 s; the hooked read (A1's) beside it waits for its turn
@@ -1105,7 +1156,7 @@ int refuseCase(const std::string &name, const std::string &dir){
 }
 std::vector<std::string> refuseNames(){
     return {"A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A8k", "A9", "W1", "W2", "W3", "W4", "W5", "W5k", "W6", "W6m", "W7", "W8",
-            "B1", "B2", "C1", "C2", "C3", "C4", "C5", "C6", "C6b", "C7", "C8", "C9", "D2"};
+            "B1", "B2", "C1", "C2", "C3", "C4", "C5", "C6", "C6b", "C7", "C8", "C9", "C10", "D2"};
 }
 // Each refusal case in a process of its own, 300 s at most: their lines, counted
 void refuseCases(const std::string &dir, const std::vector<std::string> &names){

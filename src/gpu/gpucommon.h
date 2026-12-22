@@ -588,11 +588,13 @@ static inline void ckSetupHost(const Api* a, const CUresult r, const char* what)
     ck(a, r, what);
 }
 
-// The device's free memory, as the driver gives it (0 when it does not say)
+// The device's free memory, as the driver gives it (0 when it does not say; 1 where it says that nothing is free: every
+// question here takes 0 as "cannot say" and goes on, and with nothing free a codec's start then failed (status 1000) and
+// was marked as one that cannot start in that context, for the life of the process)
 static inline uint64_t freeGpuMemory(const Api* a){
     size_t freeB = 0, totalB = 0;
     if(a->cuMemGetInfo(&freeB, &totalB)) return 0;
-    return freeB;
+    return freeB ? freeB : 1;
 }
 
 // The bytes a GPU buffer for need bytes is made with: need (at least 1 MiB, so that small calls of changing sizes do
@@ -1016,14 +1018,19 @@ struct CallWaits {
 static inline double gateSeconds(const double own, const double dflt){
     return own > 0 ? own : dflt;
 }
-// One call at a time that grows GPU memory in a context (Ctx's growM), so that what a call finds free is still there for
-// it: held from a look at the kernels' memory (kernelArea) and at the free memory through the call's allocations, and
+// One call at a time that makes a part's GPU buffers in a context (Ctx's growM), so that what a call finds free is still
+// there for it: held from a look at the kernels' memory (kernelArea) and at the free memory through the call's allocations, and
 // through the nvCOMP call that starts the last codec of a part whose decompressor or compressor has not started there
 // (its state then set by nvStartRetry). Never taken by a warm call (both questions are answered by sizes and relaxed
 // loads), and never held across a wait for other calls or for GPU work (RoomTurn, roomGate, waitFor, waitForStreams), nor
 // while the contexts' lock or the context's (ctxMutex, Ctx::m: freeOrKeep takes both) is taken: its holder waits only
-// inside the driver or nvCOMP, never for a lock of the library, so that no cycle of waits is possible. It covers the
-// library's own calls alone, not the caller's allocations or those of PyTorch or CuPy. (In an unnamed namespace, as
+// inside the driver or nvCOMP, never for a lock of the library, so that no cycle of waits is possible. One exception: a
+// read with GPUDirect Storage whose buffer of stored bytes must grow for its tables copies those bytes over on the GPU
+// under it and waits for that copy (growComp's keep, in reservePart: the start that the lock is held for needs them in
+// place). Calls that need the lock meanwhile wait up to their limit, then go on without it (StartBusy for a start).
+// Not under it: a call's setup (streams, events), the stored bytes' buffer that a GPUDirect Storage read makes before it
+// reads (readGds), or grows in a call given a scratch, and the buffer a write's stage B makes where one laid out in lent
+// memory is too small. Nor does it cover the caller's allocations or those of PyTorch or CuPy. (In an unnamed namespace, as
 // RoomTurn is.)
 struct NvStartGuard {
     std::unique_lock<std::mutex> held;
@@ -1556,13 +1563,16 @@ static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* w
                     (lent && lentBytes ? ", "+std::to_string(lentBytes >> 20)+" MiB lent to it" : std::string())+"): ";
     t += freed ? "cpp-zarr freed its own kept GPU buffers first"
                : marked ? keptWordsMarked()
+               : e.area ? "this call's own GPU buffers are freed as it ends, or once the other GPU reads or writes under way do"
                : "cpp-zarr could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() "
                  "frees them between calls)";
     if(e.host) return t+"; free host memory that other code holds or pins (pinned memory is also limited by the system's limit on "
                         "locked memory)";
     if(marked) t += "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there "
                     "waits for it)";
-    else if(lent) t += "; free GPU memory that other code holds (a caller that lends GPU memory to its calls, as the Python wrapper does from "
+    // (not where the kernels' own memory is short: memory lent to a call does not serve it, so that asking the allocator for
+    // more does not help; what it caches given back does, as below)
+    else if(lent && !e.area) t += "; free GPU memory that other code holds (a caller that lends GPU memory to its calls, as the Python wrapper does from "
                   "PyTorch's or CuPy's allocator, can ask that allocator again for what this call needed)";
     else{
         // (a mark is never c's here: any mark counted is another context's, whose work the library cannot ask about.
