@@ -516,7 +516,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
     std::deque<Part> parts;
     // A write that the GPU lacks the memory for goes on "tight" (see the parts, below). noMemory: it failed for want
     // of GPU memory, and gives back its slots' GPU buffers as it ends; freedIdle: whether the library's idle buffers
-    // were freed for it the last time it made room; turn: its wait for the other calls under way, once
+    // were freed for it the last time it made room; turn: its waits for the other calls under way
     bool tight = false, noMemory = false, freedIdle = false, waited = false;
     // (partCap: the size the write's parts are cut to while it is short of GPU memory, 0 while they are as planned: see
     // the parts, below)
@@ -809,6 +809,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     freeB = freeGpuMemory(a);
                     if(freeB && freeB < need && envOn("CPPZARR_GPU_STRICT") && !waited){
                         waited = true;
+                        // (as at its first part, which then does not wait again)
+                        turn.waitedAt = 0;
                         if(turn.wait(*cx, timeout)) freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
                         freeB = freeGpuMemory(a);
                     }
@@ -1685,9 +1687,9 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         // cut to what the free memory holds, going by what the try needed, and at least halved each time, down to
         // minPart of chunk bytes (8 MB, or a quarter of CPPZARR_GPU_WRITE_PART_MB when that is less) or one chunk (in
         // a crop write of a sharded array, one shard); the parts after it are
-        // cut to the size that fit (partCap). A write whose smallest part still lacks the memory waits once for the
+        // cut to the size that fit (partCap). A write whose smallest part still lacks the memory waits for the
         // other calls under way to end (RoomTurn: their buffers are then freed for it), and fails with what it needs
-        // after that. The files are the same whatever the parts (nvCOMP compresses each chunk's streams on their own).
+        // after that: once at a part, and again at a later one, as a read (RoomTurn's mayWait). The files are the same whatever the parts (nvCOMP compresses each chunk's streams on their own).
         const uint64_t minPart = std::min<uint64_t>(8000000, std::max<uint64_t>(1, maxBytes/4));
         size_t one = 0;                  // (tight: the slot every part uses)
         auto partBytesOf = [&](const Part &p){
@@ -1830,11 +1832,13 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                         startShortOnly = e.extra && nowFree && need-std::min(need, e.extra) <= nowFree;
                     };
                     judge();
-                    // (its smallest part: once, the other calls under way end first, and their buffers are freed for it; also when
-                    // its last try could not free them, as the calls then under way may have ended since: the wait then ends at once.
-                    // For nvCOMP's start alone a write that is not strict does not wait: it goes through host memory, below)
-                    if(!waited && !(startShortOnly && !strictW) && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
+                    // (its smallest part: once a part, the other calls under way end first, and their buffers are freed for it; also when
+                    // its last try could not free them, as the calls then under way may have ended since: the wait then ends at
+                    // once). True: its turn had, and the write planned again from this part on
+                    auto waitTurn = [&](){
+                        if(!turn.mayWait(waited, parts[k].f0) || (freedIdle && cx->inFlight.load()-cx->waiting.load() <= 1)) return false;
                         waited = true;
+                        turn.waitedAt = parts[k].f0;
                         // (its slots' GPU buffers let go: into the context's list while others are under way; kept in a
                         // context marked "cannot tell", see keepsBuffers)
                         if(!keepsBuffers(*cx)){
@@ -1845,13 +1849,16 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                         dropMine(0);
                         dropMine(1);
                         freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
-                        if(turn.wait(*cx, timeout)){
-                            // (its turn: the rest of the write in parts of their planned size again, one in flight)
-                            replan(k);
-                            partCap = 0;
-                            continue;
-                        }
-                    }
+                        if(!turn.wait(*cx, timeout)) return false;
+                        // (its turn: the rest of the write in parts of their planned size again, one in flight)
+                        replan(k);
+                        partCap = 0;
+                        return true;
+                    };
+                    // (for nvCOMP's start alone a write that is not strict does not wait: it goes through host memory, below,
+                    // unless the memory for its buffers has gone meanwhile)
+                    const bool skipped = startShortOnly && !strictW;
+                    if(!skipped && waitTurn()) continue;
                     // Only nvCOMP's start in this context still has no room (see Ctx's nvComp; its start is the compressor's
                     // first compression for lz4, and for zstd with nvCOMP 5, after the part's buffers): before any part is
                     // filed the whole write goes through host memory, as the route chosen above sends it (said once on
@@ -1887,6 +1894,9 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                             throw ToHost{why};
                         }
                     }
+                    // (the start alone lacked room when first asked, and now its buffers do too, taken by another call between
+                    // the two questions: the wait passed over above, still once a part)
+                    if(skipped && !startShortOnly && waitTurn()) continue;
                     noMemory = true;
                     throw Fail(noMemoryText(a, cx, "write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra), freedIdle,
                                             !e.setup && !startOnly, false, lending, lent.room(), asked));
@@ -1943,6 +1953,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                         scratch->keep ? " (keep)" : "", (double)lent.used/1048576.0, (double)lent.needed/1048576.0, (double)own/1048576.0);
             }
             if(gateWaited > 0) fprintf(stderr, " | waited %.3f s at entry for a call short of GPU memory", gateWaited);
+            if(turn.waits.turn > 0) fprintf(stderr, " | short of GPU memory, waited %.3f s for other calls (%lld such waits on this GPU so far)",
+                                            turn.waits.turn, (long long)cx->turnWaits.load());
             fprintf(stderr, "\n");
         }
     }

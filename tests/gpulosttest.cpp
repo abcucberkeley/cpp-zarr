@@ -1159,6 +1159,20 @@ void startCases(const std::string &dir){
     std::error_code ec;
     for(const char* k : {"zstd", "small", "lz4", "zlib", "gzip", "none", "one", "rise"}) fs::remove_all(startPath(dir, k), ec);
 }
+// The driver table's launches, hooked
+decltype(Api::cuLaunchKernel) realLaunch = nullptr;
+std::function<CUresult(CUfunction, void**)> onLaunch;     // (another answer than 0: given in the driver's place)
+CUresult hookedLaunch(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz, unsigned int bx, unsigned int by, unsigned int bz, unsigned int sh,
+                      CUstream s, void** args, void** extra){
+    const CUresult r = onLaunch ? onLaunch(f, args) : 0;
+    return r ? r : realLaunch(f, gx, gy, gz, bx, by, bz, sh, s, args, extra);
+}
+void hookLaunch(const std::function<CUresult(CUfunction, void**)> &f){
+    Api* w = const_cast<Api*>(A);
+    if(!realLaunch) realLaunch = w->cuLaunchKernel;
+    onLaunch = f;
+    w->cuLaunchKernel = f ? &hookedLaunch : realLaunch;
+}
 }  // namespace
 
 #include "gpurefuse.h"

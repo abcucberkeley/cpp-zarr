@@ -514,8 +514,8 @@ in a write into part of a sharded array). The values and the files are the same,
 memory makes room in the same way, its own buffers and the idle ones freed or, beside other calls, once after a wait
 for them, and is tried once more; then the call fails "GPU: Not enough GPU memory for this read (N MiB of GPU memory
 free, for its setup): ..." (or "Not enough pinned host memory ...", for a read's small pinned buffer). If its smallest part still has no room while other
-GPU reads or writes are under way on that GPU, it waits for them to end, up to its time limit (CPPZARR_GPU_TIMEOUT), and
-tries once more, the rest of it in parts of their planned size again (GPU reads and writes that other threads start
+GPU reads or writes are under way on that GPU, it waits for them to end, all its waits together up to its time limit
+(CPPZARR_GPU_TIMEOUT), and tries once more at each part that falls short, the rest of it in parts of their planned size again (GPU reads and writes that other threads start
 on that GPU meanwhile wait at their start until it has made the buffers of a part after its turn, so that it is left alone to free
 the library's idle buffers and they do not take that memory first: a read up to CPPZARR_GPU_TIMEOUT if set above 0,
 else 30 s, as its size is not known yet; a write up to its own time limit, by default 30 s and 1 s per 50 MB of its

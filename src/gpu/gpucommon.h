@@ -132,6 +132,8 @@ struct Ctx {
     // 580.95 no call of a read or write waited in another context, of that GPU or another, for a kernel that did not end)
     std::atomic<int> inFlight{0}, waiting{0}, roomWanted{0};
     std::mutex roomTurn;
+    // (how many waits for a turn calls made here: RoomTurn::wait. For the tests and CPPZARR_GPU_PROFILE's line)
+    std::atomic<int64_t> turnWaits{0};
     // nvCOMP's start in this context, per codec: its decompressor's (nvDec) and its compressor's (nvComp) (NvNotUsed: not
     // used here yet; NvStarted; NvCannotStart). At a context's first decompression or compression the driver enlarges
     // the context's kernel memory (measured with nvCOMP 5.1, 5.3 and 6.1 on an A100, 6.1 on a B200, and by the sibling
@@ -1172,11 +1174,21 @@ static inline bool lentMemoryOk(const Api* a, const void* base, const uint64_t b
 // cpp-tiff's rule too). The turn, the gate and freesNow are kept per context, together (a gate of one scope and a turn
 // of another would let a waiter starve behind another context's calls): a free waits for the GPU work of its own
 // context alone (see Ctx's inFlight), so calls in other contexts, on its GPU or others, go on.
+// A call waits for the others at most once for each of its parts (mayWait): the first time wherever it falls short, and
+// again, once it has its turn, at a later part (while it works on one part the gate is down: calls that started since
+// can hold what its next, bigger part needs). All of a call's waits together share one time limit (CallWaits).
 namespace {
+// The seconds one call has waited so far: for its turn (RoomTurn), and for the lock of its context's growth (lock)
+struct CallWaits {
+    double turn = 0, lock = 0;
+};
 struct RoomTurn {
     const Api* a;
     Ctx* c = nullptr;
     bool held = false, wanted = false;
+    CallWaits waits;
+    // (the first chunk of the part the call last waited at, -1: none; see mayWait)
+    int64_t waitedAt = -1;
     explicit RoomTurn(const Api* api) : a(api) {}
     ~RoomTurn(){
         if(held) c->roomTurn.unlock();
@@ -1188,11 +1200,27 @@ struct RoomTurn {
     }
     RoomTurn(const RoomTurn&) = delete;
     RoomTurn& operator=(const RoomTurn&) = delete;
-    // Waits up to seconds (0: no limit) for the other calls in context cx; false when they were still under way then.
-    // (Polled, 1 ms apart: a call comes here at most twice.)
+    // Whether the call may wait (again) at the part whose first chunk is first (waited: whether it waited before): the
+    // first time, and with its turn at a part past the one it last waited at. First chunks only grow, part by part, and
+    // the comparison is "past", not "another": a call can never go back and forth between two parts, waiting at each
+    bool mayWait(const bool waited, const int64_t first) const {
+        return !waited || (held && first > waitedAt);
+    }
+    // Waits for the other calls in context cx, until all of the call's waits (waits, this one among them) come to seconds
+    // (0: no limit); false when the others were still under way then. It looks first and gives up after: with nothing
+    // to wait for it succeeds also when no time is left. (Polled, 1 ms apart.)
     bool wait(Ctx &cx, const double seconds){
         const auto t0 = std::chrono::steady_clock::now();
-        auto late = [&](){ return seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > seconds; };
+        auto took = [&](){ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
+        const double before = waits.turn+waits.lock;
+        auto late = [&](){ return seconds > 0 && before+took() > seconds; };
+        // (counted on every way out)
+        struct Count {
+            double &sum;
+            const std::chrono::steady_clock::time_point t0;
+            ~Count(){ sum += std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); }
+        } count{waits.turn, t0};
+        cx.turnWaits++;
         c = &cx;
         if(!wanted){
             wanted = true;
@@ -1387,7 +1415,7 @@ static inline std::string noMemoryText(const Api* a, const Ctx* c, const char* w
 // memory as a part's buffers are, as the sibling library cpp-tiff's: when setup runs out of memory, what it made stays
 // (slots keep their streams for later calls), and room is made as for a part: the buffers of the call's own slots
 // (dropOwn) and the context's idle ones freed when no other call is under way there, else, once, a wait for the other
-// calls (turn, up to timeout) and then the frees; then setup runs once more, and if it still has no room the call fails
+// calls (turn, up to timeout for all of the call's waits together) and then the frees; then setup runs once more, and if it still has no room the call fails
 // (noMemory set: it keeps no GPU buffer) with noMemoryText's setup text. Other errors of setup are thrown as they are.
 // what: "read" or "write"; several: a read of several regions; lent, lentBytes, scratched: as for noMemoryText (a call
 // that passed lent memory gets the setup's give-back words, at most once a second for the context).

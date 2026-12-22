@@ -106,6 +106,11 @@
 //   B1 Lent's part: the most one part wanted at its planned size, with 8 KiB for the alignment; a part cut for want of
 //      GPU memory does not count (a call that ran only cut parts reports 0); at most needed; a block of that size at an
 //      odd address holds the part, one of the part's bytes alone does not
+// And how often and how long a call waits for the others (RoomTurn, CallWaits):
+//   L10 mayWait: a call with its turn that asks at chunks 5, 7, 5, 7, 5, 7 (a call that goes back and forth, which no real
+//      one does) may wait at the first 5 and the first 7, then never; without its turn once
+//   L11 one call's waits share one limit, 0.6 s: the first had after 0.4 s, the second, for a call that does not end, gives
+//      up 0.2 s later; with no time left and no other call under way a wait still succeeds
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1573,6 +1578,53 @@ int main(){
                   "; "+std::to_string(ck.inFlight.load())+" under way after)");
         }
         else check(false, "K5 context C");
+    }
+    // L10
+    {
+        auto asked = [&](const bool turnHad){
+            RoomTurn t(a);
+            std::string got;
+            bool waited = false;
+            t.held = turnHad;
+            for(const int64_t c0 : {5, 7, 5, 7, 5, 7}){
+                const bool may = t.mayWait(waited, c0);
+                got += may ? '1' : '0';
+                if(may){ waited = true; t.waitedAt = c0; }
+            }
+            t.held = false;
+            return got;
+        };
+        const std::string with = asked(true), without = asked(false);
+        check(with == "110000" && without == "100000", "L10 a call asking at chunks 5, 7, 5, 7, 5, 7 may wait "+with+" with its turn, "+without+" without");
+    }
+    // L11
+    {
+        Ctx c;
+        CtxCall self;
+        self.enter(c);
+        auto secondsOf = [](const std::function<void()> &f){
+            const auto t0 = std::chrono::steady_clock::now();
+            f();
+            return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        };
+        bool r1 = false, r2 = true, r3 = false;
+        double s1 = 0, s2 = 0, s3 = 0, sum = 0;
+        {
+            RoomTurn t(a);
+            c.inFlight++;
+            std::thread ends([&](){ std::this_thread::sleep_for(std::chrono::milliseconds(400)); c.inFlight--; });
+            s1 = secondsOf([&](){ r1 = t.wait(c, 0.6); });
+            ends.join();
+            c.inFlight++;
+            s2 = secondsOf([&](){ r2 = t.wait(c, 0.6); });
+            c.inFlight--;
+            sum = t.waits.turn;
+            s3 = secondsOf([&](){ r3 = t.wait(c, 0.6); });
+        }
+        const bool clear = c.waiting.load() == 0 && c.roomWanted.load() == 0 && c.turnWaits.load() == 3;
+        check(r1 && s1 > 0.35 && s1 < 0.5 && !r2 && s2 > 0.1 && s2 < 0.3 && sum > 0.55 && sum < 0.7 && r3 && s3 < 0.1 && clear,
+              "L11 a call's waits share one limit of 0.6 s: had after "+std::to_string(s1)+" s, given up after "+std::to_string(s2)+" s more ("+
+              std::to_string(sum)+" in all), and with no time left had at once with no other call under way ("+std::to_string(s3)+" s)");
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;

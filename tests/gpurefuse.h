@@ -10,8 +10,9 @@
 // query, and each refusal is followed by one, NoGpuMemory's figure). Every hooked call on a thread of its own: one not
 // back within 60 s is a loop (its counts and threads' stacks printed, the process ends 1); within 20 s, at most 40
 // refusals and 200 queries, the first plan's refused size at most 6 times (a plan is tried at most 3 times a descent, 4
-// with one retry after later frees, and there are at most two descents) and no more than one rise in the refused sizes
-// after it (two descents) are the bar. The plan is told by a read's first refusal and a write's second (planAt: a
+// with one retry after later frees, and there is at most one descent more than the call's waits, which are at most one a
+// part: two descents where, as here, the first part never gets its buffers) and no more than one rise in the refused
+// sizes after it (two descents) are the bar. The plan is told by a read's first refusal and a write's second (planAt: a
 // write's first try is not tight, and makes its first growing buffer of at least 1 MiB); not for writes through host
 // memory (the slabs, and zstd writes without nvCOMP), whose every refusal is of the slabs' table, of one size. After
 // each: the context's counts back to 0 (under way, waiting, the gate, set aside), its turn free, no slot busy; an error is
@@ -58,12 +59,35 @@
 //      going twice: at the third try the part fits once the other has ended, but its one same-plan retry was spent at the
 //      second: the read waits for its turn (alone: at once) and reads right there (with the change before this test,
 //      which spent the retry and did not wait, it failed with the sized error, its free figure above its need)
+//   How often and how long a call waits for its turn (CallWaits, RoomTurn's mayWait), CPPZARR_GPU_TIMEOUT=3: another call
+//   under way in X (X's count raised by the test), let go some time into a wait and back once the part that waited is
+//   queued. The read (skipped without nvCOMP): 6 arrays of one zstd chunk each, 96^3 to 176^3, a part each, which cannot
+//   be cut and needs bigger buffers than any before it
+//   C4 every allocation from the third part on refused, the other call never let go: one wait, the sized error after 3 s
+//   C5 the second part refused until its wait is granted, 2 s into it, then every part: two waits, 3 s in all (a limit for
+//      each wait would give 5), the sized error with the words on other calls
+//   C6 every part from the second on refused until its wait is granted, 50 ms into it: right, a wait each, never two at
+//      one part
+//   C6b every second reservation refused, the other call coming and going as in C1: right or the sized error, no more
+//      waits than parts
+//   C7 a write of four 128^3 chunks, a part each, the last one half covered (its old contents are read, and its buffers must
+//      grow): the first part refused until its wait is granted, 2 s into it, and the last one for good: as C5
+//   C8 the free memory falls between two of a call's questions, taken by another call: a first zstd read, and a first lz4 write,
+//      of one chunk beside another call under way (let go 50 ms into a wait), told that its buffers fit and not nvCOMP's
+//      start beside them, but at one question, each in turn, that 1 MiB is free: right each time, with at most one wait, and
+//      waiting at least once (with the ladders before this test, a call told so at its second question of the two that
+//      tell the start's want from the buffers' passed over both the wait and the CPU, and failed with the sized error)
+//   C9 a first zstd read and a first lz4 write short of memory beside another call: refused until that call was let go 50 ms
+//      into the wait, then nvCOMP's start fails (status 1000, twice) with another call under way again, and the CPU
+//      route's bigger buffers are refused until a second wait lets that one go: right, 2 waits (where a call could not
+//      wait again at the part it had waited at, it failed with the sized error)
 //   D2 A1 and W1 with each reservation's second allocation refused: right or the sized error, no memory lost; the
 //      write's refused sizes are of different buffers (its second to be made, which changes as parts are cut and kept
 //      buffers come to fit), not of plans: no plan or rise counted for it, the time, refusal and query limits as for all
 //   (D1, run by name only: 100 reads and 100 writes, each allocation refused with chance 0.3, a third with a scratch
 //   lent no room; then 30 in a marked process: every call back within 20 s, right or a GPU error that is not "its work
 //   may still", the context sane after each)
+#include <set>
 #include <sys/prctl.h>
 
 namespace {
@@ -80,6 +104,8 @@ struct Refuser {
     bool refusedThis = false;
     std::vector<size_t> refusedBytes;
     std::function<void(int)> onEvent;   // 0: a refusal; 1: a query (C1)
+    std::function<bool()> decide;       // (C4 to C7: whether to refuse, in place of the counts above)
+    std::function<size_t(long, size_t)> answer;   // (C8: the free memory told at the n-th query, given the real one)
 };
 Refuser R;
 CUresult hookInfo(size_t* f, size_t* t){
@@ -89,6 +115,7 @@ CUresult hookInfo(size_t* f, size_t* t){
         R.inThis = 0;
         R.refusedThis = false;
         if(R.onEvent) R.onEvent(1);
+        if(R.answer) *f = R.answer(R.infos, *f);
     }
     return r;
 }
@@ -97,7 +124,7 @@ CUresult hookAlloc(CUdeviceptr* p, size_t n){
         R.allocs++;
         if(R.inThis++ == 0) R.reservations++;
         const long i = R.reservations-R.skip;
-        const bool pick = R.chance > 0 ? drand48() < R.chance : i >= 1 && (i-1) % R.every == 0 && R.inThis == R.nth && !R.refusedThis;
+        const bool pick = R.decide ? !R.refusedThis && R.decide() : R.chance > 0 ? drand48() < R.chance : i >= 1 && (i-1) % R.every == 0 && R.inThis == R.nth && !R.refusedThis;
         if(pick && R.left != 0){
             R.refusedThis = true;
             R.refused++;
@@ -115,6 +142,12 @@ void installRefuser(){
     R.realInfo = t->cuMemGetInfo;
     t->cuMemAlloc = &hookAlloc;
     t->cuMemGetInfo = &hookInfo;
+}
+// (nvCOMP's functions that start a codec, failing as a start short of memory does)
+std::function<void()> onStart;
+template<class... T> int failStart(T...){
+    if(onStart) onStart();
+    return 1000;
 }
 struct HookSpec { int nth = 1; long skip = 0, every = 1, left = -1; double chance = 0; };
 // (armed on the calling thread)
@@ -232,13 +265,13 @@ uint8_t rdx(const std::string &path, const std::vector<uint64_t> &end, const CUd
     std::vector<GpuRegion> regions{{&Z, zero, end, (void*)(uintptr_t)out}};
     return gpuReadZarr(regions, false, st, 4, err, false, sc);
 }
-// A zstd write of data (sh, F order, X's memory) to a new array at path of chunks ch, with scratch sc (null: none)
+// A write of data (sh, F order, X's memory) to a new array at path of chunks ch and codec cname, with scratch sc (null: none)
 uint8_t wrx(const std::string &path, const std::vector<uint64_t> &sh, const std::vector<uint64_t> &ch, const CUdeviceptr data, GpuZarrScratch* sc,
-            std::string &err){
+            std::string &err, const char* cname = "zstd"){
     std::error_code ec;
     fs::remove_all(path, ec);
     try{
-        zarr Zw(path, ch, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        zarr Zw(path, ch, 0, 1, cname, "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
         Zw.write_zarray();
         zarr Z(path);
         const std::vector<uint64_t> zero{0, 0, 0};
@@ -250,6 +283,50 @@ uint8_t wrx(const std::string &path, const std::vector<uint64_t> &sh, const std:
     catch(const std::string &e){ err = e; return 1; }
 }
 
+// (how many waits for a turn X's calls made, by the library's own count)
+long turnWaitsOf(Ctx &cx){ return (long)cx.turnWaits.load(); }
+
+// Another call under way in X that comes and goes (C4 to C7): up at first; where a wait for the turn has lasted delay
+// seconds (never: below 0), let go, at most grants times, and back once the hooked call has queued the part that waited.
+// (A wait is told by the gate, which every one raises (roomWanted), let down once the part has its buffers: Ctx's waiting
+// counts only the calls without their turn, and a call that waits again has it. Two waits at one part with the gate up
+// between them are told apart by the library's own count.)
+struct Comer {
+    Ctx &c;
+    const double delay;
+    const int grants;
+    std::mutex m;
+    bool up = false;
+    std::atomic<bool> granted{false}, stop{false};
+    std::atomic<int> queued{0};          // (the parts the hooked call has queued)
+    int given = 0;
+    std::vector<int> waitedAt;           // (the parts queued as each wait began)
+    std::thread t;
+    Comer(Ctx &cx, const double d, const int g) : c(cx), delay(d), grants(g) {
+        set(true);
+        t = std::thread([this](){
+            bool in = false;
+            long seen = -1;
+            auto t0 = std::chrono::steady_clock::now();
+            while(!stop){
+                if(c.roomWanted.load() > 0){
+                    const long w = turnWaitsOf(c);
+                    if(!in || w != seen){ in = true; seen = w; t0 = std::chrono::steady_clock::now(); waitedAt.push_back(queued.load()); }
+                    if(delay >= 0 && since(t0) >= delay && !granted.load() && given < grants){ given++; granted = true; set(false); }
+                }
+                else in = false;
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        });
+    }
+    void set(const bool on){
+        std::lock_guard<std::mutex> g(m);
+        if(on != up){ c.inFlight += on ? 1 : -1; up = on; }
+    }
+    void part(){ queued++; if(granted.exchange(false)) set(true); }
+    void end(){ stop = true; if(t.joinable()) t.join(); set(false); }
+    ~Comer(){ end(); }
+};
 int refuseCase(const std::string &name, const std::string &dir){
     unsetenv("CPPZARR_GPU_STRICT");
     unsetenv("CPPZARR_GPU_TIMEOUT");
@@ -282,8 +359,20 @@ int refuseCase(const std::string &name, const std::string &dir){
     std::string err;
     const std::string pNone = startPath(dir, "none"), pZstd = startPath(dir, "zstd"), pSmall = startPath(dir, "small");
     const std::string wp = dir+"/rf_"+name+".zarr", ws = dir+"/rf_"+name+"_s.zarr";
-    // warm-up: the context, its slots' streams, nvCOMP's start (a read and a zstd write); then the slots cold
-    {
+    // warm-up: the context, its slots' streams, nvCOMP's start (a read and a zstd write); then the slots cold. C8 and C9 are
+    // about that start: their warm-up reads and writes uncompressed arrays, and leaves nvCOMP not started
+    if(name == "C8" || name == "C9"){
+        std::string v, w;
+        gpuZarrNvcompVersion(v, w);   // (loaded, not started)
+        uint8_t r = rdx(pNone, sNone, outN, nullptr, nullptr, err);
+        A->cuCtxSetCurrent(SX);
+        if(r || !holdsX(outN, vNone)){ check(false, tag+": the warm-up read failed: "+err.substr(0, 160)); return 1; }
+        r = wrx(ws, sNone, {128, 128, 128}, srcN, nullptr, err, "none");
+        A->cuCtxSetCurrent(SX);
+        if(r || !cpuReadsAs(ws, sNone, vNone)){ check(false, tag+": the warm-up write failed: "+err.substr(0, 160)); return 1; }
+        gpuReleaseBuffers();
+    }
+    else{
         uint8_t r = rdx(pSmall, sSmall, outS, nullptr, nullptr, err);
         A->cuCtxSetCurrent(SX);
         if(r || !holdsX(outS, vSmall)){ check(false, tag+": the warm-up read failed: "+err.substr(0, 160)); return 1; }
@@ -599,6 +688,313 @@ int refuseCase(const std::string &name, const std::string &dir){
                "its first "+std::string(write ? "tight " : "")+"plan tried "+std::to_string(firstSeen)+" times ("+(write ? "1" : "3")+")")+", then the sized error"+
                (write ? std::string() : words ? " with the words on other calls" : " (NOT with the words on other calls)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
     }
+    else if(name == "C4" || name == "C5" || name == "C6" || name == "C6b" || name == "C7"){
+        if(!nv){ std::printf("note  %s skipped: no nvCOMP\n", tag.c_str()); return 0; }
+        const bool write = name == "C7";
+        // the read's arrays, one chunk each
+        const uint64_t edges[6] = {96, 112, 128, 144, 160, 176};
+        const int n = 6;
+        std::vector<std::string> paths;
+        std::vector<std::vector<uint16_t>> vals;
+        std::vector<CUdeviceptr> outs;
+        // the write's array: 128 x 128 x 512, the region its first 448 planes
+        const std::vector<uint64_t> wsh{128, 128, 512}, wend{128, 128, 448};
+        std::vector<uint16_t> old, want;
+        CUdeviceptr wsrc = 0;
+        if(!write) for(int i = 0; i < n; i++){
+            const std::vector<uint64_t> sh{edges[i], edges[i], edges[i]};
+            vals.push_back(valuesOf(sh));
+            paths.push_back(dir+"/rf_"+name+"_"+std::to_string(i)+".zarr");
+            std::error_code ec;
+            fs::remove_all(paths.back(), ec);
+            zarr Zw(paths.back(), sh, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+            Zw.write_zarray();
+            const std::vector<uint64_t> zero{0, 0, 0};
+            Zw.set_chunkInfo(zero, sh);
+            if(parallelWriteZarr(Zw, vals.back().data(), zero, sh, sh, 16, false, false, false)){ check(false, tag+": an array could not be written"); return 1; }
+            CUdeviceptr p = 0;
+            ckd(R.realAlloc(&p, vals.back().size()*2), "cuMemAlloc");
+            outs.push_back(p);
+        }
+        else{
+            old = valuesOf(wsh);
+            want = old;
+            std::vector<uint16_t> v(128*128*448);
+            for(uint64_t i = 0; i < v.size(); i++) want[i] = v[i] = (uint16_t)(old[i]+1);
+            ckd(R.realAlloc(&wsrc, v.size()*2), "cuMemAlloc");
+            toDevice(SX, wsrc, v.data(), v.size()*2);
+        }
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        auto call = [&](std::string &e) -> uint8_t {
+            const std::vector<uint64_t> zero{0, 0, 0};
+            if(!write){
+                std::vector<std::unique_ptr<zarr>> zs;
+                std::vector<GpuRegion> regions;
+                for(int i = 0; i < n; i++){
+                    const std::vector<uint64_t> sh{edges[i], edges[i], edges[i]};
+                    zs.emplace_back(new zarr(paths[i]));
+                    zs.back()->set_chunkInfo(zero, sh);
+                    regions.push_back({zs.back().get(), zero, sh, (void*)(uintptr_t)outs[i]});
+                }
+                return gpuReadZarr(regions, false, nullptr, 4, e, false, nullptr);
+            }
+            zarr Z(wp);
+            Z.set_chunkInfo(zero, wend);
+            const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)wsrc, zero, wend, wend, {1, 128, 128*128}, 16, false, true, true, nullptr, nullptr);
+            e = Z.get_errString();
+            return r;
+        };
+        // (the write's array with its old contents, before every call)
+        auto prepare = [&](){
+            if(!write){ for(int i = 0; i < n; i++) clearOut(outs[i], vals[i].size()*2); return true; }
+            std::error_code ec;
+            fs::remove_all(wp, ec);
+            zarr Zw(wp, {128, 128, 128}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", wsh, 2, {0, 0, 0}, false, {1, 1, 1});
+            Zw.write_zarray();
+            const std::vector<uint64_t> zero{0, 0, 0};
+            Zw.set_chunkInfo(zero, wsh);
+            return !parallelWriteZarr(Zw, old.data(), zero, wsh, wsh, 16, false, false, false);
+        };
+        auto isRight = [&](){
+            A->cuCtxSetCurrent(SX);
+            if(write) return cpuReadsAs(wp, wsh, want);
+            bool ok = true;
+            for(int i = 0; i < n; i++) ok = ok && holdsX(outs[i], vals[i]);
+            return ok;
+        };
+        // (parts of one chunk each)
+        setenv("CPPZARR_GPU_PART_MB", "0.1", 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", "0.1", 1);
+        setenv("CPPZARR_GPU_WRITE_PART_MB", "1", 1);
+        setenv("CPPZARR_GPU_TIMEOUT", "3", 1);
+        Ctx &cx = context(A, SX);
+        const CUfunction f1 = write ? cx.gather32 : cx.scatter32, f2 = write ? cx.gather64 : cx.scatter64;
+        bool made = prepare();
+        gpuReleaseBuffers();
+        const long before = turnWaitsOf(cx);
+        Run o;
+        int queued = 0, given = 0, refusedAfterGrant = 0, flips = 0;
+        std::vector<int> waitedAt;
+        {
+            Comer other(cx, name == "C4" || name == "C6b" ? -1 : name == "C6" ? 0.05 : 2.0, name == "C6" ? 1000 : 1);
+            hookLaunch([&](CUfunction g, void**){
+                if(R.on.load() && std::this_thread::get_id() == R.thread && (g == f1 || g == f2)) other.part();
+                return (CUresult)0;
+            });
+            int sinceRefusal = 0;
+            if(name == "C6b") R.onEvent = [&](const int k){
+                if(k == 0){ sinceRefusal = 0; other.set(false); }
+                else if(++sinceRefusal == 2 && flips < 30){ flips++; other.set(true); }
+            };
+            else R.decide = [&](){
+                const int q = other.queued.load();
+                const bool no = name == "C4" ? q >= 2 : name == "C7" ? !other.granted.load() : q >= 1 && !other.granted.load();
+                if(no && other.given) refusedAfterGrant++;
+                return no;
+            };
+            HookSpec h;
+            if(name == "C6b") h.every = 2;
+            o = hooked(tag, h, call);
+            hookLaunch(nullptr);
+            R.onEvent = nullptr;
+            R.decide = nullptr;
+            other.end();
+            queued = other.queued;
+            given = other.given;
+            waitedAt = other.waitedAt;
+        }
+        const long waits = turnWaitsOf(cx)-before;
+        const bool right = !o.r && isRight();
+        unsetenv("CPPZARR_GPU_TIMEOUT");
+        made = prepare() && made;
+        std::string e2;
+        const uint8_t r2 = call(e2);
+        const bool rightAfter = !r2 && isRight();
+        const bool words = o.err.find("could not free its own kept GPU buffers while other GPU reads or writes were under way") != std::string::npos;
+        std::set<int> places(waitedAt.begin(), waitedAt.end());
+        const bool sized = sizedError(o, write ? "write" : "read"), inTime = o.secs >= 2.9 && o.secs <= 4.5;
+        bool ok = false, ran = true;
+        std::string bars;
+        if(name == "C4"){
+            ran = o.refused > 0 && queued == 2;
+            ok = sized && waits == 1 && inTime;
+            bars = "1 wait, the sized error, 3 to 4.5 s";
+        }
+        else if(name == "C5" || name == "C7"){
+            ran = given == 1 && refusedAfterGrant > 0;
+            ok = sized && words && waits == 2 && inTime;
+            bars = "2 waits, the sized error with the words on other calls, 3 to 4.5 s";
+        }
+        else if(name == "C6"){
+            ran = given >= 1 && (refusedAfterGrant > 0 || queued == n);
+            ok = right && waits == n-1 && given == n-1 && (int)places.size() == (int)waitedAt.size() && o.secs < 3;
+            bars = "right, 5 waits, no two at one part, under 3 s";
+        }
+        else{
+            ran = o.refused > 0 && flips > 0;
+            ok = (right || sized) && waits <= n;
+            bars = "right or the sized error, at most 6 waits";
+        }
+        std::string at;
+        for(const int q : waitedAt) at += (at.empty() ? "" : " ")+std::to_string(q);
+        // (the scene's own memory, taken after the free memory was first asked)
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        for(const CUdeviceptr p : outs) A->cuMemFree(p);
+        if(wsrc) A->cuMemFree(wsrc);
+        const bool back = freeBack();
+        report(made && ran && ok && rightAfter && back, std::string(ran ? "" : "THE SCENE DID NOT RUN: ")+(write ? "a write" : "a read")+" beside another call ("+bars+"): "+
+               (right ? "right" : o.r ? sized ? "the sized error" : "another error" : "WRONG")+", "+std::to_string(waits)+" waits (parts queued as each began: "+at+"), "+
+               std::to_string(given)+" granted, "+std::to_string(queued)+" parts queued; unhooked "+(rightAfter ? "right" : "WRONG: "+e2.substr(0, 120))+
+               (back ? "" : "; free memory NOT back"), o, false);
+        std::error_code ec;
+        for(const std::string &p : paths) fs::remove_all(p, ec);
+    }
+    else if(name == "C8"){
+        if(!nv){ std::printf("note  %s skipped: no nvCOMP\n", tag.c_str()); return 0; }
+        const std::vector<uint64_t> sh{128, 128, 128}, zero{0, 0, 0};
+        std::vector<uint16_t> v = valuesOf(sh);
+        const uint64_t bytes = v.size()*2;
+        const std::string rp = dir+"/rf_C8.zarr";
+        std::error_code ec;
+        fs::remove_all(rp, ec);
+        zarr Zw(rp, sh, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        Zw.write_zarray();
+        Zw.set_chunkInfo(zero, sh);
+        if(parallelWriteZarr(Zw, v.data(), zero, sh, sh, 16, false, false, false)){ check(false, tag+": the array could not be written"); return 1; }
+        CUdeviceptr to = 0, from = 0;
+        ckd(R.realAlloc(&to, bytes), "cuMemAlloc");
+        ckd(R.realAlloc(&from, bytes), "cuMemAlloc");
+        toDevice(SX, from, v.data(), bytes);
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        Ctx &cx = context(A, SX);
+        const uint64_t mb = (uint64_t)1 << 20;
+        HookSpec none;
+        none.left = 0;   // (no allocation refused: only the answers)
+        for(const bool write : {false, true}){
+            const std::string what = write ? "an lz4 write" : "a zstd read";   // (zstd's compressor starts at its sizing, before the buffers)
+            auto call = [&](std::string &e) -> uint8_t { return write ? wrx(wp, sh, sh, from, nullptr, e, "lz4") : rdx(rp, sh, to, nullptr, nullptr, e); };
+            // the question from which too little makes the part short of its buffers and the start, and what it needs (MiB)
+            long at = 0;
+            uint64_t need = 0, start = 0;
+            std::string said;
+            for(long i = 1; i <= 10 && !at; i++){
+                gpuReleaseBuffers();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));   // (past the second a short start is not asked again)
+                R.answer = [&](const long n, const size_t real){ return n >= i ? (size_t)mb : real; };
+                const Run o = hooked(tag, none, call);
+                R.answer = nullptr;
+                unsigned long long a = 0, b = 0;
+                const size_t p = o.err.find("(");
+                if(o.r && p != std::string::npos && std::sscanf(o.err.c_str()+p, "(%llu MiB more needed (%llu MiB of it for nvCOMP's start", &a, &b) == 2){ at = i; need = a; start = b; }
+                said += " | "+std::to_string(i)+": "+(o.r ? o.err.substr(0, 90) : std::string("right"));
+            }
+            if(!at){ check(false, tag+": THE SCENE DID NOT RUN: "+what+" was never short of its buffers and nvCOMP's start together"+said); continue; }
+            const uint64_t told = (need-start/2)*mb;
+            int right = 0, wrong = 0, failed = 0, runs = 0;
+            long most = 0, waitedAt = 0;
+            std::string first;
+            for(long n = at+1; n <= at+10; n++){
+                gpuReleaseBuffers();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                if(!write) clearOut(to, bytes);
+                const long before = turnWaitsOf(cx);
+                Run o;
+                bool waited = false;
+                {
+                    Comer other(cx, 0.05, 1);
+                    R.answer = [&](const long k, const size_t real){ return k < at ? real : k == n ? (size_t)mb : (size_t)told; };
+                    o = hooked(tag, none, call);
+                    R.answer = nullptr;
+                    other.end();
+                    waited = !other.waitedAt.empty();
+                }
+                runs++;
+                most = std::max(most, turnWaitsOf(cx)-before);
+                if(waited && !waitedAt) waitedAt = n;
+                A->cuCtxSetCurrent(SX);
+                if(o.r){ if(!failed++) first = "question "+std::to_string(n)+": "+o.err.substr(0, 260); }
+                else if(write ? cpuReadsAs(wp, sh, v) : holdsX(to, v)) right++;
+                else wrong++;
+            }
+            const int st = write ? cx.nvComp[LZ4].load() : cx.nvDec[Zstd].load();
+            std::string why;
+            const bool s = sane(why);
+            check(right == runs && waitedAt && most <= 1 && s, tag+": "+what+" told "+mib(told)+" free from its question "+std::to_string(at)+" on ("+
+                  std::to_string(need)+" MiB needed, "+std::to_string(start)+" of it nvCOMP's start), and 1 MiB at one of the next "+std::to_string(runs)+": "+
+                  std::to_string(right)+" right, "+std::to_string(wrong)+" wrong, "+std::to_string(failed)+" failed; at most "+std::to_string(most)+" waits, the first told at question "+
+                  std::to_string(waitedAt)+"; nvCOMP's state "+std::to_string(st)+(s ? "" : "; NOT SANE: "+why)+(failed ? "; "+first : std::string()));
+        }
+        A->cuMemFree(to);
+        A->cuMemFree(from);
+        check(freeBack(), tag+": the free memory back after gpuReleaseBuffers");
+        fs::remove_all(rp, ec);
+    }
+    else if(name == "C9"){
+        if(!nv){ std::printf("note  %s skipped: no nvCOMP\n", tag.c_str()); return 0; }
+        const std::vector<uint64_t> ch{128, 128, 128}, zero{0, 0, 0};
+        // (parts of one chunk; the write's slabs hold all four)
+        setenv("CPPZARR_GPU_PART_MB", "0.1", 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", "0.1", 1);
+        setenv("CPPZARR_GPU_WRITE_PART_MB", "1", 1);
+        setenv("CPPZARR_GPU_TIMEOUT", "3", 1);
+        Ctx &cx = context(A, SX);
+        auto &nvt = const_cast<Api*>(A)->nv;
+        for(const bool write : {false, true}){
+            const std::vector<uint64_t> sh{128, 128, (uint64_t)(write ? 512 : 128)};
+            std::vector<uint16_t> v = valuesOf(sh);
+            const uint64_t bytes = v.size()*2;
+            const std::string rp = dir+"/rf_C9.zarr";
+            std::error_code ec;
+            CUdeviceptr buf = 0;
+            ckd(R.realAlloc(&buf, bytes), "cuMemAlloc");
+            if(write) toDevice(SX, buf, v.data(), bytes);
+            else{
+                fs::remove_all(rp, ec);
+                zarr Zw(rp, ch, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+                Zw.write_zarray();
+                Zw.set_chunkInfo(zero, sh);
+                if(parallelWriteZarr(Zw, v.data(), zero, sh, sh, 16, false, false, false)){ check(false, tag+": the array could not be written"); return 1; }
+                clearOut(buf, bytes);
+            }
+            ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+            gpuReleaseBuffers();
+            const long before = turnWaitsOf(cx);
+            const auto dec = nvt.decompressAsync[Zstd];
+            const auto comp = nvt.compressAsync[LZ4];
+            Run o;
+            int given = 0, starts = 0, refusedAfter = 0;
+            {
+                Comer other(cx, 0.05, 2);
+                onStart = [&](){ starts++; other.part(); };
+                nvt.decompressAsync[Zstd] = &failStart;
+                nvt.compressAsync[LZ4] = &failStart;
+                R.decide = [&](){
+                    const bool no = !other.granted.load();
+                    if(no && starts) refusedAfter++;
+                    return no;
+                };
+                o = hooked(tag, {}, [&](std::string &e) -> uint8_t { return write ? wrx(wp, sh, ch, buf, nullptr, e, "lz4") : rdx(rp, sh, buf, nullptr, nullptr, e); });
+                R.decide = nullptr;
+                nvt.decompressAsync[Zstd] = dec;
+                nvt.compressAsync[LZ4] = comp;
+                onStart = nullptr;
+                other.end();
+                given = other.given;
+            }
+            const long waits = turnWaitsOf(cx)-before;
+            A->cuCtxSetCurrent(SX);
+            const int st = write ? cx.nvComp[LZ4].load() : cx.nvDec[Zstd].load();
+            const bool ran = starts == 2 && refusedAfter > 0, right = !o.r && (write ? cpuReadsAs(wp, sh, v) : holdsX(buf, v));
+            A->cuMemFree(buf);
+            const bool back = freeBack();
+            report(ran && right && waits == 2 && st == NvCannotStart && back, std::string(ran ? "" : "THE SCENE DID NOT RUN: ")+(write ? "an lz4 write" : "a zstd read")+
+                   " that waited, whose start then failed ("+std::to_string(starts)+" tries) with other calls holding the memory (right, 2 waits): "+
+                   (right ? "right" : o.r ? sizedError(o, write ? "write" : "read") ? "the sized error" : "another error" : "WRONG")+", "+std::to_string(waits)+
+                   " waits, "+std::to_string(given)+" granted, "+std::to_string(refusedAfter)+" refused after the start; nvCOMP's state "+std::to_string(st)+
+                   (back ? "" : "; free memory NOT back"), o, false);
+            fs::remove_all(rp, ec);
+        }
+    }
     else if(name == "B1" || name == "B2"){
         // The held read: a small read on sB behind a kernel spinning 5 s; the hooked read (A1's) beside it waits for its turn
         // with the gate up; a third small read then waits at the gate
@@ -709,7 +1105,7 @@ int refuseCase(const std::string &name, const std::string &dir){
 }
 std::vector<std::string> refuseNames(){
     return {"A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A8k", "A9", "W1", "W2", "W3", "W4", "W5", "W5k", "W6", "W6m", "W7", "W8",
-            "B1", "B2", "C1", "C2", "C3", "D2"};
+            "B1", "B2", "C1", "C2", "C3", "C4", "C5", "C6", "C6b", "C7", "C8", "C9", "D2"};
 }
 // Each refusal case in a process of its own, 300 s at most: their lines, counted
 void refuseCases(const std::string &dir, const std::vector<std::string> &names){
@@ -727,6 +1123,8 @@ void refuseCases(const std::string &dir, const std::vector<std::string> &names){
             std::fputs(line, stdout);
             if(!std::strncmp(line, "ok  ", 4)){ total++; seen++; }
             else if(!std::strncmp(line, "FAIL", 4)){ total++; failures++; seen++; }
+            // (a case that says it is skipped whole)
+            else if(std::string(line).rfind("note  "+name+" skipped", 0) == 0) seen++;
         }
         const int rc = pclose(p);
         std::fflush(stdout);

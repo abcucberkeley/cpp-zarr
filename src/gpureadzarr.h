@@ -67,7 +67,8 @@
 // down to what the
 // free memory holds, to a quarter of CPPZARR_GPU_PART_MB or one chunk at the least: the same values, more
 // slowly. If its smallest part still has no room while other GPU reads or writes are under way in its context, it waits for
-// them to end (up to the time limit) and tries once more, the rest in parts of their planned size again (GPU reads and
+// them to end (all its waits together up to the time limit) and tries once more at each part that falls short, the rest
+// in parts of their planned size again (GPU reads and
 // writes that start meanwhile on its GPU (its CUDA context) wait at their start until it has made the buffers of a part
 // after its turn: a read up to CPPZARR_GPU_TIMEOUT if set, else 30 s, a write up to its own time limit, 30 s and 1 s per
 // 50 MB of its data by default, and those also where CPPZARR_GPU_TIMEOUT is 0: the gate always has a limit; then they go

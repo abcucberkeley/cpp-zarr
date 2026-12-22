@@ -1107,7 +1107,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     std::deque<Pending> pending;
     // A read that the GPU lacks the memory for goes on "tight" (see the parts, below). noMemory: it failed for want of
     // GPU memory, and gives back its slots' GPU buffers as it ends; freedIdle: whether the library's idle buffers were
-    // freed for it the last time it made room; turn: its wait for the other calls under way, once (after pending in
+    // freed for it the last time it made room; turn: its waits for the other calls under way (after pending in
     // this scope, so that it ends before the call stops counting as under way)
     bool tight = false, noMemory = false, freedIdle = false, waited = false;
     // (gateWaited: the seconds it waited at its entry for a call short of GPU memory, for the profile)
@@ -1526,9 +1526,11 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // way (reservePart). If that is not enough the part is cut to what the free memory holds, going by what the
         // try needed, and at least halved each time, down to minPart of staged bytes (a quarter of CPPZARR_GPU_PART_MB:
         // 8 MB) or one chunk; the parts after
-        // it are cut to the size that fit (partCap). A read whose smallest part still lacks the memory waits once for
+        // it are cut to the size that fit (partCap). A read whose smallest part still lacks the memory waits for
         // the other calls under way to end (RoomTurn: their buffers are then freed for it), and fails with what it
-        // needs after that. The outputs are the same whatever the parts: each chunk goes to its own place.
+        // needs after that: once at a part, and again at a later one that falls short (RoomTurn's mayWait: the calls
+        // that started once its turn's first part had its buffers can hold what a later, bigger one needs), all its
+        // waits within one time limit. The outputs are the same whatever the parts: each chunk goes to its own place.
         uint64_t partCap = 0;
         const uint64_t minPart = std::max<uint64_t>(1, envBytes(partMB, 1e6)/4);
         bool fillsWaited = false;
@@ -1701,7 +1703,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                             freeB = freeGpuMemory(a);
                             // (the frees are "made now" also with nothing to free, and other calls coming and going in
                             // the context make them so again at every try: the same part once more at most; a part that
-                            // fits then, its once spent, is declined: cut, or given the read's one wait for its turn)
+                            // fits then, its once spent, is declined: cut, or given the part's one wait for its turn)
                             if(!freeB || need <= freeB){
                                 if(room || freedAgainAt != c0){
                                     if(!room) freedAgainAt = c0;
@@ -1734,13 +1736,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     startShortOnly = e.extra && !startShort && nowFree && need-std::min(need, e.extra) <= nowFree;
                 };
                 judge();
-                // (its smallest part: once, the other calls under way end first, and their buffers are freed for it; also when
+                // (its smallest part: once a part, the other calls under way end first, and their buffers are freed for it; also when
                 // its last try could not free them, as the calls then under way may have ended since: the wait then ends at once;
                 // and when it was declined above, the others having come and gone: alone, its turn comes at once, and the part
-                // is tried again in it. For nvCOMP's start alone a read that is not strict does not wait: it goes on without
-                // it, below)
-                if(!waited && !(startShortOnly && !strict) && (!freedIdle || declined || cx->inFlight.load()-cx->waiting.load() > 1)){
+                // is tried again in it). True: its turn had, and the read planned again from this part on
+                auto waitTurn = [&](){
+                    if(!turn.mayWait(waited, (int64_t)c0) || (freedIdle && !declined && cx->inFlight.load()-cx->waiting.load() <= 1)) return false;
                     waited = true;
+                    turn.waitedAt = (int64_t)c0;
                     // (with none of its GPU work queued, and its slot's GPU buffers let go: into the context's list
                     // while others are under way, for whichever call next frees alone; kept in a context marked "cannot
                     // tell", see keepsBuffers)
@@ -1750,13 +1753,16 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     }
                     dropMine(pending.back().slot);
                     freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
-                    if(turn.wait(*cx, timeout)){
-                        // (its turn: the rest of the read in parts of their planned size again, one in flight)
-                        replan(pi);
-                        partCap = 0;
-                        return;
-                    }
-                }
+                    if(!turn.wait(*cx, timeout)) return false;
+                    // (its turn: the rest of the read in parts of their planned size again, one in flight)
+                    replan(pi);
+                    partCap = 0;
+                    return true;
+                };
+                // (for nvCOMP's start alone a read that is not strict does not wait: it goes on without it, below, unless the
+                // memory for its buffers has gone meanwhile)
+                const bool skipped = startShortOnly && !strict;
+                if(!skipped && waitTurn()) return;
                 // Only nvCOMP's start in this context still has no room (see Ctx's nvDec): the read's chunks of the codecs
                 // not started here are decoded on the host, as without nvCOMP (said once on stderr; with CPPZARR_GPU_STRICT
                 // the read fails), and nvCOMP starts in a later call that finds the room (this ladder is run again 1 s later
@@ -1798,6 +1804,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     partCap = 0;
                     return;
                 }
+                // (the start alone lacked room when first asked, and now its buffers do too, taken by another call between the
+                // two questions: the wait passed over above, still once a part)
+                if(skipped && !startShortOnly && waitTurn()) return;
                 noMemory = true;
                 throw Fail(noMemoryText(a, cx, "read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra), freedIdle,
                                         !e.setup && !startOnly, nr > 1, lending, lent.room(), asked));
@@ -2335,6 +2344,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     startShort ? " | nvCOMP's start short of GPU memory: its codecs' chunks decoded on the host" : "",
                     lentProfile(scratch, lent, ownMade).c_str());
             if(gateWaited > 0) fprintf(stderr, "cppzarr GPU read: waited %.3f s at entry for a call short of GPU memory\n", gateWaited);
+            if(turn.waits.turn > 0) fprintf(stderr, "cppzarr GPU read: short of GPU memory, waited %.3f s for other calls (%lld such waits on this GPU so far)\n",
+                                            turn.waits.turn, (long long)cx->turnWaits.load());
         }
     }
     catch(const NoGpuMemory &e){
