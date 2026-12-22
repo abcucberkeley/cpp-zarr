@@ -5053,8 +5053,10 @@ def s29():
                 t = threading.Thread(target=one)
                 t.start()
                 t.join(10)
-            got['threads'] = (len(seen), len({v[0] for v in seen}), len(wr._lend_cupy_back), len(seen) == 100 and len({v[0] for v in seen}) < 100 and
-                              all(v[1:] == (False, True) for v in seen) and len(wr._lend_cupy_back) <= 65)
+            # (identifiers used again: on Linux and macOS; Windows can give each of the 100 threads its own)
+            idents, right = len({v[0] for v in seen}), sum(v[1:] == (False, True) for v in seen)
+            got['threads'] = (len(seen), idents, right, len(wr._lend_cupy_back), len(seen) == 100 and (idents < 100 or os.name == 'nt') and
+                              right == 100 and len(wr._lend_cupy_back) <= 65)
             anew()
             a = filled(env, 391, 8)
             b, real_alloc = wr._lend_cupy_back[(391, 0)], wr._lend_alloc
@@ -5367,6 +5369,9 @@ def s33():
     # threads (a lock). In a forked child the entries of the parent's other threads are dead, and the thread itself is still known
     import _thread
     got, asked, t = {}, [], wr._lend_turn(43)
+    # (Windows has no os.fork: the child's part is left out there)
+    forks = hasattr(os, 'fork')
+    forked = 0 if forks else 'no os.fork'
     me = wr._Lend(T(43), 'r', 64 * MiB, 0)
     was_alive, was_enum = threading.Thread.is_alive, threading.enumerate
     def start(how, f):
@@ -5398,7 +5403,7 @@ def s33():
         start(how, f)
         there.wait(10)
         running = [look(), look()]
-        if how == '_thread':
+        if how == '_thread' and forks:
             pid = os.fork()
             if pid == 0:
                 c = t.queue[0]
@@ -5412,7 +5417,7 @@ def s33():
         got[how] = (running, look())
     got['asked'], got['forked'] = sorted(set(asked)), forked
     wr._lend_turns.pop(43, None)
-    return {'got': got, 'ok': all(got[h] == ([(1, 1)] * 2, (0, 0)) for h in ('threading', 'daemon', '_thread')) and not asked and forked == 0}
+    return {'got': got, 'ok': all(got[h] == ([(1, 1)] * 2, (0, 0)) for h in ('threading', 'daemon', '_thread')) and not asked and forked == (0 if forks else 'no os.fork')}
 s_check('start 33 whose call an entry of the line is', s33)
 def s34():
     # Another thread's pruning empties the queue between any two looks at it: the call goes on
