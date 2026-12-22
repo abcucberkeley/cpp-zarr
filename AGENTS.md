@@ -99,7 +99,7 @@ int main(){
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its GPU work (default 30 + 1 per 50 MB; `0`: none, turn waits too; entry waits keep the default) |
 | `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | GPU read parts: at least 32 MB, about 64; write parts 256; smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU reads' file threads (128); GPUDirect Storage (`src/gpureadzarr.h`) |
-| `CPPZARR_GPU_LEND` | `0`: no GPU call borrows from PyTorch or CuPy (read at the first GPU call) |
+| `CPPZARR_GPU_LEND` | `1`: GPU calls borrow from PyTorch or CuPy (see GPU; read at the first GPU call) |
 | `CPPZARR_GPU_PROFILE` | `1`: each GPU call's times and GPU buffer sizes (stderr) |
 
 For measurements (comments in `src/parallelreadzarr.cpp`): `CPPZARR_OUTPUT_HUGE`, `CPPZARR_OUTPUT_JUDGE`,
@@ -119,10 +119,9 @@ Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZA
   (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
 - GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread, leaving them valid; on a stream being
   captured (their default one inside `torch.cuda.graph` on its thread) they raise `GpuError`: `README.md`.
-- A call borrows GPU buffers from PyTorch's or CuPy's allocator (its memory's, or one the process uses on its GPU);
-  else, or `CPPZARR_GPU_LEND=0`, it keeps its own (1.1 GiB after 1 GiB read). Short of memory, calls wait their turn,
-  use smaller parts, then raise `GpuError`. For nvCOMP's start (once) or a setup (at most once a second), a lending
-  allocator empties its cache on that GPU (`README.md`).
+- Calls keep their GPU buffers for the next (1.1 GiB after 1 GiB read). Short of memory, they wait their turn, use
+  smaller parts, then raise `GpuError`. `CPPZARR_GPU_LEND=1`: they borrow from PyTorch's or CuPy's allocator; set it
+  only where the program allocates no GPU memory while they run: its own requests can fail (`README.md`).
 
 ### Threads and memory
 
@@ -208,8 +207,8 @@ export CPPZARR_TEST_NVCOMP_VERSION=6.1 CPPZARR_GPU_STRICT=1   # 6.1: the major.m
 | Tests | Need | Run |
 |---|---|---|
 | C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~15 min; build/ on network storage) |
-| Python GPU part of the suite | CuPy; PyTorch with CUDA for its PyTorch, memory and lending checks (else skipped) | the Python test line above |
-| GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
+| Python GPU part of the suite | CuPy; PyTorch with CUDA for its PyTorch, memory and lending checks (else skipped) | the Python test line above; again with `CPPZARR_GPU_LEND=1` |
+| GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>`; likewise |
 | MATLAB GPU sections of test_matlab.m | Parallel Computing Toolbox | the MATLAB line under "Test" |
 | release archives: build paths, symbol versions, names shared with cpp-tiff | the archives | `python3 .github/scripts/check_release_paths.py <archive>`; `python3 .github/scripts/check_release_abi.py --max GLIBCXX_3.4.28 --max CXXABI_1.3.12 <archive>`; `bash .github/scripts/check_shared_exports.sh <libcppZarr> <cpp-tiff's library or wheel>` |
 

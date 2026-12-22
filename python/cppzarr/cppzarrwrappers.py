@@ -84,9 +84,10 @@ def read_zarr(file_name, start_coords=None, end_coords=None, order=None, num_thr
     # fail at once (see GpuError), and those on other GPUs go on; the work is on the library's own streams, so other
     # work on stream goes on. Read such a file on the CPU, not on another GPU: data that made one GPU hang would hang
     # the next one as well.
-    # A GPU read into a PyTorch tensor or a CuPy array borrows its GPU buffers from that library's allocator for the
-    # length of the call (CPPZARR_GPU_LEND=0, read once a process, at its first GPU read or write: the library's own,
-    # kept between calls; see _Lend and README.md).
+    # A GPU read's GPU buffers are the library's own, kept between calls (gpu_release_buffers()). With CPPZARR_GPU_LEND=1
+    # (read once a process, at its first GPU read or write) a read into a PyTorch tensor or a CuPy array borrows them from
+    # that library's allocator for the length of the call instead: only for a program that allocates no GPU memory while
+    # reads or writes run, as its own requests can fail beside them (see _Lend and README.md).
     # GPU reads run beside CUDA graph captures (torch.cuda.graph, CuPy's begin_capture) in any thread and leave
     # them valid; one whose stream (by default out's library's current stream) is being captured (inside
     # torch.cuda.graph on this thread, or CuPy's begin_capture on out's current stream), or is the legacy default
@@ -698,13 +699,16 @@ def _stream_handle(stream):
 
 
 # ---- GPU memory lent to GPU reads and writes (GpuZarrScratch in gpureadzarr.h)
-# A read into a PyTorch tensor or a CuPy array (gpu=True's among them), or a write from one, borrows its GPU buffers
-# for the length of the call from the allocator of that memory's library and device (PyTorch's caching allocator,
-# CuPy's memory pool), and gives them back before it returns, so that the library keeps no large GPU buffer between
-# such calls: the memory stays in that allocator's cache, where the caller's own allocations reuse it, and which the
-# allocator empties before it refuses a request. CPPZARR_GPU_LEND=0 turns it off (the library's own buffers, kept
-# between calls, as through 1.9.0); it is read once a process, at its first GPU read or write (_lend_off). Memory with no
-# allocator the wrapper knows borrows from another one: see "who lends", below.
+# Off by default: the library's own buffers, kept between calls, as through 1.9.0. All of the below is with
+# CPPZARR_GPU_LEND=1, which is read once a process, at its first GPU read or write (_lend_off): a read into a PyTorch
+# tensor or a CuPy array (gpu=True's among them), or a write from one, then borrows its GPU buffers for the length of the
+# call from the allocator of that memory's library and device (PyTorch's caching allocator, CuPy's memory pool), and
+# gives them back before it returns, so that the library keeps no large GPU buffer between such calls: the memory stays
+# in that allocator's cache, where the caller's own allocations reuse it, and which the allocator empties before it
+# refuses a request. Off by default because a block comes out of what the allocator caches for the program: its own
+# requests can fail while calls hold blocks (a PyTorch program with 2 GiB cached and 220 MiB free on an A100, four
+# threads reading 32 MiB zstd arrays beside its steps: 3,375 of 3,375 steps refused, and 410 reads/s; with lending off 0 of
+# 857 and 64 reads/s; with 1.9.0 no step refused, but every read failed). Memory with no allocator the wrapper knows borrows from another one: see "who lends", below.
 # How much a call is lent: the most that the last 8 to 16 calls of its kind (read or write; a write's by its codec too),
 # allocator, device and size of memory (a power of two) needed, which every call reports; or, where that cannot be had,
 # the most one of their parts needed at its planned size (the library's least, also reported: see _lend_sizes), or
@@ -819,14 +823,14 @@ _get_ident = threading.get_ident
 _allocate_lock = threading.Lock
 _lend_torch_native = []
 _lend_cupy_streams = {}
-# CPPZARR_GPU_LEND, read once a process, at its first GPU read or write (None: not read yet; True: lending is off). Tests
-# set _lend_off = None to have it read again
+# CPPZARR_GPU_LEND, read once a process, at its first GPU read or write (None: not read yet; True: lending is off, as it is
+# unless the variable is 1). Tests set _lend_off = None to have it read again
 _lend_off = None
 
 
 def _lend_env():
     global _lend_off
-    _lend_off = os.environ.get('CPPZARR_GPU_LEND', '') == '0'
+    _lend_off = os.environ.get('CPPZARR_GPU_LEND', '') != '1'
     return _lend_off
 
 
@@ -2774,6 +2778,27 @@ def _lend_refused_scratch(call, lend, mem, err, needed, state):
     return err, needed
 
 
+# (the error's advice, the sibling library cpp-tiff's too: changed together)
+_LEND_ADVICE = ("; if PyTorch or CuPy holds memory idle on this GPU, CPPZARR_GPU_LEND=1, set before the process's first GPU "
+                "read or write, lets the library borrow it. Set it only if the program allocates no GPU memory while reads "
+                "or writes run and leaves some free: see README.md")
+
+
+def _lend_advice(err):
+    # With lending off, what the error err of a GPU read or write gets added when it was short of GPU memory and PyTorch
+    # or CuPy is loaded: fixed words. From err's text and sys.modules alone: how much an allocator holds idle is not
+    # looked up, as PyTorch's figures take its allocator's lock with the GIL held, and so would wait, with every Python
+    # thread, behind another thread's torch.cuda.empty_cache() for the GPU's work, for good if that hangs; and CuPy's, or
+    # the device of other memory, could change the thread's CUDA context. Not for the kernels' own memory, which no block
+    # serves, nor for a call whose work may still run, nor where the error says that other work is stuck (work set aside
+    # in this or another CUDA context, or a context marked "cannot tell": noMemoryText's words, gpucommon.h)
+    if (err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and "for the GPU kernels' own memory" not in err and
+            not _work_may_run(err) and 'is stuck' not in err and 'until that work ends' not in err and
+            ('torch' in sys.modules or 'cupy' in sys.modules)):
+        return _LEND_ADVICE
+    return ''
+
+
 _nvcomp_looked = False
 
 
@@ -2876,9 +2901,9 @@ def gpu_nvcomp_version():
     fail instead. With a version, a GPU's first read or write that finds too little GPU memory for nvCOMP's start
     there (16 MiB free beyond its buffers, 70 MiB on an A100 for zstd decompression; what PyTorch's or CuPy's cache
     holds does not count) does those chunks' work on the CPU and says so the same way, and nvCOMP starts at a
-    later call that finds the room, unless the call borrows (a read into or a write from a PyTorch tensor or a CuPy
-    array): then its allocator gives what it caches on that GPU back to the device, once for each nvCOMP codec, GPU and
-    process, and nvCOMP starts (see README.md, "nvCOMP's start")."""
+    later call that finds the room. (With CPPZARR_GPU_LEND=1, a read into or a write from a PyTorch tensor or a CuPy array
+    borrows: its allocator then gives what it caches on that GPU back to the device, once for each nvCOMP codec, GPU and
+    process, and nvCOMP starts; see README.md, "Borrow GPU memory from PyTorch or CuPy".)"""
     _find_nvcomp()
     return pybind11_gpu_nvcomp_version()
 
@@ -3136,7 +3161,7 @@ def _read_gpu(requests, order, num_threads, stream):
                     if _work_may_run(err):
                         # (its GPU paused, as _lent_call would, lending on or off: see _gpu_lost_work)
                         _lend_lose_of(mem)
-                    raise _LibraryError(err)
+                    raise _LibraryError(err + _lend_advice(err) if off else err)
                 if lend == 1 and device is not None and _lend_short(err, False):
                     _lend_starve(small, device)
                 failed = (err, needed)
@@ -3218,7 +3243,9 @@ class GpuError(RuntimeError):
     no such work left in any CUDA context of that GPU, asked after later calls there; other GPU memory, and after an
     interrupt, for the life of the process); a caller must not reuse that out or change that data, so that a retry on the CPU needs a new output.
     False otherwise.
-    "GPU: Not enough GPU memory ..." of a call that borrows GPU memory (a read into or a write from a PyTorch tensor or
+    "GPU: Not enough GPU memory ..." ends with "if PyTorch or CuPy holds memory idle on this GPU, CPPZARR_GPU_LEND=1 ..."
+    when either is loaded (whether it holds any is not looked up): see README.md before setting it.
+    With CPPZARR_GPU_LEND=1, that error of a call that borrows GPU memory (a read into or a write from a PyTorch tensor or
     a CuPy array, or other GPU memory where the process uses PyTorch's or CuPy's allocator on that GPU; a small call kept
     on the library's own buffers too) comes after the call was run once more in its turn, once no other borrowing call
     was under way on that GPU, lent as much GPU memory as it needed, else none (an allocator that refuses gives back
@@ -3952,8 +3979,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
     # num_threads: the threads this call uses, as for read_zarr (the GIL is released
     # while writing).
     # data in GPU memory (a CuPy array, a PyTorch tensor on a CUDA device, or another array with
-    # __cuda_array_interface__; from a tensor or a CuPy array the write borrows its GPU buffers from that library's
-    # allocator, as a read does): the chunks are put together and compressed on the GPU (nvCOMP:
+    # __cuda_array_interface__; with CPPZARR_GPU_LEND=1 a write from a tensor or a CuPy array borrows its GPU buffers from
+    # that library's allocator, as a read does): the chunks are put together and compressed on the GPU (nvCOMP:
     # pip install "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version) and their files written here, with the GPU work after the work on stream
     # (a PyTorch or CuPy stream, or a CUDA stream handle; by default the data's library's current
     # stream, where the work that made the data most likely went, or for other GPU memory the stream its
@@ -4153,7 +4180,7 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                         _lend_done(data)
                     if _work_may_run(err):
                         _lend_lose_of(data)
-                    raise _LibraryError(err)
+                    raise _LibraryError(err + _lend_advice(err) if off else err)
                 if lend == 1 and device is not None and _lend_short(err, False):
                     _lend_starve(small, device)
                 failed = (err, needed)
@@ -4217,12 +4244,12 @@ def release_buffers():
 def gpu_release_buffers():
     # Free the GPU memory (and pinned host memory) that reads into GPU memory and writes from it
     # keep for the next call: the buffers of the parts a call has in flight, GB of GPU memory after
-    # big reads and writes. Reads into and writes from PyTorch tensors and CuPy arrays borrow their GPU
-    # buffers from that library's allocator instead (and calls on other GPU memory from PyTorch's or CuPy's when
-    # the process uses one on that GPU), and keep only those of calls that need less than 64 MiB
-    # (CPPZARR_GPU_LEND=0: all of them): what they borrowed is in that allocator's cache, which
-    # torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives back to the device, and
-    # which the allocator empties itself before it raises an out-of-memory error. The next GPU read or write makes new ones; buffers of reads and writes
+    # big reads and writes. (With CPPZARR_GPU_LEND=1, reads into and writes from PyTorch tensors and CuPy arrays borrow
+    # their GPU buffers from that library's allocator instead (and calls on other GPU memory from PyTorch's or CuPy's when
+    # the process uses one on that GPU), and keep only those of calls that need less than 64 MiB: what they borrowed is in
+    # that allocator's cache, which torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives back
+    # to the device, and which the allocator empties itself before it raises an out-of-memory error.)
+    # The next GPU read or write makes new ones; buffers of reads and writes
     # running in other threads are left to them. (After a reset of the GPU's context, as
     # cupy.cuda.runtime.deviceReset() resets it, the next call makes new ones by itself.) The buffers of a
     # call whose GPU work may still run (an error that says "its work may still write into out" or "read

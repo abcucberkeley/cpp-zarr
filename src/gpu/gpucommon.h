@@ -1532,7 +1532,7 @@ static inline std::string setupGiveBack(const Api* a, const Ctx &c, const bool s
 // ended, 96 s later; and when that work is in c, the call's own context (null: not known yet), no free is advised: every
 // free of that GPU's memory waits for it).
 // several: a read of several regions. e.extra: the part of the need that is nvCOMP's start ("N MiB more needed (X MiB
-// of it for nvCOMP's start on this GPU)"). lent: the call had a GpuZarrScratch with keep false (in Python, a read into or a
+// of it for nvCOMP's start on this GPU)"). lent: the call had a GpuZarrScratch with keep false (in Python with CPPZARR_GPU_LEND=1, a read into or a
 // write from PyTorch or CuPy memory, which the wrapper may run once more with memory from that library's allocator), and
 // lentBytes bytes lent (0: none). e.setup: the call's setup had no room (see setupWithRoom): "(M MiB of GPU memory free, for
 // its setup)"; e.area, the kernels' memory (kernelArea): "(N MiB more needed, F MiB free, for the GPU kernels' own memory)"; e.host, its pinned host memory: "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)".

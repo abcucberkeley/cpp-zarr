@@ -66,7 +66,7 @@
 // GPU memory: a read keeps the GPU buffers of its two parts in flight for the next call (the stored bytes, the
 // decoded blocks and nvCOMP's own work memory, which is most of it: 1.1 GiB after a read of 1 GiB of uint16 in
 // blosc zstd chunks on an A100; gpuReleaseBuffers frees them), unless the caller lends it GPU memory for them
-// (GpuZarrScratch, below: the Python wrapper lends PyTorch's and CuPy's memory). A read whose next part the GPU lacks the memory for
+// (GpuZarrScratch, below: with CPPZARR_GPU_LEND=1 the Python wrapper lends PyTorch's and CuPy's memory). A read whose next part the GPU lacks the memory for
 // lets its GPU work so far end, and goes on with one part in flight, the
 // library's own idle buffers freed (when no other GPU read or write is under way in its CUDA context) and parts cut
 // down to what the
@@ -219,7 +219,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
                     const int threads, std::string &errString, const bool float16AsFloat32 = false);
 
 // GPU memory lent to one GPU read or write (gpuWriteZarr, gpuwritezarr.h) for its GPU buffers, and what the call
-// needed. A caller whose allocator keeps freed GPU memory for its own later use (the Python wrapper lends from
+// needed. A caller whose allocator keeps freed GPU memory for its own later use (with CPPZARR_GPU_LEND=1 the Python wrapper lends from
 // PyTorch's caching allocator and CuPy's memory pool) lends a block for the length of the call, so that the library
 // keeps no large GPU buffer between calls: the memory stays in the caller's cache, where its own allocations reuse it.
 //  base, bytes (in): device memory in the CUDA context of the call's outputs (a write: its data); nullptr or 0: none.
@@ -233,7 +233,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    buffer, made beside the block). A block of this size runs the call one part at a time, as it runs with no block
 //    when the GPU has no room for two; a smaller one holds none of its parts as planned: the call then cuts its parts
 //    to fit it, or makes its own buffers beside it, from GPU memory the block has taken. So a caller lends needed, or
-//    a block of least or more, or nothing (the Python wrapper lends needed, least or nothing), never one below least.
+//    a block of least or more, or nothing (the Python wrapper, with CPPZARR_GPU_LEND=1, lends needed, least or nothing), never one below least.
 // The contract:
 // 1. No scratch (nullptr): as through 1.9; the library's own buffers, kept in its slots.
 // 2. With a scratch, a part's GPU buffers, its tables among them, are laid out in the block when they fit it,

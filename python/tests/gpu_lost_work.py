@@ -13,7 +13,7 @@
 #       first times out: the second, already under way, ends on its own clock (its own limit of 3 s), never waiting
 #       for the first's work; for reads and for writes;
 # (v)   pinned buffers of reads decoded on the host from overlapping threads stay one per slot (see below);
-# (vi)  with lending (CPPZARR_GPU_LEND not 0): the GPU memory CuPy's pool lent the read of (i) is kept with its out, and
+# (vi)  with lending (CPPZARR_GPU_LEND=1; run it unset too; (vii) sets both itself): the GPU memory CuPy's pool lent the read of (i) is kept with its out, and
 #       the pool gives another block for that size on S; nothing is lent until the library says the GPU is clear of
 #       that work; the refused reads 2 release nothing; after read 3 worked the block is no longer kept and CuPy's pool
 #       gives its pointer again for its size on S (the other block given for that size held until then, so that the
@@ -161,7 +161,7 @@ def is_kept(x):
 
 
 check(is_kept(o1), f"(i) read 1's out kept: {is_kept(o1)}")
-lending = os.environ.get('CPPZARR_GPU_LEND', '') != '0'
+lending = os.environ.get('CPPZARR_GPU_LEND', '') == '1'
 if lending:
     # (vi) the block lent to read 1: kept for the life of the process; the pool gives another for its size on S
     lent = [b for b in _w._kept_after_lost_work if isinstance(b, cupy.cuda.MemoryPointer)]
@@ -558,7 +558,7 @@ else:
             torch.cuda.synchronize(dv)
             bigright = mb == '' and bool(np.array_equal(tbig.cpu().numpy(), big))
             still, asked = _w._gpu_lost_work(dv), list(asks8)
-            lending8 = os.environ.get('CPPZARR_GPU_LEND', '') != '0'
+            lending8 = os.environ.get('CPPZARR_GPU_LEND', '') == '1'
             check('may still write into out' in m and paused and all(b[0] for b in beside) and bigright and still and asked == [] and
                   (bool(lent_before) or not lending8),
                   f"(viii) a read into C2's memory timed out ({dt:.2f} s, {m[:50]}); beside C2's kernel, reads into tensors of "
@@ -788,10 +788,11 @@ else:
             torch.cuda.empty_cache()
         return ok, lent, warm, (f_rel - f_kept, dt_rel, used)
 
-    for lend in (lending, False):
+    # (both, whatever the variable: with it unset, lending and off, not off twice)
+    for lend in (True, False):
         tag = 'lending' if lend else 'CPPZARR_GPU_LEND=0'
         if lend:
-            os.environ.pop('CPPZARR_GPU_LEND', None)
+            os.environ['CPPZARR_GPU_LEND'] = '1'
         else:
             os.environ['CPPZARR_GPU_LEND'] = '0'
         # (read once a process: read again)
@@ -802,6 +803,11 @@ else:
             o2 = cupy.zeros(small.shape, small.dtype, order='F')
             g0 = cupy.asarray(np.asfortranarray(small))
             D0.synchronize()
+        # (a first call of its kind and size is lent nothing, and in a process started with the variable unset nothing was
+        # lent before this part: so one such read with nothing stuck, that read 1 is lent the block that must stay kept)
+        if lend:
+            dt, m = on(D0, lambda: cppzarr.read_zarr(pb, out=o1))
+            check(m == '', f"(vii) {tag}: GPU 0: the same read before, with nothing stuck: {m[:100] or 'worked'}")
         with D0:
             start_spinner()
         timeout(3)
@@ -856,9 +862,7 @@ else:
         del o1, o2, g0
         with D0:
             cupy.get_default_memory_pool().free_all_blocks()
-    os.environ.pop('CPPZARR_GPU_LEND', None)
-    if not lending:
-        os.environ['CPPZARR_GPU_LEND'] = '0'
+    os.environ['CPPZARR_GPU_LEND'] = '1' if lending else '0'
     _w._lend_off = None
 
 print('GPU LOST WORK TESTS ' + ('PASSED' if not failures else f'FAILED ({failures})'), flush=True)
