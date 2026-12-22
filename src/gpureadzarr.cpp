@@ -1796,7 +1796,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     }
                     a->noteNoNvcomp(why);
                     startShort = true;
-                    for(int k = 0; k < NCodecs; k++) if(cx->nvDec[k].load() != NvStarted) gpuCodec[k] = false;
+                    bool changed = false;
+                    for(int k = 0; k < NCodecs; k++) if(cx->nvDec[k].load() != NvStarted){ changed = changed || gpuCodec[k]; gpuCodec[k] = false; }
+                    turn.onCpuNow(changed);
                     hostRoute = true;
                     startShortCpu = true;
                     replan(pi);
@@ -2144,7 +2146,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and chunks of "+P.regions[P.chunks[c0].region].z->get_fileName()+
                                       " would be decompressed on the CPU: nvCOMP is not available ("+why+")");
                 a->noteNoNvcomp(why);
-                for(int k = 0; k < NCodecs; k++) if(off(cx->nvDec[k].load())) gpuCodec[k] = false;
+                bool changed = false;
+                for(int k = 0; k < NCodecs; k++) if(off(cx->nvDec[k].load())){ changed = changed || gpuCodec[k]; gpuCodec[k] = false; }
+                // (it may wait at this part once more, and the buffers made since it last let its own go are let go again
+                // if it falls short alone)
+                turn.onCpuNow(changed);
+                if(changed) droppedOwn = false;
                 hostRoute = true;
                 lent.give(pending.back().id);
                 for(size_t i = 0; i < nc; i++){
@@ -2240,39 +2247,54 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             for(const auto &cpy : copies) ck(a, a->cuMemcpyDtoDAsync(dec+cpy.to, comp+cpy.from, cpy.bytes, s), "cuMemcpyDtoDAsync");
             if(prof) a->cuEventRecord(q.ev[1], s);
             ck(a, a->cuMemsetD8Async(checks, 0, 16*NCodecs, s), "cuMemsetD8Async");
-            for(int k = 0; k < NCodecs; k++){
-                const uint64_t n = sin[k].size();
-                if(!n) continue;
-                const std::string kn = std::to_string(k);
-                const CUdeviceptr inp = work+perCodec*k, outp = inp+al16(8*nmax), got = outp+al16(8*nmax), st = got+al16(8*nmax);
-                const CUdeviceptr ck_ = checks+16*k;
-                // (the first bad stream's index starts as the largest: atomicMin lowers it)
-                ck(a, a->cuMemsetD8Async(ck_+8, 0xff, 8, s), "cuMemsetD8Async");
-                CUdeviceptr tin = comp+where["in"+kn], tout = comp+where["out"+kn];
-                CUdeviceptr pin = inp, pout = outp;
-                uint64_t nn = n;
-                void* rargs[] = {&tin, &tout, &pin, &pout, (void*)&comp, (void*)&dec, &nn};
-                launchKernel(a, *cx, grow, cx->resolve, (unsigned)std::min<uint64_t>((n+255)/256, 1024), rargs, "cuLaunchKernel (resolve)");
-                NvcompOpts o{};
-                auto decompress = [&](){
-                    return a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
-                                                    (const size_t*)(uintptr_t)(comp+where["cap"+kn]), (size_t*)(uintptr_t)got, n,
-                                                    (void*)(uintptr_t)q.bufs.p[3], q.bufs.b[3], (void* const*)(uintptr_t)outp, o,
-                                                    (int*)(uintptr_t)st, s);
-                };
-                // (a context's first decompression with codec k is nvCOMP's start there: a CUDA error of it is tried once
-                // more (it queued nothing), and a second one kept, see nvStartRetry; so is one right after another start
-                // failed in the process, and one where the kernels' memory was lost, see nvCallAgain)
-                int dr = decompress();
-                if(nvCallAgain(a, *cx, grow, cx->nvDec[k], dr, nvPartName(k, true))){
-                    dr = decompress();
-                    nvStartRetry(a, cx->nvDec[k], dr, true, nvPartName(k, true), nvPartner(*cx, k, true));
+            try{
+                for(int k = 0; k < NCodecs; k++){
+                    const uint64_t n = sin[k].size();
+                    if(!n) continue;
+                    const std::string kn = std::to_string(k);
+                    const CUdeviceptr inp = work+perCodec*k, outp = inp+al16(8*nmax), got = outp+al16(8*nmax), st = got+al16(8*nmax);
+                    const CUdeviceptr ck_ = checks+16*k;
+                    // (the first bad stream's index starts as the largest: atomicMin lowers it)
+                    ck(a, a->cuMemsetD8Async(ck_+8, 0xff, 8, s), "cuMemsetD8Async");
+                    CUdeviceptr tin = comp+where["in"+kn], tout = comp+where["out"+kn];
+                    CUdeviceptr pin = inp, pout = outp;
+                    uint64_t nn = n;
+                    void* rargs[] = {&tin, &tout, &pin, &pout, (void*)&comp, (void*)&dec, &nn};
+                    launchKernel(a, *cx, grow, cx->resolve, (unsigned)std::min<uint64_t>((n+255)/256, 1024), rargs, "cuLaunchKernel (resolve)");
+                    NvcompOpts o{};
+                    auto decompress = [&](){
+                        return a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
+                                                        (const size_t*)(uintptr_t)(comp+where["cap"+kn]), (size_t*)(uintptr_t)got, n,
+                                                        (void*)(uintptr_t)q.bufs.p[3], q.bufs.b[3], (void* const*)(uintptr_t)outp, o,
+                                                        (int*)(uintptr_t)st, s);
+                    };
+                    // (a context's first decompression with codec k is nvCOMP's start there: a CUDA error of it is tried once
+                    // more (it queued nothing), and a second one kept, see nvStartRetry; so is one right after another start
+                    // failed in the process, and one where the kernels' memory was lost, see nvCallAgain)
+                    int dr = decompress();
+                    if(nvCallAgain(a, *cx, grow, cx->nvDec[k], dr, nvPartName(k, true))){
+                        dr = decompress();
+                        nvStartRetry(a, cx->nvDec[k], dr, true, nvPartName(k, true), nvPartner(*cx, k, true));
+                    }
+                    if(dr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start decompressing (status "+std::to_string(dr)+", "+a->nvcompPath+")"+
+                                      nvcompCannotRunHint(dr, "decompress"));
+                    CUdeviceptr pst = st, pgot = got, pcap = comp+where["cap"+kn], pck = ck_;
+                    void* cargs[] = {&pst, &pgot, &pcap, &nn, &pck};
+                    launchKernel(a, *cx, grow, cx->check, (unsigned)std::min<uint64_t>((n+255)/256, 1024), cargs, "cuLaunchKernel (check)");
                 }
-                if(dr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start decompressing (status "+std::to_string(dr)+", "+a->nvcompPath+")"+
-                                  nvcompCannotRunHint(dr, "decompress"));
-                CUdeviceptr pst = st, pgot = got, pcap = comp+where["cap"+kn], pck = ck_;
-                void* cargs[] = {&pst, &pgot, &pcap, &nn, &pck};
-                launchKernel(a, *cx, grow, cx->check, (unsigned)std::min<uint64_t>((n+255)/256, 1024), cargs, "cuLaunchKernel (check)");
+            }
+            // (a decompressor that could not start here after all, and does not again: nothing of the part has written into
+            // out yet, and once its work queued so far has ended (uploads, tables, streams of other codecs into its own
+            // buffers) it is planned again with that codec on the host, as in a read that starts after this. With
+            // CPPZARR_GPU_STRICT the read fails with the start's error)
+            catch(const NvStartFailed&){
+                startGone(a, *cx, grow);
+                if(strict) throw;
+                lostWhy = waitForStreams(a, &s, 1, timeout, "read", callerDone, true);
+                if(!lostWhy.empty()) throw Fail(lostWhy);
+                for(CUevent &e : q.ev) if(e){ a->cuEventDestroy(e); e = nullptr; }
+                toHost(nvCannotStartWhy(nvPartName(std::max(nvCannotNow(*cx, decNeed, -1), 0), true)), [](const int st){ return st == NvCannotStart; });
+                continue;
             }
             // (the part's decompressors have started)
             startGuard.release();

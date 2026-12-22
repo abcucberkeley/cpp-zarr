@@ -318,7 +318,9 @@ work on one of its hardware channels, and after some sequences of first uses of 
 library's, it ran one of the library's streams on that channel too. While that stream had two or more kernels or
 memsets queued that could not start, as a read or a write with nvCOMP has behind a kernel that fills the GPU, the
 caller's copies on the legacy default stream waited until that kernel ended, whether the call timed out or not;
-with one such kernel queued, as for a read without nvCOMP, they did not wait, nor did copies on other streams.
+with one such kernel queued, as for a read without nvCOMP that makes no GPU buffer anew, they did not wait, nor did
+copies on other streams. A read without nvCOMP that does make one, such as the first, now queues a second kernel before
+its own, one that does nothing (see "nvCOMP's start" below), and so has two, as one with nvCOMP.
 Afterwards the driver ran that stream's work on another channel, and later calls did not hold the legacy default
 stream up. A program that makes only CUDA driver calls behaves the same; the CUDA driver API (12.9) has no call to
 see or choose the channel, and which sequences lead to it is not established.) After such an error, GPU reads and
@@ -549,9 +551,11 @@ leaves torch.cuda.empty_cache() out, and on that work's own GPU both: see "its w
 same for a CUDA context marked "cannot tell": in that context it advises no free, and in any other it leaves
 torch.cuda.empty_cache() out);
 `gpu=True` reads also need the output array's memory,
-which CuPy makes before the read. One failure on a nearly full device in a process whose GPU calls have not yet run
-(nothing warmed) still comes before these steps: "cuLaunchKernel: out of memory" at a first kernel launch; make a
-process's first GPU calls with memory to spare.
+which CuPy makes before the read. The memory the driver keeps for the kernels themselves (about 3 MiB a multiprocessor:
+250 MiB on a TITAN V, 338 on an A100) is lost for a moment when the driver fails to enlarge it, for any code of the
+process, and a kernel launched before it is back finds no memory: the library then launches once more, and where other
+code has taken that room, the call fails with the same error, "(... MiB more needed, ... MiB free, for the GPU kernels'
+own memory)", keeping no GPU buffer.
 
 nvCOMP's start: the first time a GPU (a CUDA context) decompresses or compresses with nvCOMP, the driver takes GPU
 memory for it that is never given back: 2 MiB, and for zstd decompression about 0.45 MiB for each of the GPU's
@@ -559,9 +563,20 @@ multiprocessors more (38 MiB on a TITAN V, 50 on an A100, 70 on a B200), unless 
 already (after ordinary PyTorch operations it took none). Through 1.9.0 a start that found less failed with "nvCOMP
 could not start decompressing (status 1000, ...)" (nvCOMP 5 and 6 then keep failing in that process, whatever is freed),
 and could make the caller's own kernels fail to launch. Now cpp-zarr starts nvCOMP only with 16 MiB free beyond the
-call's buffers (for zstd decompression 16 MiB and half a MiB a multiprocessor: 70 MiB on an A100, 90 on a B200), one
-call at a time for each codec on each GPU; a call that finds less frees the library's own kept buffers, and if its
-buffers then fit and the start's room beside them does not, reads or writes those chunks on the CPU for that call (a
+call's buffers (for zstd decompression 16 MiB and half a MiB a multiprocessor: 70 MiB on an A100, 90 on a B200; where
+the driver loads modules eagerly, as with CUDA_MODULE_LOADING=EAGER, 24 MiB more, and the multiprocessors' share for
+every codec). That is enough in a GPU's primary context, the one PyTorch, CuPy and MATLAB work in; in a context that a
+C++ program made with cuCtxCreate, zstd's decompressor can take more (nvCOMP 6.1 on a TITAN V: 38 MiB with a primary
+context active in the process, 346 with none; with eager loading 116 and 424, against 58 in the primary context), and a
+start that finds less fails there: that codec's work in that context then stays on the CPU. One call at a time on each GPU grows its GPU buffers or starts nvCOMP, so that no other call of the
+library takes the memory just found free; the others wait for it, within the one time limit of all a call's waits
+(CPPZARR_GPU_TIMEOUT; its default where that is 0). A call whose wait for that ends with nvCOMP still to start does the
+codec's work on the CPU ("another GPU call's first use of nvCOMP on this GPU was still under way after ..."), and the
+next call tries again. Before zstd's decompressor starts, the library loads a small module of its own that makes the
+driver take the multiprocessors' share then: other code that takes the free memory after that no longer makes the start
+fail, and where the load finds no room it is simply tried again, which nvCOMP's own start does not allow. A call that
+finds less frees the library's own kept buffers, and if its buffers then fit and the start's room beside them does not,
+reads or writes those chunks on the CPU for that call (a
 write: all of it, through host memory), saying so once on stderr ("cpp-zarr: nvCOMP is not available (GPU memory is
 too short for nvCOMP's start on this GPU ...") and trying again at a later call; with CPPZARR_GPU_STRICT=1 it fails
 instead. For a second after a call made room in vain where the start alone had none, calls on that GPU make none for it: they only ask
@@ -618,10 +633,11 @@ buffers for it. A C++ caller that
 passes lent memory (`GpuZarrScratch`) gets the request as an error, once a codec and GPU (a setup's: once a second):
 see `gpureadzarr.h`. (A call that borrows, with that room free but not its buffers'
 beside it, fails "Not enough GPU memory ... (N MiB of it for nvCOMP's start on this GPU)", and the wrapper runs it once
-more as above.) A start that fails all the same is tried once more; then the call fails with "nvCOMP's zstd
-decompressor could not start on this GPU ...", and that GPU's later calls do that codec's work on the CPU (strict: they
-fail). The stderr note is the process's (and so is the reason C++'s gpuZarrNvcompVersion(..., false) and MATLAB's
-zarr:noNvcomp warning give): it then names that reason although other GPUs still use nvCOMP. A first use waits for the GPU work under way on that GPU, the caller's own
+more as above.) A start that fails all the same is tried once more; then this call and that GPU's later ones do that
+codec's work on the CPU (strict: they fail, this one with "nvCOMP's zstd decompressor could not start on this GPU ...";
+so does a write whose first part is already under way). The stderr note is the process's (and so is the reason C++'s
+gpuZarrNvcompVersion(..., false) and MATLAB's zarr:noNvcomp warning give): it then names that reason although other
+GPUs still use nvCOMP. A first use waits for the GPU work under way on that GPU, the caller's own
 included, inside nvCOMP and outside CPPZARR_GPU_TIMEOUT (5.7 s behind a kernel of 6 s on an A100).
 
 #### Write a region to an existing Zarr file

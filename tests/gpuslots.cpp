@@ -126,7 +126,8 @@
 //      in time: StartBusy with a start needed, and without one the buffers are made
 // And how often and how long a call waits for the others (RoomTurn, CallWaits):
 //   L10 mayWait: a call with its turn that asks at chunks 5, 7, 5, 7, 5, 7 (a call that goes back and forth, which no real
-//      one does) may wait at the first 5 and the first 7, then never; without its turn once
+//      one does) may wait at the first 5 and the first 7, then never; without its turn once; at 5, 5, then turned to the
+//      CPU there, 5, 5: once before and once after
 //   L11 one call's waits share one limit, 0.6 s: the first had after 0.4 s, the second, for a call that does not end, gives
 //      up 0.2 s later; with no time left and no other call under way a wait still succeeds; the same with a wait for the
 //      growth lock between two for the turn; and with the limit 0 the lock's wait ends after its default, the turn's does not
@@ -1659,6 +1660,19 @@ int main(){
         };
         const std::string with = asked(true), without = asked(false);
         check(with == "110000" && without == "100000", "L10 a call asking at chunks 5, 7, 5, 7, 5, 7 may wait "+with+" with its turn, "+without+" without");
+        RoomTurn t(a);
+        std::string got;
+        bool waited = false;
+        t.held = true;
+        for(int i = 0; i < 6; i++){
+            if(i == 2) t.onCpuNow(true);
+            if(i == 4) t.onCpuNow(false);
+            const bool may = t.mayWait(waited, 5);
+            got += may ? '1' : '0';
+            if(may){ waited = true; t.waitedAt = 5; }
+        }
+        t.held = false;
+        check(got == "101000", "L10 a call asking at chunk 5 twice, twice once a codec of it went to the CPU, twice more: may wait "+got);
     }
     // L11
     {

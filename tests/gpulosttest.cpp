@@ -29,10 +29,12 @@
 //   N3 first lz4, zlib and gzip reads with 6 MiB free: as N1, each codec
 //   N4 first zstd and lz4 writes with 6 MiB free: written through host memory, right; the fill freed, 1.1 s later:
 //      compressed by nvCOMP (started), right. Strict: the strict text ("would be compressed on the CPU")
-//   N5 a start that fails all the same (the driver table's cuMemGetInfo made to report 1 GiB more): the read fails with
-//      "nvCOMP's zstd decompressor could not start on this GPU (status 1000 ...", the decompressor kept as one that
-//      cannot start; the table put back and the fill freed: the next read is right, decoded on the host (strict: it fails,
-//      "nvCOMP is not available (its zstd decompressor could not start ..."); reads in another context are nvCOMP's
+//   N5 a start that fails all the same (the driver table's cuMemGetInfo made to report 1 GiB more, and X marked as one
+//      where the library's module before the start cannot be loaded): the read is right, its chunks decoded on the host,
+//      the decompressor kept as one that cannot start (strict: the read fails with "nvCOMP's zstd decompressor could not
+//      start on this GPU (status 1000 ..."); the table put back and the fill freed: the next read is right, decoded on
+//      the host (strict: it fails, "nvCOMP is not available (its zstd decompressor could not start ..."); reads in
+//      another context are nvCOMP's
 //   N6 an lz4 read (nvCOMP's), a zstd decompressor start that fails (as N5), then the lz4 read again and a first zlib
 //      read: both right and nvCOMP's (a 1000 nvCOMP may hand on from the failed start is tried once more). (A zstd
 //      compressor start, which the sibling library saw hand its error on to the next decompression, could not be made to
@@ -41,6 +43,24 @@
 //      (measured by the same write in a third context): lz4's start, its first compression, comes after the part's
 //      buffers, which fit while they and the start's 16 MiB do not: the write goes through host memory and is right, the
 //      compressor not started, said once (strict: the strict text); the fill freed, 1.1 s later: compressed by nvCOMP
+// What takes the GPU memory a start or a launch needs between the library's question for it and its use (K cases):
+//   K1 a first zstd read; as its resolve kernel is launched, its buffers made, other code takes all but 1 MiB: right,
+//      and nvCOMP's (the library's module took the start's share before)
+//   K2 that module's load refused for want of memory, once (the device filled just before, freed after): right, nvCOMP's,
+//      two loads
+//   K3 the kernels' memory lost to a refused load of the test's own module, and other code takes that room: a warm lz4
+//      read gets the sized error "for the GPU kernels' own memory", out untouched, its slots hold no GPU buffer; the
+//      room given back: right
+//   K4 the scatter kernel's launch answers out of memory once: right; always: that sized error, its slots empty; then right
+//   K5 8 threads' first zstd reads together, the start's reserve and 40 MiB free, each free-memory answer held 50 ms
+//      before it is given: every read right
+//   K6 the growth lock held by the test, CPPZARR_GPU_TIMEOUT=1: a first zstd read is right within 4 s, on the host, the
+//      decompressor not marked (strict: the strict text); a read that only grows is right within 4 s; the lock let go:
+//      nvCOMP's
+//   K8 CUDA_MODULE_LOADING=EAGER, 1 MiB more free than the start takes by a lazy loading's rule: a first zstd read is
+//      right on the host, the decompressor not marked (strict: the strict text); with 34 MiB more: right, nvCOMP's
+//   K9 as K5 with reads whose buffers fit the free memory and not the start beside them: every read right, on the CPU (where
+//      others' buffers took the room between the two questions that tell one want from the other, a read failed)
 // A call given a GpuZarrScratch (keep or not) is first asked, once for each part of nvCOMP and context, to have its
 // caller's allocator give its cache back (case b, GpuZarrScratch's item 9: the sized error with the give-back words): in
 // N1, N3 and N4, whose calls are lent a block, the first call gets the words (out untouched), and the call made again is
@@ -96,6 +116,8 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -237,6 +259,9 @@ bool holds(const CUcontext c, const CUdeviceptr out, const std::vector<uint16_t>
     return std::all_of(h.begin(), h.end(), [&](uint16_t x){ return x == f; });
 }
 // The GPU memory a context's slots hold
+// (what the start cases touch of a context's inside)
+std::mutex& growLock(Ctx &cx){ return cx.growM; }
+void noStartModule(Ctx &cx){ cx.startMod = StartModNone; }
 uint64_t slotBytes(Ctx &cx){
     std::lock_guard<std::mutex> g(cx.m);
     uint64_t n = 0;
@@ -563,6 +588,48 @@ void countInfo(const bool on){
     else if(realInfoC) w->cuMemGetInfo = realInfoC;
 }
 
+// The driver table's launches, module loads and free-memory answers, hooked (K cases)
+decltype(Api::cuLaunchKernel) realLaunch = nullptr;
+decltype(Api::cuModuleLoadDataEx) realLoad = nullptr;
+std::function<CUresult(CUfunction, void**)> onLaunch;     // (another answer than 0: given in the driver's place)
+CUresult hookedLaunch(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz, unsigned int bx, unsigned int by, unsigned int bz, unsigned int sh,
+                      CUstream s, void** args, void** extra){
+    const CUresult r = onLaunch ? onLaunch(f, args) : 0;
+    return r ? r : realLaunch(f, gx, gy, gz, bx, by, bz, sh, s, args, extra);
+}
+std::atomic<int> startLoads{0};
+bool refuseFirstLoad = false;
+CUresult hookedLoad(CUmodule* m, const void* ptx, unsigned int n, int* o, void** v){
+    if(!std::strstr(static_cast<const char*>(ptx), "vprintf")) return realLoad(m, ptx, n, o, v);
+    if(startLoads++ || !refuseFirstLoad) return realLoad(m, ptx, n, o, v);
+    fillTo((uint64_t)1 << 20);
+    const CUresult r = realLoad(m, ptx, n, o, v);
+    freeFill();
+    return r;
+}
+CUresult slowInfo(size_t* f, size_t* t){
+    const CUresult r = realInfoC(f, t);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return r;
+}
+void hookLaunch(const std::function<CUresult(CUfunction, void**)> &f){
+    Api* w = const_cast<Api*>(A);
+    if(!realLaunch) realLaunch = w->cuLaunchKernel;
+    onLaunch = f;
+    w->cuLaunchKernel = f ? &hookedLaunch : realLaunch;
+}
+// f on a thread of its own, limit seconds to return: false (the thread left behind) if it did not
+bool backWithin(const double limit, const std::function<void()> &f, double &secs){
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread t([f, done](){ f(); *done = true; });
+    while(!*done && since(t0) < limit) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    secs = since(t0);
+    if(*done) t.join();
+    else t.detach();
+    return *done;
+}
+
 int startCase(const std::string &name, const bool strict, const std::string &dir){
     if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
     else unsetenv("CPPZARR_GPU_STRICT");
@@ -576,7 +643,13 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
     void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
     auto create = lib ? (CUresult (*)(CUcontext*, unsigned, CUdevice))dlsym(lib, "cuCtxCreate_v2") : nullptr;
     if(!create){ std::printf("FAIL  %s: no cuCtxCreate_v2\n", tag.c_str()); return 1; }
-    ckd(create(&SX, 0, dev), "cuCtxCreate");
+    // (K8 in the primary context: with eager loading nvCOMP's first use in another context loads its kernels in the primary
+    // one too, which the reserve does not cover)
+    if(name == "K8"){
+        SX = P;
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+    }
+    else ckd(create(&SX, 0, dev), "cuCtxCreate");
     int sms = 1;
     A->cuDeviceGetAttribute(&sms, 16, dev);
     const uint64_t mbB = (uint64_t)1 << 20, needZ = 16*mbB+(mbB/2)*(uint64_t)sms, need16 = 16*mbB;
@@ -696,14 +769,18 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         }
     }
     else if(name == "N5"){
+        noStartModule(context(A, SX));
         const uint64_t f = fillTo(needZ/2);
         lieAboutFree(true);
         r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
-        // (the fill freed before anything else is launched: a failed start leaves the context's kernel memory to be taken)
         freeFill();
         lieAboutFree(false);
-        check(r && err.find("nvCOMP's zstd decompressor could not start on this GPU (status 1000 at its first use there") != std::string::npos &&
-              decState(Zstd) == NvCannotStart, tag+": a start with "+mib(f)+" free, the free memory misreported, fails and is kept: "+err.substr(0, 150));
+        if(!strict) check(!r && holdsX(out, vBig) && decState(Zstd) == NvCannotStart && reason().find("its zstd decompressor could not start on this GPU") != std::string::npos,
+                          tag+": a start with "+mib(f)+" free, the free memory misreported, fails and is kept, and the read is right, decoded on the host"+
+                          (r ? ": "+err.substr(0, 150) : ": "+reason().substr(0, 100)));
+        else check(r && err.find("nvCOMP's zstd decompressor could not start on this GPU (status 1000 at its first use there") != std::string::npos &&
+                   decState(Zstd) == NvCannotStart, tag+": a start with "+mib(f)+" free, the free memory misreported, fails and is kept, the read with its error: "+
+                   err.substr(0, 150));
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
         r = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
         if(!strict) check(!r && holdsX(out, vBig) && reason().find("could not start on this GPU") != std::string::npos,
@@ -723,21 +800,203 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
     else if(name == "N6"){
         r = startRead(startPath(dir, "lz4"), sBig, out, block, blockBytes, err);
         const bool lz4First = !r && holdsX(out, vBig) && decState(LZ4) == NvStarted;
+        noStartModule(context(A, SX));
         const uint64_t f = fillTo(needZ/2);
         lieAboutFree(true);
         std::string we;
+        clearX(out, bBig);
         const uint8_t w = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, we);
         freeFill();
         lieAboutFree(false);
-        const bool compFailed = w && we.find("zstd decompressor could not start on this GPU") != std::string::npos && decState(Zstd) == NvCannotStart;
+        // (not strict: that read is right, on the host)
+        const bool compFailed = (strict ? w && we.find("zstd decompressor could not start on this GPU") != std::string::npos : !w && holdsX(out, vBig)) &&
+                                decState(Zstd) == NvCannotStart;
         r = startRead(startPath(dir, "lz4"), sBig, out, block, blockBytes, err);
         const bool lz4Again = !r && holdsX(out, vBig);
         const std::string e1 = err;
         r = startRead(startPath(dir, "zlib"), sBig, out, block, blockBytes, err);
         const bool zlibFirst = !r && holdsX(out, vBig) && decState(Deflate) == NvStarted;
-        check(lz4First && compFailed, tag+": an lz4 read, then a zstd decompressor start with "+mib(f)+" free that fails: "+we.substr(0, 120));
+        check(lz4First && compFailed, tag+": an lz4 read, then a zstd decompressor start with "+mib(f)+" free that fails"+
+              (strict ? "" : ", its read right on the host")+": "+we.substr(0, 120));
         check(lz4Again && zlibFirst, tag+": then the lz4 read again and a first zlib read are right and nvCOMP's"+
               (lz4Again ? std::string() : ": "+e1.substr(0, 120))+(zlibFirst ? std::string() : ": "+err.substr(0, 120)));
+    }
+    else if(name == "K1"){
+        const CUfunction resolve = context(A, SX).resolve;
+        bool filled = false;
+        uint64_t f = 0;
+        hookLaunch([&](CUfunction g, void** args){
+            if(g == resolve && !filled && *static_cast<uint64_t*>(args[6])){ filled = true; f = fillTo(mbB); }
+            return (CUresult)0;
+        });
+        r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+        hookLaunch(nullptr);
+        const int st = decState(Zstd);
+        const bool right = !r && holdsX(out, vBig);
+        freeFill();
+        check(filled && right && st == NvStarted, tag+": a first zstd read, all but "+mib(f)+" taken by other code as its resolve kernel is launched, is "
+              "right and nvCOMP's (state "+std::to_string(st)+")"+(filled ? "" : " (THE HOOK DID NOT RUN)")+(r ? ": "+err.substr(0, 200) : right ? "" : ": WRONG"));
+    }
+    else if(name == "K2"){
+        Api* w = const_cast<Api*>(A);
+        realLoad = w->cuModuleLoadDataEx;
+        context(A, SX);
+        refuseFirstLoad = true;
+        w->cuModuleLoadDataEx = &hookedLoad;
+        r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+        w->cuModuleLoadDataEx = realLoad;
+        const bool right = !r && holdsX(out, vBig);
+        check(right && decState(Zstd) == NvStarted && startLoads.load() == 2, tag+": the module's load before the start refused once: the read is right and "
+              "nvCOMP's (state "+std::to_string(decState(Zstd))+"), "+std::to_string(startLoads.load())+" loads"+(r ? ": "+err.substr(0, 200) : right ? "" : ": WRONG"));
+    }
+    else if(name == "K3"){
+        r = startRead(startPath(dir, "lz4"), sBig, out, 0, 0, err);
+        const bool warm = !r && holdsX(out, vBig) && decState(LZ4) == NvStarted;
+        clearX(out, bBig);
+        // (a module whose kernel calls vprintf enlarges the kernels' memory, as nvCOMP's zstd start does)
+        static const char* bigPtx =
+            ".version 7.0\n.target sm_70\n.address_size 64\n"
+            ".extern .func (.param .b32 func_retval0) vprintf (.param .b64 vprintf_param_0, .param .b64 vprintf_param_1);\n"
+            ".global .align 1 .b8 cz_test_format[4] = {37, 100, 10, 0};\n"
+            ".visible .entry cz_test_print(){\n .reg .b64 %a, %b;\n mov.u64 %a, cz_test_format;\n cvta.global.u64 %b, %a;\n"
+            " { .param .b64 p0; st.param.b64 [p0+0], %b; .param .b64 p1; st.param.b64 [p1+0], 0; .param .b32 r0;\n"
+            "   call.uni (r0), vprintf, (p0, p1); }\n ret;\n}\n";
+        const uint64_t f1 = fillTo(4*mbB);
+        CUmodule mod = nullptr;
+        const CUresult lr = A->cuModuleLoadDataEx(&mod, bigPtx, 0, nullptr, nullptr);
+        const uint64_t given = freeNow(), f2 = fillTo(4*mbB);
+        err.clear();
+        r = startRead(startPath(dir, "lz4"), sBig, out, 0, 0, err);
+        const uint64_t kept = slotBytes(context(A, SX));
+        const bool untouched = r && holdsX(out, vBig, 0xab);
+        check(warm && lr == 2 && given > f1+mbB*(uint64_t)sms && r && err.rfind("GPU: Not enough GPU memory for this read (", 0) == 0 &&
+              err.find(" free, for the GPU kernels' own memory)") != std::string::npos && untouched && !kept && !mayRun(err),
+              tag+": the kernels' memory lost ("+mib(f1)+" free, "+mib(given)+" after the refused load, "+mib(f2)+" once taken): a warm lz4 read gets the sized "
+              "error, out "+(untouched ? "untouched" : "TOUCHED")+", its slots hold "+mib(kept)+": "+err.substr(0, 200));
+        freeFill();
+        r = startRead(startPath(dir, "lz4"), sBig, out, 0, 0, err);
+        check(!r && holdsX(out, vBig), tag+": the room given back: right"+(r ? ": "+err.substr(0, 200) : std::string()));
+    }
+    else if(name == "K4"){
+        r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+        const bool warm = !r && holdsX(out, vBig);
+        Ctx &cx = context(A, SX);
+        for(const bool always : {false, true}){
+            clearX(out, bBig);
+            int refused = 0;
+            hookLaunch([&](CUfunction g, void**){
+                if((g != cx.scatter32 && g != cx.scatter64) || (refused && !always)) return (CUresult)0;
+                refused++;
+                return (CUresult)2;
+            });
+            err.clear();
+            r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+            hookLaunch(nullptr);
+            const uint64_t kept = slotBytes(context(A, SX));
+            if(!always) check(warm && !r && refused == 1 && holdsX(out, vBig), tag+": the scatter kernel's launch out of memory once: right"+
+                              (r ? ": "+err.substr(0, 200) : std::string()));
+            else check(r && refused == 2 && err.rfind("GPU: Not enough GPU memory for this read (", 0) == 0 && err.find("for the GPU kernels' own memory") != std::string::npos &&
+                       !kept && !mayRun(err) && context(A, SX).lostCount.load() == 0, tag+": always ("+std::to_string(refused)+" launches): the sized error, the slots hold "+
+                       mib(kept)+": "+err.substr(0, 200));
+        }
+        r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+        check(!r && holdsX(out, vBig), tag+": then right again"+(r ? ": "+err.substr(0, 200) : std::string()));
+    }
+    else if(name == "K5" || name == "K9"){
+        const bool fits = name == "K5";
+        const int n = 8;
+        // (a read whose buffers fit the 40 MiB alone, but not those of all 8. Measured: with the library before the growth
+        // lock 64^3 never failed, 96^3 each time, 128^3 and 160^3 one time in three; 192^3 does not fit with the start)
+        const uint64_t edge = fits ? 96 : 192;
+        const std::vector<uint64_t> sh{edge, edge, edge}, zero{0, 0, 0};
+        std::vector<uint16_t> v = valuesOf(sh);
+        const uint64_t bytes = v.size()*2;
+        const std::string p5 = dir+"/st_"+name+".zarr";
+        std::error_code ec5;
+        fs::remove_all(p5, ec5);
+        zarr Z5(p5, {32, 32, 32}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        Z5.write_zarray();
+        Z5.set_chunkInfo(zero, sh);
+        if(parallelWriteZarr(Z5, v.data(), zero, sh, sh, 16, false, false, false)){ check(false, tag+": the array could not be written"); return 1; }
+        std::vector<CUdeviceptr> o(n, 0);
+        for(CUdeviceptr &p : o) ckd(A->cuMemAlloc(&p, bytes), "cuMemAlloc");
+        for(const CUdeviceptr p : o) clearX(p, bytes);
+        const uint64_t f = fillTo(needZ+40*mbB);
+        Api* w = const_cast<Api*>(A);
+        realInfoC = w->cuMemGetInfo;
+        w->cuMemGetInfo = &slowInfo;
+        std::vector<uint8_t> rr(n, 1);
+        std::vector<std::string> ee(n);
+        std::atomic<int> ready{0};
+        std::vector<std::thread> ts;
+        for(int i = 0; i < n; i++) ts.emplace_back([&, i](){
+            ready++;
+            while(ready.load() < n) std::this_thread::yield();
+            rr[i] = startRead(p5, sh, o[i], 0, 0, ee[i]);
+        });
+        for(auto &t : ts) t.join();
+        w->cuMemGetInfo = realInfoC;
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        const int st = decState(Zstd);
+        freeFill();
+        int failed = 0, wrong = 0;
+        std::string first;
+        for(int i = 0; i < n; i++){
+            if(rr[i]){ if(!failed++) first = ee[i].substr(0, 200); }
+            else if(!holdsX(o[i], v)) wrong++;
+        }
+        fs::remove_all(p5, ec5);
+        check(!failed && !wrong && (!fits || st == NvStarted), tag+": 8 threads' first zstd reads with "+mib(f)+" free, the free-memory answers held 50 ms: "+std::to_string(failed)+
+              " failed, "+std::to_string(wrong)+" wrong, the decompressor's state "+std::to_string(st)+(failed ? ": "+first : std::string()));
+    }
+    else if(name == "K6"){
+        Ctx &cx = context(A, SX);
+        setenv("CPPZARR_GPU_TIMEOUT", "1", 1);
+        growLock(cx).lock();
+        double s1 = 0, s2 = 0;
+        const bool back = backWithin(20, [&](){ r = startRead(startPath(dir, "small"), sSmall, outS, 0, 0, err); }, s1);
+        if(!back){
+            check(false, tag+": the lock held by another: a first zstd read is not back within 20 s");
+            std::fflush(stdout);
+            _exit(1);
+        }
+        const bool busyWords = (r ? err : reason()).find("another GPU call's first use of nvCOMP on this GPU was still under way after ") != std::string::npos;
+        check((strict ? r && err.find(strictWords) != std::string::npos : !r && holdsX(outS, vSmall)) && busyWords && s1 < 4 && decState(Zstd) == NvNotUsed && !shortNowX(),
+              tag+": the lock held by another: a first zstd read is back in "+secs(s1)+(strict ? " with the strict text" : ", right, on the host")+", the decompressor "
+              "not marked: "+(r ? err.substr(0, 260) : reason().substr(0, 160)));
+        // (more bytes than the slots hold: a read that grows, with nothing of nvCOMP to start)
+        const bool back2 = backWithin(20, [&](){ r = startRead(startPath(dir, "none"), sNone, outN, 0, 0, err); }, s2);
+        check(back2 && !r && holdsX(outN, vNone) && s2 < 4, tag+": a read that only grows is right in "+secs(s2)+(back2 && r ? ": "+err.substr(0, 160) : std::string()));
+        if(!back2){ std::fflush(stdout); _exit(1); }
+        growLock(cx).unlock();
+        unsetenv("CPPZARR_GPU_TIMEOUT");
+        r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+        check(!r && holdsX(out, vBig) && decState(Zstd) == NvStarted, tag+": the lock let go: right, nvCOMP's"+(r ? ": "+err.substr(0, 160) : std::string()));
+    }
+    else if(name == "K8"){
+        // (the context's own setup, its slots' streams and buffers made first: a small uncompressed read)
+        r = readPart(startPath(dir, "none"), {128, 128, 128}, outN, err);
+        const bool first = !r;
+        auto lent = [&](){
+            uint8_t q = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err);
+            // (short of its start, a call lent a block is asked for its caller's cache first)
+            if(q && anyWords(err)){ err.clear(); q = startRead(startPath(dir, "zstd"), sBig, out, block, blockBytes, err); }
+            return q;
+        };
+        uint64_t f = fillTo(needZ+mbB);
+        r = lent();
+        const int st = decState(Zstd);
+        const bool host = !r && holdsX(out, vBig) && reason().find(shortWords) != std::string::npos;
+        check(first && st == NvNotUsed && (strict ? r && err.find(strictWords) != std::string::npos && err.find(shortWords) != std::string::npos : host),
+              tag+": eager module loading, "+mib(f)+" free: a first zstd read "+(strict ? "fails with the strict text" : "is right, on the host")+", the decompressor "
+              "not marked (state "+std::to_string(st)+")"+(r ? ": "+err.substr(0, 200) : std::string()));
+        freeFill();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        clearX(out, bBig);
+        f = fillTo(needZ+34*mbB);
+        r = lent();
+        check(!r && holdsX(out, vBig) && decState(Zstd) == NvStarted, tag+": with "+mib(f)+" free: right, nvCOMP's"+(r ? ": "+err.substr(0, 200) : std::string()));
+        freeFill();
     }
     else if(name == "N1b"){
         const uint64_t f = fillTo(needZ/2);
@@ -1137,10 +1396,11 @@ void startCases(const std::string &dir){
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
     for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1", "M2", "M3",
-                            "X2a", "X2b", "X2c", "X2d", "X2e"}){
+                            "X2a", "X2b", "X2c", "X2d", "X2e", "K1", "K2", "K3", "K4", "K5", "K6", "K8", "K9"}){
         if(!nv && name[0] != 'M') continue;
         for(const bool strict : {false, true}){
             if(!nv && strict) continue;
+            if(strict && !std::strcmp(name, "K9")) continue;   // (its reads go to the CPU, which strict refuses)
             const std::string cmd = "timeout 300 '"+std::string(self)+"' --start "+name+" "+(strict ? "1" : "0")+" '"+dir+"' 2>/dev/null";
             FILE* p = popen(cmd.c_str(), "r");
             if(!p){ check(false, std::string("could not start case ")+name); continue; }
@@ -1159,20 +1419,6 @@ void startCases(const std::string &dir){
     std::error_code ec;
     for(const char* k : {"zstd", "small", "lz4", "zlib", "gzip", "none", "one", "rise"}) fs::remove_all(startPath(dir, k), ec);
 }
-// The driver table's launches, hooked
-decltype(Api::cuLaunchKernel) realLaunch = nullptr;
-std::function<CUresult(CUfunction, void**)> onLaunch;     // (another answer than 0: given in the driver's place)
-CUresult hookedLaunch(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz, unsigned int bx, unsigned int by, unsigned int bz, unsigned int sh,
-                      CUstream s, void** args, void** extra){
-    const CUresult r = onLaunch ? onLaunch(f, args) : 0;
-    return r ? r : realLaunch(f, gx, gy, gz, bx, by, bz, sh, s, args, extra);
-}
-void hookLaunch(const std::function<CUresult(CUfunction, void**)> &f){
-    Api* w = const_cast<Api*>(A);
-    if(!realLaunch) realLaunch = w->cuLaunchKernel;
-    onLaunch = f;
-    w->cuLaunchKernel = f ? &hookedLaunch : realLaunch;
-}
 }  // namespace
 
 #include "gpurefuse.h"
@@ -1180,6 +1426,8 @@ void hookLaunch(const std::function<CUresult(CUfunction, void**)> &f){
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[argc-1] : ".";
     std::string why;
+    // (K8's module loading: before CUDA starts)
+    if(argc >= 5 && !std::strcmp(argv[1], "--start") && !std::strcmp(argv[2], "K8")) setenv("CUDA_MODULE_LOADING", "EAGER", 1);
     if(!gpuReadAvailable(why)){ std::printf("GPU lost-work tests skipped: %s\n", why.c_str()); return 0; }
     if(argc >= 5 && !std::strcmp(argv[1], "--start")){
         A = api(&why);

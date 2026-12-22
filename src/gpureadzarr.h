@@ -33,14 +33,19 @@
 // nvCOMP is in use. nvCOMP's start in a CUDA context, at its first decompression or compression there, takes GPU memory
 // that the driver never gives back (2 MiB, and for zstd decompression about 0.45 MiB a multiprocessor more): it is
 // made only with 16 MiB free beyond the call's buffers (16 MiB and 0.5 MiB a multiprocessor for zstd decompression, 70
-// MiB on an A100, 90 on a B200), one call at a time for each codec and context; a call whose buffers fit, once it has
+// MiB on an A100, 90 on a B200; more where the driver loads modules eagerly; in a context that is not the GPU's primary
+// one the start can take more than that, and fail: see README.md), one call at a time in a context growing its
+// GPU buffers or starting nvCOMP (the others wait, within the call's limit for its waits; a call whose wait ends with
+// nvCOMP still to start does that codec's work on the host), zstd's decompressor after a small module of the library's own
+// took its share of that memory (a load that can be tried again, as nvCOMP's start cannot); a call whose buffers fit, once it has
 // freed the library's idle buffers, and the start beside them does not (a call given lent memory is asked first to have
 // its caller's allocator give its cache back: GpuZarrScratch's item 9), does those chunks' work on the CPU (said once on
 // stderr, as without nvCOMP; a write: all of it, through host memory), and nvCOMP starts at a later call that finds the
 // room (for a second after such a call where the start alone had no room, calls ask the free memory but make no room
 // for it); a call whose buffers alone
-// do not fit is short of GPU memory as below; a start that fails all the same is tried once more, then that call fails and
-// that codec's work in that context goes to the CPU for the life of the process (see README.md, "nvCOMP's start"). Supported on Linux for now: Windows builds include it, untested on a Windows
+// do not fit is short of GPU memory as below; a start that fails all the same is tried once more, then
+// that codec's work in that context goes to the CPU, that call's too, for the life of the process (with
+// CPPZARR_GPU_STRICT=1 the calls fail) (see README.md, "nvCOMP's start"). Supported on Linux for now: Windows builds include it, untested on a Windows
 // GPU, and macOS has no NVIDIA GPUs (gpuReadAvailable says why a machine cannot read).
 //
 // Environment variables: CPPZARR_NVCOMP_LIBRARY (nvCOMP's library file); CPPZARR_NVCOMP (0: nvCOMP

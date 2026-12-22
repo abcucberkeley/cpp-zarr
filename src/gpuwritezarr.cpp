@@ -955,8 +955,10 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                         per = (per+1)/2;
                         continue;
                     }
-                    if(!waited && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
+                    // (also where the write waited at its first part and then turned to the CPU: RoomTurn's onCpuNow)
+                    if(turn.mayWait(waited, 0) && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
                         waited = true;
+                        turn.waitedAt = 0;
                         // (its slots' GPU buffers let go: into the context's list while others are under way; kept in a
                         // context marked "cannot tell", see keepsBuffers)
                         if(!keepsBuffers(*cx)){
@@ -1280,6 +1282,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             // it fails with late); with CPPZARR_GPU_STRICT it fails
             auto toHost = [&](const std::string &why, const std::string &late){
                 startGuard.release();
+                lent.give((&sl == slots[0] ? 0 : 1)+1);
                 if(envOn("CPPZARR_GPU_STRICT"))
                     throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and the chunks of "+Zarr.get_fileName()+" would be "
                                "compressed on the CPU: nvCOMP is not available ("+why+")");
@@ -1299,6 +1302,23 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             auto busyLock = [&](const StartBusy &e){
                 toHost(e.what(), std::string("nvCOMP's ")+nvPartName(L.codec, false)+" could not be used for the rest of this write: "+e.what());
             };
+            // (the compressor could not start here after all, in its sizing or its first compression, and does not again:
+            // the write goes through host memory, as one that starts after this, once the part's work queued so far has
+            // ended (it touches the write's own buffers and reads the data) and the part counts as not begun; with a part
+            // before it, or with CPPZARR_GPU_STRICT, the write fails with the start's error. In that error's handler)
+            auto startFailed = [&](){
+                startGone(a, *cx, grow);
+                if(envOn("CPPZARR_GPU_STRICT") || &p != &parts.front()) throw;
+                if(p.begun){
+                    lostWhy = waitForStreams(a, &s, 1, timeout, "write", callerDone, true);
+                    if(!lostWhy.empty()) throw Fail(lostWhy);
+                    p.begun = false;
+                    stats.chunks -= nch;
+                    stats.inBytes -= nch*sB;
+                }
+                cannot();
+                throw;
+            };
             if(nst){
                 try{ startReady(a, *cx, grow); }
                 catch(const StartBusy &e){ busyLock(e); }
@@ -1315,7 +1335,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 if(starts){
                     if(nvCallAgain(a, *cx, grow, cx->nvComp[L.codec], tr, nvPartName(L.codec, false))){
                         tr = ask();
-                        nvStartRetry(a, cx->nvComp[L.codec], tr, true, nvPartName(L.codec, false), nvPartner(*cx, L.codec, false));
+                        try{ nvStartRetry(a, cx->nvComp[L.codec], tr, true, nvPartName(L.codec, false), nvPartner(*cx, L.codec, false)); }
+                        catch(const NvStartFailed&){ startFailed(); }
                     }
                 }
                 // (a sizing that is no start: a 1000 right after a start failed in the process, once more)
@@ -1371,7 +1392,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 int cr = compress();
                 if(nvCallAgain(a, *cx, grow, cx->nvComp[L.codec], cr, nvPartName(L.codec, false))){
                     cr = compress();
-                    nvStartRetry(a, cx->nvComp[L.codec], cr, true, nvPartName(L.codec, false), nvPartner(*cx, L.codec, false));
+                    try{ nvStartRetry(a, cx->nvComp[L.codec], cr, true, nvPartName(L.codec, false), nvPartner(*cx, L.codec, false)); }
+                    catch(const NvStartFailed&){ startFailed(); }
                 }
                 if(cr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start compressing (status "+std::to_string(cr)+", "+a->nvcompPath+")"+
                                   nvcompCannotRunHint(cr, "compress"));
@@ -1931,6 +1953,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 // (nvCOMP's compressor cannot start for this write: through host memory, nothing of its parts queued)
                 onGpu = false;
                 notOnGpu = "nvCOMP is not available: "+h.why;
+                turn.onCpuNow(true);
+                droppedOwn = false;
                 return hostWrite();
             }
             stageB(parts[0]);

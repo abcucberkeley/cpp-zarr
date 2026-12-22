@@ -146,7 +146,7 @@ struct Ctx {
     // buffers (nvStartExtra; a call that still finds less after making room does that codec's work on the CPU, see
     // nvShortUntil), with no other call growing GPU memory in the context meanwhile (growM), zstd's
     // decompressor's after a module of the library's own took its share of that memory (startMod), and one that fails all
-    // the same is tried once more and then kept (nvStartRetry): calls in this context then do without that part of nvCOMP,
+    // the same is tried once more and then kept (nvStartRetry): this call and the later ones in this context then do without that part of nvCOMP,
     // as where it is not installed. A first use also waits, inside nvCOMP and outside CPPZARR_GPU_TIMEOUT, for the GPU
     // work under way in its context, and so does that module's load.
     std::atomic<int> nvDec[NCodecs]{}, nvComp[NCodecs]{};
@@ -569,6 +569,9 @@ struct NoGpuMemory : Fail {
     NoGpuMemory(const uint64_t n, const uint64_t f, const bool s = false, const bool h = false, const uint64_t x = 0, const bool ar = false)
         : Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory"), need(n), freeB(f), setup(s), host(h), extra(x), area(ar) {}
 };
+// nvCOMP's start in a context failed for good (nvStartRetry): the call does that codec's work on the CPU, or fails with this
+// (here for the same reason)
+struct NvStartFailed : Fail { using Fail::Fail; };
 }  // namespace
 
 // For a call's setup (its slots' streams, its events, a read's pinned check buffer): ck, but CUDA_ERROR_OUT_OF_MEMORY
@@ -929,7 +932,7 @@ static inline std::string nvStartFailedText(const char* what){
 // queued nothing), as nvCOMP also reports an earlier call's error, another codec's and another context's, at its next
 // call. The second time (again true), before the state is NvStarted, it becomes NvCannotStart (and so does partner's,
 // lz4's other direction: its decompressor and compressor were measured to fail together), nvStale is set and
-// Fail(nvStartFailedText) is thrown. Anything else is the caller's: false.
+// NvStartFailed(nvStartFailedText) is thrown. Anything else is the caller's: false.
 static inline bool nvStartRetry(const Api* a, std::atomic<int> &state, const int status, const bool again, const char* what,
                                 std::atomic<int>* partner = nullptr){
     if(!status){
@@ -953,7 +956,7 @@ static inline bool nvStartRetry(const Api* a, std::atomic<int> &state, const int
         partner->compare_exchange_strong(was, NvCannotStart);
     }
     a->nvStale.store(true);
-    throw Fail(gpuText(nvStartFailedText(what)));
+    throw NvStartFailed(gpuText(nvStartFailedText(what)));
 }
 // The name of a part of nvCOMP in errors: "zstd decompressor", "lz4 compressor", ... (codec k, its decompressor or its
 // compressor)
@@ -1154,6 +1157,14 @@ static inline void startReady(const Api* a, Ctx &c, const GrowPlan &g){
     const uint64_t extra = growBegin(a, c, g);
     nvStartRoom(a, extra);
     growModule(a, c, g, 0, extra);
+}
+// After a start that failed for good (NvStartFailed): the kernels' memory, which the driver dropped for it, taken back at once
+// under the lock, before other code takes that room (without room for it, each later launch asks again), and the lock let go
+static inline void startGone(const Api* a, Ctx &c, const GrowPlan &g){
+    // (the lock not had in time: meant to go on without it, as launchKernel does; release then lets go of nothing)
+    g.g.take(c, g.w, g.own, g.dflt);
+    kernelArea(a, c, g.s);
+    g.g.release();
 }
 // The guard let go once nothing of the plan is left to start (its buffers made)
 static inline void growEnd(const Ctx &c, const GrowPlan &g){
@@ -1370,6 +1381,13 @@ struct RoomTurn {
     // the comparison is "past", not "another": a call can never go back and forth between two parts, waiting at each
     bool mayWait(const bool waited, const int64_t first) const {
         return !waited || (held && first > waitedAt);
+    }
+    // The call does a codec's work on the CPU from the part it is at on (nvCOMP's start had no room, or failed): that part
+    // needs other buffers now, and the call may wait for them once more there. Its wait there was for the buffers it had on
+    // the GPU's route; once they were made the gate went down, and calls that began then may hold what it needs now. A codec
+    // goes to the CPU once a call (changed: one did now), so that the ladders still end
+    void onCpuNow(const bool changed){
+        if(changed) waitedAt = -1;
     }
     // Waits for the other calls in context cx, until all of the call's waits (waits, this one among them) come to seconds
     // (0: no limit); false when the others were still under way then. It looks first and gives up after: with nothing
