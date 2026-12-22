@@ -3753,9 +3753,12 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
         # (a failed read's error is raised once the reads under way have ended; readers started on the
         # way are waited for too)
         while True:
-            with lock:
-                pending = [f for f in futures if not f.done()]
-            if not pending:
+            # (a copy, one step, not the lock: this is the caller's thread, and on Python 3.13 and 3.14 an interrupt
+            # inside a comprehension under `with lock` leaves the lock held, for which the readers then wait for good.
+            # A reader that starts others adds them before it ends, maybe after the copy: the list has then grown)
+            seen = futures.copy()
+            pending = [f for f in seen if not f.done()]
+            if not pending and len(futures) == len(seen):
                 break
             wait(pending)
         took = time.perf_counter() - began

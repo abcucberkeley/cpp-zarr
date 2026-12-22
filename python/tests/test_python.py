@@ -1977,6 +1977,7 @@ print(json.dumps(res))
               f"{'OK' if good else 'FAIL'}{'' if good else f' ({seen})'}")
         ok = ok and good
 
+    ok = ok and test_batch_late_readers(tmp)
     # Reading into GPU memory (with an NVIDIA GPU and CuPy or PyTorch; with nvCOMP or without): the same
     # values as reading into host memory, for every data type and codec, sharded or not,
     # regions that cut chunks, missing chunks, both orders, CuPy arrays and PyTorch tensors,
@@ -2033,6 +2034,94 @@ print(json.dumps(res))
     if not ok:
         sys.exit("cppzarr Python round-trip test FAILED")
     print("cppzarr Python round-trip tests PASSED")
+
+
+def test_batch_late_readers(tmp):
+    """read_zarr_batch raises a failed read's error only once every read has ended, those of the readers that another
+    reader started as the caller looked at its readers too: one missed would still write into the caller's outs. In the
+    order that missed them, forced by events, whatever the threads' timing: the caller has taken its list of readers and
+    asks whether the first has ended; only then does that one's first read end, so that it starts two more; their reads
+    begin, its next read fails and it ends; and the caller has its answer. The two end their reads only when the caller
+    waits for them, or once the call has raised. (A caller that looks with the batch's lock held lets no reader start
+    others meanwhile, and is not held.) A child process, the binding's functions stand-ins: no file, no GPU"""
+    code = """
+import concurrent.futures, json, sys, threading
+from cppzarr import cppzarrwrappers as wr
+LONG = 60   # (seconds: only so that a fault ends; one that runs out is told as late)
+late, held, asked, me = [], [], [], threading.get_ident()
+looked, go, change = threading.Event(), threading.Event(), threading.Condition()
+first, under, begun = [], set(), []
+class Out:
+    writes = 0
+def until(event, what):
+    if not event.wait(LONG): late.append(what)
+def read(opened, start, end, order, each, out, adaptive):
+    t = threading.get_ident()
+    if not first:
+        first.append(t)
+        until(looked, 'the look')
+        return 0
+    if t == first[0]:
+        with change:
+            if not change.wait_for(lambda: len(begun) == 2, LONG): late.append('the others')
+        raise ValueError('damaged')
+    with change:
+        under.add(t); begun.append(t); change.notify_all()
+    until(go, 'the wait')
+    out.writes += 1
+    with change:
+        under.discard(t); change.notify_all()
+    return 0
+wr.pybind11_open_zarrs = lambda paths: [1]
+wr.pybind11_on_network = wr.pybind11_read_times_available = lambda *a: True
+wr.pybind11_last_read_times = lambda: (1.0, 5.0)
+wr.pybind11_read_zarr_opened = read
+wr._is_gpu_memory = lambda out: False
+wr._process_read_bytes = lambda: None
+wr._readers_wanted = lambda threads, most, cpu, waited: 3
+wr._READS_PER_THREAD = 4
+real_done, real_wait = concurrent.futures.Future.done, wr.wait
+def done(self):
+    if threading.get_ident() == me and not looked.is_set():
+        f = sys._getframe(1)
+        while f.f_code.co_name != 'read_zarr_batch': f = f.f_back
+        # (until the look the only other reader is in its first read, without the lock: held, it is the caller's)
+        locked = f.f_locals['lock'].locked()
+        asked.append(self)
+        looked.set()
+        if not locked: concurrent.futures.wait([self], LONG)
+        held.append('locked' if locked else 'ended' if real_done(self) else 'not ended')
+    return real_done(self)
+def wait(readers, *a, **k):
+    # (the caller waits for the readers added, the first having ended)
+    if asked and asked[0] not in readers: go.set()
+    return real_wait(readers, *a, **k)
+concurrent.futures.Future.done, wr.wait = done, wait
+outs = [Out() for _ in range(8)]
+try:
+    wr.read_zarr_batch([('a', [0, 0, i], [8, 8, i+1], o) for i, o in enumerate(outs)], num_threads=1)
+    how = 'returned'
+except Exception as e:
+    how = f'{type(e).__name__}: {e}'
+with change:
+    left = len(under)
+before = sum(o.writes for o in outs)
+go.set()
+with change:
+    if not change.wait_for(lambda: not under, LONG): late.append('the end')
+print(json.dumps({'how': how, 'look': held, 'begun': len(begun), 'under way': left,
+                  'writes after': sum(o.writes for o in outs)-before, 'late': late}))
+"""
+    try:
+        run = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=300)
+        r = json.loads(run.stdout.strip().splitlines()[-1])
+        good = (run.returncode == 0 and r['how'] == 'ValueError: damaged' and r['look'] in (['ended'], ['locked']) and
+                r['begun'] == 2 and r['under way'] == 0 and r['writes after'] == 0 and not r['late'])
+        said = r
+    except (subprocess.TimeoutExpired, ValueError, IndexError, KeyError) as e:
+        good, said = False, f'{e!r} {getattr(locals().get("run"), "stderr", "")[-600:]}'
+    print(f"a batch's failed read is raised after the reads of readers added late  {'OK' if good else 'FAIL'} ({said})")
+    return good
 
 
 def test_lend_line(tmp, libs=None):
