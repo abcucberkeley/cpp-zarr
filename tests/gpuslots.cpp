@@ -109,6 +109,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -124,6 +125,7 @@
 #endif
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
+#include "gpureadzarr.h"
 
 using namespace czcuda;
 
@@ -136,6 +138,11 @@ void* operator new(std::size_t n){
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+// GpuZarrScratch's layout (gpureadzarr.h, item 13): a caller built against this header and a library with a field more in
+// place of reserved agree on every field before it, as long as the size and the places stay
+static_assert(sizeof(GpuZarrScratch) == 120 && offsetof(GpuZarrScratch, nothingCached) == 48 && offsetof(GpuZarrScratch, startShort) == 49 &&
+              offsetof(GpuZarrScratch, tight) == 50 && offsetof(GpuZarrScratch, reserved) == 56, "GpuZarrScratch's layout");
 
 namespace {
 int failures = 0, total = 0;

@@ -1038,7 +1038,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
 
 static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
                                std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end){
-    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; scratch->startShort = false; }
+    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; scratch->startShort = false; scratch->tight = false; }
     std::string why;
     const Api* a = api(&why);
     if(!a){
@@ -1158,6 +1158,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         scratch->used = lent.used;
         scratch->least = lent.part;
         scratch->startShort = startShortCpu;
+        scratch->tight = tight;
     };
     // A part's end: waits for its GPU work, with a time limit (timeout, from the end of the caller's work before
     // the call: nvCOMP never finished on some damaged data, and a call that waited for it would never return),

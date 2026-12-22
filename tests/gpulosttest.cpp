@@ -57,13 +57,14 @@
 //   N7b N7's write given a scratch with keep true and no block: the words ("lz4 compressor"), then N7's second call
 // And a caller that says its allocators cache nothing (GpuZarrScratch's nothingCached, item 10; the sibling library
 // cpp-tiff's C24 design), the device filled so that a zstd read's smallest part fits and nvCOMP's start beside it does
-// not (x2Level: its buffers and half the start, measured; X2d at about 40 MiB, X2c at 6):
+// not (x2Level: its buffers and half the start, measured; X2d at about 40 MiB, X2c at 11):
 //   X2a a first zstd read with nothingCached, no block, keep false: one call, right on the host, no words, needed under
 //      64 MiB, startShort set (strict: the strict text, no words); then a call without it (keep true): the words (the
 //      asked-once state not used up)
 //   X2b the same with keep true
-//   X2c a first zstd write with nothingCached, 6 MiB free (the compressor's start needs 16): through host memory in one
-//      call, right, startShort set; then the words for a write without it
+//   X2c a first zstd write with nothingCached, 11 MiB free (more than the host route's smallest part needs, which 6 was
+//      not on an A100, and less than the 16 the compressor's start needs): through host memory in one call, right,
+//      startShort set; then the words for a write without it
 //   X2d within the short second a read with nothingCached asks the free memory as often as one with no scratch (the
 //      small array)
 //   X2e a read without it (keep true, no block): the words, then the call again: right on the host, needed under 64
@@ -442,6 +443,42 @@ void lieAboutFree(const bool on){
     else if(realInfo) w->cuMemGetInfo = realInfo;
 }
 std::string mib(const uint64_t b){ return std::to_string(b >> 20)+" MiB"; }
+// fillTo, and the free memory left made sure of: fillTo stops above target when the driver refuses it 64 KiB more, and
+// what is then counted free may come only in pieces under 2 MiB (3 of 9 MiB on a TITAN V, up to 7 of 11 on an A100, the
+// same at every fill of a process). So blocks of the sizes given are allocated before the fill and freed after it (they
+// are part of target), then allocated together and freed again; when one is refused, or they leave less free than before,
+// the fill is freed and made again, 5 times at most. why: "" or the reason it could not be done, the fill freed
+uint64_t fillSure(const uint64_t target, const std::vector<uint64_t> &sizes, std::string &why){
+    uint64_t f = 0;
+    for(int n = 1; n <= 5; n++){
+        std::vector<CUdeviceptr> got;
+        uint64_t held = 0;
+        for(const uint64_t b : sizes){
+            CUdeviceptr p = 0;
+            if(!A->cuMemAlloc(&p, b)){ got.push_back(p); held += b; }
+        }
+        fillTo(target-std::min(target, held));
+        for(const CUdeviceptr p : got) A->cuMemFree(p);
+        got.clear();
+        f = freeNow();
+        int e = 0;
+        for(const uint64_t b : sizes){
+            CUdeviceptr p = 0;
+            e = (int)A->cuMemAlloc(&p, b);
+            if(e) break;
+            got.push_back(p);
+        }
+        for(const CUdeviceptr p : got) A->cuMemFree(p);
+        const uint64_t after = freeNow();
+        if(!e && after >= f){ why.clear(); return f; }
+        why = "fill "+std::to_string(n)+" left "+mib(f)+" free by the driver's count, of which "+std::to_string(got.size())+" of "+
+              std::to_string(sizes.size())+" blocks could be allocated (CUDA error "+std::to_string(e)+"), "+mib(after)+" free after them";
+        std::printf("note  %s: filled again\n", why.c_str());
+        freeFill();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    return f;
+}
 // The give-back words of case b for a part of nvCOMP (the sibling library cpp-tiff's, byte for byte), and whether err
 // is the sized error with them
 std::string giveWords(const std::string &kind){
@@ -1019,22 +1056,29 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         freeFill();
     }
     else if(name == "X2c"){
-        // (a write with nothingCached, no block: through host memory in one call. 6 MiB free, as N4: the compressor's start
-        // needs 16 MiB, and with 40 free a part's buffers alone would not fit)
+        // (a write with nothingCached, no block: through host memory in one call. 11 MiB free: the compressor's start needs
+        // 16 MiB, the host route's smallest part more than the 6 of N4 on an A100, and with 40 free a part's buffers alone
+        // would not fit)
         const std::string wp = dir+"/st_wx2c"+(strict ? "_s" : "")+".zarr";
-        const uint64_t f = fillTo(6*mbB);
-        uint64_t needed = 0;
-        bool cpu = false;
-        r = startWriteNC(wp, "zstd", sBig, src, true, err, &needed, &cpu);
-        if(!strict) check(!r && cpuReadsAs(wp, sBig, vBig) && compState(Zstd) == NvNotUsed && !anyWords(err) && cpu,
-                          tag+": a first zstd write with nothingCached, no block, "+mib(f)+" free: one call, through host memory, right, needed "+
-                          mib(needed)+", startShort "+std::to_string(cpu)+(r ? ": "+err.substr(0, 160) : std::string()));
-        else check(r && err.find(strictWords) != std::string::npos && !anyWords(err), tag+": the same write fails with the strict text, no words: "+
-                   err.substr(0, 160));
-        r = startWriteNC(wp, "zstd", sBig, src, false, err);
-        check(r && asksBack(err, "zstd compressor", "write"), tag+": a write after it without nothingCached gets the words: ..."+
-              err.substr(err.size() > 120 ? err.size()-120 : 0));
-        freeFill();
+        // (the host route's smallest part, one chunk of 4 MiB and its other buffers, needs about 7 MiB: 8 can be had, or
+        // the case fails with why not)
+        std::string why;
+        const uint64_t f = fillSure(11*mbB, {4*mbB, 2*mbB, 2*mbB}, why);
+        check(why.empty() && f < 16*mbB, tag+": the device filled to "+mib(f)+" free, of which 8 MiB can be allocated"+(why.empty() ? "" : ": "+why));
+        if(why.empty()){
+            uint64_t needed = 0;
+            bool cpu = false;
+            r = startWriteNC(wp, "zstd", sBig, src, true, err, &needed, &cpu);
+            if(!strict) check(!r && cpuReadsAs(wp, sBig, vBig) && compState(Zstd) == NvNotUsed && !anyWords(err) && cpu,
+                              tag+": a first zstd write with nothingCached, no block, "+mib(f)+" free: one call, through host memory, right, needed "+
+                              mib(needed)+", startShort "+std::to_string(cpu)+(r ? ": "+err.substr(0, 160) : std::string()));
+            else check(r && err.find(strictWords) != std::string::npos && !anyWords(err), tag+": the same write fails with the strict text, no words: "+
+                       err.substr(0, 160));
+            r = startWriteNC(wp, "zstd", sBig, src, false, err);
+            check(r && asksBack(err, "zstd compressor", "write"), tag+": a write after it without nothingCached gets the words: ..."+
+                  err.substr(err.size() > 120 ? err.size()-120 : 0));
+            freeFill();
+        }
         std::error_code ec;
         fs::remove_all(wp, ec);
     }

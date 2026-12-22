@@ -13,7 +13,8 @@
 //      <= 2 least - 8 KiB; G3 the same lent a block of exactly least with a quarter of a part free beside it: right, the
 //      block used, no GPU allocation; G4 no block with 0.85 of least free, or an eighth of the way from least to a
 //      one-chunk part's need when that is more (its first part cut): least within 5% of G2's. Without nvCOMP a write's
-//      slabs are one planned set: least is needed in G2, and in G4 the slabs are halved
+//      slabs are one planned set: least is needed in G2, and in G4 the slabs are halved. G6 (GpuZarrScratch's tight):
+//      false in G2, true in G4 and in a call that then fails with nothing free, false again at ease
 //   L4 keep true with no block: the slots keep what a call with no scratch keeps
 //   L5 a small keep-true read, a lent read, the small read again: the slots' buffers as they were, and the second small
 //      read allocates nothing
@@ -662,7 +663,7 @@ int main(int argc, char** argv){
             const bool ok2 = w ? !write(&g2, err) && wroteRight() : !read(&g2, err) && right();
             std::snprintf(t, sizeof t, "G2 a %s in parts, at ease, no block: %s, least %s, needed %s (%.3f times least)", what,
                           ok2 ? "right" : err.c_str(), mib(g2.least).c_str(), mib(g2.needed).c_str(), g2.least ? (double)g2.needed/(double)g2.least : 0.0);
-            check(ok2 && g2.least > 8192 && (slabs ? g2.least == g2.needed : g2.least < g2.needed && g2.needed <= 2*g2.least-8192), t);
+            check(ok2 && !g2.tight && g2.least > 8192 && (slabs ? g2.least == g2.needed : g2.least < g2.needed && g2.needed <= 2*g2.least-8192), t);
             // G3: the same with a block of exactly least bytes, the device filled to a quarter of a part beside it (no part
             // can be made beside the block): right, the block used, and no GPU allocation (no buffers of its own for a part)
             {
@@ -711,6 +712,7 @@ int main(int argc, char** argv){
                 GpuZarrScratch g4;
                 clearOut();
                 const uint8_t r4 = w ? write(&g4, err) : read(&g4, err);
+                const bool tight4 = g4.tight;
                 unfill(fill);
                 const bool ok4 = !r4 && (w ? wroteRight() : right());
                 const double ratio = g2.least ? (double)g4.least/(double)g2.least : 0.0;
@@ -718,6 +720,21 @@ int main(int argc, char** argv){
                               "needed %s", what, mib(f0).c_str(), mib(g2.least).c_str(), mib(one).c_str(), r4 ? err.c_str() : ok4 ? "right" : "different values",
                               mib(g4.least).c_str(), ratio, mib(g4.needed).c_str());
                 check(ok4 && (uint64_t)f0 < g2.least && one < g2.least && ratio >= 0.95 && ratio <= 1.0, t);
+                // G6: that call said tight (it cut its first part); one that lacks the memory for its smallest part says so
+                // too, with its error (a write without nvCOMP halves its slabs down to one plane, and works in what is
+                // left: right, and tight); and the same scratch at ease after them says it did not
+                fill = fillTo(0);
+                const int64_t f5 = freeMem();
+                std::string e5;
+                const uint8_t r5 = w ? write(&g4, e5) : read(&g4, e5);
+                const bool tight5 = g4.tight;
+                unfill(fill);
+                const bool said5 = r5 ? e5.find("Not enough GPU memory") != std::string::npos : slabs && wroteRight();
+                clearOut();
+                const bool ok6 = w ? !write(&g4, err) && wroteRight() : !read(&g4, err) && right();
+                std::snprintf(t, sizeof t, "G6 the %s cut to the free memory: tight %d; with %s free: tight %d, %s; at ease again: tight %d, %s", what,
+                              (int)tight4, mib(f5).c_str(), (int)tight5, r5 ? e5.substr(0, 60).c_str() : "worked", (int)g4.tight, ok6 ? "right" : err.c_str());
+                check(tight4 && said5 && tight5 && ok6 && !g4.tight, t);
             }
             if(w) setEnv("CPPZARR_GPU_WRITE_PART_MB", "");
         }

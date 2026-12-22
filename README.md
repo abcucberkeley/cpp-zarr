@@ -471,7 +471,9 @@ much since; under an artificial cap
 (`torch.cuda.set_per_process_memory_fraction`) calls can so be slower: set CPPZARR_GPU_LEND=0 there. A request
 of the wrapper's that PyTorch's allocator refuses counts there as an out-of-memory event: it adds to
 `torch.cuda.memory_stats()['num_ooms']`, runs the OOM observers registered with PyTorch, and PyTorch empties its own
-cache before it refuses (CuPy's pool frees its free blocks). The line is
+cache before it refuses (CuPy's pool frees its free blocks). A read or write made by code that runs inside such a
+request (an OOM observer, a CuPy memory hook, a finalizer) borrows nothing and does not wait in the line: it uses the
+library's own buffers, as with CPPZARR_GPU_LEND=0. The line is
 cpp-zarr's own: the calls of its sibling library cpp-tiff in the same process wait in a line of their own, so a call
 of one can be refused memory a call of the other holds (it then runs once more, below). While a call of either may
 still have timed-out work running on a GPU, neither wrapper asks an allocator there for memory it may refuse (a
@@ -526,7 +528,7 @@ library's buffers among them, is run once more in its turn: it waits at the head
 borrowing call is under way on that GPU, asks the allocators it borrows from for as much memory as it needed, and
 runs with it, the line held: the allocator hands over what it caches (other calls' borrowed memory
 among it), and gives back to the device what it caches when it must refuse (CuPy's pool, where the device has less
-free and no block of that size came back to the pool, is not asked: it is made to give back its free blocks on that
+free and no block that holds as much came back to the pool, is not asked: it is made to give back its free blocks on that
 GPU, as below); given none, it runs with none. Where the
 error counted nvCOMP's start ("N MiB of it for nvCOMP's start", below) and it gets none, it runs borrowing nothing, as
 with `CPPZARR_GPU_LEND=0`: where only nvCOMP's start lacks room, that codec's work on the CPU, and the sized error where
@@ -577,22 +579,42 @@ can do so too): it asks PyTorch's for the device's whole memory, which it refuse
 `torch.cuda.memory_stats()['num_ooms']` and runs the out-of-memory observers registered with PyTorch; CuPy's pool it
 makes free its free blocks there (its `free_all_blocks()` with that GPU current), with no request it must refuse (which
 would also run Python's garbage collector twice: on a TITAN V 22 to 40 ms). Either waits for the GPU work under way on
-that GPU, not on others. Where memory that other code holds still leaves too little, the call does the codec's
-work on the CPU as above; where the device has the start's room but not the call's buffers beside it, the run once more
-lends it those (or, when its allocators have none to give, borrows nothing, as with `CPPZARR_GPU_LEND=0`: where only
-nvCOMP's start lacks room, that codec's work on the CPU, and the sized error where the buffers do not fit alone).
-Where every allocator the call borrows from says it caches nothing free on that GPU (PyTorch's reserved memory less its
-active and inactive split blocks, what `torch.cuda.empty_cache()` would free; CuPy's pool's free bytes; one that cannot say counts as caching), there is nothing to give back: the wrapper
-says so to the library (`GpuZarrScratch`'s `nothingCached`, the same field and binding bit, 4, as the sibling library
+that GPU, not on others. The call made again after a give-back for the start borrows no block where the device then has
+room for the start and the call's own buffers, so that a block does not take the start's room. Where memory that other
+code holds still leaves too little, the call does the codec's work on the CPU as above; where the device has the start's
+room but not the call's buffers beside it, the run once more lends it those (or, when its allocators have none to give,
+borrows nothing, as with `CPPZARR_GPU_LEND=0`: where only nvCOMP's start lacks room, that codec's work on the CPU, and
+the sized error where the buffers do not fit alone).
+Where every allocator the call may borrow from says it caches nothing free on that GPU (PyTorch's reserved memory less
+its active and inactive split blocks, what `torch.cuda.empty_cache()` would free; CuPy's pool's free bytes; one that
+cannot say counts as caching) and the call holds no block of theirs, there is nothing to give back: the wrapper says so
+to the library (`GpuZarrScratch`'s `nothingCached`, the same field and binding bit, 4, as the sibling library
 cpp-tiff's), which then does that call as one that borrows nothing does (the CPU route at once, no run once more, no
-allocator asked). It keeps that answer for a GPU for a second at most, drops it when it gives a block back to an
-allocator there, and looks again at the next call after an allocator there refused, freed its cache or gave it back,
-and at once after a call that took the CPU route for want of the start (`startShort`): an allocator found caching
-then makes the next call ask. A call that took the CPU route for the start reports what that route needed, not the
-GPU route's plan, so that the next calls are not lent a block that cannot help the start.
+allocator asked). A call that holds a block says nothing of the kind: its block goes back before a give-back, which can
+then free the memory cached around it too. The wrapper keeps an answer for a GPU for a second at most, drops it when it
+gives a block back to an allocator there, and looks again at the next call after an allocator there refused, freed its
+cache or gave it back, and at once after a call that took the CPU route for want of the start (`startShort`): an
+allocator found caching then makes the next call ask. With `CPPZARR_GPU_STRICT=1`, where the CPU route is an error, a
+kept "nothing cached" is not used: the allocators are asked at each call; and a call that would fail there for want of the
+start, the library's one request spent or gone to another call, gives the caches back once more and is made a last time
+(when one of its allocators may cache something, or another borrowing call is under way). A call that took the CPU route for the start
+reports what that route needed, not the GPU route's plan, so that the next calls are not lent a block that cannot help
+the start. A small call (one kept on the library's own buffers) that takes the CPU route for want of the start, or lacks
+GPU memory, or runs one part at a time for want of it twice in a row, while an allocator it can borrow from caches some
+there has its kind lent from then on for that GPU, what it needs and no more, until nothing is cached there, the
+allocators have no block for it, or such a call, tried again on the library's own buffers after 1 s, then 2, 4 and up to
+60, is no longer short. CuPy's pool tells how much it caches, not in what pieces, and empties its cache before it refuses
+a request: it is asked only for what the device has free, or what a block that an earlier call borrowed and gave back on
+the same stream still holds beside the pieces other calls have of it (several calls share one, and the rest stays free for
+the program's own arrays). So a call that works is lent nothing of memory that only the program's own CuPy arrays left in
+the pool: it runs on the library's own buffers, as with CPPZARR_GPU_LEND=0. One that fails for want of memory is run once
+more with what the pool gives it, and that memory then serves the next calls. A borrowing call that runs once more for want of memory and
+only then finds the start short, as the library looks for the start's room again about once a second, runs a last time,
+lent what it then needs or, where no allocator has it, nothing.
 `CPPZARR_GPU_LEND=0` turns this off with borrowing; C++ callers that lend no memory and the MATLAB functions take the
-CPU route. The same give-back is made for a call whose setup (the streams and events a slot makes at its first use) finds no GPU memory, at most once a
-second for each GPU, as with CPPZARR_GPU_LEND=0 the library would have freed its own buffers for it. A C++ caller that
+CPU route. The same give-back is made for a call whose setup (the streams and events a slot makes at its first use)
+finds no GPU memory, at most once a second for each GPU, as with CPPZARR_GPU_LEND=0 the library would have freed its own
+buffers for it. A C++ caller that
 passes lent memory (`GpuZarrScratch`) gets the request as an error, once a codec and GPU (a setup's: once a second):
 see `gpureadzarr.h`. (A call that borrows, with that room free but not its buffers'
 beside it, fails "Not enough GPU memory ... (N MiB of it for nvCOMP's start on this GPU)", and the wrapper runs it once

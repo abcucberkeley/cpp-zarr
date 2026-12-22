@@ -430,23 +430,38 @@ else:
     torch.zeros(1, device=f'cuda:{dv}')
     cdev, c2, popped = ctypes.c_int(), ctypes.c_void_p(), ctypes.c_void_p()
     mod2, fn2, st2, mem2 = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_uint64()
-    with open(os.path.join(d, 'spin.ptx'), 'rb') as f:
-        ptx = f.read() + b'\0'
+    # (C2's kernel spins until the host sets a flag, or for 60 s, so that it is still running however slow the calls
+    # beside it are: a kernel of 8 s had ended before the library was asked on a busy machine, where one 128 MiB read
+    # and its check took 11 s. It looks at the flag, in pinned host memory, every 50 ms)
+    ptx = (b'.version 7.0\n.target sm_70\n.address_size 64\n'
+           b'.visible .entry spinflag(.param .u64 ns, .param .u64 flag){\n'
+           b' .reg .u64 %t0, %t1, %d, %n, %f, %x;\n .reg .u32 %v;\n .reg .pred %p, %q;\n'
+           b' ld.param.u64 %n, [ns];\n ld.param.u64 %f, [flag];\n mov.u64 %x, 50000000;\n mov.u64 %t0, %globaltimer;\n'
+           b'L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %x;\n @%p bra L;\n'
+           b' add.u64 %x, %x, 50000000;\n ld.volatile.global.u32 %v, [%f];\n setp.ne.u32 %q, %v, 0;\n @%q bra E;\n'
+           b' setp.lt.u64 %p, %d, %n;\n @%p bra L;\nE: ret;\n}\n\0')
+    flag2 = ctypes.c_void_p()
     ok2 = (not cu.cuDeviceGet(ctypes.byref(cdev), dv) and not cu.cuCtxCreate_v2(ctypes.byref(c2), 0, cdev) and
-           not cu.cuModuleLoadData(ctypes.byref(mod2), ptx) and not cu.cuModuleGetFunction(ctypes.byref(fn2), mod2, b'spin') and
-           not cu.cuStreamCreate(ctypes.byref(st2), 1) and
+           not cu.cuModuleLoadData(ctypes.byref(mod2), ptx) and not cu.cuModuleGetFunction(ctypes.byref(fn2), mod2, b'spinflag') and
+           not cu.cuStreamCreate(ctypes.byref(st2), 1) and not cu.cuMemHostAlloc(ctypes.byref(flag2), ctypes.c_size_t(4), 0) and
            not cu.cuMemAlloc_v2(ctypes.byref(mem2), ctypes.c_size_t(big.nbytes)) and not cu.cuCtxPopCurrent_v2(ctypes.byref(popped)))
 
-    def spin_c2(seconds):
-        ns = ctypes.c_uint64(int(seconds * 1e9))
-        params = (ctypes.c_void_p * 1)(ctypes.addressof(ns))
+    def spin_c2(seconds=60):
+        ctypes.c_uint32.from_address(flag2.value).value = 0
+        ns, fl = ctypes.c_uint64(int(seconds * 1e9)), ctypes.c_uint64(flag2.value)
+        params = (ctypes.c_void_p * 2)(ctypes.addressof(ns), ctypes.addressof(fl))
         cu.cuCtxPushCurrent_v2(c2)
         r = cu.cuLaunchKernel(fn2, sms * 32, 1, 1, 64, 1, 1, 0, st2, params, None)
         cu.cuCtxPopCurrent_v2(ctypes.byref(popped))
         time.sleep(0.3)
         return r
 
+    def c2_runs():
+        # (the driver's own word: 600, not ready, while C2's kernel or the lost work behind it has not ended)
+        return cu.cuStreamQuery(st2) == 600
+
     def c2_done():
+        ctypes.c_uint32.from_address(flag2.value).value = 1
         cu.cuCtxPushCurrent_v2(c2)
         cu.cuStreamSynchronize(st2)
         cu.cuCtxPopCurrent_v2(ctypes.byref(popped))
@@ -531,7 +546,7 @@ else:
             lent_before = list(asks8)
             cppzarr.read_zarr(pb, out=C2Mem())
             c2_done()
-            spin_c2(8)
+            spin_c2()
             timeout(1)
             dt, m = attempt(lambda: cppzarr.read_zarr(pb, out=C2Mem()))
             timeout(None)
@@ -554,9 +569,11 @@ else:
             # global capture mode) and replays it: the question beside the capture's calls leaves it valid, as the
             # library relaxes its thread's capture mode before any driver call)
             asked_c, cap = beside_capture(1.5)
-            check(cap.get('ok') and cap.get('n', 0) > 0 and set(asked_c) == {1},
+            runs = c2_runs()
+            check(runs and cap.get('ok') and cap.get('n', 0) > 0 and set(asked_c) == {1},
                   f"(viii) while C2's work is set aside, the library asked {len(asked_c)} times beside a thread's CUDA graph "
-                  f"captures on the primary context: answers {sorted(set(asked_c))}; captures {cap}")
+                  f"captures on the primary context: answers {sorted(set(asked_c))}; captures {cap}; C2's kernel still "
+                  f"running after it: {runs}")
             c2_done()
             # (C2's kernel ended: asked beside captures until the library answers 0, as C2's lost work drains)
             asked_z, cap = beside_capture(5.0, until_zero=True)
@@ -578,7 +595,7 @@ else:
             if owner.value != c2.value:
                 print(f"note  (viii) (b) skipped: PyTorch made the tensor in another context ({owner.value} != {c2.value})", flush=True)
             else:
-                spin_c2(8)
+                spin_c2()
                 timeout(1)
                 dt, m = attempt(lambda: cppzarr.read_zarr(pb, out=t2))
                 timeout(None)

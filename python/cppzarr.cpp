@@ -475,7 +475,8 @@ static pybind11::str pyText(const std::string &s) {
 // fail: when e says the call's work may still run (the phrases of src/gpu/gpucommon.h's saysWorkMayRun), keep's objects
 // (the outs, or the data) go into kept (the wrapper's list of memory kept while that work may run, see _lend_clear); then that
 // outcome goes into holder as a bool after the marker; then the result (e as text, needed, used, least, and whether the
-// call took the CPU route for want of nvCOMP's start (startShort): see GpuZarrScratch), also into holder.
+// call took the CPU route for want of nvCOMP's start (startShort) and whether it ran one part at a time for want of GPU
+// memory (tight): see GpuZarrScratch), also into holder.
 // holder, keep, kept: None for none
 static pybind11::tuple endGpuCall(const std::string &e, const GpuZarrScratch &s, const pybind11::object &holder,
                                   const pybind11::object &keep, const pybind11::object &kept) {
@@ -491,7 +492,7 @@ static pybind11::tuple endGpuCall(const std::string &e, const GpuZarrScratch &s,
         }
     }
     if (!holder.is_none() && PyList_Append(holder.ptr(), mayRun ? Py_True : Py_False)) throw pybind11::error_already_set();
-    pybind11::tuple result = pybind11::make_tuple(pyText(e), s.needed, s.used, s.least, s.startShort);
+    pybind11::tuple result = pybind11::make_tuple(pyText(e), s.needed, s.used, s.least, s.startShort, s.tight);
     if (!holder.is_none() && PyList_Append(holder.ptr(), result.ptr())) throw pybind11::error_already_set();
     return result;
 }
@@ -519,7 +520,8 @@ static void keepOnEscape(const pybind11::object &keep, const pybind11::object &k
 // otherwise as pybind11_write_zarr. The GIL is released for the file system work and the write.
 // lend: -1 no GpuZarrScratch; 0 or 1 one, with keep false or true, and the GPU memory lent (scratchPtr, scratchBytes; 0
 // for none); and 4 more (4 or 5) where the caller's allocators cache nothing on that GPU (GpuZarrScratch::nothingCached,
-// the sibling library cpp-tiff's bit). Returns (the write's error, "" when it worked; its scratch's needed, used, least and startShort): the wrapper raises the error,
+// the sibling library cpp-tiff's bit). Returns (the write's error, "" when it worked; its scratch's needed, used, least,
+// startShort and tight): the wrapper raises the error,
 // after it has noted what the call needed
 pybind11::tuple pybind11_write_zarr_gpu(const std::string &fileName, const uint64_t ptr, const std::string &dtype, const std::vector<uint64_t> &shape,
                              const std::vector<int64_t> &strides, const std::vector<uint64_t> &startCoords,
@@ -850,7 +852,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	      pybind11::arg("stream") = 0, pybind11::arg("useUuid") = true, pybind11::arg("sparse") = true, pybind11::arg("lend") = -1,
 	      pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, pybind11::arg("holder") = pybind11::none(),
 	      pybind11::arg("keep") = pybind11::none(), pybind11::arg("kept") = pybind11::none(),
-	      "Write a zarr file from GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used, the smallest block worth lending it, whether it took the CPU route for want of nvCOMP's start), also "
+	      "Write a zarr file from GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used, the smallest block worth lending it, whether it took the CPU route for want of nvCOMP's start, whether it ran one part at a time for want of GPU memory), also "
 	      "appended to holder (a list) before it returns, after whether the write's work may still run; then keep's objects "
 	      "are appended to kept (a list)");
 
@@ -889,7 +891,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	      pybind11::arg("numThreads") = 0, pybind11::arg("stream") = 0, pybind11::arg("lend") = -1, pybind11::arg("scratchPtr") = 0,
 	      pybind11::arg("scratchBytes") = 0, pybind11::arg("holder") = pybind11::none(),
 	      pybind11::arg("keep") = pybind11::none(), pybind11::arg("kept") = pybind11::none(),
-	      "Read regions of zarr files into GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used, the smallest block worth lending it, whether it took the CPU route for want of nvCOMP's start), "
+	      "Read regions of zarr files into GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used, the smallest block worth lending it, whether it took the CPU route for want of nvCOMP's start, whether it ran one part at a time for want of GPU memory), "
 	      "also appended to holder (a list) before it returns, after whether the read's work may still run; then keep's objects "
 	      "are appended to kept (a list)");
 

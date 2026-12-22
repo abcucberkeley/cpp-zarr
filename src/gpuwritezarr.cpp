@@ -458,7 +458,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         });
         return r;
     }
-    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; scratch->startShort = false; }
+    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; scratch->startShort = false; scratch->tight = false; }
     std::string why;
     const Api* a = api(&why);
     if(!a){
@@ -582,6 +582,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         scratch->used = lent.used;
         scratch->least = lent.part;
         scratch->startShort = startShortCpu;
+        scratch->tight = tight;
     };
     // The time limit of the write's own GPU work (CPPZARR_GPU_TIMEOUT: by default 30 s and 1 s per 50 MB of the
     // write's data, 0 for none), timed from when the work the caller queued on the stream before the call is done

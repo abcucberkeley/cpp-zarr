@@ -249,7 +249,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    of 0, or of 1 with an error that does not say that work may still run, nothing of the library uses it. After an
 //    error that says "its work may still write into out" (a write: "read the data"), that work may still use the
 //    block too: keep it alive and do not reuse it, as out.
-// 5. needed, used, least and startShort are set on every return, errors included. {nullptr, 0, keep = true} is a
+// 5. needed, used, least, startShort and tight are set on every return, errors included. {nullptr, 0, keep = true} is a
 //    call that behaves as with no scratch and reports needed.
 // 6. A block that is not device memory of the outputs' context fails the call before anything is queued (its context
 //    found as the outputs' is: memory of PyTorch's expandable segments or CuPy's async pool counts as the device's
@@ -284,6 +284,13 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    memory (a read's chunks decoded on the host, a write compressed through host memory), within the short second
 //    too (the sibling library cpp-tiff's field and meaning). A caller that said nothingCached can then look at its
 //    allocators again: one whose cache has filled since should be asked for the give-back by its next call.
+// 12. tight (out, keep or not): the call ran its parts one at a time, smaller where needed, for want of GPU memory (what
+//    the profile line calls "short of GPU memory"), also when it then failed; false when it had the room (the sibling
+//    library cpp-tiff's field and meaning). A caller that lent it nothing can lend the next such call what it needs.
+// 13. reserved: room for later fields, so that a caller built against this header and one built against a later one pass
+//    a struct of the same size (the sibling library cpp-tiff's struct ends the same way). Leave it zero; the library
+//    ignores it for now. A later field takes its place there, never the padding after the bools (which may hold
+//    anything), and its zero means what the library does without it.
 struct GpuZarrScratch {
     void* base = nullptr;
     uint64_t bytes = 0;
@@ -295,6 +302,10 @@ struct GpuZarrScratch {
     bool nothingCached = false;
     // (out: the call did a codec's work on the CPU because nvCOMP's start found too little GPU memory: item 11)
     bool startShort = false;
+    // (out: the call ran one part at a time, in smaller parts where needed, for want of GPU memory: item 12)
+    bool tight = false;
+    // (zero, ignored for now: item 13)
+    uint64_t reserved[8] = {};
 };
 // gpuReadZarr with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream, const int threads,

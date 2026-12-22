@@ -709,8 +709,10 @@ def _stream_handle(stream):
 # the most one of their parts needed at its planned size (the library's least, also reported: see _lend_sizes), or
 # nothing. A call of a kind whose calls needed less than _LEND_MIN
 # keeps its buffers in the library's slots (small calls: a lent one-chunk read took 2-3% longer), which one lookup
-# decides (_lend_small: by the kind (and a write's codec), the type of the memory's object and its size class, not its device: a size class
-# found small on one GPU is small on the others until a call there needs _LEND_MIN or more), before anything else is
+# decides (_lend_small: by the kind (and a write's codec), the type of the memory's object and its size class, not its
+# device: a size class found small on one GPU is small on the others until a call there needs _LEND_MIN or more; the
+# device in its value is the GPU it was first found small on, not a later call's), before anything else but the memory's
+# own device (_lend_device: whether the allocators cache anything is asked for that GPU, see _lend_nothing_cached) is
 # looked for. Lending off, a small call, and memory no allocator could lend to (neither PyTorch's nor CuPy's, with no
 # lender, torch or cupy in the process) are decided inline by _read_gpu and write_zarr, which call the binding
 # themselves with no _Lend; anything else is _lent_call's (the slow path): a first call of its kind, a call lent a
@@ -734,6 +736,21 @@ def _stream_handle(stream):
 _LEND_MIN = 64 << 20
 _lend_hints = {}
 _lend_small = {}
+# The kinds of small calls short of GPU memory on a GPU whose allocators cache some: (the kind's key in _lend_small, the
+# memory's device). A small call there uses the library's own buffers, made of what the device has left, however little,
+# and succeeds or is run once more, while the allocator's cache holds idle what a lent call would be given (a TITAN V
+# with 11 MiB free and 152 MiB in CuPy's pool: 120 ms a read, one small part at a time, against 20 lent; with 8 to 48 MiB
+# free beside 568 MiB cached, small reads run twice at every call, or in small parts: 1.3 to 2.2 times as long as with
+# CPPZARR_GPU_LEND=0, whose slots hold what the first calls made). So a small call sent no bit (something is cached there:
+# _lend_nothing_cached) that turned to the CPU for want of nvCOMP's start or failed "Not enough GPU memory" marks its kind
+# there at once (_lend_starve), and one that only ran one part at a time (GpuZarrScratch's tight, the binding's sixth
+# value) at its second such return in a row (_lend_tights: the kinds with one; _lend_was_tight): its calls on that GPU are
+# lent what they need, small as it is, for as long as that works. The mark goes when a call there is sent the bit, or gets
+# no block of its allocators (_Lend.learnt); and once 1 s has passed one call tries the small way again, which ends the
+# mark when it is not short, else the next try is 2 s later, then 4, up to 60. {mark: [when the next try is due, how
+# long after this one the next is]}. The device's free memory is not asked for any of it (cuMemGetInfo can stall)
+_lend_starved = {}
+_lend_tights = {}
 _lend_refused = {}
 # (allocator, device): the smallest block that allocator refused there and has not given since (no block of as much
 # since). While it stands, a call that wants as much does not ask blind: it goes by the allocator's room (see admit). A
@@ -741,18 +758,33 @@ _lend_refused = {}
 # second made the next block a new allocation of the driver's (1 GiB lz4 writes with 1.2 GB free on an A100: 280 ms
 # against 233 for the calls between)
 _lend_tight = {}
-# device: the sizes of the blocks the wrapper gave back to CuPy's pool there and has not taken again (a Counter). CuPy's
-# pool is asked for a block, on a call's first run and in the line, only when it was given back one of exactly that
-# size, or the device itself has the room (_lend_cupy_askable): its free bytes can cover a block that no single chunk of
-# it holds (split by smaller blocks), and then it asks the device, is refused, and runs the collector before it refuses
-# (on a TITAN V 20 to 30 ms a request, 2 or 3 collections: a lent 256 MiB zstd read into CuPy memory with 98 MiB free
-# was asked for its part's block and refused at every call, 1.11 to 1.12 times as long as with CPPZARR_GPU_LEND=0). The
-# run once more and the give-back (caches_back) do not ask it either where it must refuse: they have the pool give its
-# free blocks on that GPU back to the device (_lend_cupy_free_all), what a refusal does first, without its collections
-# (the same read, the pool still asked for the call's whole need in its run once more and refused, 22 to 40 ms a
-# request: 1.10 to 1.12 times as long as with CPPZARR_GPU_LEND=0; given back so, 1.015 to 1.017; as the sibling library
-# cpp-tiff does). Arrays held only by reference cycles are then left to Python's own collections
+# (device, stream): what the wrapper gave back to CuPy's pool there (_CupyBack). CuPy's pool is asked for a block, on a
+# call's first run and in the line, only when a chunk given back to it holds one, or the device itself has the room
+# (_lend_cupy_askable): its free bytes can cover a block that no single chunk of it holds (split by smaller blocks),
+# and then it asks the device, is refused, and runs the collector before it refuses (on a TITAN V 20 to 30 ms a
+# request, 2 or 3 collections: a lent 256 MiB zstd read into CuPy memory with 98 MiB free was asked for its part's
+# block and refused at every call, 1.11 to 1.12 times as long as with CPPZARR_GPU_LEND=0). The run once more and the
+# give-back (caches_back) do not ask it either where it must refuse: they have the pool give its free blocks on that
+# GPU back to the device (_lend_cupy_free_all), what a refusal does first, without its collections (the same read, the
+# pool still asked for the call's whole need in its run once more and refused, 22 to 40 ms a request: 1.10 to 1.12
+# times as long as with CPPZARR_GPU_LEND=0; given back so, 1.015 to 1.017; as the sibling library cpp-tiff does).
+# Arrays held only by reference cycles are then left to Python's own collections. A call asks for what it needs, never
+# for more: the pool splits a larger chunk, keeps the rest for others (the program's own arrays, other calls), and
+# joins the pieces again as they come back (with 7 MiB free on a TITAN V and one idle chunk of 480: 31 MiB given in
+# 0.03 ms, then 100 beside it, and 480 whole again after, with no driver allocation). It keeps its free chunks per
+# stream, so a chunk serves only calls on the stream it was given back on (31 MiB asked on another stream made it empty
+# the 480 first). What was given back on a device is forgotten when the wrapper has its pool emptied there or is
+# refused by it, and is trusted only while the pool's free bytes there hold as much (the caller's own free_all_blocks()
+# empties it too; while they do not it is passed over, not forgotten: a caller may hold a piece of that chunk for a
+# moment). Where they hold as much in other chunks alone, the pool goes to the driver, which is seen (_CupyWatch), and
+# all that was counted there is forgotten too. Chunks that only the program's own arrays left in the pool have no size
+# to go by (the pool tells its free bytes alone), and asking for one it does not hold would empty it: they are not
+# asked for, but by a call that failed for want of memory (its run once more asks where the room, the device's and the
+# pool's bytes together, holds what it needed; that block then counts). (A program that calls free_all_blocks() itself
+# before every step and fills its cache again can have it emptied once more in each, and one whose arrays are freed on
+# another stream than the call's twice: what is counted cannot tell)
 _lend_cupy_back = {}
+_lend_thread = threading.local()
 # (device: the generation at which work was last lost there, its lending paused until the library says the device is
 # clear; see _lend_clear)
 _lend_lost = {}
@@ -763,6 +795,16 @@ _lend_kept_gen = [0]
 # (held for every change of _lend_lost, _lend_kept and _lend_kept_gen, and for releases from _kept_after_lost_work: GPU
 # calls let go of the GIL and run on many threads; the binding only appends to _kept_after_lost_work, under the GIL)
 _lend_lock = threading.Lock()
+# thread id: how many of the wrapper's own requests of an allocator (a block asked for or given back, a pool or cache
+# emptied: _Lend.take, give and caches_back, line_up's _lend_cupy_free_all, _lend_release) that thread is inside, and
+# nothing for one inside none. An allocator can run Python code there (PyTorch's out-of-memory observers, CuPy's memory
+# hooks, a finalizer), and a GPU call made by that code (nested) lends nothing, waits in no line and asks no allocator
+# anything: the allocator's own lock may be held by its thread, and a call of another thread that it waited for in the
+# line then cannot give its block back (both waited out the whole limit, 30 s). See _Lend's nested. Each request puts
+# back what was there before it in its finally, and a call that is not nested takes out what an interrupt left
+# (_lent_call); one truth test while no thread is inside
+_lend_inside = {}
+_get_ident = threading.get_ident
 _lend_torch_native = []
 _lend_cupy_streams = {}
 # CPPZARR_GPU_LEND, read once a process, at its first GPU read or write (None: not read yet; True: lending is off). Tests
@@ -861,7 +903,10 @@ def _lend_done(mem, device=None):
     # A GPU call on memory mem (device: its device, when known) ended without saying that its work may still run: when
     # that device has a pause or kept entries, the library is asked whether it is clear (_lend_clear). Its callers make
     # one truth test of _lend_lost and _lend_kept first, so that a call while nothing is paused or kept asks nothing.
-    # Never raises, but for an interrupt
+    # Not from a nested call (_lend_inside): what is kept goes back to its allocator; a later call does it. Never raises,
+    # but for an interrupt
+    if _lend_inside and _get_ident() in _lend_inside:
+        return
     try:
         if device is None:
             device = _lend_device(mem)
@@ -914,6 +959,9 @@ def _lend_release(device, started):
     # interrupt in between leaves the block kept or freed, never lost; the blocks freed, and the last references let go,
     # after the lock (never raises, but for an interrupt)
     released = []
+    # (me and was first: no call, after which an interrupt can be raised, between the lock and the frees)
+    me = _get_ident()
+    was = _lend_inside.get(me, 0)
     try:
         with _lend_lock:
             for entry in [e for e in _lend_kept if e[1] == device and e[0] <= started]:
@@ -931,13 +979,23 @@ def _lend_release(device, started):
     except Exception:
         pass
     finally:
-        for entry in released:
-            if entry[2] is not None:
-                try:
-                    _lend_free(entry[2], entry[3])
-                except Exception:
-                    pass
-        del released
+        if released:
+            try:
+                _lend_inside[me] = was + 1
+                for entry in released:
+                    if entry[2] is not None:
+                        try:
+                            _lend_free(entry[2], entry[3])
+                        except Exception:
+                            pass
+                # (the last references, which give CuPy's blocks back)
+                entry = held = k = None
+                released.clear()
+            finally:
+                if was:
+                    _lend_inside[me] = was
+                else:
+                    _lend_inside.pop(me, None)
 
 
 def _lend_grew(small, needed, least=0):
@@ -945,6 +1003,36 @@ def _lend_grew(small, needed, least=0):
     key = _lend_small.get(small)
     if key is not None:
         _lend_learn(key, needed, small, least)
+
+
+def _lend_short(err, start_short):
+    # Whether a call's return says it was short of GPU memory: a turn to the CPU for want of nvCOMP's start (startShort),
+    # or the sized error, but not one that asks for the give-back (its call is made again at once), nor lost work
+    return start_short or (bool(err) and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and
+                           _GIVE_BACK not in err and not _work_may_run(err))
+
+
+def _lend_starve(small, device, again=False):
+    # A small kind's calls on device lent from now on (see _lend_starved); again: after a try of the small way that was
+    # short, the next one twice as long after it, up to 60 s
+    if len(_lend_starved) > 256:
+        _lend_starved.clear()
+    was = _lend_starved.get((small, device))
+    wait = min(60.0, 2 * was[1]) if was is not None and again else was[1] if was is not None else 1.0
+    _lend_starved[(small, device)] = [time.monotonic() + wait, wait]
+    _lend_tights.pop((small, device), None)
+    _lend_small.pop(small, None)
+
+
+def _lend_was_tight(small, device):
+    # A small call on device, sent no bit, ran one part at a time for want of GPU memory: its kind marked at the second
+    # such return in a row (one alone may only have come beside other calls, or grown its buffers)
+    if (small, device) in _lend_tights:
+        _lend_starve(small, device)
+        return
+    if len(_lend_tights) > 256:
+        _lend_tights.clear()
+    _lend_tights[(small, device)] = True
 
 
 def _lend_standard_allocator(module):
@@ -1050,8 +1138,10 @@ def _lend_cupy_free_all(device):
         pass
     finally:
         pybind11_gpu_restore_capture_mode(mode)
-        # (the pool's cache there has changed: its answer is looked for again, see _lend_nothing_cached)
+        # (the pool's cache there has changed: its answer is looked for again, see _lend_nothing_cached; and the blocks
+        # given back to it are gone, see _lend_cupy_back)
         _lend_nothing_stale(device)
+        _lend_cupy_forget(device)
 
 
 # Whether the allocators a call borrows from cache free GPU memory on its GPU (the sibling library cpp-tiff's design,
@@ -1091,27 +1181,39 @@ def _lend_cached(m, device):
         return None
 
 
-def _lend_nothing_cached(device, first):
-    # The bit a lent or small call's lend carries (GpuZarrScratch::nothingCached): 4 when every allocator a call on
-    # device borrows from (first, and the device's other lenders) is loaded and says it caches nothing free there now,
-    # else 0 (one that cannot say counts as caching). The library then asks the call for no give-back where nvCOMP's
-    # start or a setup is short of GPU memory, and treats it there as a call with no scratch. The answer is kept for a
-    # second at most (PyTorch's statistics take about 0.1 ms), is "no" from the moment the wrapper gives a block back to
-    # an allocator there (_Lend.give), and is looked for again at the next call after a refusal, a pool's
-    # free_all_blocks() or a give-back of the caches there (_lend_nothing_stale), and at once after a call that turned to
-    # the CPU for want of nvCOMP's start (_lend_nothing_refresh). On a small call: one lookup and one clock read
+def _lend_strict():
+    # Whether CPPZARR_GPU_STRICT is on now, read as the library reads it (envOn in gpucommon.h: at each call; a number
+    # other than 0, by C's atoi)
+    e = os.environ.get('CPPZARR_GPU_STRICT')
+    return bool(e) and re.match(r'\s*[+-]?0*[1-9]', e, re.ASCII) is not None
+
+
+def _lend_nothing_cached(device, chain):
+    # The bit that the lend of a small call, or of a lent call that holds no block (_Lend.sent), carries
+    # (GpuZarrScratch::nothingCached): 4 when every allocator a call on device (its memory's own) may borrow from (chain:
+    # a lent call's, a small call's kind's first; and the device's other lenders) is loaded and says it caches nothing
+    # free there now, else 0 (one that cannot say counts as caching). The library then asks the call for no give-back
+    # where nvCOMP's start or a setup is short of GPU memory, and treats it there as a call with no scratch. The answer
+    # is kept for a second at most (PyTorch's statistics take about 0.1 ms), for calls whose whole chain it covers, is
+    # "no" from the moment the wrapper gives a block back to an allocator there (_Lend.give), and is looked for again at
+    # the next call after a refusal, a pool's free_all_blocks() or a give-back of the caches there
+    # (_lend_nothing_stale), and at once after a call that turned to the CPU for want of nvCOMP's start
+    # (_lend_nothing_refresh). A kept 4 may be out of date (the caller's own code freed memory into a cache since), which
+    # costs a call the CPU route once, but with CPPZARR_GPU_STRICT on would fail it: there it is not used, and the
+    # allocators are asked again (_lend_strict: read only on a kept 4). On a small call: the memory's device, one lookup
+    # and one clock read
     e = _lend_nothing.get(device)
     now = time.monotonic()
-    if e is not None and now - e[1] < 1.0 and first in e[2]:
+    if e is not None and now - e[1] < 1.0 and all(m in e[2] for m in chain) and not (e[0] and _lend_strict()):
         return e[0]
-    return _lend_nothing_look(device, first, now)
+    return _lend_nothing_look(device, chain, now)
 
 
-def _lend_nothing_look(device, first, now):
+def _lend_nothing_look(device, chain, now):
     # The answer of _lend_nothing_cached looked for now, and kept
-    chain = (first,) + tuple(m for m in (_lend_lenders.get(device) or ()) if m != first)
-    bit = _LEND_NOTHING_CACHED if all(_lend_cached(m, device) == 0 for m in chain) else 0
-    _lend_nothing[device] = (bit, now, chain)
+    asked = tuple(chain) + tuple(m for m in (_lend_lenders.get(device) or ()) if m not in chain)
+    bit = _LEND_NOTHING_CACHED if all(_lend_cached(m, device) == 0 for m in asked) else 0
+    _lend_nothing[device] = (bit, now, asked)
     return bit
 
 
@@ -1121,13 +1223,13 @@ def _lend_nothing_stale(device):
     _lend_nothing.pop(device, None)
 
 
-def _lend_nothing_refresh(device, first):
+def _lend_nothing_refresh(device, chain):
     # A call on device that did a codec's work on the CPU for want of GPU memory for nvCOMP's start (the binding's fifth
     # value, GpuZarrScratch's startShort): the kept answer dropped and the allocators asked again at once, so that an
     # answer kept from before the caller's own code filled a cache (up to a second) does not keep the next call from
     # being asked for the give-back (a delay of one call; the sibling library cpp-tiff's helper of the same name)
     _lend_nothing.pop(device, None)
-    _lend_nothing_cached(device, first)
+    _lend_nothing_cached(device, chain)
 
 
 def _lend_sizes(n, below=None, least=0):
@@ -1183,7 +1285,9 @@ def _lend_sizes(n, below=None, least=0):
 # paused after lost work and the give-back was not made before for that GPU and part (a setup: not in the last second
 # on that GPU), it first waits at the head of the line until no other lent call is under way and has each allocator of
 # its chain empty its cache on that GPU (caches_back: PyTorch's asked for the device's whole memory, which it refuses
-# after emptying its cache; CuPy's pool made to free its free blocks), then asks for its block whole; else it is made
+# after emptying its cache; CuPy's pool made to free its free blocks), then asks for its block whole (for nvCOMP's start: for none
+# where the device then has room for the start and the call's own buffers, which a block would take from the start);
+# else it is made
 # again with no give-back, and the library does that work on the CPU. Work lost while a call waits: a refusal frees the allocator's cache, and freeing GPU memory waits for the
 # work of its CUDA context, the set-aside work of a call whose error says its work may still run among it (for ever,
 # if its kernel hangs). So at the head of the line, a call whose GPU is paused asks no allocator for anything, in every
@@ -1196,7 +1300,9 @@ def _lend_sizes(n, below=None, least=0):
 # asked. Every wait has a limit (_lend_wait_seconds:
 # never none); a call whose wait runs out goes on as it would have without the line. After a wait, the call's own
 # stream and capture checks run again (recheck, from the call's site), and no block is asked of an allocator whose
-# current stream is being captured. Nothing is added to a call when
+# current stream is being captured. A call made by code the allocator runs inside one of the wrapper's own requests, on
+# that request's thread (nested), is never in the line, waits for nothing in it and leaves the call it was made in its
+# place: see _lend_inside. Nothing is added to a call when
 # no call is lined up but a dict insert and delete. One line per GPU and process for cpp-zarr's calls: the sibling
 # library cpp-tiff's wrapper keeps its own.
 _lend_turns = {}
@@ -1206,7 +1312,8 @@ _lend_unlendable = set()
 # (device, a part of nvCOMP): the give-backs made for its start there, once a process each; device: when the give-back
 # for a setup was last made there (once a second). Keyed by device, while the library asks once per part and CUDA
 # context: after a context reset, or for a second context on that device, the library asks again and the wrapper makes
-# no give-back (the call made again does that part's work on the CPU), an edge left as it is
+# no give-back: the call made again does that part's work on the CPU or, with CPPZARR_GPU_STRICT=1, where that is an
+# error, gives the caches back then (_lent_call's last run)
 _lend_gave_back = set()
 _lend_setup_gave = {}
 _lend_cuda = []
@@ -1247,6 +1354,10 @@ def _lend_forked():
     _lend_boot.clear()
     _lend_gave_back.clear()
     _lend_setup_gave.clear()
+    _lend_nothing.clear()
+    _lend_starved.clear()
+    _lend_tights.clear()
+    _lend_inside.clear()
     del _lend_kept[:]
     _lend_lost.clear()
 
@@ -1347,16 +1458,129 @@ def _lend_device_free(device):
         return None
 
 
-def _lend_cupy_askable(m, device, n):
-    # Whether allocator m may be asked for n bytes on a call's first run or in the line (see _lend_cupy_back): any but
-    # CuPy's; CuPy's when it was given back a block of exactly n bytes there, or the device has n free
+def _lend_free_memory(chain, device):
+    # The device's free memory, by the first library of chain that is loaded and can say (a driver call; nothing
+    # imported); None when none can
+    for m in chain:
+        try:
+            if m == 'torch':
+                torch = sys.modules.get('torch')
+                if torch is not None:
+                    return int(torch.cuda.mem_get_info(device)[0])
+            else:
+                free = _lend_device_free(device)
+                if free is not None:
+                    return free
+        except Exception:
+            pass
+    return None
+
+
+class _CupyBack:
+    # What the wrapper gave back to CuPy's pool on one device and stream and has not taken whole again: chunks, their
+    # bytes; pieces, the bytes of each block that calls now hold cut from one of them (which one the pool does not say);
+    # even: the size of every piece taken since none was out, 0 once two differed. (Lists: an append and a remove are one
+    # step each under the GIL)
+    __slots__ = ('chunks', 'pieces', 'even')
+
+    def __init__(self):
+        self.chunks, self.pieces, self.even = [], [], 0
+
+    def holds(self, n, cached, mine=False):
+        # Whether a chunk given back surely holds n bytes more in one piece, the pool caching cached bytes (None: it cannot
+        # say, believed); chunks it cannot still have (more bytes than it caches and the pieces out together) are passed
+        # over. mine: a piece of n is noted already, for the call that asks. Each piece out spoils one chunk at most, so
+        # with more chunks of n and more than pieces one is whole; and k pieces of out bytes in all leave the largest a
+        # gap of at least left / (k + 1) of the left bytes of it, or, all of n bytes, one wherever n bytes are left (each
+        # then starts at a multiple of n)
+        pieces = list(self.pieces)
+        k, out = len(pieces), sum(pieces)
+        if mine:
+            k, out = k - 1, out - n
+        fit = [c for c in list(self.chunks) if c >= n and (cached is None or c <= cached + out)]
+        if k <= 0 or not fit:
+            return bool(fit)
+        left = max(fit) - out
+        return (left >= n * (k + 1) or (self.even == n and left >= n) or
+                (len(fit) > k and (cached is None or cached >= min(fit))))
+
+
+class _CupyWatch:
+    # A request of CuPy's pool watched: asked, whether the pool went to the driver for it, which it does when none of its
+    # free chunks on that stream holds it (it empties its cache on that device, of every stream, when the device has no
+    # room either, and may still grant the request). A CuPy memory hook of the calling thread's (its hooks are per thread),
+    # on for that request alone: another thread's requests do not show, as they would in the pool's own byte counts.
+    # Entered and left as a dict entry, so that one an interrupt left behind is replaced by the next
+    __slots__ = ('n', 'asked', 'hooks')
+
+    def __init__(self, n):
+        self.n, self.asked, self.hooks = n, False, None
+
+    def __enter__(self):
+        self.hooks = _lend_cupy_hooks()
+        if self.hooks is not None:
+            self.hooks['cppzarr'] = self
+        return self
+
+    def __exit__(self, *e):
+        if self.hooks is not None:
+            self.hooks.pop('cppzarr', None)
+
+    def alloc_preprocess(self, mem_size=0, **k):
+        self.asked = self.asked or mem_size == self.n
+
+    def _nothing(self, **k):
+        pass
+
+    alloc_postprocess = malloc_preprocess = malloc_postprocess = free_preprocess = free_postprocess = _nothing
+
+
+def _lend_cupy_hooks():
+    # The calling thread's CuPy memory hooks (a dict by name); None when they cannot be had
+    try:
+        return sys.modules['cupy'].cuda.memory_hook.get_memory_hooks()
+    except Exception:
+        return None
+
+
+def _lend_cupy_key(device, stream):
+    # The key of _lend_cupy_back: the device and the stream as CuPy's pool tells them apart (handle 1, the legacy default
+    # stream, is the default one's cache; the per-thread default stream, 2, is each thread's own: known by an object of
+    # the thread's, as Python gives a new thread the identifier of one that has ended)
+    if stream != 2:
+        return (device, 0) if stream in (0, 1) else (device, stream)
+    if not hasattr(_lend_thread, 'key'):
+        _lend_thread.key = object()
+    return (device, 2, _lend_thread.key)
+
+
+def _lend_cupy_forget(device):
+    # What was given back to CuPy's pool on device forgotten, on every stream (its cache there emptied: a refusal, or its
+    # free_all_blocks())
+    for k in [k for k in list(_lend_cupy_back) if k[0] == device]:
+        _lend_cupy_back.pop(k, None)
+
+
+def _lend_cupy_askable(m, device, n, stream):
+    # Whether allocator m may be asked for n bytes on stream on a call's first run or in the line (see _lend_cupy_back):
+    # any but CuPy's; CuPy's when a chunk it was given back there on that stream holds them, or the device has n free.
+    # (While another thread's request waits, the pool counts the block it is about to give as free: at worst a refusal)
     if m != 'cupy':
         return True
-    back = _lend_cupy_back.get(device)
-    if back and back.get(n):
+    back = _lend_cupy_back.get(_lend_cupy_key(device, stream))
+    if back is not None and back.holds(n, _lend_cached(m, device)):
         return True
     free = _lend_device_free(device)
     return free is None or free >= n
+
+
+def _lend_cupy_must_refuse(m, device, want, stream):
+    # Whether allocator m is CuPy's pool and would refuse want bytes: it may not be asked (_lend_cupy_askable) and its
+    # room (_lend_rooms) is less, 0 included (one that cannot say is asked)
+    if m != 'cupy' or _lend_cupy_askable(m, device, want, stream):
+        return False
+    room = _lend_rooms((m,), device)[m]
+    return room is not None and room < want
 
 
 def _lend_refusals(m, device, want):
@@ -1532,18 +1756,31 @@ class _Lend:
     # for (0: none, a first call of its kind); turn, queued: its GPU's line, and whether it is in it; waited: whether it
     # has waited in line (a capture may have begun since the wrapper's checks: recheck runs them again); small: its key
     # in _lend_small; give_back: its run once more first makes its allocators give their caches back (caches_back): the
-    # generation of losses (_lend_kept_gen) when that was decided, None for none
+    # generation of losses (_lend_kept_gen) when that was decided, None for none. kind_key: its kind's key in _lend_small
+    # and its device, as in _lend_starved; trying: its kind marked there, it tries the small way again; wanted: a block is
+    # asked for it (not for a first call of its kind); lent_as: the lend its last library call was sent. start_need: what
+    # its last error made with no block said nvCOMP's start and its smallest part need together (0: not known); for_start: the
+    # give-back is for that start; unblocked: it asked for no block after it, to leave the start its room. nested: the call
+    # was made inside one of the wrapper's own requests of an allocator on its thread (_lend_inside): mode 5, the library's
+    # own buffers (keep) and nothingCached, so that the library asks it for no give-back, which it cannot make (the
+    # library's one ask for nvCOMP's start would be spent for the process): as with CPPZARR_GPU_LEND=0, but that what it
+    # needed is reported, and learnt; with CPPZARR_GPU_STRICT=1 it too fails where nvCOMP's start lacks room. cut: its
+    # block is a piece of a chunk CuPy's pool was given back ((that _CupyBack, its bytes), noted there until it is back).
+    # more, late: how many times it was run once more, and whether a wait before one ran out beside other calls (note)
     __slots__ = ('mode', 'ptr', 'bytes', 'held', 'device', 'stream', 'key', 'asked', 'refusals', 'want', 'least', 'turn', 'queued',
                  'seconds', 'check_capture', 'recheck', 'own', 'chain', 'frm', 'by', 'waited', 'room', 'small', 'nbytes',
-                 'thread', 'expires', 'done', 'give_back')
+                 'thread', 'expires', 'done', 'give_back', 'kind_key', 'lent_as', 'start_need', 'for_start', 'unblocked',
+                 'nested', 'trying', 'wanted', 'cut', 'more', 'late')
 
-    def __init__(self, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None, codec=None):
+    def __init__(self, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None, codec=None, nested=False):
         # (small: the call's key in _lend_small, as its caller made it; CPPZARR_GPU_LEND=0 is the caller's to look at.
         # codec: a write's (cname), in its hint's key: a part's need depends on it, nvCOMP's zstd compressor alone
         # wanting about 630 MiB beside any part, so that an lz4 write's least would hold no part of a zstd write)
         self.mode, self.ptr, self.bytes, self.held, self.key, self.device, self.small = -1, 0, 0, None, None, None, None
-        self.give_back = None
+        self.give_back, self.nested, self.trying, self.wanted = None, nested, False, False
+        self.kind_key, self.lent_as, self.start_need, self.for_start, self.unblocked = None, -1, 0, False, False
         self.asked, self.refusals, self.nbytes, self.stream = [], 0, nbytes, 0
+        self.cut, self.more, self.late = None, 0, False
         self.want, self.least, self.turn, self.queued, self.seconds = 0, 0, None, False, None
         self.check_capture, self.recheck = check_capture, recheck
         self.own, self.chain, self.frm, self.by, self.waited, self.room = None, (), None, None, False, 0
@@ -1572,7 +1809,8 @@ class _Lend:
         if own is not None:
             chain = (own,) if not lenders or lenders == (own,) else (own,) + tuple(m for m in lenders if m != own)
         else:
-            chain = lenders or _lend_bootstrap(device)
+            # (a nested call asks no allocator what it holds: with no lender yet, it lends nothing, -1)
+            chain = lenders or (() if nested else _lend_bootstrap(device))
             if not chain:
                 return
         # (handle 1, the legacy default stream as __cuda_array_interface__ names it, is the default stream's cache: 0)
@@ -1580,20 +1818,38 @@ class _Lend:
         self.stream = 0 if stream == 1 else stream
         bits = max(int(nbytes), 1).bit_length()
         self.key = (kind, chain[0], device, bits) + ((codec,) if codec else ())
+        if nested:
+            self.mode = self.lent_as = 1 | _LEND_NOTHING_CACHED
+            return
         hint = _lend_hints.get(self.key)
         want = max(hint[1], hint[2]) if hint else 0
-        if hint is not None and want < _LEND_MIN:
+        if small is None:
+            small = (kind, type(mem), bits) + ((codec,) if codec else ())
+        self.kind_key = (small, device)
+        mark = _lend_starved.get(self.kind_key) if _lend_starved else None
+        starved = mark is not None
+        if starved and hint is not None and want < _LEND_MIN:
+            now = time.monotonic()
+            if now >= mark[0]:
+                # (this call tries the small way; the others are lent meanwhile)
+                mark[0] = now + mark[1]
+                starved, self.trying = False, True
+        if hint is not None and want < _LEND_MIN and not starved:
             self.mode = 1
             # (the next such call decided by one lookup, inline: _read_gpu, write_zarr)
-            self.small = small if small is not None else (kind, type(mem), bits) + ((codec,) if codec else ())
+            self.small = small
             if len(_lend_small) > 256:
                 _lend_small.clear()
             _lend_small[self.small] = self.key
             return
         self.mode = 0
         self.want = (want + (1 << 20) - 1) >> 20 << 20
+        self.wanted = self.want > 0
         # (the smallest block worth lending it: see _lend_sizes)
         self.least = max(hint[3], hint[4]) if hint else 0
+        if starved and self.want:
+            # (what it needs and no more, but 2 MiB at least: PyTorch keeps blocks of up to 1 MiB in a pool of their own)
+            self.want = max(self.want, 2 << 20)
 
     def capturing(self, m):
         # Whether no block may be asked of allocator m: the call's own stream (the stream given, the one an interface
@@ -1644,8 +1900,8 @@ class _Lend:
             # where it asks only when the allocator's room holds the block, and else takes its part's block or none with
             # nothing refused)
             tight = _lend_tight.get((self.frm, self.device)) if not refused else None
-            ok = (not refused and not (tight is not None and want >= tight) and _lend_cupy_askable(self.frm, self.device, want)
-                  and self.take(want))
+            ok = (not refused and not (tight is not None and want >= tight) and
+                  _lend_cupy_askable(self.frm, self.device, want, self.stream) and self.take(want))
         except BaseException:
             # (no longer under way: a call first in line does not wait for it)
             t.flying.pop(self, None)
@@ -1713,6 +1969,7 @@ class _Lend:
                     want = 0
                 if whole:
                     if not others or late:
+                        self.late = self.late or bool(others)
                         gave, self.give_back = self.give_back, None
                         if gave is not None and not others and _lend_kept_gen[0] == gave:
                             _lend_clear_ours()
@@ -1720,9 +1977,19 @@ class _Lend:
                             # (the library asked for the caches back, for nvCOMP's start or a setup: given back first, when
                             # no other lent call is under way and no work was lost since the give-back was decided)
                             self.caches_back()
+                            if want and self.for_start:
+                                # (nvCOMP's start takes its memory from the device, beside any block: no block now where
+                                # the device has room for the start and the call's smallest part (start_need), which the
+                                # library then makes itself, once: a block of all the call needs, taken again here, left
+                                # the start short for good (a TITAN V: 163 MiB free after the give-back, a block of 152
+                                # taken, 56 needed). Without that room, the block as before: the start stays short, and
+                                # the codec's work goes to the CPU. Not known: no block, see _lend_give_back)
+                                free = _lend_free_memory(self.chain, self.device)
+                                if free is None or free >= self.start_need:
+                                    want, self.unblocked = 0, True
                         # (what it needed, asked of each of its allocators: a refusal gives that one's cache back. Not
                         # CuPy's pool where it must refuse: the CuPy rule says so (_lend_cupy_askable: the device has
-                        # less free and no block of as much came back to it) and its room, the device's free memory and
+                        # less free and no chunk that holds as much came back to it) and its room, the device's free memory and
                         # the pool's free blocks (_lend_rooms), is less than that too (a pool that caches more may give
                         # it, from its own blocks; one that cannot say is asked). Its free blocks on that GPU are then
                         # given back without a request (_lend_cupy_free_all), which would run the collector twice before
@@ -1730,10 +1997,9 @@ class _Lend:
                         # noted)
                         if want:
                             for m in self.chain:
-                                if (m == 'cupy' and not _lend_cupy_askable(m, self.device, want) and
-                                        (_lend_rooms(('cupy',), self.device)['cupy'] or want) < want):
+                                if _lend_cupy_must_refuse(m, self.device, want, self.stream):
                                     if not self.capturing(m):
-                                        _lend_cupy_free_all(self.device)
+                                        self.free_all()
                                     continue
                                 if self.take_from(m, want):
                                     break
@@ -1750,7 +2016,7 @@ class _Lend:
                     given = False
                     for m in self.chain:
                         if ((rooms[m] is not None and (rooms[m] < want or _lend_refused_still(m, self.device, want, rooms[m])))
-                                or not _lend_cupy_askable(m, self.device, want)):
+                                or not _lend_cupy_askable(m, self.device, want, self.stream)):
                             continue
                         if self.take_from(m, want, rooms[m]):
                             given = True
@@ -1767,7 +2033,7 @@ class _Lend:
                         m = max(self.chain, key=lambda k: rooms[k] if rooms[k] is not None else 1 << 62)
                         room = rooms[m]
                         sizes = [n for n in _lend_sizes(want, want if below is None else below, self.least)
-                                 if (room is None or n <= room) and _lend_cupy_askable(m, self.device, n)]
+                                 if (room is None or n <= room) and _lend_cupy_askable(m, self.device, n, self.stream)]
                         if sizes and not self.capturing(m):
                             self.frm, self.room = m, room or 0
                             try:
@@ -1831,16 +2097,19 @@ class _Lend:
                     with t.cond:
                         t.cond.notify_all()
 
-    def again(self, needed, give_back=None):
+    def again(self, needed, give_back=None, for_start=False):
         # After "Not enough GPU memory" with no work left running: the call's block given back, its turn waited for at
         # the head of the line until no other lent call is under way, then what it needed asked for whole of each of
         # its allocators (a refusal gives that allocator's cache back to the GPU, where the library's own buffers can
         # use it; CuPy's pool, where it must refuse, gives its free blocks back unasked: see line_up); it runs once more
         # with that block or with none, the line held to its end (given none after an error that named nvCOMP's start, _lent_call runs it lending nothing, lend -1, as CPPZARR_GPU_LEND=0 does). give_back (the generation of losses when the give-back was
         # decided): before that, at the head of the line, each allocator gives its cache on that GPU back to the device
-        # (caches_back), unless work was lost meanwhile (see "the line", above)
+        # (caches_back), unless work was lost meanwhile (see "the line", above); for_start: it is for nvCOMP's start, and
+        # no block is then asked for where the device has room for the start and the call's own buffers (see line_up)
         self.give()
+        self.for_start, self.unblocked = for_start, False
         self.mode, self.asked, self.give_back = 0, [], give_back
+        self.more += 1
         t = self.turn
         if t is None:
             t = self.turn = _lend_turn(self.device)
@@ -1849,7 +2118,8 @@ class _Lend:
             t.gen = next(_lend_gen)
             with t.cond:
                 t.cond.notify_all()
-        self.line_up(0 if self.device in _lend_lost else (max(int(needed), 1) + (1 << 20) - 1) >> 20 << 20, whole=True)
+        self.wanted = self.device not in _lend_lost
+        self.line_up((max(int(needed), 1) + (1 << 20) - 1) >> 20 << 20 if self.wanted else 0, whole=True)
 
     def caches_back(self):
         # Each allocator the call borrows from gives what it caches on that GPU back to the device, where nvCOMP's start
@@ -1863,20 +2133,42 @@ class _Lend:
             if self.capturing(m):
                 continue
             if m == 'cupy':
-                _lend_cupy_free_all(self.device)
+                self.free_all()
                 continue
+            me = _get_ident()
+            was = _lend_inside.get(me, 0)
             mode = pybind11_gpu_relax_capture_mode()
             try:
-                held, _ = _lend_alloc(m, _lend_total(m, self.device), self.device, self.stream)
-            except Exception:
-                continue
+                _lend_inside[me] = was + 1
+                try:
+                    held, _ = _lend_alloc(m, _lend_total(m, self.device), self.device, self.stream)
+                except Exception:
+                    continue
+                finally:
+                    pybind11_gpu_restore_capture_mode(mode)
+                # (given after all: handed back at once)
+                _lend_free(m, held)
+                held = None
             finally:
-                pybind11_gpu_restore_capture_mode(mode)
-            # (given after all: handed back at once)
-            _lend_free(m, held)
-            del held
+                if was:
+                    _lend_inside[me] = was
+                else:
+                    _lend_inside.pop(me, None)
         # (the caches there emptied: see _lend_nothing_cached)
         _lend_nothing_stale(self.device)
+
+    def free_all(self):
+        # _lend_cupy_free_all on the call's GPU, its thread marked as inside a request (_lend_inside)
+        me = _get_ident()
+        was = _lend_inside.get(me, 0)
+        try:
+            _lend_inside[me] = was + 1
+            _lend_cupy_free_all(self.device)
+        finally:
+            if was:
+                _lend_inside[me] = was
+            else:
+                _lend_inside.pop(me, None)
 
     def take_any(self, sizes):
         # The first block of sizes the allocator gives, on the call's stream; False when it gives none
@@ -1891,14 +2183,49 @@ class _Lend:
         # A block of n bytes of the allocator frm, on the call's stream; False when it has none to give (a refusal:
         # noted, so that for a second it is not asked for as much again at once)
         m = self.frm
+        me = _get_ident()
+        was = _lend_inside.get(me, 0)
         mode = pybind11_gpu_relax_capture_mode()
+        back, whole = None, False
         try:
-            self.held, self.ptr = _lend_alloc(m, n, self.device, self.stream)
-            self.bytes, self.by = n, m
+            _lend_inside[me] = was + 1
             if m == 'cupy':
-                back = _lend_cupy_back.get(self.device)
-                if back and back.get(n):
-                    back[n] -= 1
+                # (a chunk of exactly n bytes taken whole, when no piece of any is out; else a piece of one, noted before
+                # it is asked for, so that two threads never count on the same room: the later one looks again, and is
+                # given none when the other's piece leaves it none and the device has no n free. The run once more, alone,
+                # asks all the same: line_up decided it)
+                back = _lend_cupy_back.get(_lend_cupy_key(self.device, self.stream))
+                if back is not None:
+                    try:
+                        if not back.pieces:
+                            back.chunks.remove(n)
+                            whole = True
+                    except ValueError:
+                        pass
+                    if not whole:
+                        self.cut = (back, n)
+                        back.pieces.append(n)
+                        back.even = n if len(back.pieces) == 1 or back.even == n else 0
+                        if not back.holds(n, _lend_cached(m, self.device), mine=True):
+                            self.uncut()
+                            if back.pieces or not self.more:
+                                free = _lend_device_free(self.device)
+                                if free is not None and free < n:
+                                    return False
+            # (first: an interrupt once the block has come leaves give() what it needs; self.held: whether there is one)
+            self.bytes, self.by = n, m
+            if whole or self.cut is not None:
+                # (allowed by what was given back: a pool that goes to the driver for it no longer holds such a chunk (the
+                # program's own arrays took of it, while other chunks made up the free bytes), and may have emptied its
+                # cache: all that was counted there forgotten, so that this costs the cache once, and the block, no piece
+                # of any, counted as a chunk of its own when it is given back)
+                with _CupyWatch(n) as watch:
+                    self.held, self.ptr = _lend_alloc(m, n, self.device, self.stream)
+                if watch.asked:
+                    _lend_cupy_forget(self.device)
+                    _lend_nothing_stale(self.device)
+            else:
+                self.held, self.ptr = _lend_alloc(m, n, self.device, self.stream)
             self.asked.append((n, True))
             tight = _lend_tight.get((m, self.device))
             if tight is not None and n >= tight:
@@ -1908,7 +2235,10 @@ class _Lend:
                 _lend_lenders[self.device] = (m,) + tuple(x for x in (lenders or ()) if x != m)
             return True
         except Exception as e:
-            self.ptr, self.bytes, self.held = 0, 0, None
+            self.ptr, self.bytes, self.held, self.by = 0, 0, None, None
+            self.uncut()
+            if whole:
+                back.chunks.append(n)
             self.asked.append((n, False))
             if 'out of memory' in str(e).lower() or type(e).__name__ == 'OutOfMemoryError':
                 # (noted with the room it had when a call in line asked: see _lend_refused_still)
@@ -1922,17 +2252,36 @@ class _Lend:
                 self.refusals += 1
                 # (the refusal emptied that allocator's cache there: see _lend_nothing_cached)
                 _lend_nothing_stale(self.device)
+                if m == 'cupy':
+                    _lend_cupy_forget(self.device)
                 _lend_tight[(m, self.device)] = min(n, _lend_tight.get((m, self.device), n))
             return False
         finally:
+            if was:
+                _lend_inside[me] = was
+            else:
+                _lend_inside.pop(me, None)
             pybind11_gpu_restore_capture_mode(mode)
+
+    def uncut(self):
+        # The piece noted for the call's block (cut) no longer out; whether there was one, and what it was cut from still
+        # counts (not forgotten since: _lend_cupy_forget)
+        cut, self.cut = self.cut, None
+        if cut is None:
+            return False
+        try:
+            cut[0].pieces.remove(cut[1])
+        except ValueError:
+            pass
+        return _lend_cupy_back.get(_lend_cupy_key(self.device, self.stream)) is cut[0]
 
     def note(self):
         # What the wrapper asked the allocators for in its run of the call once more, for the call's error
         refused = [n >> 20 for n, ok in self.asked if not ok]
         given = [n >> 20 for n, ok in self.asked if ok]
-        t = ('; the Python wrapper ran it once more in its turn, having waited in line until no other call lent GPU memory '
-             'was under way on that GPU')
+        t = f"; the Python wrapper ran it {'once' if self.more == 1 else f'{self.more} times'} more in its turn, having waited in line "
+        t += ('up to its time limit, other calls lent GPU memory still under way on that GPU' if self.late else
+              'until no other call lent GPU memory was under way on that GPU')
         if refused:
             who = ' and '.join("PyTorch's" if m == 'torch' else "CuPy's" for m in self.chain)
             t += f", {who} allocator having refused {', '.join(map(str, refused))} MiB (it frees what it caches before it refuses)"
@@ -1943,11 +2292,15 @@ class _Lend:
         _lend_learn(self.key, needed, self.small, least)
 
     def sent(self):
-        # The lend the binding is called with: the mode, and for a call with a scratch the bit that says the allocators
-        # it borrows from cache nothing on its GPU (_lend_nothing_cached)
-        if self.mode < 0 or self.device is None or self.frm is None:
-            return self.mode
-        return self.mode | _lend_nothing_cached(self.device, self.frm)
+        # The lend the binding is called with: the mode, and for a call with a scratch that holds no block the bit that
+        # says the allocators it may borrow from cache nothing on its GPU (_lend_nothing_cached). None while it holds one:
+        # a give-back returns the block first, and what was cached with it is given back too, which cannot be seen while
+        # the block is out (one taken from PyTorch's only whole free segment splits it: the rest counts as inactive split
+        # memory, so the measure says 0, though the segment is whole again once the block is back)
+        self.lent_as = self.mode
+        if self.mode >= 0 and self.device is not None and self.held is None:
+            self.lent_as |= _lend_nothing_cached(self.device, self.chain)
+        return self.lent_as
 
     def learnt(self, err, needed, state):
         # What a lent call's return teaches: its needed, unless its error carries the give-back words (the call is made
@@ -1956,32 +2309,78 @@ class _Lend:
         # for want of nvCOMP's start, the allocators looked at again (_lend_nothing_refresh)
         if not (err and _GIVE_BACK in err):
             self.learn(needed, state[2])
-        if state[3] and self.device is not None and self.frm is not None:
-            _lend_nothing_refresh(self.device, self.frm)
+        if state[3] and self.device is not None:
+            _lend_nothing_refresh(self.device, self.chain)
+        self.note_start(err)
+        # (its kind short of GPU memory as a small one beside a cache: lent from now on, while that works; see
+        # _lend_starved. The mark goes with the bit, a small call that was not short, or a call that got no block)
+        if err and _GIVE_BACK in err:
+            return
+        if self.lent_as == 1:
+            if _lend_short(err, state[3]) or (state[4] and self.trying):
+                _lend_starve(*self.kind_key, again=self.trying)
+            elif state[4]:
+                _lend_was_tight(*self.kind_key)
+            else:
+                _lend_tights.pop(self.kind_key, None)
+                _lend_starved.pop(self.kind_key, None)
+        elif (_lend_starved and self.held is None and
+                ((self.wanted and not self.unblocked) or (self.lent_as >= 0 and self.lent_as & _LEND_NOTHING_CACHED))):
+            _lend_starved.pop(self.kind_key, None)
+
+    def note_start(self, err):
+        # start_need, from an error of a call that held no block (with one, its text counts the start alone)
+        m = _START_NEED.search(err) if err and self.held is None else None
+        if m:
+            self.start_need = int(m.group(1)) << 20
 
     def give(self, lost=False, said=False):
         # The block back to its allocator, or (lost: the call's work may still use it) kept: for the life of the process,
         # unless the library's own error said so (said), then entered for its release (see _lend_clear)
-        held = self.held
+        held, me = self.held, _get_ident()
+        was = _lend_inside.get(me, 0)
         if held is not None and lost:
-            # (kept before the call lets go of it: an interrupt in between cannot hand it back)
-            _kept_after_lost_work.append(held)
+            # (kept before the call lets go of it: an interrupt in between cannot hand it back; and kept and entered
+            # together, the lock held: _lent_call gives once more what an interrupt left neither)
+            if self.cut is not None:
+                # (out for as long as its work may run: what it was cut from is not counted on meanwhile)
+                _lend_cupy_back.pop(_lend_cupy_key(self.device, self.stream), None)
+                self.uncut()
             if said:
                 with _lend_lock:
                     _lend_kept_gen[0] += 1
+                    _kept_after_lost_work.append(held)
                     _lend_kept.append((_lend_kept_gen[0], self.device, self.by, held))
+            else:
+                _kept_after_lost_work.append(held)
+        # (me and was above: no call, after which an interrupt can be raised, between letting go of the block and its free)
         n, self.held, self.ptr, self.bytes = self.bytes, None, 0, 0
         if held is not None and not lost:
-            _lend_free(self.by, held)
-            # (that allocator caches a block there now: see _lend_nothing_cached)
-            _lend_nothing[self.device] = (0, time.monotonic(), self.chain)
-            if self.by == 'cupy' and n:
-                back = _lend_cupy_back.get(self.device)
-                if back is None:
-                    back = _lend_cupy_back.setdefault(self.device, collections.Counter())
-                if len(back) > 64:
-                    back.clear()
-                back[n] += 1
+            try:
+                _lend_inside[me] = was + 1
+                _lend_free(self.by, held)
+                # (that allocator caches a block there now: see _lend_nothing_cached)
+                _lend_nothing[self.device] = (0, time.monotonic(), self.chain)
+                # (the last reference, which gives CuPy's block back; then it is noted, so that no call counts on it before)
+                held = None
+                if self.by == 'cupy' and n and not self.uncut():
+                    key = _lend_cupy_key(self.device, self.stream)
+                    back = _lend_cupy_back.get(key)
+                    if back is None:
+                        if len(_lend_cupy_back) > 64:
+                            _lend_cupy_back.clear()
+                        back = _lend_cupy_back.setdefault(key, _CupyBack())
+                    if len(back.chunks) > 256:
+                        del back.chunks[:]
+                    back.chunks.append(n)
+            finally:
+                if was:
+                    _lend_inside[me] = was
+                else:
+                    _lend_inside.pop(me, None)
+        else:
+            # (a piece noted and no block given: an interrupt)
+            self.uncut()
         del held
 
 
@@ -2017,7 +2416,7 @@ def _lend_called(call, mode, ptr, nbytes, state):
     # raised as it returned (an interrupt that came during the library call is raised at the interpreter's first check
     # after the binding); not with the marker alone (an exception that escaped the library: outcome not known)
     holder = []
-    state[0], state[1], state[2], state[3] = True, False, 0, False
+    state[0], state[1], state[2], state[3], state[4] = True, False, 0, False, False
     try:
         r = call(mode, ptr, nbytes, holder)
     except BaseException:
@@ -2029,6 +2428,8 @@ def _lend_called(call, mode, ptr, nbytes, state):
     state[2] = r[3] if len(r) > 3 else 0
     # (state[3]: whether it did a codec's work on the CPU for want of nvCOMP's start, GpuZarrScratch's startShort, the fifth value)
     state[3] = len(r) > 4 and bool(r[4])
+    # (state[4]: whether it ran one part at a time for want of GPU memory, GpuZarrScratch's tight, the sixth value)
+    state[4] = len(r) > 5 and bool(r[5])
     return r[0], r[1], r[2]
 
 
@@ -2046,10 +2447,18 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
     # (_lend_lose), in the finally: also when an exception (an interrupt) was raised as the binding returned such an
     # outcome; so is a run once more that lent nothing (lend -1). A call that ended otherwise, while its GPU has a pause or kept
     # entries, asks whether it is clear (_lend_done), in the finally
-    state = [False, False, 0, False]
+    # A nested call (_lend_inside) is one library call lending nothing, whatever it returns: a second would be no other
+    state = [False, False, 0, False, False]
     lend = None
+    nested = bool(_lend_inside) and _get_ident() in _lend_inside
     try:
-        lend = _Lend(mem, kind, nbytes, stream, check_capture, recheck, small, codec)
+        lend = _Lend(mem, kind, nbytes, stream, check_capture, recheck, small, codec, nested)
+        if nested:
+            err, needed, _ = _lend_called(call, lend.mode, 0, 0, state)
+            lend.learn(needed, state[2])
+            if err:
+                raise _LibraryError(err)
+            return
         if got is None:
             if lend.mode == 0:
                 lend.admit()
@@ -2061,14 +2470,20 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
             state[0] = state[1] = _work_may_run(err)
         # (the library's request for the caches back first: it is not the call's run once more)
         err, needed = _lend_give_back(call, lend, mem, err, needed, state)
-        if (err and lend.mode >= 0 and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and
-                not _work_may_run(err)):
+        # (tries: its runs once more; named: whether the error before named nvCOMP's start)
+        tries, named, unlent = 0, False, False
+        while (err and lend.mode >= 0 and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and
+                not _work_may_run(err) and (tries == 0 or (tries == 1 and not named and _START_SHORT in err))):
             # (what was kept on its GPU goes back first, as it may be what holds the device, and its pause ends, when the
             # library says the GPU is clear; then once more, in its turn: see "the line", above; a small call kept on the
-            # slots is lent this time)
+            # slots is lent this time. And once again, a last time, when the run once more alone named nvCOMP's start: the
+            # library looks for the start's room anew about once a second, and where that falls between the two runs the
+            # first says what the CPU route lacked and the second, lent that, what the GPU route does: its need is another)
+            tries += 1
             if _lend_lost or _lend_kept:
                 _lend_done(mem, lend.device)
-            start_short = _START_SHORT in err
+            start_short = named = _START_SHORT in err
+            lend.note_start(err)
             lend.again(needed)
             unlent = start_short and lend.bytes < max(int(needed), 1)
             if unlent:
@@ -2085,11 +2500,29 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
             err, needed, _ = _lend_called(call, lend.sent(), lend.ptr, lend.bytes, state)
             lend.learnt(err, needed, state)
             err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
-            err, needed = _lend_give_back(call, lend, mem, err, needed, state)
-            # (what was asked of the allocators, also when it then ran lending nothing; not after a block the library
-            # refused, _lend_refused_scratch)
-            if err and (lend.mode >= 0 or unlent):
-                err += lend.note()
+            err, needed = _lend_give_back(call, lend, mem, err, needed, state, last=True)
+        if err and lend.key is not None and not _work_may_run(err) and _START_STRICT in err and _STRICT in err:
+            # (CPPZARR_GPU_STRICT=1, and nvCOMP's start short of GPU memory. The library asks for the caches once a part of
+            # nvCOMP and context, whatever they held then: the ask may be spent (a first call with nothing cached yet), another
+            # thread's, or made while another call held the block that would have served. So once a call, and only here:
+            # when an allocator of its chain may cache something, the call holds a block, or another call lent memory is
+            # under way, the caches given back and the call made a last time)
+            if _lend_lost:
+                _lend_clear_ours()
+            gen, t = _lend_kept_gen[0], _lend_turns.get(lend.device)
+            if (not _lend_any_paused() and not all(lend.capturing(m) for m in lend.chain) and
+                    (lend.held is not None or (t is not None and any(o is not lend for o in list(t.flying) + list(t.queue))) or
+                     any(_lend_cached(m, lend.device) != 0 for m in lend.chain))):
+                lend.again(needed, give_back=gen, for_start=True)
+                lend.lent_as = lend.mode
+                err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
+                lend.learnt(err, needed, state)
+                err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
+                err, needed = _lend_give_back(call, lend, mem, err, needed, state, last=True)
+        # (what was asked of the allocators, also when it then ran lending nothing; not after a block the library
+        # refused, _lend_refused_scratch)
+        if err and tries and (lend.mode >= 0 or unlent):
+            err += lend.note()
         if err:
             raise _LibraryError(err)
     finally:
@@ -2103,11 +2536,20 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
                         _lend_lose_of(mem)
             finally:
                 try:
-                    lend.give(state[0], state[0] and state[1])
+                    try:
+                        lend.give(state[0], state[0] and state[1])
+                    except BaseException:
+                        # (an interrupt before it let go of the block, or kept it: done now; held is None once it let go)
+                        if not any(k is lend.held for k in list(_kept_after_lost_work)):
+                            lend.give(state[0], state[0] and state[1])
+                        raise
                 finally:
                     try:
                         lend.leave()
                     finally:
+                        # (a call that is not nested is inside no request now: what an interrupt left is taken out)
+                        if _lend_inside and not nested:
+                            _lend_inside.pop(_get_ident(), None)
                         if not state[0] and (_lend_lost or _lend_kept):
                             _lend_done(mem, lend.device)
 
@@ -2119,18 +2561,28 @@ _GIVE_BACK = 'gives that back to the device and calls once more'
 # The library's words in a sized error whose shortfall counts nvCOMP's start in the call's context ("(N MiB more needed (X
 # MiB of it for nvCOMP's start on this GPU)"): a run once more given no block then lends nothing (see _lent_call)
 _START_SHORT = " of it for nvCOMP's start"
+# The library's words where CPPZARR_GPU_STRICT refuses the CPU route for nvCOMP's start, short of GPU memory
+# (nvStartShortWhy in gpucommon.h): the caches given back once more, once a call (see _lent_call)
+_STRICT = 'CPPZARR_GPU_STRICT is set'
+_START_STRICT = "too short for nvCOMP's start"
+# (N of that error: the start and the call's smallest part together, for a call lent no block)
+_START_NEED = re.compile(r"\((\d+) MiB more needed \(\d+ MiB of it for nvCOMP's start")
 _GIVE_BACK_KINDS = re.compile(r"; nvCOMP's ([a-z0-9 ]+) has not started on this GPU")
 
 
-def _lend_give_back(call, lend, mem, err, needed, state):
+def _lend_give_back(call, lend, mem, err, needed, state, last=False):
     # The library's words asking the call to give its allocators' caches back, for nvCOMP's start (said once a part of
     # nvCOMP and GPU) or for its setup (once a second and GPU): the call made again at once, every time, not counted as
     # its run once more and never seen by its caller; the caches given back first when no GPU of the process is paused
     # after lost work and the give-back was not made for that GPU and part before (a setup: not in the last second on
-    # that GPU), else none (the call made again then does that work on the CPU). Returns the call's (error, needed)
+    # that GPU), else none (the call made again then does that work on the CPU). After a give-back for the start the call
+    # asks for no block where the device has room for both (see line_up); last (its run once more is spent): should that
+    # end in the sized error after all, the call is made again with its block, as it was before. Returns the call's
+    # (error, needed)
     n = 0
     while err and lend.mode >= 0 and _GIVE_BACK in err and not _work_may_run(err) and n < 3:
         n += 1
+        lend.note_start(err)
         m = _GIVE_BACK_KINDS.search(err)
         now = time.monotonic()
         kinds = [(lend.device, k) for k in m.group(1).split(' and ')] if m else []
@@ -2147,15 +2599,26 @@ def _lend_give_back(call, lend, mem, err, needed, state):
                 _lend_gave_back.update(kinds)
             else:
                 _lend_setup_gave[lend.device] = now
-            lend.again(needed, give_back=gen)
+            lend.again(needed, give_back=gen, for_start=m is not None)
         else:
             lend.again(needed)
         # (the call made again is sent its mode without the bit (nothingCached): it was asked for the give-back, so it
         # plans nvCOMP's start as a lender's. The give-back has just emptied the allocators' caches, so that a fresh look
         # would say they cache nothing and send it the CPU route for the start (the sibling library cpp-tiff's finding))
+        lend.lent_as = lend.mode
         err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
         lend.learnt(err, needed, state)
         err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
+        if last and lend.unblocked and lend.mode >= 0 and _lend_short(err, False):
+            lend.again(needed)
+            if not lend.bytes:
+                # (no run after all)
+                lend.more -= 1
+            else:
+                lend.lent_as = lend.mode
+                err, needed, _ = _lend_called(call, lend.mode, lend.ptr, lend.bytes, state)
+                lend.learnt(err, needed, state)
+                err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
     return err, needed
 
 
@@ -2486,21 +2949,36 @@ def _read_gpu(requests, order, num_threads, stream):
                 small = ('r', type(mem), nbytes.bit_length())
                 key = _lend_small.get(small)
                 lend = 1 if key is not None else None
-                if (lend is None and not _lend_lenders and 'torch' not in sys.modules and 'cupy' not in sys.modules and
+                if _lend_inside and _get_ident() in _lend_inside:
+                    # (made inside one of the wrapper's own requests of an allocator: _lent_call's nested case)
+                    lend = None
+                elif (lend is None and not _lend_lenders and 'torch' not in sys.modules and 'cupy' not in sys.modules and
                         type(mem).__module__.split('.')[0] not in ('torch', 'cupy')):
                     # (memory no allocator could lend to: neither PyTorch's nor CuPy's, with no lender, torch or cupy in
                     # the process: the library's own buffers, lend -1, as _lent_call would make it)
                     lend = -1
+            # (a small call: with the bit of _lend_nothing_cached, the kind's allocator as its key says, on the memory's
+            # own device: the key's is where the kind was first found small. Not found: no bit)
+            device = _lend_device(mem) if lend == 1 else None
+            if _lend_starved and (small, device) in _lend_starved:
+                # (short of GPU memory there beside a cache: lent, see _lend_starved)
+                lend = None
             if lend is not None:
+                if device is not None:
+                    lend |= _lend_nothing_cached(device, (key[1],))
                 holder = last[0] = []
-                # (a small call: with the bit of _lend_nothing_cached, the kind's allocator and device as its key says)
-                got = pybind11_read_zarr_gpu(reqs, o, threads, handle, lend if lend < 0 else lend | _lend_nothing_cached(key[2], key[1]),
-                                             0, 0, holder, outs, _kept_after_lost_work)
+                got = pybind11_read_zarr_gpu(reqs, o, threads, handle, lend, 0, 0, holder, outs, _kept_after_lost_work)
                 err, needed = got[0], got[1]
-                if lend > 0 and len(got) > 4 and got[4]:
-                    _lend_nothing_refresh(key[2], key[1])
+                if device is not None and len(got) > 4 and got[4]:
+                    _lend_nothing_refresh(device, (key[1],))
+                    if lend == 1:
+                        _lend_starve(small, device)
+                elif lend == 1 and not err and device is not None and len(got) > 5 and got[5]:
+                    _lend_was_tight(small, device)
+                elif _lend_tights:
+                    _lend_tights.pop((small, device), None)
                 if not err:
-                    if lend == 1 and needed >= _LEND_MIN:
+                    if lend > 0 and needed >= _LEND_MIN:
                         _lend_grew(small, needed, got[3] if len(got) > 3 else 0)
                     # (one truth test while nothing is paused or kept: see _lend_done)
                     if _lend_lost or _lend_kept:
@@ -2513,6 +2991,8 @@ def _read_gpu(requests, order, num_threads, stream):
                         # (its GPU paused, as _lent_call would, lending on or off: see _gpu_lost_work)
                         _lend_lose_of(mem)
                     raise _LibraryError(err)
+                if lend == 1 and device is not None and _lend_short(err, False):
+                    _lend_starve(small, device)
                 failed = (err, needed)
             _lent_slow_read(reqs, o, threads, handle, outs, mem, nbytes, small, failed, stream, last)
     except _LibraryError as e:
@@ -3475,22 +3955,35 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                 small = ('w', type(data), nbytes.bit_length(), codec)
                 key = _lend_small.get(small)
                 lend = 1 if key is not None else None
-                if (lend is None and not _lend_lenders and 'torch' not in sys.modules and 'cupy' not in sys.modules and
+                if _lend_inside and _get_ident() in _lend_inside:
+                    lend = None
+                elif (lend is None and not _lend_lenders and 'torch' not in sys.modules and 'cupy' not in sys.modules and
                         type(data).__module__.split('.')[0] not in ('torch', 'cupy')):
                     # (no allocator could lend: see _read_gpu)
                     lend = -1
+            # (a small call's bit, and whether its kind is lent on the data's GPU: see _read_gpu)
+            device = _lend_device(data) if lend == 1 else None
+            if _lend_starved and (small, device) in _lend_starved:
+                lend = None
             if lend is not None:
+                if device is not None:
+                    lend |= _lend_nothing_cached(device, (key[1],))
                 holder = last[0] = []
                 got = pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords,
                                               cname, clevel, order, chunks, dimension_separator, crop, zarr_format,
                                               shards or [], threads, handle, bool(uuid), bool(sparse),
-                                              lend if lend < 0 else lend | _lend_nothing_cached(key[2], key[1]), 0, 0, holder,
-                                              keep_data, _kept_after_lost_work)
+                                              lend, 0, 0, holder, keep_data, _kept_after_lost_work)
                 err, needed = got[0], got[1]
-                if lend > 0 and len(got) > 4 and got[4]:
-                    _lend_nothing_refresh(key[2], key[1])
+                if device is not None and len(got) > 4 and got[4]:
+                    _lend_nothing_refresh(device, (key[1],))
+                    if lend == 1:
+                        _lend_starve(small, device)
+                elif lend == 1 and not err and device is not None and len(got) > 5 and got[5]:
+                    _lend_was_tight(small, device)
+                elif _lend_tights:
+                    _lend_tights.pop((small, device), None)
                 if not err:
-                    if lend == 1 and needed >= _LEND_MIN:
+                    if lend > 0 and needed >= _LEND_MIN:
                         _lend_grew(small, needed, got[3] if len(got) > 3 else 0)
                     if _lend_lost or _lend_kept:
                         _lend_done(data)
@@ -3501,6 +3994,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                     if _work_may_run(err):
                         _lend_lose_of(data)
                     raise _LibraryError(err)
+                if lend == 1 and device is not None and _lend_short(err, False):
+                    _lend_starve(small, device)
                 failed = (err, needed)
 
             def recheck():
