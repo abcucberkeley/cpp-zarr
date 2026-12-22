@@ -6369,8 +6369,9 @@ def test_gpu_nvcomp_start(tmp, libs):
     once more, where nvCOMP starts. Checked: (Y1) PyTorch's cache filled until 10 MiB, and until half the start's reserve,
     are free: the first zstd read is right and nvCOMP's (its CPPZARR_GPU_PROFILE line says no chunk was decoded on the
     host), no note on stderr, num_ooms up by one, the cache given back (PyTorch's reserved memory fell); with
-    CPPZARR_GPU_STRICT=1 the same, no error; the cache filled again, a first lz4 read: its own give-back (num_ooms up by
-    one, nvCOMP's); a zstd read after: num_ooms unchanged. Live tensors holding the GPU instead (a small array, half
+    CPPZARR_GPU_STRICT=1 the same, no error; the cache filled again until 2 to 12 MiB are free (below nvCOMP's 16 MiB
+    start reserve, checked), a first lz4 read: its own give-back (num_ooms up by one, nvCOMP's); a zstd read after:
+    num_ooms unchanged. Live tensors holding the GPU instead (a small array, half
     the reserve free): the first read right on the CPU with the note, num_ooms up by one, unchanged by the next read. A
     CuPy array with CuPy's pool holding the GPU: right and nvCOMP's, the pool's cache given back (its total fell). (Y2) a
     kind found small on lz4 reads at ease, PyTorch's cache then filled, the first zstd read of that kind: right and
@@ -6449,19 +6450,22 @@ def free_now():
         return cupy.cuda.Device(dev).mem_info[0]
     torch.cuda.synchronize(dev)
     return torch.cuda.mem_get_info(dev)[0]
-def fill(level, live=False):
+def fill(level, live=False, fine=False):
     # (the allocator's blocks until about level MiB stay free on the device, in steps of 16 MiB at least (PyTorch rounds
-    # smaller requests up to segments of 20 MiB); let go into the cache, or kept alive as live tensors)
+    # smaller requests up to segments of 20 MiB); let go into the cache, or kept alive as live tensors. fine: then steps
+    # of 10 MiB too (PyTorch rounds 10 MiB and more to 2 MiB), so that what stays free is below level + 10 MiB)
     held, step = [], 4096 * MiB
-    while step >= 16 * MiB:
+    def smaller(st):
+        return 10 * MiB if fine and st >= 16 * MiB and st // 2 < 16 * MiB else st // 2
+    while step >= 16 * MiB or (fine and step == 10 * MiB):
         f = free_now()
         if f - step < level * MiB:
-            step //= 2
+            step = smaller(step)
             continue
         try:
             held.append(cupy.empty(step, cupy.uint8) if lib == 'cupy' else torch.empty(step, dtype=torch.uint8, device=f'cuda:{dev}'))
         except Exception:
-            step //= 2
+            step = smaller(step)
     res.setdefault('free', []).append(free_now() >> 20)
     if live:
         return held
@@ -6492,7 +6496,9 @@ with (cupy.cuda.Device(dev) if lib == 'cupy' else torch.cuda.device(dev)):
         fill(10 if mode != 'cachehalf' else need // 2)
         read('first', 'zstd', out)
         if mode in ('cache10', 'cachehalf'):
-            fill(10)
+            # (below nvCOMP's 16 MiB start reserve every time, whatever the GPU: 2 to 12 MiB free; the fill to 10 MiB in
+            # steps of 16 left 10 to about 26, and above 16 the lz4 start needs no give-back)
+            fill(2, fine=True)
             read('lz4', 'lz4', out)
             read('again', 'zstd', out)
     elif mode == 'live':
@@ -6554,12 +6560,15 @@ os._exit(0)
             fell = cm('first')[1] < cm('first')[0] // 2
             ok = (g('first') == 'right' and nv('first') and not notes and fell and (mode == 'cupy' or oo('first') == 1) and
                   "(0, 'zstd decompressor')" in r['gave back'])
+            # (the fill before the lz4 read left less than nvCOMP's 16 MiB start reserve: else that read needs no give-back,
+            # and the check is the fill's to fail, not the library's)
+            lz4_short = mode == 'cupy' or (len(r.get('free', [])) > 1 and r['free'][1] < 16)
             if mode != 'cupy':
-                ok = ok and g('lz4') == 'right' and nv('lz4') and oo('lz4') == 1 and "(0, 'lz4 decompressor')" in r['gave back'] and \
+                ok = ok and lz4_short and g('lz4') == 'right' and nv('lz4') and oo('lz4') == 1 and "(0, 'lz4 decompressor')" in r['gave back'] and \
                     g('again') == 'right' and oo('again') == 0
             print(f"{label}: {r.get('free')} MiB free; first zstd read {g('first')[:160]} {'nvCOMP' if nv('first') else 'NOT nvCOMP'}'s, num_ooms "
                   f"+{oo('first')}, cached {cm('first')} MiB; lz4 {g('lz4')[:80]} +{oo('lz4')}; again +{oo('again')}; notes {len(notes)}; "
-                  f"given back {r['gave back']}  {'OK' if ok else 'FAIL'}")
+                  f"given back {r['gave back']}{'' if lz4_short else ' (the lz4 read began with 16 MiB or more free: the FILL missed)'}  {'OK' if ok else 'FAIL'}")
         elif mode == 'live':
             ok = (g('first') == 'right' and host('first') and len(notes) == 1 and oo('first') == 1 and g('next') == 'right' and
                   oo('next') == 0 and r['gave back'] == ["(0, 'zstd decompressor')"])
