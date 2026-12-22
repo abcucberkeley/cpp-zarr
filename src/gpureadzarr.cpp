@@ -1115,6 +1115,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // (droppedOwn: whether the buffers of the slot its part is tried in were let go while no other call was under way: a
     // read whose first shortfall came beside another call keeps them then, and lets them go at a later one, see again)
     bool droppedOwn = false;
+    // (freedAgainAt: the part, by its first chunk, tried again as it was after later frees that let go nothing of its
+    // own: once a part, then it is cut; see again)
+    size_t freedAgainAt = ~size_t(0);
     RoomTurn turn(a);
     // GPU memory lent to the read (scratch, see GpuZarrScratch): its parts' places in it, and what they needed; lending:
     // a scratch whose call makes no buffers of its own to keep (keep false). mine: the buffers the read made for itself
@@ -1627,6 +1630,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     fillsWaited = true;
                 }
                 uint64_t need = e.need, freeB = e.freeB;
+                // (declined: the part fitted after later frees, but was tried again so once already, see below)
+                bool declined = false;
                 // (only nvCOMP's start lacks room, the part's buffers being there: smaller parts and lent memory do not
                 // help it, see Ctx's nvDec)
                 const bool startOnly = e.extra && e.need <= e.extra;
@@ -1683,7 +1688,16 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
                         if(freedIdle){
                             freeB = freeGpuMemory(a);
-                            if(!freeB || need <= freeB) return;
+                            // (the frees are "made now" also with nothing to free, and other calls coming and going in
+                            // the context make them so again at every try: the same part once more at most; a part that
+                            // fits then, its once spent, is declined: cut, or given the read's one wait for its turn)
+                            if(!freeB || need <= freeB){
+                                if(room || freedAgainAt != c0){
+                                    if(!room) freedAgainAt = c0;
+                                    return;
+                                }
+                                declined = true;
+                            }
                         }
                     }
                 }
@@ -1710,9 +1724,11 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 };
                 judge();
                 // (its smallest part: once, the other calls under way end first, and their buffers are freed for it; also when
-                // its last try could not free them, as the calls then under way may have ended since: the wait then ends at once.
-                // For nvCOMP's start alone a read that is not strict does not wait: it goes on without it, below)
-                if(!waited && !(startShortOnly && !strict) && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
+                // its last try could not free them, as the calls then under way may have ended since: the wait then ends at once;
+                // and when it was declined above, the others having come and gone: alone, its turn comes at once, and the part
+                // is tried again in it. For nvCOMP's start alone a read that is not strict does not wait: it goes on without
+                // it, below)
+                if(!waited && !(startShortOnly && !strict) && (!freedIdle || declined || cx->inFlight.load()-cx->waiting.load() > 1)){
                     waited = true;
                     // (with none of its GPU work queued, and its slot's GPU buffers let go: into the context's list
                     // while others are under way, for whichever call next frees alone; kept in a context marked "cannot

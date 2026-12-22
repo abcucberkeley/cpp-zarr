@@ -1,0 +1,718 @@
+// Refused GPU allocations (included by tests/gpulosttest.cpp, after its helpers; Linux, an NVIDIA GPU): the driver
+// table's cuMemAlloc made to refuse (CUDA_ERROR_OUT_OF_MEMORY) on the thread under test while cuMemGetInfo goes on
+// reporting the driver's figure, as a driver may when its free figure says yes and the allocation says no. The sibling
+// library cpp-tiff found such a refusal retried by its write without limit, its own buffers freed each time; every
+// way back into cpp-zarr's ladders (gpureadzarr.cpp's again, gpuwritezarr.cpp's beginPart and slabs) must be bounded.
+// Each case a process of its own (gpuLostTest --refuse <case> <dir>), in a context X made with cuCtxCreate, warmed up by
+// a read and a zstd write of a small array (nvCOMP started there) and gpuReleaseBuffers(): the slots cold before each
+// hooked call (else nothing is reserved). CPPZARR_GDS=0, the part settings and CPPZARR_GPU_TIMEOUT unset. A
+// reservation: the allocations of the thread between two of its free-memory queries (each begins with checkGpuMemory's
+// query, and each refusal is followed by one, NoGpuMemory's figure). Every hooked call on a thread of its own: one not
+// back within 60 s is a loop (its counts and threads' stacks printed, the process ends 1); within 20 s, at most 40
+// refusals and 200 queries, the first plan's refused size at most 6 times (a plan is tried at most 3 times a descent, 4
+// with one retry after later frees, and there are at most two descents) and no more than one rise in the refused sizes
+// after it (two descents) are the bar. The plan is told by a read's first refusal and a write's second (planAt: a
+// write's first try is not tight, and makes its first growing buffer of at least 1 MiB); not for writes through host
+// memory (the slabs, and zstd writes without nvCOMP), whose every refusal is of the slabs' table, of one size. After
+// each: the context's counts back to 0 (under way, waiting, the gate, set aside), its turn free, no slot busy; an error is
+// the sized one ("MiB more needed"), with no "its work may still" and no give-back words; the same call with the hook
+// off is right; unmarked, after gpuReleaseBuffers() the free memory as before (2 MiB). Run them alone on their GPU: the
+// free memory is the device's, and when it moves by more than 2 MiB in 0.3 s before a case, with nothing of the case's
+// running, that case's free-memory checks are skipped and said so ("note"); A3, A4 and W3 need 2.25 GiB free, and are
+// skipped and said so with less.
+//   A1 a read of 512^3 uint16, 64 uncompressed 128^3 chunks, every reservation's first allocation refused: the sized
+//      error "for its smallest part" (6 refusals: 16, 16, 8, 4, 2, 1 chunks)
+//   A2 the same lent no room (a GpuZarrScratch, keep false, no block): the sized error with the lending words
+//   A3 lent a block of what it needed (measured unhooked): right, nothing allocated on the thread
+//   A4 lent a third of that: right, cut into the block, the block used
+//   A5, A6 the first 1 and 3 reservations refused: right (the same plan once more; then cut parts)
+//   A7 a zstd read of 256^3 (8 chunks), nvCOMP's (or on the host without it): the sized error, at most 12 refusals
+//   A8, A8k X marked "cannot tell" (each a process: a marked context frees nothing): the sized error with the marked
+//      words and no free advised (no scratch; lent no room)
+//   A9 X marked after a read of the first 4 chunks: right, in parts cut to what the slots kept, the slots not grown
+//   W1 a zstd write of 256^3 (8 chunks of 128^3): the sized error "for its smallest part"
+//   W2 the same lent no room (the setting of the sibling library's bug): the sized error with the lending words
+//   W3 lent a block of what it needed: right, nothing allocated on the thread
+//   W4 the first 1, then 3 reservations refused: right both times
+//   W5, W5k X marked: the sized error with the marked words, no free advised (no scratch; lent no room)
+//   W6 W1 through host memory (CPPZARR_GPU_WRITE_HOST=1, the slabs): the sized error; the first 1 and 4 refused: right;
+//      W6m marked: the sized error with the marked words
+//   W7 a write of one 320^3 chunk (a part that cannot be cut): the sized error
+//   W8 a zstd write of 512^3, the first reservation let through, every later one refused: right or the sized error
+//   B1 the scene of the sibling library's symptom: A1's read beside a read held under way for 5 s (its stream behind a
+//      spinning kernel) waits for its turn, the gate up; a third read started then waits at the gate: the held read
+//      and the third right, the hooked read's sized error after the held read's end, the third back within 10 s of
+//      the hooked read's end. B2 the same with CPPZARR_GPU_TIMEOUT=0
+//   C1 another call coming and going in X at every try (X's count of calls under way raised by the test before the
+//      call, lowered at each refusal and raised again at the query after the read's frees: the frees then find another
+//      call under way at the next try, none in again), CPPZARR_GPU_TIMEOUT=3: the read tries its first plan at most 3
+//      times, then cuts it, and fails with the sized error once its turn wait gives up (before this change the first plan
+//      was tried again at every such change, 30 here, the test's limit of them); at least 3 changes made (else the
+//      choreography did not run); the count put back on every path
+//   C2 C1 for W1's write: its first tight plan tried once (a same-plan retry beside other calls would try it again
+//      at each change), at least 3 changes made; without nvCOMP the write goes through host memory and its plan is not
+//      counted
+//   C3 a read of one 128^3 chunk (a part that cannot be cut), its first 3 reservations refused, the other call coming and
+//      going twice: at the third try the part fits once the other has ended, but its one same-plan retry was spent at the
+//      second: the read waits for its turn (alone: at once) and reads right there (with the change before this test,
+//      which spent the retry and did not wait, it failed with the sized error, its free figure above its need)
+//   D2 A1 and W1 with each reservation's second allocation refused: right or the sized error, no memory lost
+//   (D1, run by name only: 100 reads and 100 writes, each allocation refused with chance 0.3, a third with a scratch
+//   lent no room; then 30 in a marked process: every call back within 20 s, right or a GPU error that is not "its work
+//   may still", the context sane after each)
+#include <sys/prctl.h>
+
+namespace {
+struct Refuser {
+    CUresult (*realAlloc)(CUdeviceptr*, size_t) = nullptr;
+    CUresult (*realInfo)(size_t*, size_t*) = nullptr;
+    std::atomic<bool> on{false};
+    std::thread::id thread;
+    int nth = 1;
+    long skip = 0, every = 1, left = -1;
+    double chance = 0;
+    long infos = 0, allocs = 0, reservations = 0, refused = 0;
+    int inThis = 0;
+    bool refusedThis = false;
+    std::vector<size_t> refusedBytes;
+    std::function<void(int)> onEvent;   // 0: a refusal; 1: a query (C1)
+};
+Refuser R;
+CUresult hookInfo(size_t* f, size_t* t){
+    const CUresult r = R.realInfo(f, t);
+    if(R.on.load() && std::this_thread::get_id() == R.thread){
+        R.infos++;
+        R.inThis = 0;
+        R.refusedThis = false;
+        if(R.onEvent) R.onEvent(1);
+    }
+    return r;
+}
+CUresult hookAlloc(CUdeviceptr* p, size_t n){
+    if(R.on.load() && std::this_thread::get_id() == R.thread){
+        R.allocs++;
+        if(R.inThis++ == 0) R.reservations++;
+        const long i = R.reservations-R.skip;
+        const bool pick = R.chance > 0 ? drand48() < R.chance : i >= 1 && (i-1) % R.every == 0 && R.inThis == R.nth && !R.refusedThis;
+        if(pick && R.left != 0){
+            R.refusedThis = true;
+            R.refused++;
+            if(R.left > 0) R.left--;
+            R.refusedBytes.push_back(n);
+            if(R.onEvent) R.onEvent(0);
+            return 2;
+        }
+    }
+    return R.realAlloc(p, n);
+}
+void installRefuser(){
+    Api* t = const_cast<Api*>(A);
+    R.realAlloc = t->cuMemAlloc;
+    R.realInfo = t->cuMemGetInfo;
+    t->cuMemAlloc = &hookAlloc;
+    t->cuMemGetInfo = &hookInfo;
+}
+struct HookSpec { int nth = 1; long skip = 0, every = 1, left = -1; double chance = 0; };
+// (armed on the calling thread)
+void armHere(const HookSpec &h){
+    R.on = false;
+    R.nth = h.nth; R.skip = h.skip; R.every = h.every; R.left = h.left; R.chance = h.chance;
+    R.infos = R.allocs = R.reservations = R.refused = 0;
+    R.inThis = 0;
+    R.refusedThis = false;
+    R.refusedBytes.clear();
+    R.thread = std::this_thread::get_id();
+    R.on = true;
+}
+std::string sizesMiB(const std::vector<size_t> &v){
+    std::string t;
+    for(const size_t b : v){
+        char s[32];
+        if(b < ((size_t)1 << 20)) std::snprintf(s, sizeof s, "%zuB", b);
+        else std::snprintf(s, sizeof s, "%.1f", (double)b/1048576.0);
+        t += (t.empty() ? "" : " ")+std::string(s);
+    }
+    return t;
+}
+std::string counts(){
+    return "refused "+std::to_string(R.refused)+", reservations "+std::to_string(R.reservations)+", allocations "+std::to_string(R.allocs)+
+           ", queries "+std::to_string(R.infos)+"; refused MiB: "+sizesMiB(R.refusedBytes);
+}
+// A hooked call: f on a thread of its own, the hook armed there; 60 s to return, else a loop: its counts and the
+// threads' stacks (gdb, if there), and the process ends 1
+struct Run { uint8_t r = 1; std::string err; double secs = 0; long refused = 0, infos = 0, allocs = 0; std::vector<size_t> sizes; };
+Run hooked(const std::string &tag, const HookSpec &h, const std::function<uint8_t(std::string&)> &f){
+    Run o;
+    std::atomic<bool> done{false};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread t([&](){
+        armHere(h);
+        o.r = f(o.err);
+        R.on = false;
+        o.secs = since(t0);
+        done = true;
+    });
+    while(!done.load() && since(t0) < 60) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if(!done.load()){
+        std::printf("FAIL  %s: not back within 60 s, a loop: %s\n", tag.c_str(), counts().c_str());
+        std::fflush(stdout);
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        const std::string cmd = "command -v gdb > /dev/null && timeout 60 gdb -p "+std::to_string(getpid())+
+                                " -batch -ex 'thread apply all bt' 2>&1 | grep -E '^Thread|^#' | head -300";
+        if(std::system(cmd.c_str())){}
+        std::fflush(stdout);
+        _exit(1);
+    }
+    t.join();
+    o.refused = R.refused; o.infos = R.infos; o.allocs = R.allocs; o.sizes = R.refusedBytes;
+    return o;
+}
+// The refusal that tells a call's plan: a read's first; a write's second (its first try is not tight, and its first
+// buffer that must grow, a few KiB of tables, is made of at least 1 MiB then; every tight try refuses a buffer of the
+// exact size its part's chunks need)
+size_t planAt(const bool write){ return write ? 1 : 0; }
+// How many times the plan of the call's first try (a write's: first tight try) was refused, and how often the refused
+// sizes rose after it
+void planCounts(const Run &o, const size_t from, long &seen, long &rises){
+    seen = rises = 0;
+    for(size_t i = from; i < o.sizes.size(); i++){
+        if(o.sizes[i] == o.sizes[from]) seen++;
+        if(i > from && o.sizes[i] > o.sizes[i-1]) rises++;
+    }
+}
+// The bar every hooked call meets (slabs: the first buffer refused every time is the slabs' table, of one size)
+bool bar(const Run &o, const double within = 20, const bool samePlan = true, const bool write = false){
+    long seen = 0, rises = 0;
+    planCounts(o, planAt(write), seen, rises);
+    return o.secs <= within && o.refused <= 40 && o.infos <= 200 && (!samePlan || (seen <= 6 && rises <= 1));
+}
+std::string runText(const Run &o){
+    char b[96];
+    std::snprintf(b, sizeof b, "%.2f s, ", o.secs);
+    return b+std::string("refused ")+std::to_string(o.refused)+" ("+sizesMiB(o.sizes)+" MiB), queries "+std::to_string(o.infos)+
+           ", allocations "+std::to_string(o.allocs);
+}
+// X's state after a call: nothing under way, waiting or holding the gate, nothing set aside, its turn free, no slot busy
+bool sane(std::string &why){
+    A->cuCtxSetCurrent(SX);
+    Ctx &cx = context(A, SX);
+    const bool turnFree = cx.roomTurn.try_lock();
+    if(turnFree) cx.roomTurn.unlock();
+    bool busy = false;
+    {
+        std::lock_guard<std::mutex> g(cx.m);
+        for(auto &s : cx.slots) busy = busy || s->busy;
+        for(auto &s : cx.writeSlots) busy = busy || s->busy;
+    }
+    const bool ok = !cx.inFlight.load() && !cx.waiting.load() && !cx.roomWanted.load() && !cx.lostCount.load() && turnFree && !busy &&
+                    !A->setAsideSlots.load();
+    if(!ok) why = "under way "+std::to_string(cx.inFlight.load())+", waiting "+std::to_string(cx.waiting.load())+", gate "+
+                  std::to_string(cx.roomWanted.load())+", set aside "+std::to_string(cx.lostCount.load())+"/"+std::to_string(A->setAsideSlots.load())+
+                  ", turn free "+std::to_string(turnFree)+", a slot busy "+std::to_string(busy);
+    return ok;
+}
+bool sizedError(const Run &o, const char* what){
+    return o.r && o.err.rfind(std::string("GPU: Not enough GPU memory for this ")+what+" (", 0) == 0 && o.err.find("MiB more needed") != std::string::npos &&
+           o.err.find("its work may still") == std::string::npos && !anyWords(o.err);
+}
+bool noFreeAdvised(const std::string &e){
+    for(const char* w : {"empty_cache", "free_all_blocks", "clear gpuArrays", "ask that allocator again"}) if(e.find(w) != std::string::npos) return false;
+    return true;
+}
+const std::string lendWords = "ask that allocator again";
+// A read of [0, end) of path into out (X's memory) on stream st, with scratch sc (null: none)
+uint8_t rdx(const std::string &path, const std::vector<uint64_t> &end, const CUdeviceptr out, const CUstream st, GpuZarrScratch* sc, std::string &err){
+    zarr Z(path);
+    const std::vector<uint64_t> zero{0, 0, 0};
+    Z.set_chunkInfo(zero, end);
+    std::vector<GpuRegion> regions{{&Z, zero, end, (void*)(uintptr_t)out}};
+    return gpuReadZarr(regions, false, st, 4, err, false, sc);
+}
+// A zstd write of data (sh, F order, X's memory) to a new array at path of chunks ch, with scratch sc (null: none)
+uint8_t wrx(const std::string &path, const std::vector<uint64_t> &sh, const std::vector<uint64_t> &ch, const CUdeviceptr data, GpuZarrScratch* sc,
+            std::string &err){
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    try{
+        zarr Zw(path, ch, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", sh, 2, {0, 0, 0}, false, {1, 1, 1});
+        Zw.write_zarray();
+        zarr Z(path);
+        const std::vector<uint64_t> zero{0, 0, 0};
+        Z.set_chunkInfo(zero, sh);
+        const uint8_t r = gpuWriteZarr(Z, (const void*)(uintptr_t)data, zero, sh, sh, {1, sh[0], sh[0]*sh[1]}, 16, false, false, true, nullptr, sc);
+        err = Z.get_errString();
+        return r;
+    }
+    catch(const std::string &e){ err = e; return 1; }
+}
+
+int refuseCase(const std::string &name, const std::string &dir){
+    unsetenv("CPPZARR_GPU_STRICT");
+    unsetenv("CPPZARR_GPU_TIMEOUT");
+    unsetenv("CPPZARR_GPU_PART_MB");
+    unsetenv("CPPZARR_GPU_PART_MAX_MB");
+    unsetenv("CPPZARR_GPU_WRITE_PART_MB");
+    unsetenv("CPPZARR_GPU_WRITE_HOST");
+    setenv("CPPZARR_GDS", "0", 1);
+    const std::string tag = name;
+    if(!fs::exists(startPath(dir, "none")+"/.zarray") && !makeStartArrays(dir)){ std::printf("FAIL  %s: the arrays could not be written\n", tag.c_str()); return 1; }
+    CUdevice dev = 0;
+    ckd(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
+    ckd(A->cuDevicePrimaryCtxRetain(&P, dev), "cuDevicePrimaryCtxRetain");
+    void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+    auto create = lib ? (CUresult (*)(CUcontext*, unsigned, CUdevice))dlsym(lib, "cuCtxCreate_v2") : nullptr;
+    if(!create){ std::printf("FAIL  %s: no cuCtxCreate_v2\n", tag.c_str()); return 1; }
+    ckd(create(&SX, 0, dev), "cuCtxCreate");
+    installRefuser();
+    const std::vector<uint16_t> vBig = valuesOf(sBig), vSmall = valuesOf(sSmall), vNone = valuesOf(sNone), vOne = valuesOf(sOne);
+    const uint64_t bBig = vBig.size()*2, bSmall = vSmall.size()*2, bNone = vNone.size()*2, bOne = vOne.size()*2;
+    CUdeviceptr out = 0, outS = 0, outS2 = 0, outN = 0, src = 0, srcS = 0, srcN = 0, srcOne = 0;
+    for(auto pb : {std::make_pair(&out, bBig), std::make_pair(&outS, bSmall), std::make_pair(&outS2, bSmall), std::make_pair(&outN, bNone),
+                   std::make_pair(&src, bBig), std::make_pair(&srcS, bSmall), std::make_pair(&srcN, bNone), std::make_pair(&srcOne, bOne)})
+        ckd(R.realAlloc(pb.first, pb.second), "cuMemAlloc");
+    toDevice(SX, src, vBig.data(), bBig);
+    toDevice(SX, srcS, vSmall.data(), bSmall);
+    toDevice(SX, srcN, vNone.data(), bNone);
+    toDevice(SX, srcOne, vOne.data(), bOne);
+    ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+    std::string err;
+    const std::string pNone = startPath(dir, "none"), pZstd = startPath(dir, "zstd"), pSmall = startPath(dir, "small");
+    const std::string wp = dir+"/rf_"+name+".zarr", ws = dir+"/rf_"+name+"_s.zarr";
+    // warm-up: the context, its slots' streams, nvCOMP's start (a read and a zstd write); then the slots cold
+    {
+        uint8_t r = rdx(pSmall, sSmall, outS, nullptr, nullptr, err);
+        A->cuCtxSetCurrent(SX);
+        if(r || !holdsX(outS, vSmall)){ check(false, tag+": the warm-up read failed: "+err.substr(0, 160)); return 1; }
+        r = wrx(ws, sSmall, {32, 32, 32}, srcS, nullptr, err);
+        A->cuCtxSetCurrent(SX);
+        if(r || !cpuReadsAs(ws, sSmall, vSmall)){ check(false, tag+": the warm-up write failed: "+err.substr(0, 160)); return 1; }
+        gpuReleaseBuffers();
+    }
+    // (the device's free memory, before the case and after each gpuReleaseBuffers, is the GPU's, not this process's: on a
+    // GPU that other processes use too it moves; then the checks of it are skipped, said once)
+    const uint64_t f00 = freeNow();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const uint64_t f0 = freeNow();
+    const bool shared = f0 > f00+(2ull << 20) || f00 > f0+(2ull << 20);
+    if(shared) std::printf("note  %s: the free-memory checks skipped: the GPU's free memory moved by %lld MiB in 0.3 s while this process ran nothing (another process on this GPU)\n",
+                           tag.c_str(), ((long long)f0-(long long)f00)/(1 << 20));
+    const bool nv = haveNvcomp();
+    auto clearOut = [&](const CUdeviceptr o, const uint64_t b){ clearX(o, b); };
+    // (the hook off: the same call right; unmarked, the free memory back after gpuReleaseBuffers)
+    auto readRight = [&](const std::string &path, const std::vector<uint64_t> &sh, const CUdeviceptr o, const std::vector<uint16_t> &v,
+                         GpuZarrScratch* sc, std::string &e){
+        clearOut(o, v.size()*2);
+        const uint8_t r = rdx(path, sh, o, nullptr, sc, e);
+        A->cuCtxSetCurrent(SX);
+        return !r && holdsX(o, v);
+    };
+    auto writeRight = [&](const std::vector<uint64_t> &sh, const std::vector<uint64_t> &ch, const CUdeviceptr d, const std::vector<uint16_t> &v,
+                          GpuZarrScratch* sc, std::string &e){
+        const uint8_t r = wrx(wp, sh, ch, d, sc, e);
+        A->cuCtxSetCurrent(SX);
+        return !r && cpuReadsAs(wp, sh, v);
+    };
+    auto freeBack = [&](){
+        gpuReleaseBuffers();
+        const uint64_t f1 = freeNow();
+        return shared || (f1+(2ull << 20) >= f0 && f1 <= f0+(2ull << 20));
+    };
+    (void)freeBack;
+    const HookSpec always;
+    GpuZarrScratch lend0;
+    lend0.keep = false;
+    auto report = [&](const bool ok, const std::string &what, const Run &o){
+        std::string why;
+        const bool s = sane(why);
+        // (a write's case says so in its line: "a write", "X marked, a write". Without nvCOMP a zstd write goes through host
+        // memory, as the slabs do: every refusal is of the slabs' table, of one size, which tells no plan)
+        const bool write = what.find("write") != std::string::npos;
+        check(ok && s && bar(o, 20, what.find("slabs") == std::string::npos && !(write && !nv), write), tag+": "+what+" ["+runText(o)+"]"+(s ? "" : " NOT SANE: "+why)+
+              (o.r ? "; "+o.err.substr(0, 400) : std::string()));
+    };
+    if(name == "A1" || name == "A2"){
+        const bool lentNone = name == "A2";
+        const Run o = hooked(tag, always, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, lentNone ? &lend0 : nullptr, e); });
+        const bool words = lentNone ? o.err.find(lendWords) != std::string::npos : o.err.find("for its smallest part") != std::string::npos;
+        std::string e2;
+        const bool right = readRight(pNone, sNone, outN, vNone, lentNone ? &lend0 : nullptr, e2);
+        const bool back = freeBack();
+        report(sizedError(o, "read") && words && right && back, std::string("a read ")+(lentNone ? "lent no room " : "")+"refused at every reservation: "
+               "the sized error"+(words ? "" : " (NOT the expected words)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+
+               (back ? "" : "; free memory NOT back"), o);
+    }
+    else if(name == "W1" || name == "W2"){
+        const bool lentNone = name == "W2";
+        const Run o = hooked(tag, always, [&](std::string &e){ return wrx(wp, sBig, {128, 128, 128}, src, lentNone ? &lend0 : nullptr, e); });
+        const bool words = lentNone ? o.err.find(lendWords) != std::string::npos : o.err.find("for its smallest part") != std::string::npos;
+        std::string e2;
+        const bool right = writeRight(sBig, {128, 128, 128}, src, vBig, lentNone ? &lend0 : nullptr, e2);
+        const bool back = freeBack();
+        report(sizedError(o, "write") && words && right && back, std::string("a write ")+(lentNone ? "lent no room " : "")+"refused at every reservation: "
+               "the sized error"+(words ? "" : " (NOT the expected words)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+
+               (back ? "" : "; free memory NOT back"), o);
+    }
+    else if(name == "W6"){
+        setenv("CPPZARR_GPU_WRITE_HOST", "1", 1);
+        const Run o = hooked(tag, always, [&](std::string &e){ return wrx(wp, sBig, {128, 128, 128}, src, nullptr, e); });
+        std::string e2;
+        const bool right = writeRight(sBig, {128, 128, 128}, src, vBig, nullptr, e2);
+        const bool back = freeBack();
+        report(sizedError(o, "write") && right && back, std::string("a write through host memory (slabs) refused at every reservation: the sized error; "
+               "unhooked ")+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
+        for(const long left : {1L, 4L}){
+            gpuReleaseBuffers();
+            HookSpec h;
+            h.left = left;
+            const Run q = hooked(tag, h, [&](std::string &e){ return wrx(wp, sBig, {128, 128, 128}, src, nullptr, e); });
+            const bool ok = !q.r && cpuReadsAs(wp, sBig, vBig) && q.refused == left;
+            report(ok, "a write through host memory (slabs), its first "+std::to_string(left)+" reservations refused: right", q);
+        }
+    }
+    else if(name == "A3" || name == "A4" || name == "W3"){
+        // (what the call needs, measured unhooked with a block of 1 GiB)
+        const bool write = name == "W3";
+        CUdeviceptr big = 0;
+        const uint64_t bigBytes = (uint64_t)1 << 30;
+        // (the measuring call's 1 GiB block, then a block of what the call needs, up to 0.8 GiB, with room beside them)
+        if(freeNow() < bigBytes+(uint64_t)(1024+256)*(1 << 20)){
+            std::printf("note  %s skipped: %s of GPU memory free, it needs 2.25 GiB (a 1 GiB block, then one of up to 0.8 GiB)\n", tag.c_str(),
+                        mib(freeNow()).c_str());
+            return 0;
+        }
+        ckd(R.realAlloc(&big, bigBytes), "cuMemAlloc");
+        GpuZarrScratch m;
+        m.base = (void*)(uintptr_t)big;
+        m.bytes = bigBytes;
+        m.keep = false;
+        const uint8_t rm = write ? wrx(wp, sBig, {128, 128, 128}, src, &m, err) : rdx(pNone, sNone, outN, nullptr, &m, err);
+        A->cuCtxSetCurrent(SX);
+        A->cuMemFree(big);
+        gpuReleaseBuffers();
+        if(rm || !m.needed){ check(false, tag+": the measuring call failed: "+err.substr(0, 160)); return 1; }
+        const uint64_t bytes = name == "A4" ? m.needed/3 : m.needed;
+        CUdeviceptr blk = 0;
+        ckd(R.realAlloc(&blk, bytes), "cuMemAlloc");
+        GpuZarrScratch sc;
+        sc.base = (void*)(uintptr_t)blk;
+        sc.bytes = bytes;
+        sc.keep = false;
+        if(write){
+            const Run o = hooked(tag, always, [&](std::string &e){ return wrx(wp, sBig, {128, 128, 128}, src, &sc, e); });
+            A->cuCtxSetCurrent(SX);
+            const bool ok = !o.r && cpuReadsAs(wp, sBig, vBig) && o.allocs == 0;
+            report(ok, "a write lent a block of what it needed ("+mib(bytes)+"): right, nothing allocated on its thread", o);
+        }
+        else{
+            clearOut(outN, bNone);
+            const Run o = hooked(tag, always, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, &sc, e); });
+            A->cuCtxSetCurrent(SX);
+            const bool right = !o.r && holdsX(outN, vNone);
+            if(name == "A3") report(right && o.allocs == 0, "a read lent a block of what it needed ("+mib(bytes)+"): right, nothing allocated on its thread", o);
+            else report(right && sc.used > 0, "a read lent a third of what it needed ("+mib(bytes)+" of "+mib(m.needed)+"): right, the block used ("+
+                        mib(sc.used)+")", o);
+        }
+        A->cuMemFree(blk);
+        check(freeBack(), tag+": the free memory back after gpuReleaseBuffers");
+    }
+    else if(name == "A5" || name == "A6"){
+        HookSpec h;
+        h.left = name == "A5" ? 1 : 3;
+        clearOut(outN, bNone);
+        const Run o = hooked(tag, h, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, nullptr, e); });
+        A->cuCtxSetCurrent(SX);
+        const bool ok = !o.r && holdsX(outN, vNone) && o.refused == h.left;
+        const bool back = freeBack();
+        report(ok && back, "a read, its first "+std::to_string(h.left)+" reservations refused: right"+(back ? "" : "; free memory NOT back"), o);
+    }
+    else if(name == "A7"){
+        const Run o = hooked(tag, always, [&](std::string &e){ return rdx(pZstd, sBig, out, nullptr, nullptr, e); });
+        std::string e2;
+        const bool right = readRight(pZstd, sBig, out, vBig, nullptr, e2);
+        const bool back = freeBack();
+        report(sizedError(o, "read") && o.refused <= 12 && right && back, std::string("a zstd read")+(nv ? "" : " (no nvCOMP)")+" refused at every "
+               "reservation: the sized error, at most 12 refusals; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
+    }
+    else if(name == "A8" || name == "A8k" || name == "W5" || name == "W5k" || name == "W6m"){
+        const bool write = name[0] == 'W', lentNone = name.back() == 'k';
+        if(name == "W6m") setenv("CPPZARR_GPU_WRITE_HOST", "1", 1);
+        markCannotTell(A, context(A, SX));
+        GpuZarrScratch* sc = lentNone ? &lend0 : nullptr;
+        const Run o = hooked(tag, always, [&](std::string &e){
+            return write ? wrx(wp, sBig, {128, 128, 128}, src, sc, e) : rdx(pNone, sNone, outN, nullptr, sc, e);
+        });
+        A->cuCtxSetCurrent(SX);
+        const bool words = o.err.find(keptWordsMarked()) != std::string::npos && noFreeAdvised(o.err);
+        std::string e2;
+        const bool right = write ? writeRight(sBig, {128, 128, 128}, src, vBig, sc, e2) : readRight(pNone, sNone, outN, vNone, sc, e2);
+        report(sizedError(o, write ? "write" : "read") && words && right, std::string("X marked, a ")+(write ? "write" : "read")+
+               (name == "W6m" ? " through host memory (slabs)" : "")+(lentNone ? " lent no room" : "")+" refused at every reservation: the sized error with "
+               "the marked words, no free advised"+(words ? "" : " (NOT so)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120)), o);
+    }
+    else if(name == "A9"){
+        // (the slots warm for the first 4 chunks, 256 x 256 x 128, before the mark)
+        const std::vector<uint64_t> four{256, 256, 128};
+        uint8_t r = rdx(pNone, four, outN, nullptr, nullptr, err);
+        A->cuCtxSetCurrent(SX);
+        if(r){ check(false, tag+": the 4-chunk read failed: "+err.substr(0, 160)); return 1; }
+        markCannotTell(A, context(A, SX));
+        const uint64_t s0 = slotBytes(context(A, SX));
+        clearOut(outN, bNone);
+        const Run o = hooked(tag, always, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, nullptr, e); });
+        A->cuCtxSetCurrent(SX);
+        const uint64_t s1 = slotBytes(context(A, SX));
+        const bool right = !o.r && holdsX(outN, vNone);
+        report(right && s1 == s0, "X marked, its slots warm for 4 chunks: a read refused at every reservation is right, in parts cut to what the slots "
+               "kept, the slots not grown ("+mib(s0)+", "+mib(s1)+")", o);
+    }
+    else if(name == "W4"){
+        for(const long left : {1L, 3L}){
+            gpuReleaseBuffers();
+            HookSpec h;
+            h.left = left;
+            const Run o = hooked(tag, h, [&](std::string &e){ return wrx(wp, sBig, {128, 128, 128}, src, nullptr, e); });
+            A->cuCtxSetCurrent(SX);
+            report(!o.r && cpuReadsAs(wp, sBig, vBig) && o.refused == left, "a write, its first "+std::to_string(left)+" reservations refused: right", o);
+        }
+        check(freeBack(), tag+": the free memory back after gpuReleaseBuffers");
+    }
+    else if(name == "W7"){
+        const Run o = hooked(tag, always, [&](std::string &e){ return wrx(wp, sOne, sOne, srcOne, nullptr, e); });
+        std::string e2;
+        const bool right = writeRight(sOne, sOne, srcOne, vOne, nullptr, e2);
+        const bool back = freeBack();
+        report(sizedError(o, "write") && right && back, std::string("a write of one 320^3 chunk (a part that cannot be cut) refused at every reservation: "
+               "the sized error; unhooked ")+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
+    }
+    else if(name == "W8"){
+        HookSpec h;
+        h.skip = 1;
+        const Run o = hooked(tag, h, [&](std::string &e){ return wrx(wp, sNone, {128, 128, 128}, srcN, nullptr, e); });
+        A->cuCtxSetCurrent(SX);
+        const bool right = !o.r && cpuReadsAs(wp, sNone, vNone);
+        const bool back = freeBack();
+        report((right || sizedError(o, "write")) && back, std::string("a write of 512^3, its first reservation let through, every later one refused: ")+
+               (right ? "right" : o.r ? "the sized error" : "WRONG")+(back ? "" : "; free memory NOT back"), o);
+    }
+    else if(name == "D2"){
+        HookSpec h;
+        h.nth = 2;
+        const Run o = hooked(tag, h, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, nullptr, e); });
+        A->cuCtxSetCurrent(SX);
+        const bool rightR = !o.r && holdsX(outN, vNone);
+        bool back = freeBack();
+        report((rightR || sizedError(o, "read")) && back, std::string("a read, each reservation's second allocation refused: ")+(rightR ? "right" : o.r ? "the sized error" : "WRONG")+
+               (back ? "" : "; free memory NOT back"), o);
+        const Run q = hooked(tag, h, [&](std::string &e){ return wrx(wp, sBig, {128, 128, 128}, src, nullptr, e); });
+        A->cuCtxSetCurrent(SX);
+        const bool rightW = !q.r && cpuReadsAs(wp, sBig, vBig);
+        back = freeBack();
+        report((rightW || sizedError(q, "write")) && back, std::string("a write, each reservation's second allocation refused: ")+(rightW ? "right" : q.r ? "the sized error" : "WRONG")+
+               (back ? "" : "; free memory NOT back"), q);
+    }
+    else if(name == "C1" || name == "C2" || name == "C3"){
+        // Another call coming and going in X at every try: X's count of calls under way raised before the call, lowered at
+        // each refusal, raised again at the second query after it (the query after the call's later frees), at most 30
+        // times (C3: 2); put back on every path
+        const bool write = name == "C2", one = name == "C3";
+        const int maxFlips = one ? 2 : 30;
+        setenv("CPPZARR_GPU_TIMEOUT", "3", 1);
+        Ctx &cx = context(A, SX);
+        struct Other {
+            Ctx &c;
+            bool up = false;
+            int flips = 0, since = 0;
+            void raise(){ if(!up){ c.inFlight++; up = true; } }
+            void lower(){ if(up){ c.inFlight--; up = false; } }
+            ~Other(){ lower(); }
+        } other{cx};
+        R.onEvent = [&](const int k){
+            if(k == 0){ other.since = 0; other.lower(); }
+            else if(++other.since == 2 && !other.up && other.flips < maxFlips){ other.flips++; other.raise(); }
+        };
+        other.raise();
+        // (C3: one 128^3 chunk, a part that cannot be cut, its first 3 reservations refused)
+        const std::vector<uint64_t> c128{128, 128, 128};
+        HookSpec h3;
+        h3.left = 3;
+        if(one) clearOut(outN, bNone);
+        const Run o = hooked(tag, one ? h3 : always, [&](std::string &e){
+            return write ? wrx(wp, sBig, {128, 128, 128}, src, nullptr, e) : rdx(pNone, one ? c128 : sNone, outN, nullptr, nullptr, e);
+        });
+        other.lower();
+        R.onEvent = nullptr;
+        unsetenv("CPPZARR_GPU_TIMEOUT");
+        A->cuCtxSetCurrent(SX);
+        long firstSeen = 0, rises = 0;
+        planCounts(o, planAt(write), firstSeen, rises);
+        if(one){
+            // (the chunk as the read gives it: the first 128^3 of the 512^3 array, F order)
+            std::vector<uint16_t> v1(128*128*128);
+            for(uint64_t z = 0; z < 128; z++) for(uint64_t y = 0; y < 128; y++) for(uint64_t x = 0; x < 128; x++)
+                v1[x+128*(y+128*z)] = vNone[x+512*(y+512*z)];
+            A->cuCtxSetCurrent(SX);
+            std::vector<uint16_t> h(v1.size());
+            const CUstream st = copyStream(SX);
+            const bool got = !A->cuMemcpyDtoHAsync(h.data(), outN, h.size()*2, st) && !A->cuStreamSynchronize(st);
+            const bool right1 = !o.r && got && h == v1;
+            const bool back = freeBack();
+            report(right1 && o.refused == 3 && other.flips == 2 && back, "a read of one 128^3 chunk (a part that cannot be cut), its first 3 reservations "
+                   "refused while another call comes and goes twice: "+std::string(right1 ? "right" : o.r ? "FAILED" : "WRONG")+
+                   " (its third try's part fits once the other has ended, its retry spent: it waits for its turn, alone, and is tried there)"+
+                   (back ? "" : "; free memory NOT back"), o);
+            std::error_code ec;
+            fs::remove_all(wp, ec);
+            fs::remove_all(ws, ec);
+            return failures ? 1 : 0;
+        }
+        const bool words = o.err.find("could not free its own kept GPU buffers while other GPU reads or writes were under way") != std::string::npos;
+        std::string e2;
+        const bool right = write ? writeRight(sBig, {128, 128, 128}, src, vBig, nullptr, e2) : readRight(pNone, sNone, outN, vNone, nullptr, e2);
+        const bool back = freeBack();
+        // (the read: its turn wait, the other call still under way, gives up after 3 s, and its error has the words on
+        // other calls; the write's ladder has no such retry, and it ends at once, alone, with the words on frees made)
+        // (the choreography ran: at least 3 changes; the read's first plan tried exactly 3 times, the write's first tight
+        // plan once, see planAt)
+        // (without nvCOMP the write goes through host memory, its slabs' table refused at each try: no plan to count)
+        const bool planOk = write ? (!nv || firstSeen == 1) : firstSeen == 3;
+        report(sizedError(o, write ? "write" : "read") && other.flips >= 3 && planOk && (write || words) && right && back,
+               std::string("a ")+(write ? "write" : "read")+" refused at every reservation while another call comes and goes ("+std::to_string(other.flips)+
+               " times, at least 3): "+(write && !nv ? std::string("through host memory (no nvCOMP), its plan not counted") :
+               "its first "+std::string(write ? "tight " : "")+"plan tried "+std::to_string(firstSeen)+" times ("+(write ? "1" : "3")+")")+", then the sized error"+
+               (write ? std::string() : words ? " with the words on other calls" : " (NOT with the words on other calls)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
+    }
+    else if(name == "B1" || name == "B2"){
+        // The held read: a small read on sB behind a kernel spinning 5 s; the hooked read (A1's) beside it waits for its turn
+        // with the gate up; a third small read then waits at the gate
+        if(name == "B2") setenv("CPPZARR_GPU_TIMEOUT", "0", 1);
+        static const char* spinPtx =
+            ".version 7.0\n.target sm_70\n.address_size 64\n"
+            ".visible .entry cz_refuse_spin(.param .u64 ns){\n"
+            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n"
+            " ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        CUmodule mod = nullptr;
+        CUfunction spin = nullptr;
+        CUstream sB = nullptr, s3 = nullptr;
+        ckd(A->cuCtxSetCurrent(SX), "cuCtxSetCurrent");
+        ckd(A->cuModuleLoadDataEx(&mod, spinPtx, 0, nullptr, nullptr), "cuModuleLoadDataEx");
+        ckd(A->cuModuleGetFunction(&spin, mod, "cz_refuse_spin"), "cuModuleGetFunction");
+        ckd(A->cuStreamCreate(&sB, 1), "cuStreamCreate");
+        ckd(A->cuStreamCreate(&s3, 1), "cuStreamCreate");
+        Ctx &cx = context(A, SX);
+        clearOut(outS, bSmall);
+        clearOut(outS2, bSmall);
+        const auto ts = std::chrono::steady_clock::now();
+        unsigned long long ns = 5000000000ull;
+        void* args[] = {&ns};
+        ckd(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, sB, args, nullptr), "cuLaunchKernel (spin)");
+        uint8_t rB = 1, rC = 1;
+        std::string eB, eC;
+        double heldEnd = -1, aEnd = -1, cStart = -1, cEnd = -1;
+        std::thread held([&](){ rB = rdx(pSmall, sSmall, outS, sB, nullptr, eB); heldEnd = since(ts); });
+        while(cx.inFlight.load() < 1 && since(ts) < 20) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool heldIn = cx.inFlight.load() >= 1;
+        Run o;
+        std::thread starved([&](){ o = hooked(tag, always, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, nullptr, e); }); aEnd = since(ts); });
+        const double t1 = since(ts);
+        while(cx.roomWanted.load() <= 0 && since(ts) < t1+20) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool up = cx.roomWanted.load() > 0;
+        const double upAt = since(ts);
+        std::thread third;
+        if(up) third = std::thread([&](){ cStart = since(ts); rC = rdx(pSmall, sSmall, outS2, s3, nullptr, eC); cEnd = since(ts); });
+        held.join();
+        starved.join();
+        if(third.joinable()) third.join();
+        A->cuCtxSetCurrent(SX);
+        A->cuStreamSynchronize(sB);
+        A->cuStreamSynchronize(s3);
+        const bool rightB = !rB && holdsX(outS, vSmall), rightC = up && !rC && holdsX(outS2, vSmall);
+        const bool afterB = aEnd >= heldEnd && aEnd-heldEnd <= 20;
+        const bool cOk = up && cEnd-cStart < 10 && cEnd+0.2 >= aEnd;
+        char t[400];
+        std::snprintf(t, sizeof t, "held read in at %s, ended %.2f s; gate up at %.2f s; hooked read ended %.2f s; the third %.2f to %.2f s",
+                      heldIn ? "yes" : "NO", heldEnd, upAt, aEnd, cStart, cEnd);
+        unsetenv("CPPZARR_GPU_TIMEOUT");
+        report(heldIn && up && sizedError(o, "read") && afterB && rightB && rightC && cOk,
+               std::string(name == "B2" ? "with CPPZARR_GPU_TIMEOUT=0, " : "")+"a read refused at every reservation beside a read held 5 s: the sized error after "
+               "the held read's end"+(afterB ? "" : " (NOT so)")+", the held read "+(rightB ? "right" : "WRONG: "+eB.substr(0, 80))+", the third read at the gate "+
+               (rightC ? "right" : "WRONG: "+eC.substr(0, 80))+(cOk ? ", back within 10 s of its start, after the hooked read's end" : " (NOT within 10 s or before the hooked read's end)")+
+               " ("+t+")", o);
+        (void)mod;
+    }
+    else if(name == "D1" || name == "D1m"){
+        // (fuzz, run by name only: each allocation refused with chance 0.3, a fixed seed)
+        const bool marked = name == "D1m";
+        if(marked) markCannotTell(A, context(A, SX));
+        srand48(marked ? 4321 : 1234);
+        HookSpec h;
+        h.chance = 0.3;
+        const int n = marked ? 30 : 200;
+        int rightN = 0, failedN = 0, bad = 0, slow = 0, insane = 0;
+        double worst = 0;
+        long refusedAll = 0;
+        std::string firstBad;
+        for(int i = 0; i < n; i++){
+            const bool write = i % 2 == 1;
+            const bool lentNone = i % 3 == 2;
+            const bool big = (i/2) % 2 == 0;
+            if(!marked) gpuReleaseBuffers();
+            GpuZarrScratch* sc = lentNone ? &lend0 : nullptr;
+            if(!write) clearOut(big ? outN : out, big ? bNone : bBig);
+            const Run o = hooked(tag, h, [&](std::string &e){
+                return write ? (big ? wrx(wp, sNone, {128, 128, 128}, srcN, sc, e) : wrx(wp, sBig, {128, 128, 128}, src, sc, e))
+                             : (big ? rdx(pNone, sNone, outN, nullptr, sc, e) : rdx(pZstd, sBig, out, nullptr, sc, e));
+            });
+            A->cuCtxSetCurrent(SX);
+            worst = std::max(worst, o.secs);
+            refusedAll += o.refused;
+            if(o.secs > 20) slow++;
+            std::string why;
+            if(!sane(why)){ insane++; if(firstBad.empty()) firstBad = "call "+std::to_string(i)+" not sane: "+why; }
+            if(!o.r){
+                const bool right = write ? (big ? cpuReadsAs(wp, sNone, vNone) : cpuReadsAs(wp, sBig, vBig)) : (big ? holdsX(outN, vNone) : holdsX(out, vBig));
+                if(right) rightN++;
+                else{ bad++; if(firstBad.empty()) firstBad = "call "+std::to_string(i)+" wrong values"; }
+            }
+            else if(o.err.rfind("GPU: ", 0) == 0 && o.err.find("its work may still") == std::string::npos) failedN++;
+            else{ bad++; if(firstBad.empty()) firstBad = "call "+std::to_string(i)+": "+o.err.substr(0, 200); }
+        }
+        char t[300];
+        std::snprintf(t, sizeof t, "%d calls: %d right, %d a GPU error, %d wrong, %d over 20 s (slowest %.2f s), %d not sane; %ld refusals",
+                      n, rightN, failedN, bad, slow, worst, insane, refusedAll);
+        check(!bad && !slow && !insane, tag+(marked ? ": X marked, " : ": ")+"fuzz, each allocation refused with chance 0.3: "+t+(firstBad.empty() ? "" : "; "+firstBad));
+    }
+    else{ std::printf("FAIL  no refusal case %s\n", name.c_str()); return 1; }
+    (void)outS2; (void)srcN; (void)srcOne;
+    std::error_code ec;
+    fs::remove_all(wp, ec);
+    fs::remove_all(ws, ec);
+    return failures ? 1 : 0;
+}
+std::vector<std::string> refuseNames(){
+    return {"A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A8k", "A9", "W1", "W2", "W3", "W4", "W5", "W5k", "W6", "W6m", "W7", "W8",
+            "B1", "B2", "C1", "C2", "C3", "D2"};
+}
+// Each refusal case in a process of its own, 300 s at most: their lines, counted
+void refuseCases(const std::string &dir, const std::vector<std::string> &names){
+    if(!fs::exists(startPath(dir, "none")+"/.zarray") && !makeStartArrays(dir)){ check(false, "the refusal cases' arrays could not be written"); return; }
+    char self[4096] = {0};
+    const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
+    if(n <= 0){ check(false, "the refusal cases: no /proc/self/exe"); return; }
+    for(const std::string &name : names){
+        const std::string cmd = "timeout 300 '"+std::string(self)+"' --refuse "+name+" '"+dir+"' 2>/dev/null";
+        FILE* p = popen(cmd.c_str(), "r");
+        if(!p){ check(false, "could not start refusal case "+name); continue; }
+        char line[8192];
+        int seen = 0;
+        while(std::fgets(line, sizeof line, p)){
+            std::fputs(line, stdout);
+            if(!std::strncmp(line, "ok  ", 4)){ total++; seen++; }
+            else if(!std::strncmp(line, "FAIL", 4)){ total++; failures++; seen++; }
+        }
+        const int rc = pclose(p);
+        std::fflush(stdout);
+        if(!seen || (rc && WEXITSTATUS(rc) != 1)) check(false, "refusal case "+name+" ended with "+std::to_string(WEXITSTATUS(rc)));
+    }
+}
+}  // namespace

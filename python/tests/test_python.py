@@ -2046,7 +2046,8 @@ def test_lend_line(tmp, libs=None):
     after its library call) keeps its block, and a read's outs and a write's data are kept then; a call whose give()
     raises still leaves the line, so that the next call does not wait for its limit; who lends to memory known only by its interface (no
     lender: none, and torch and cupy not imported; the GPU's lenders, the last first); a small call decided by one lookup,
-    and memory no allocator could lend to decided inline;
+    and memory no allocator could lend to decided inline; a binding that fails the same way every time (the sized error,
+    the give-back words, the setup's, a block refused) ends in a few library calls;
     16 threads x 200 calls of random sizes and holds all end, the line empty after, and gc.collect() finds nothing."""
     code = r"""
 import gc, json, os, sys, threading, time, random
@@ -2804,6 +2805,60 @@ def w6():
             'unreachable': unreachable6, 'ok': alive6 == 0 and not errs6 and not t6.queue and not t6.flying and
             used == {'torch': 0, 'cupy': 0} and unreachable6 == 0}
 g_check('W6 16 threads x 50 calls with give-backs', w6)
+# P1-P4 (the refusal audit prompted by the sibling library cpp-tiff's unbounded retry): a binding that fails the same way
+# every time ends in a few library calls. P1 the sized error alone: the call and the run once more, the error raised with
+# the wrapper's note. P2 the sized error with the give-back words (a write): at most 9 calls. P3 the setup's words: at most
+# 9. P4 a lent block the library refuses ("(GpuZarrScratch)"): the call and once more lending nothing (mode -1)
+def p_seq(err, kind='r', limit=2.0):
+    asks.clear()
+    t0 = time.monotonic()
+    m, e = run_seq([err], T(), kind)
+    return m, e, time.monotonic() - t0
+def p1():
+    m, e, s = p_seq('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x')
+    return {'modes': m, 'error': e[:120], 'secs': round(s, 3),
+            'ok': len(m) == 2 and e.startswith('_LibraryError: GPU: Not enough GPU memory') and 'ran it once more in its turn' in e and s < 2}
+g_check('P1 the sized error every time: 2 library calls', p1)
+def p2():
+    m, e, s = p_seq(SIZED + WORDS.format('lz4 compressor'), 'w')
+    return {'modes': m, 'error': e[:80], 'secs': round(s, 3), 'ok': 2 <= len(m) <= 9 and e.startswith('_LibraryError: GPU: Not enough') and s < 2}
+g_check('P2 the give-back words every time: at most 9 library calls', p2)
+def p3():
+    m, e, s = p_seq(SETUPERR + SETUP)
+    return {'modes': m, 'error': e[:80], 'secs': round(s, 3), 'ok': 2 <= len(m) <= 9 and e.startswith('_LibraryError: GPU: Not enough') and s < 5}
+g_check('P3 the setup words every time: at most 9 library calls', p3)
+def p4():
+    # (a size class of its own, whose need is learnt by a call that worked: the next call is lent a block)
+    reset(10 * NEED)
+    seen = []
+    def call4(mode, ptr, nbytes, holder=None):
+        seen.append((mode, nbytes >> 20))
+        r = ('GPU: the memory lent to this read is not device memory of its CUDA context (GpuZarrScratch): x', 300 * MiB, 0)
+        if holder is not None:
+            holder.append(None)
+            holder.append(False)
+            holder.append(r)
+        return r
+    def prime4(mode, ptr, nbytes, holder=None):
+        r = ('', 300 * MiB, 0)
+        if holder is not None:
+            holder.append(None)
+            holder.append(False)
+            holder.append(r)
+        return r
+    # (its need learnt first, as a call of that size class that worked would have: the next one is lent a block)
+    wr._lent_call(prime4, T(), 'r', 900 * MiB, 0)
+    t0 = time.monotonic()
+    try:
+        wr._lent_call(call4, T(), 'r', 900 * MiB, 0)
+        e = ''
+    except Exception as x:
+        e = f'{type(x).__name__}: {x}'[:200]
+    s = time.monotonic() - t0
+    wr._lend_unlendable.clear()
+    return {'calls': seen, 'error': e[:80], 'secs': round(s, 3),
+            'ok': len(seen) == 2 and seen[0][0] >= 0 and seen[0][1] > 0 and seen[1] == (-1, 0) and e.startswith('_LibraryError') and s < 2}
+g_check('P4 a lent block refused every time: once more lending nothing', p4)
 if _total0 is not None:
     wr._lend_total = _total0
 else:

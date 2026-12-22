@@ -71,6 +71,8 @@
 //   M3 X marked: 6 reads of rising size (12 to 32 MiB decoded): the buffers the slots outgrew, kept in X's list, come to
 //      no more than the slots' bytes at the end (the grows doubling, see growDeviceLater)
 // M1 to M3 also run without nvCOMP (not strict). The mark lasts until X is destroyed: each case's process ends instead
+// Then the refusal cases (tests/gpurefuse.h, each a process of its own: gpuLostTest --refuse <case> <dir>): cuMemAlloc
+// refused on the calling thread while cuMemGetInfo reports room, and every read, write and slab ladder bounded
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -947,6 +949,8 @@ void startCases(const std::string &dir){
 }
 }  // namespace
 
+#include "gpurefuse.h"
+
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[argc-1] : ".";
     std::string why;
@@ -956,6 +960,24 @@ int main(int argc, char** argv){
         const int rc = startCase(argv[2], !std::strcmp(argv[3], "1"), argv[4]);
         std::fflush(stdout);
         _exit(rc);
+    }
+    // (gpuLostTest --refuse <case> <dir>: one refusal case, see tests/gpurefuse.h; --refuses [<case> ...] <dir>: those
+    // cases, or every one but D1, each in a process of its own)
+    if(argc >= 4 && !std::strcmp(argv[1], "--refuse")){
+        A = api(&why);
+        const int rc = refuseCase(argv[2], argv[3]);
+        std::fflush(stdout);
+        _exit(rc);
+    }
+    if(argc >= 3 && !std::strcmp(argv[1], "--refuses")){
+        A = api(&why);
+        fs::create_directories(dir);
+        std::vector<std::string> names(argv+2, argv+argc-1);
+        if(names.empty()) names = refuseNames();
+        refuseCases(dir, names);
+        std::printf("%d of %d lost-work checks passed\n", total-failures, total);
+        std::fflush(stdout);
+        _exit(failures ? 1 : 0);
     }
     // (gpuLostTest --starts <dir>: the start cases alone)
     const bool onlyStart = argc >= 3 && !std::strcmp(argv[1], "--starts");
@@ -1191,6 +1213,7 @@ int main(int argc, char** argv){
     std::error_code ec;
     for(const char* n : {"/gl_64.zarr", "/gl_128.zarr", "/gl_w.zarr", "/gl_wp.zarr", "/gl_wq.zarr"}) fs::remove_all(dir+n, ec);
     (void)oP4;
+    refuseCases(dir, refuseNames());
     startCases(dir);
     std::printf("%d of %d lost-work checks passed\n", total-failures, total);
     std::fflush(stdout);

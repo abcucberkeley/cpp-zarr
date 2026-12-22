@@ -739,7 +739,8 @@ if(CPPZARR_BUILD_TESTS)
     target_link_libraries(gpuLendTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
     add_test(NAME gpulend COMMAND gpuLendTest ${CMAKE_CURRENT_BINARY_DIR})
     # Work set aside after a timeout holds up its own CUDA context only: reads and writes in a second context of the GPU
-    # and on a second GPU beside it (tests/gpulosttest.cpp; Linux, skipped without an NVIDIA GPU and driver)
+    # and on a second GPU beside it; and GPU allocations refused while the free figure says yes end in bounded tries
+    # (tests/gpulosttest.cpp, tests/gpurefuse.h; Linux, skipped without an NVIDIA GPU and driver)
     if(UNIX AND NOT APPLE)
         add_executable(gpuLostTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpulosttest.cpp)
         set_target_properties(gpuLostTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

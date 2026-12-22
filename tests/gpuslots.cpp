@@ -83,6 +83,16 @@
 //      (cuThreadExchangeStreamCaptureMode, relaxed), before cuDeviceGet and every other, and its last sets it back
 //   D10 (not Windows) in a child made by fork() while the parent has work set aside: 0 for the device, and for -1 (the
 //      counts alone)
+// And an allocation refused while the free figure says yes (CUDA_ERROR_OUT_OF_MEMORY with 1 GiB reported free: the
+// building blocks of the GPU calls' ladders, whose bounds tests/gpurefuse.h checks on a GPU):
+//   U1 reserveDevice, not tight, buffers of 4, 8 and 2 MiB, the second allocation refused: NoGpuMemory of 8 MiB with 1
+//      GiB free (need below free), no extra, not setup; the first buffer made, the second null with size 0, the third
+//      untouched, nothing let go
+//   U2 the same tight and alone, the first allocation refused: freed (the frees made now) with no cuMemFree, as nothing
+//      was there to free; the first buffer kept; no allocation left behind
+//   U3 U2 200 times: the live allocations, the call's lists and the context's unchanged from round to round
+//   U4 U2 beside another call (under way 2), the second buffer an old 1 MiB one: not freed; the old buffer in the
+//      context's list once, also after 200 rounds
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1231,6 +1241,86 @@ int main(){
             // D6
             check(d6.empty(), "D6 the count of set-aside slots matched the contexts' after every step:"+(d6.empty() ? std::string(" yes") : d6));
         }
+    }
+    // U1-U4: what the bounds of the GPU calls' ladders rest on, an allocation refused while the free figure says yes
+    {
+        static int refuseAt = 0, allocsNow = 0;
+        static std::set<CUdeviceptr> live;
+        static int frees = 0;
+        static Api t4{};
+        t4.cuGetErrorString = +[](CUresult, const char** s4) -> CUresult { *s4 = "a stand-in error"; return 0; };
+        t4.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)1 << 30; *tot = (size_t)80 << 30; return 0; };
+        t4.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult {
+            if(++allocsNow == refuseAt) return (CUresult)2;
+            *p = nextPtr;
+            nextPtr += 0x1000;
+            live.insert(*p);
+            return 0;
+        };
+        t4.cuMemFree = +[](CUdeviceptr p) -> CUresult { frees++; live.erase(p); return 0; };
+        t4.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        const size_t mb = (size_t)1 << 20;
+        CUdeviceptr q[3] = {0, 0, 0};
+        size_t h[3] = {0, 0, 0};
+        CUdeviceptr* const pp[3] = {&q[0], &q[1], &q[2]};
+        size_t* const hh[3] = {&h[0], &h[1], &h[2]};
+        const size_t need[3] = {4*mb, 8*mb, 2*mb};
+        std::vector<uint64_t> dev, host;
+        bool freedU = false;
+        Ctx c;
+        struct Got { bool threw = false; uint64_t need = 0, freeB = 0, extra = 0; bool setup = false; };
+        auto reserve = [&](const bool tight, const int at){
+            Got g;
+            allocsNow = 0;
+            refuseAt = at;
+            try{ reserveDevice(&t4, c, pp, hh, need, 3, tight, dev, host, freedU); }
+            catch(const NoGpuMemory &e){ g = {true, e.need, e.freeB, e.extra, e.setup}; }
+            refuseAt = 0;
+            return g;
+        };
+        // U1
+        const Got g1 = reserve(false, 2);
+        const bool ok1 = g1.threw && g1.need == 8*mb && g1.freeB == ((size_t)1 << 30) && !g1.extra && !g1.setup && q[0] && h[0] == 4*mb &&
+                         !q[1] && !h[1] && !q[2] && !h[2] && dev.empty() && live.size() == 1;
+        check(ok1, "U1 reserveDevice, its second allocation refused with 1 GiB reported free: NoGpuMemory of "+std::to_string(g1.need >> 20)+" MiB, "+
+              std::to_string(g1.freeB >> 20)+" MiB free (need below free), extra "+std::to_string(g1.extra)+", setup "+std::to_string(g1.setup)+
+              "; the first buffer made ("+std::to_string(h[0] >> 20)+" MiB), the second null ("+std::to_string(h[1])+"), the third untouched, nothing let go");
+        // U2, U3: tight and alone, its first allocation refused, 200 times
+        const CUdeviceptr first = q[0];
+        bool ok2 = true, ok3 = true;
+        int frees0 = frees;
+        for(int i = 0; i < 200; i++){
+            const Got g = reserve(true, 1);
+            const bool once = g.threw && freedU && frees == frees0 && q[0] == first && h[0] == 4*mb && !q[1] && !h[1] && live.size() == 1 &&
+                              dev.empty() && host.empty() && c.laterDev.empty() && c.laterHost.empty();
+            if(!i) ok2 = once;
+            else ok3 = ok3 && once;
+        }
+        check(ok2, "U2 the same tight and alone, its first allocation refused: frees made now (freed "+std::to_string(freedU)+") with no cuMemFree ("+
+              std::to_string(frees-frees0)+"), the first buffer kept, no allocation left behind ("+std::to_string(live.size())+" live)");
+        check(ok3, "U3 U2 200 times: the live allocations ("+std::to_string(live.size())+"), the call's and the context's lists unchanged");
+        // U4: beside another call (under way 2), the second buffer an old 1 MiB one
+        {
+            CUdeviceptr old = 0;
+            t4.cuMemAlloc(&old, mb);
+            q[1] = old;
+            h[1] = mb;
+            c.inFlight = 2;
+            bool ok4 = true, freedOnce = false;
+            for(int i = 0; i < 200; i++){
+                const Got g = reserve(true, 1);
+                size_t inList = 0;
+                for(const uint64_t d : c.laterDev) inList += d == (uint64_t)old;
+                ok4 = ok4 && g.threw && !freedU && inList == 1 && c.laterDev.size() == 1 && !q[1] && dev.empty();
+                freedOnce = freedOnce || freedU;
+            }
+            c.inFlight = 0;
+            check(ok4 && !freedOnce, "U4 U2 beside another call, the second buffer an old 1 MiB one: frees not made, the old buffer in the "
+                  "context's list once, also after 200 rounds ("+std::to_string(c.laterDev.size())+" in the list)");
+            std::vector<uint64_t> d2, h2;
+            freeOrKeep(&t4, c, d2, h2);
+        }
+        for(CUdeviceptr* p : pp) if(*p){ t4.cuMemFree(*p); *p = 0; }
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;
