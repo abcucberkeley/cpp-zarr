@@ -15,6 +15,9 @@
 //   names     temporary names are random (a letter a-z, then 4 characters of 0-9 and a-z, about 25.4 bits: of
 //             20000, at most 20 repeat one made before, where some 4.6 are expected by chance) and leave the
 //             caller's rand() alone
+//   threads   the threads blosc compresses a chunk with (in writes of fewer chunks than threads) leave no handle
+//             open: the process's handles before and after 200 writes of one chunk with 4 threads, for each of
+//             blosc's compressors (c-blosc 1.21.6 never closed them, one a thread and chunk: src/bloscwin32.c)
 //   children  for some seconds (CPPZARR_WINTEST_SECONDS, default 12), threads write and read small arrays
 //             (v2 chunk files, v3 shards, metadata, sparse writes that remove chunk files) while a thread
 //             starts a child every 20 ms: no child inherited a file of the test's folder, no call failed,
@@ -203,6 +206,54 @@ int main(int argc, char** argv){
         generateUUID();
         const int b = rand();
         check(a == b, "a temporary name leaves the caller's rand() as it was");
+    }
+
+    // ---- threads
+    {
+        // (one chunk of 4 MiB: several blocks with every compressor)
+        const V whole = {128, 128, 128};
+        const int threads = 4, writes = 200, threadsWere = omp_get_max_threads();
+        omp_set_num_threads(threads);
+        std::vector<uint16_t> d(128*128*128), got(d.size());
+        for(size_t i = 0; i < d.size(); i++) d[i] = (uint16_t)(100+i/7%1021+i*2654435761u%8);
+        auto handles = []{
+            DWORD count = 0;
+            return GetProcessHandleCount(GetCurrentProcess(), &count) ? (long)count : -1L;
+        };
+        const std::string path = dir+"/threads.zarr";
+        for(const char* cname : {"lz4", "zstd", "zlib", "blosclz", "lz4hc"}){
+            std::string failure;
+            long before = -1, after = -1;
+            try{
+                std::filesystem::remove_all(std::filesystem::u8path(path), ec);
+                {
+                    zarr Z;
+                    Z.set_fileName(path);
+                    Z.set_cname(cname); Z.set_clevel(1); Z.set_order("F"); Z.set_dtype("<u2"); Z.set_shape(whole); Z.set_chunks(whole);
+                    Z.write_zarray();
+                }
+                // (the first writes start OpenMP's threads, which stay)
+                for(int i = -5; i < writes && failure.empty(); i++){
+                    if(i == 0) before = handles();
+                    zarr Z(path);
+                    Z.set_chunkInfo(zeros, whole);
+                    if(parallelWriteZarr(Z, d.data(), zeros, whole, whole, 16, true, false, false)) failure = "write: "+Z.get_errString();
+                }
+                after = handles();
+                zarr Z(path);
+                Z.set_chunkInfo(zeros, whole);
+                if(failure.empty() && parallelReadZarr(Z, got.data(), zeros, whole, whole, 16, true, false, false)) failure = "read: "+Z.get_errString();
+                if(failure.empty() && got != d) failure = "read: other values";
+            }
+            catch(const std::string &e){ failure = e; }
+            catch(const std::exception &e){ failure = e.what(); }
+            if(!failure.empty()) std::printf("    %s\n", failure.c_str());
+            // (left open they would be 4 a write, 800; the runtime or the system may open a few of its own)
+            check(failure.empty() && before > 0 && after > 0 && after-before < writes/4,
+                  std::string("blosc's threads leave no handle open (")+cname+": "+std::to_string(before)+" handles before "+
+                  std::to_string(writes)+" writes of one chunk with "+std::to_string(threads)+" threads, "+std::to_string(after)+" after)");
+        }
+        omp_set_num_threads(threadsWere);
     }
 
     // ---- children

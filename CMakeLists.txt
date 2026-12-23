@@ -522,7 +522,15 @@ message(STATUS "zlib-ng ${CPPZARR_ZLIBNG_VERSION} (zlibngstaticCPPZARR, from c-b
 # runtime too: its threads, condition variables and thread-safe statics then went to blosc's, which
 # do not know winpthreads' types, and the first static with a run-time initializer crashed every
 # read. Renamed, blosc keeps its own and the runtime gets winpthreads'.
+# And their join leaves the thread's handle open: blosc.c is compiled through src/bloscwin32.c, whose joins close it.
 if(WIN32)
+    get_target_property(cppzarrBloscSources blosc_static SOURCES)
+    list(FIND cppzarrBloscSources blosc.c cppzarrBloscAt)
+    if(cppzarrBloscAt LESS 0)
+        message(FATAL_ERROR "blosc_static does not compile blosc.c by that name: ${cppzarrBloscSources}")
+    endif()
+    list(REMOVE_AT cppzarrBloscSources ${cppzarrBloscAt})
+    set_property(TARGET blosc_static PROPERTY SOURCES ${cppzarrBloscSources} "${CMAKE_CURRENT_SOURCE_DIR}/src/bloscwin32.c")
     target_compile_definitions(blosc_static PRIVATE
         pthread_create=blosc_win32_pthread_create
         pthread_cond_init=blosc_win32_pthread_cond_init
@@ -792,8 +800,8 @@ if(CPPZARR_BUILD_TESTS)
             add_test(NAME nvcomp_${m} COMMAND nvcompLoadTest ${m} $<TARGET_FILE:fakeNvcomp> ${CMAKE_CURRENT_BINARY_DIR})
         endforeach()
     endif()
-    # Windows: the library's files are not inherited by child processes, and moves and removes wait for
-    # another program's handle (tests/winhandles.cpp)
+    # Windows: the library's files are not inherited by child processes, moves and removes wait for
+    # another program's handle, and blosc's threads leave no handle open (tests/winhandles.cpp)
     if(WIN32)
         add_executable(winHandlesTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/winhandles.cpp)
         set_target_properties(winHandlesTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
