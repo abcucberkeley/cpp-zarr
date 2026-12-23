@@ -2512,8 +2512,9 @@ class _TwoGpus:
             c._obj.value = w.context or None
             return 0
         def context_device(d):
-            d._obj.value = w.device()
-            return 0
+            # (an error without a context)
+            d._obj.value = w.device() if w.context else -7
+            return 0 if w.context else 201
         self.driver = NS(cuDevicePrimaryCtxGetState=state, cuDevicePrimaryCtxRetain=retain, cuCtxGetCurrent=get, cuCtxGetDevice=context_device,
                          cuDevicePrimaryCtxRelease_v2=lambda d: w.kept.remove(d) or 0, cuCtxSetCurrent=lambda c: w.set_context(c.value or 0) or 0)
         def pointer(c, what, p):
@@ -2529,6 +2530,10 @@ class _TwoGpus:
         self.belongs = {}
         def stream_context(h, c):
             w.ask('the context of a stream')
+            if (h.value or 0) < 3:
+                # (a default stream: the context current on the thread)
+                c._obj.value = w.context or None
+                return 0 if w.context else 201
             c._obj.value = self.belongs.get(h.value, 0)
             return 0 if h.value in self.belongs else 400
         self.driver.cuStreamGetCtx = stream_context
@@ -2881,9 +2886,37 @@ def test_cupy_context(every=None):
                 wrong.append(('data of no context known', m, w.asked))
             w.lies[ptr] = there
             for there, now in ((1, 1), (1, 0), (2, 1), (2, OWN), (2, 0), (0, 1), (0, 0)):
+                # (its library's current stream is of that context too, or of one of the program's own, in which that context's copy can't use it:
+                # by the driver as well, after that stream's work. A thread without a context may get the primary one, as by the copy that follows)
+                primary = there or 1
+                h = (70 if m == 'cupy' else 80) + primary - 1
+                for of in (primary, OWN):
+                    w.begin(now)
+                    a0, ptr = w.array(m, primary - 1, there), z.__array_interface__['data'][0]
+                    a0.__cuda_array_interface__, a0.data_ptr, w.lies[ptr], w.belongs[h] = {'data': (ptr, False)}, lambda: ptr, there, of
+                    got = wr._host_copy(a0, None, (ptr, '<i4', z.shape, tuple(s // 4 for s in z.strides)))
+                    del w.belongs[h]
+                    asked = [(x[0], x[2]) + x[4:] for x in w.asked if x[0] not in ('capturing', 'recorded', 'the context of a stream')]
+                    if (not (got is None and not asked if of == primary else np.array_equal(got, z) and asked == [('done', primary, 0), ('done', OWN, h), ('to the host', primary)]) or
+                            w.kept or w.context != now and (now or w.context != primary)):
+                        wrong.append(('data in the primary context', m, there, now, of, w.asked, w.state()))
+            # (with a default stream current as ever, copied on the GPU, also from a thread on the other GPU)
+            for h, now in ((h, now) for h in (0, 2) for now in (1, 2, 0)):
                 w.begin(now)
-                if wr._host_copy(w.array(m, max(there - 1, 0), there), None, (0, '<u2', (4,), (-1,))) is not None or w.asked or w.kept or w.context != now:
-                    wrong.append(('data in the primary context', m, there, now, w.asked, w.state()))
+                w.cupy_streams[0], w.torch_streams[0] = w.Stream(h), w.TorchStream(h, 0)
+                a0, w.lies[ptr] = w.array(m, 0, 1), 1
+                a0.__cuda_array_interface__, a0.data_ptr = {'data': (ptr, False)}, lambda: ptr
+                if wr._host_copy(a0, None, (ptr, '<i4', z.shape, tuple(s // 4 for s in z.strides))) is not None:
+                    wrong.append(('a default stream current', m, h, now, w.asked))
+            # (the current stream is the one on the array's device, whichever is current)
+            for d, now in ((d, now) for d in (0, 1) for now in (0, 1, 2, OWN)):
+                w.begin(now)
+                if wr._current_stream(w.array(m, d, d + 1)) is not (w.cupy_streams if m == 'cupy' else w.torch_streams)[d]:
+                    wrong.append(('the current stream', m, d, now))
+            real, wr._lend_driver = wr._lend_driver, lambda: None
+            if wr._driver_device() != -1:
+                wrong.append(('no driver', wr._driver_device()))
+            wr._lend_driver = real
             # (a stream that is being captured is not waited for, and an error of the driver is one)
             for what, value in (('capturing', 1), ('recorded', 400), ('done', 906), ('to the host', 1)):
                 w.begin(OWN)

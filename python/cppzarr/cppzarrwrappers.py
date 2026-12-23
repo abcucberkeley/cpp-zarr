@@ -370,7 +370,8 @@ def _current_stream(a):
     module = type(a).__module__.split('.')[0]
     if module == 'torch':
         import torch
-        return torch.cuda.current_stream(a.device)
+        # (by the device's number: PyTorch takes 8 us to make one of the device)
+        return torch.cuda.current_stream(a.device.index)
     if module == 'cupy':
         import cupy
         return _on_cupy(cupy, a.device.id, cupy.cuda.get_current_stream, a)
@@ -667,10 +668,11 @@ def _primary_context(device):
 
 
 def _host_copy(a, stream, cd):
-    # GPU data a that a write must copy first (cd: _cuda_data(a)), as NumPy data, where a CUDA context other than the GPU's primary one
-    # is a's or the thread's; None elsewhere. CuPy and PyTorch keep kernels and blocks of memory per device, of whichever context they
-    # were first used in, and fail, or give the program memory of the wrong one, in the other. So by the driver alone: the work on the
-    # default stream of a's context, on its library's current one (or the one its interface names) and on the write's stream waited for, then a's bytes copied
+    # GPU data a that a write must copy first (cd: _cuda_data(a)), as NumPy data, where a CUDA context other than the GPU's primary one is
+    # a's, the thread's or that of the stream current for a's library; None elsewhere. CuPy and PyTorch keep kernels and blocks of memory
+    # per device, of whichever context they were first used in, and fail, or give the program memory of the wrong one, in the other. So by
+    # the driver alone: the work on the default stream of a's context, on its library's current one (or the one its interface names) and on
+    # the write's stream waited for, then a's bytes copied
     import ctypes
     if 0 in cd[2]:
         return None
@@ -678,9 +680,11 @@ def _host_copy(a, stream, cd):
     primary = _primary_context(device)
     # (the driver names none for memory that PyTorch maps itself, its expandable segments: that is the primary one's)
     context = _lend_context_of(a) or primary
+    driver, (ptr, typestr, shape, strides), of = _lend_driver(), cd, ctypes.c_void_p()
     if context == primary and (now == primary or on != device):
-        return None
-    driver, (ptr, typestr, shape, strides) = _lend_driver(), cd
+        h = _stream_handle(_stream_of(a, 'the data'))
+        if h < 3 or driver is None or driver.cuStreamGetCtx(ctypes.c_void_p(h), ctypes.byref(of)) or of.value == primary:
+            return None
     if typestr == 'bfloat16' and _module('ml_dtypes') is None:
         # (NumPy cannot hold it: PyTorch's way, as through 1.9.0)
         return None
@@ -827,11 +831,12 @@ def _on_torch(torch, device, f, stream=None):
     # On a thread without a context through the driver, by which PyTorch goes while it has noted nothing: its functions would leave the
     # thread on the other GPU. f() alone where the device is current
     there = getattr(device, 'index', device)
-    here, (context, on) = torch.cuda.current_device(), _driver_context()
+    here, on = torch.cuda.current_device(), _driver_device()
     if there is None:
         there = here
     if stream is None and there == here == on:
         return f()
+    context = _driver_context()[0]
     enter = getattr(torch.cuda, '_exchange_device', None) or torch.cuda.set_device
     leave = getattr(torch.cuda, '_maybe_exchange_device', None) or enter
     before, held, done = None, [], False
@@ -862,6 +867,13 @@ def _on_torch(torch, device, f, stream=None):
             back()
     finally:
         back()
+
+
+def _driver_device():
+    # The device of the CUDA context current on this thread; -1 for none, or where it cannot be asked
+    import ctypes
+    driver, device = _lend_driver(), ctypes.c_int(-1)
+    return -1 if driver is None or driver.cuCtxGetDevice(ctypes.byref(device)) else device.value
 
 
 def _driver_context():
