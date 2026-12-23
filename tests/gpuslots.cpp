@@ -137,8 +137,8 @@
 //   L10 mayWait: a call with its turn that asks at chunks 5, 7, 5, 7, 5, 7 (a call that goes back and forth, which no real
 //      one does) may wait at the first 5 and the first 7, then never; without its turn once; at 5, 5, then turned to the
 //      CPU there, 5, 5: once before and once after
-//   L11 one call's waits share one limit, 0.6 s: the first had after 0.4 s, the second, for a call that does not end, gives
-//      up 0.2 s later; with no time left and no other call under way a wait still succeeds; the same with a wait for the
+//   L11 one call's waits share one limit, 0.6 s: the first had after 0.2 s, the second, for a call that does not end, gives
+//      up 0.4 s later; with no time left and no other call under way a wait still succeeds; the same with a wait for the
 //      growth lock between two for the turn; and with the limit 0 the lock's wait ends after its default, the turn's does not
 // And the threads GPU reads read their files with (Pool), of a pool with few set to 7, a run of 128 items for 128 threads:
 //   P1 the pool's first run has more than the few; after 512 items that did not wait (Linux) two runs at once have at most 7
@@ -155,6 +155,7 @@
 //      thread while one waits of the 8 that are; a run with few threads looks at every item
 //   P6 the item looked at is another one from run to run, each once in 16 runs, so that no grid of chunks can hide those that
 //      wait: where all but every 8th do, as with a box that overlaps the one before by a chunk, every run keeps every thread
+//   P7 a run that reads no files gets the threads it asked for beside one that keeps the few busy
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1584,16 +1585,19 @@ int main(){
                 two.enter(ck);
                 std::vector<uint64_t> d1{0xC9C9}, h1{0xCACA}, d2{0xCBCB}, h2;
                 auto busyThen = [&](const std::function<bool()> &f, bool &res, bool &waited){
-                    std::atomic<bool> holding{false};
+                    // (by the order, not the time taken, which a busy CPU changes: whether the lock was let go before f was through)
+                    std::atomic<bool> holding{false}, begun{false}, letGo{false};
                     std::thread th([&]{
                         std::lock_guard<std::mutex> g(ck.m);
                         holding = true;
+                        while(!begun.load()) std::this_thread::yield();
                         std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        letGo = true;
                     });
                     while(!holding.load()) std::this_thread::yield();
-                    const auto t0 = std::chrono::steady_clock::now();
+                    begun = true;
                     res = f();
-                    waited = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > 0.1;
+                    waited = letGo.load();
                     th.join();
                 };
                 bool r1 = true, w1 = false, r2 = false, w2 = false;
@@ -1703,18 +1707,22 @@ int main(){
         Ctx c;
         CtxCall self;
         self.enter(c);
-        auto secondsOf = [](const std::function<void()> &f){
+        auto secondsSince = [](const std::chrono::steady_clock::time_point t0){ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
+        auto secondsOf = [&](const std::function<void()> &f){
             const auto t0 = std::chrono::steady_clock::now();
             f();
-            return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+            return secondsSince(t0);
         };
         bool r1 = false, r2 = true, r3 = false;
         double s1 = 0, s2 = 0, s3 = 0, sum = 0;
         {
             RoomTurn t(a);
             c.inFlight++;
-            std::thread ends([&](){ std::this_thread::sleep_for(std::chrono::milliseconds(400)); c.inFlight--; });
-            s1 = secondsOf([&](){ r1 = t.wait(c, 0.6); });
+            // (the clock started before the thread that ends the wait: on a busy CPU the wait may begin after it)
+            const auto t0 = std::chrono::steady_clock::now();
+            std::thread ends([&](){ std::this_thread::sleep_for(std::chrono::milliseconds(200)); c.inFlight--; });
+            r1 = t.wait(c, 0.6);
+            s1 = secondsSince(t0);
             ends.join();
             c.inFlight++;
             s2 = secondsOf([&](){ r2 = t.wait(c, 0.6); });
@@ -1723,11 +1731,11 @@ int main(){
             s3 = secondsOf([&](){ r3 = t.wait(c, 0.6); });
         }
         const bool clear = c.waiting.load() == 0 && c.roomWanted.load() == 0 && c.turnWaits.load() == 3;
-        check(r1 && s1 > 0.35 && s1 < 0.5 && !r2 && s2 > 0.1 && s2 < 0.3 && sum > 0.55 && sum < 0.7 && r3 && s3 < 0.1 && clear,
+        check(r1 && s1 > 0.15 && !r2 && s1+s2 > 0.55 && s1+s2 < 0.7 && sum > 0.55 && sum < 0.7 && r3 && s3 < 0.1 && clear,
               "L11 a call's waits share one limit of 0.6 s: had after "+std::to_string(s1)+" s, given up after "+std::to_string(s2)+" s more ("+
               std::to_string(sum)+" in all), and with no time left had at once with no other call under way ("+std::to_string(s3)+" s)");
         // (with a wait for the growth lock between two for the turn; then the limit 0)
-        double lockS = 0, turnS = 0, zeroLock = 0, zeroTurn = 0;
+        double firstS = 0, lockS = 0, turnS = 0, zeroLock = 0, zeroTurn = 0;
         bool l1 = true, l2 = true, z1 = true, z2 = false;
         {
             std::unique_lock<std::mutex> busyLock(c.growM);
@@ -1735,6 +1743,7 @@ int main(){
             c.inFlight++;
             std::thread ends([&](){ std::this_thread::sleep_for(std::chrono::milliseconds(200)); c.inFlight--; });
             t.wait(c, 0.6);
+            firstS = t.waits.turn;   // (0.2 s, or longer on a busy CPU: the lock's wait is that much shorter)
             ends.join();
             {
                 NvStartGuard g;
@@ -1752,12 +1761,14 @@ int main(){
                 zeroLock = secondsOf([&](){ z1 = g.take(c, t.waits, 0, 0.3); });
             }
             c.inFlight++;
+            const auto t0 = std::chrono::steady_clock::now();
             std::thread ends([&](){ std::this_thread::sleep_for(std::chrono::milliseconds(700)); c.inFlight--; });
-            zeroTurn = secondsOf([&](){ z2 = t.wait(c, 0); });
+            z2 = t.wait(c, 0);
+            zeroTurn = secondsSince(t0);
             ends.join();
         }
-        check(!l1 && lockS > 0.3 && lockS < 0.5 && !l2 && turnS < 0.1 && !z1 && zeroLock > 0.25 && zeroLock < 0.4 && z2 && zeroTurn > 0.6,
-              "L11 the growth lock in the same limit: after 0.2 s for the turn given up after "+std::to_string(lockS)+" s, the next turn after "+
+        check(!l1 && firstS+lockS > 0.55 && firstS+lockS < 0.7 && !l2 && turnS < 0.1 && !z1 && zeroLock > 0.25 && zeroLock < 0.4 && z2 && zeroTurn > 0.6,
+              "L11 the growth lock in the same limit: after "+std::to_string(firstS)+" s for the turn given up after "+std::to_string(lockS)+" s, the next turn after "+
               std::to_string(turnS)+"; with the limit 0 the lock after its default of 0.3 ("+std::to_string(zeroLock)+"), the turn never (had after "+
               std::to_string(zeroTurn)+")");
     }
@@ -2083,11 +2094,17 @@ int main(){
             Ctx c;
             CallWaits w;
             bool had = false, second = true;
-            double took = 0;
+            double first = 0, took = 0;
             {
                 std::unique_lock<std::mutex> busyLock(c.growM);
-                std::thread other([&](){ NvStartGuard g; had = g.take(c, w, 0.6, 10); });
-                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                // (timed here, not taken from w: a wait that w does not count must show)
+                std::thread other([&](){
+                    NvStartGuard g;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    had = g.take(c, w, 0.6, 10);
+                    first = seconds(t0);
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 busyLock.unlock();
                 other.join();
             }
@@ -2101,7 +2118,7 @@ int main(){
                 });
                 other.join();
             }
-            check(had && !second && w.lock > 0.55 && w.lock < 0.75 && took < 0.45, "L14 two waits for the growth lock within one limit of 0.6 s: the first had, the "
+            check(had && !second && w.lock > 0.55 && w.lock < 0.7 && first+took < 0.7, "L14 two waits for the growth lock within one limit of 0.6 s: the first had after "+std::to_string(first)+" s, the "
                   "second given up after "+std::to_string(took)+" s ("+std::to_string(w.lock)+" in all)");
         }
         // L15
@@ -2130,7 +2147,7 @@ int main(){
                 c.startMod = StartModNone;
                 std::unique_lock<std::mutex> busyLock(c.growM);
                 Got g;
-                std::thread other([&](){ Plan p(dec, -1, own, own); g = reserve(c, p, true); });
+                std::thread other([&](){ Plan p(dec, -1, own, 10); g = reserve(c, p, true); });
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 if(starts) c.nvDec[Zstd] = NvStarted;
                 if(own > 1) busyLock.unlock();
@@ -2139,14 +2156,17 @@ int main(){
             };
             const Got started = beside(true, 10, zstdOnly), not1 = beside(false, 10, zstdOnly), late = beside(false, 0.2, zstdOnly),
                       lateGrow = beside(false, 0.2, nullptr);
+            // (how long it waited, by the words: its limit of 0.2 s, or longer on a busy CPU, and not the default one of 10)
+            const std::string busyWords = "another GPU call's first use of nvCOMP on this GPU was still under way after ";
+            const double waited = late.busyWhy.find(busyWords) == 0 ? std::atof(late.busyWhy.c_str()+busyWords.size()) : 0;
             check(!started.memory && !started.busy && not1.memory && not1.extra == 56*mb && not1.need == 68*mb && late.busy && !late.memory && late.log.empty() &&
-                  late.busyWhy.find("another GPU call's first use of nvCOMP on this GPU was still under way after 0.2") == 0 &&
+                  waited >= 0.2 && waited < 2 &&
                   !lateGrow.busy && !lateGrow.memory && lateGrow.log == "free, alloc 4, alloc 8" && !lateGrow.holds,
                   "L8 the reserve asked under the lock: the codec started meanwhile "+started.log+"; not started short of "+std::to_string(not1.need >> 20)+
                   " MiB; the lock not had: '"+late.busyWhy+"', and with nothing to start "+lateGrow.log);
         }
     }
-    // P1 to P6
+    // P1 to P7
     {
         typedef Pool::Files Files;
         // (the most items under way at once, and whether each ran once: us of work, or of sleep, where given of those items only)
@@ -2177,6 +2197,9 @@ int main(){
         Pool &p = *new Pool(7), &all = *new Pool();
         // (runs of files in memory until the pool has come down to the few, at most n; how many)
         auto settle = [&](Pool &q, const Files files, const int n){ int k = 0; for(; k < n && !q.narrow(files); k++) look(q, files, 20, false); return k; };
+        // (the most a run kept to the few has at once: the pool's 7 threads and the caller. More than that shows it was not kept to
+        // them, which is what these checks ask; how many more depends on how fast a busy machine wakes threads)
+        const int narrowMost = 8;
         // (30 ms each: on a loaded machine the threads take that long to start)
         const Seen first = look(p, Pool::Data, 30000, true);
         const int runs = settle(p, Pool::Data, 100);
@@ -2189,7 +2212,7 @@ int main(){
             other.join();
         }
         const int most = std::max(two[0].most, two[1].most);
-        check(first.most > 16 && first.once && few && two[0].once && two[1].once && (!limits || most <= 9),
+        check(first.most > narrowMost && first.once && few && two[0].once && two[1].once && (!limits || most <= 9),
               "P1 at first "+std::to_string(first.most)+" of 128 threads; files in memory, after "+std::to_string(runs)+" runs "+std::to_string(most)+" for two at once");
         settle(p, Pool::Data, 100);
         const Seen cold = look(p, Pool::Data, 30000, true);
@@ -2203,14 +2226,16 @@ int main(){
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             left = std::max(left, look(p, Pool::Data, 1000, false).most);
         }
-        check(cold.most > 16 && cold.once && wide && cold2.most > 16 && cold2.once && again && left >= 4 && (!limits || left <= 8),
+        check(cold.most > narrowMost && cold.once && wide && cold2.most > narrowMost && cold2.once && again && left >= 4 && (!limits || left <= narrowMost),
               "P2 items that wait: "+std::to_string(cold.most)+" threads in the run that finds them, "+std::to_string(cold2.most)+" in the next; few again after "+
               std::to_string(back)+" runs: "+std::to_string(left));
-        const Seen host = look(p, Pool::NoFiles, 5000, true, 5);
-        settle(all, Pool::Data, 6);
-        const Seen unlimited = look(all, Pool::Data, 5000, true);
-        check(host.most > 16 && host.once && host.err == "item 5" && unlimited.most > 16 && !all.narrow(Pool::Data),
-              "P3 no files: "+std::to_string(host.most)+" threads; no limit: "+std::to_string(unlimited.most)+"; an item's error: "+host.err);
+        // (30 ms each, as for P1)
+        const Seen host = look(p, Pool::NoFiles, 30000, true, 5);
+        // (6 runs of files in memory: on Linux 4 bring a pool with a limit down to its few. Asked before the next run, whose items wait)
+        const bool never = settle(all, Pool::Data, 6) == 6;
+        const Seen unlimited = look(all, Pool::Data, 30000, true);
+        check(host.most > narrowMost && host.once && host.err == "item 5" && never && unlimited.most > narrowMost && !all.narrow(Pool::Data),
+              "P3 no files: "+std::to_string(host.most)+" threads; no limit: "+std::to_string(unlimited.most)+(never ? "" : ", BUT few after files in memory")+"; an item's error: "+host.err);
         const bool unread = !p.narrow(Pool::Index) && p.narrow(Pool::Data) == limits;
         settle(p, Pool::Index, 100);
         const bool both = p.narrow(Pool::Index) == limits && p.narrow(Pool::Data) == limits;
@@ -2238,7 +2263,7 @@ int main(){
         // (that wait counts for 16 too: a run without any still leaves the next every thread)
         look(r, Pool::Data, 20, false);
         const Seen found = look(q, Pool::Data, 30000, true, -1, [&](int64_t i){ return others(i, passed); });
-        check((passed < 40) == limits && kept == 40 && !r.narrow(Pool::Data) && found.most > 16,
+        check((passed < 40) == limits && kept == 40 && !r.narrow(Pool::Data) && found.most > narrowMost,
               "P5 waits at the 15 items of 16 not looked at: few threads after "+std::to_string(passed)+" runs, then "+std::to_string(found.most)+
               " in one that finds such a wait; at one of the 8 looked at: every thread for "+std::to_string(kept)+" runs of 40"+(r.narrow(Pool::Data) ? ", but few after one more" : ""));
         // (how often each of 1,024 items is looked at in 16 runs from any one on, and how many of each 16 items in a run)
@@ -2251,6 +2276,22 @@ int main(){
         const int edge = until(*new Pool(7), [](int64_t i, int64_t){ return i%8 != 0; });
         check(once && edge == 40, std::string("P6 one item in each 16 looked at, and each item once in 16 runs")+(once ? "" : ": NO")+
               "; all but every 8th wait: every thread for "+std::to_string(edge)+" runs of 40");
+        settle(p, Pool::Data, 100);
+        // (asleep, not spinning, which would take every core of a small machine: an item is looked at only once it is through, so
+        // that the run keeps to its few threads until all 8 are let go)
+        std::atomic<bool> over{false};
+        std::atomic<int> busy{0};
+        std::thread files([&](){ p.run(128, 128, [&](int64_t i){ if(i < 8){ busy++; while(!over) std::this_thread::sleep_for(std::chrono::milliseconds(1)); } }, Pool::Data); });
+        // (10 s at most: with the few threads lost the 8 never come)
+        for(int k = 0; k < 10000 && busy < (limits ? narrowMost : 1); k++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // (the case itself: the pool's runs of files begin with few, and those few are all taken)
+        const int taken = busy;
+        const bool full = taken >= (limits ? narrowMost : 1) && p.narrow(Pool::Data) == limits;
+        const Seen beside2 = look(p, Pool::NoFiles, 30000, true);
+        over = true;
+        files.join();
+        check(full && beside2.most > narrowMost && beside2.once, "P7 no files, beside a run with few threads: "+std::to_string(beside2.most)+" threads; "+
+              std::to_string(taken)+" in the run beside"+(full ? "" : ", NOT the case to test"));
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;
