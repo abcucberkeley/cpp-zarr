@@ -5112,21 +5112,30 @@ s_check('start 30 CPPZARR_GPU_STRICT: no last run while a GPU is paused or the s
 def s31():
     # Interrupts at the points where Python raises them (a Python function entered or left, a C function returned) of the line's
     # own functions, one a run: a call that waits its turn while another holds the only block, one that comes behind it, and
-    # the same with a run once more. After each the other calls end, a call of another thread goes through the line within
-    # 5 s, and nobody is left in it, under way or holding memory. The line has no lock that a call could leave held
+    # the same with a run once more. As the interrupted call ends nothing of it is left in the line, waiting or under way;
+    # then the other calls end, a call of another thread goes through the line within 5 s, and nobody is left in it, under
+    # way or holding memory. The line has no lock that a call could leave held.
+    # The other call lets go of the block once the two are in line, not after a time, so that the interrupted call always has
+    # one behind it to wake. How many points a run comes through still goes by how often it looked while it waited: a method
+    # that the counting missed is interrupted as it is entered
     methods = ('admit', 'line_up', 'unqueue', 'leave', 'again', 'wake', 'wait')
     held = [k for k in type(wr._lend_turn(0)).__slots__ for v in (getattr(wr._lend_turn(0), k),) if hasattr(v, 'acquire') or hasattr(v, 'notify_all')]
     points, bad = {}, []
-    def one(k, kw):
+    def one(k, kw, only=None):
         reset(NEED)
-        n, me = [0], []
+        n, me, entry, kept = [0], [], [], []
         def prof(frame, ev, arg):
             name = frame.f_code.co_name
             if ev == 'c_call' or ev == 'c_exception' or n[0] >= k:
                 return
             if name in methods:
-                if name == 'wait' and 'gen' not in type(frame.f_locals.get('self')).__dict__:
+                own = frame.f_locals.get('self')
+                if name == 'wait' and 'gen' not in type(own).__dict__:
                     # (threading's own wait)
+                    return
+                if hasattr(own, 'turn') and not entry:
+                    entry.append(own)
+                if only is not None and name != only:
                     return
                 where = (name, ev if ev != 'c_return' else getattr(arg, '__name__', ''))
             else:
@@ -5144,22 +5153,38 @@ def s31():
                 pass
             finally:
                 sys.setprofile(None)
+            t = wr._lend_turn(0)
+            kept.extend(w for w, c in (('waiting', t.queue.copy()), ('under way', list(t.flying))) if any(e is o for e in entry for o in c))
+            gone.set()
             # (alive to the end: what this thread left behind is not taken for a thread's that has ended)
             over.wait(20)
-        over = threading.Event()
-        th = [threading.Thread(target=lent, args=('hold', T()), kwargs={'hold': 0.03}, daemon=True),
+        over, gone, go = threading.Event(), threading.Event(), threading.Event()
+        block = make_call('hold', 0, NEED)
+        def holding(*a, **k):
+            go.wait(10)
+            return block(*a, **k)
+        def until(f):
+            end = time.monotonic() + 5
+            while not f() and time.monotonic() < end:
+                time.sleep(0.001)
+        line = wr._lend_turn(0)
+        th = [threading.Thread(target=wr._lent_call, args=(holding, T(), 'r', 64 * MiB, 0), kwargs=started_now(), daemon=True),
               threading.Thread(target=interrupted, daemon=True),
               threading.Thread(target=lent, args=('behind', T()), kwargs={'hold': 0.005}, daemon=True)]
-        for t in th:
-            t.start()
-            time.sleep(0.005)
+        th[0].start()
+        until(lambda: used['torch'])
+        th[1].start()
+        until(lambda: line.queue or gone.is_set())
+        th[2].start()
+        until(lambda: len(line.queue) >= (1 if gone.is_set() else 2))
+        go.set()
         end = time.monotonic() + 5
         for t in (th[0], th[2]):
             t.join(max(0.01, end - time.monotonic()))
+        gone.wait(5)
         after = threading.Thread(target=lent, args=('after', T()), kwargs={'hold': 0.005}, daemon=True)
         after.start()
         after.join(5)
-        line = wr._lend_turn(0)
         stuck = [x for x, t in (('hold', th[0]), ('behind', th[2]), ('after', after)) if t.is_alive()]
         if not stuck:
             end = time.monotonic() + 5
@@ -5169,8 +5194,8 @@ def s31():
         wake_line(line)
         over.set()
         th[1].join(5)
-        if stuck or any(left):
-            bad.append((me, stuck, left))
+        if stuck or any(left) or kept:
+            bad.append((me, stuck, left, kept))
         return bool(me), stuck
     for kw in ({}, {'fail_first': 'x'}):
         for k in range(1, 80):
@@ -5178,13 +5203,19 @@ def s31():
             if not hit or bad:
                 break
         if bad:
-            # (the later cases get a new line)
-            wr._lend_turns.clear()
-            used['torch'] = 0
             break
+    counted = {a for a, _ in points}
+    for m in methods:
+        if m not in counted and not bad:
+            one(1, {'fail_first': 'x'}, m)
+    if bad:
+        # (the later cases get a new line)
+        wr._lend_turns.clear()
+        used['torch'] = 0
+    missed = [m for m in methods if m not in {a for a, _ in points}]
     reset(NEED)
     return {'points': sorted(f'{a} {b}: {n}' for (a, b), n in points.items()), 'bad': bad, 'locks': held,
-            'ok': not bad and not held and {a for a, _ in points} == set(methods)}
+            'by name': [m for m in methods if m not in counted], 'never hit': missed, 'ok': not bad and not held and not missed}
 s_check('start 31 an interrupt in the line leaves nobody in it and no lock held', s31)
 def s32():
     # The two orders that stand in for a lock (admit's and line_up's): a call that joins an empty line and a call that

@@ -2179,8 +2179,9 @@ class _Lend:
             return
         # (each removal in a finally of the one before, so that an interrupt in one still lets the next run; an
         # interrupt at the very start of a finally can still leave an entry behind, as can one raised as this function is
-        # entered; _lent_call has set done before, so that the calls that wait drop such an entry at their next look
-        # (_lend_prune))
+        # entered: _lent_call's finally then runs this again (after a whole run it changes nothing, and wakes only calls
+        # that wait). An entry left all the same, by a second interrupt there, has done set before, and is dropped by
+        # the next call that lines up (_lend_prune), not by one that finds the line empty)
         try:
             was, self.queued = self.queued, False
             if was:
@@ -2578,6 +2579,11 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
                 lend.give(state[0], state[0] and state[1])
                 lend.done = True
                 lend.leave()
+            t = lend.turn
+            if t is not None and (lend in t.flying or lend in t.queue):
+                # (an interrupt as leave() was entered, or in it, left the call in the line: out of it now)
+                lend.queued = True
+                lend.leave()
 
 
 def _lent_call_once(state, lends, call, mem, kind, nbytes, stream, check_capture, recheck, small, got, codec):
@@ -2682,7 +2688,7 @@ def _lent_call_once(state, lends, call, mem, kind, nbytes, stream, check_capture
                         lend.give(state[0], state[0] and state[1])
                         raise
                 finally:
-                    # (first: an interrupt as leave() begins leaves its entries, which the other calls' next look then drops)
+                    # (first: an interrupt as leave() begins leaves its entries, and _lent_call's finally runs it again)
                     lend.done = True
                     try:
                         lend.leave()
