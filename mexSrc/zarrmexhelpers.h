@@ -86,6 +86,15 @@ static std::vector<uint64_t> mexFitAxes(const std::vector<uint64_t> &v, const ui
     return v;
 }
 
+// mexFitAxes for the sizes of chunks (chunks, chunk_shape, and bbox when it gives the chunk size), none of which is 0
+static std::vector<uint64_t> mexChunkSizes(const std::vector<uint64_t> &v, const uint64_t nDims, const char* name){
+    const std::vector<uint64_t> sizes = mexFitAxes(v, nDims, name);
+    for(size_t i = 0; i < sizes.size(); i++){
+        if(!sizes[i]) mexErrMsgIdAndTxt("zarr:inputError","%s must be at least 1 along each axis (value %d is 0)\n",name,(int)(i+1));
+    }
+    return sizes;
+}
+
 // Parse a region given as [starts ends] (1-based starts, inclusive ends) for an
 // array with nDims axes: 2*nDims values; or 2*M values with M > nDims whose extra
 // axes are singleton (start 1, end 1); or, when the array's shape is given, 2*M
@@ -280,6 +289,9 @@ static void mexZarrError(const std::string &e){
     const std::string detail = e.substr(e.find(':')+1);
     if(e.rfind("metadataUnsupported:", 0) == 0){
         mexErrMsgIdAndTxt("zarr:zarrayError","This zarr array cannot be read: %s\n",detail.c_str());
+    }
+    if(e.rfind("chunksInvalid:", 0) == 0){
+        mexErrMsgIdAndTxt("zarr:inputError","This array cannot be written: %s\n",detail.c_str());
     }
     if(e.rfind("zarrV3NotWritable:", 0) == 0){
         mexErrMsgIdAndTxt("zarr:zarrayError","%s is a Zarr v3 array. Write it with 'zarr_format', 3, or delete it first\n",detail.c_str());

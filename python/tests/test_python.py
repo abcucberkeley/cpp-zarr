@@ -1987,6 +1987,7 @@ print(json.dumps(res))
     # batches of several arrays; and the outputs refused
     # (the wrapper's line of lent GPU calls, with stand-ins for the allocators: no GPU needed)
     ok = ok and test_lend_default(tmp)
+    ok = ok and test_chunks_of_no_size(tmp)
     ok = ok and test_lend_off_asks_nothing(tmp)
     ok = ok and test_read_marker(tmp)
     ok = ok and test_lend_line(tmp)
@@ -7939,6 +7940,96 @@ class _FakeGpuArray:
         self.__cuda_array_interface__ = {'shape': tuple(shape), 'typestr': '<u2', 'data': (4096, False), 'version': 3,
                                          'strides': None}
         self.shape, self.ndim, self.dtype = tuple(shape), len(shape), np.dtype('<u2')
+
+
+def test_chunks_of_no_size(tmp):
+    """Chunks with a size of 0, or of more bytes than 63 bits count, are an error when an array is made (nothing is
+    written then) and when one with such metadata is read or written: they ended the process."""
+    path = os.path.join(tmp, 'no_size.zarr')
+    data = np.arange(960, dtype=np.uint16).reshape(40, 24)
+    big = 2**32
+    seen = []
+
+    def refused(what, call, words):
+        try:
+            call()
+            why = 'no error'
+        except Exception as e:
+            why = str(e)
+        if words not in why:
+            seen.append(f'{what}: {why}')
+
+    for kw, words in ((dict(chunks=[16, 0]), '16x0 has a size of 0'), (dict(chunks=[0, 0]), '0x0 has a size of 0'), (dict(chunks=[big, big]), 'too large'),
+                      (dict(chunks=[16, 0], zarr_format=3), '16x0 has a size of 0'), (dict(chunks=[big, big], zarr_format=3), 'too large'),
+                      (dict(chunks=[16, 16], shards=[0, 32], zarr_format=3), 'its shard shape 0x32 has a size of 0'),
+                      (dict(chunks=[16, 0], shards=[32, 32], zarr_format=3), 'must be a multiple of chunks')):
+        shutil.rmtree(path, ignore_errors=True)
+        refused(f'create_zarr {kw}', lambda: cppzarr.create_zarr(path, data.shape, dtype=data.dtype, **kw), words)
+        refused(f'write_zarr {kw}', lambda: cppzarr.write_zarr(path, data, **kw), words)
+        if os.path.exists(path):
+            seen.append(f'{kw}: something was written')
+    for zf in (2, 3):
+        for chunks in ([16, 0], [0, 0], [big, big]):
+            shutil.rmtree(path, ignore_errors=True)
+            cppzarr.write_zarr(path, data, chunks=[16, 16], zarr_format=zf)
+            m = os.path.join(path, 'zarr.json' if zf == 3 else '.zarray')
+            meta = load_json(m)
+            if zf == 3:
+                meta['chunk_grid']['configuration']['chunk_shape'] = chunks
+            else:
+                meta['chunks'] = chunks
+            with open(m, 'w') as f:
+                json.dump(meta, f)
+            words = 'too large' if chunks[1] else 'metadataIncomplete' if zf == 3 else 'has a size of 0'
+            for what, call in (('read', lambda: cppzarr.read_zarr(path)), ('batch', lambda: cppzarr.read_zarr_batch([(path, [0, 0], [4, 4])])),
+                               ('write', lambda: cppzarr.write_zarr(path, data[:4, :4], start_coords=[0, 0], end_coords=[4, 4]))):
+                refused(f'v{zf}, metadata with chunks {chunks}, {what}', call, words)
+    # an array that is there stays as it was when a write over it is refused
+    def files():
+        return {os.path.join(r, f): open(os.path.join(r, f), 'rb').read() for r, _, fs in os.walk(path) for f in fs}
+
+    for zf in (2, 3):
+        shutil.rmtree(path, ignore_errors=True)
+        cppzarr.write_zarr(path, data, chunks=[16, 16], zarr_format=zf)
+        before = files()
+        for kw in (dict(chunks=[16, 0]), dict(chunks=[big, big]), dict(chunks=[16, 0], zarr_format=3)):
+            refused(f'over a v{zf} array, {kw}', lambda: cppzarr.write_zarr(path, data + 1, **kw), 'its chunk shape')
+        if files() != before or not np.array_equal(cppzarr.read_zarr(path), data):
+            seen.append(f'a refused write changed the v{zf} array that was there')
+
+    # v2 metadata with fewer chunk sizes than axes: the others are 256, then 1 (too large with them, or not)
+    vol = np.arange(40 * 24 * 5, dtype=np.uint16).reshape(40, 24, 5)
+
+    def short(chunks, shape=None):
+        shutil.rmtree(path, ignore_errors=True)
+        cppzarr.write_zarr(path, vol, chunks=[16, 256, 256])
+        m = os.path.join(path, '.zarray')
+        meta = load_json(m)
+        meta['chunks'] = chunks
+        meta['shape'] = shape or meta['shape']
+        with open(m, 'w') as f:
+            json.dump(meta, f)
+
+    short([2**60])
+    for what, call in (('read', lambda: cppzarr.read_zarr(path)), ('batch', lambda: cppzarr.read_zarr_batch([(path, [0, 0, 0], [4, 4, 4])])),
+                       ('write', lambda: cppzarr.write_zarr(path, vol[:4, :4, :4], start_coords=[0, 0, 0], end_coords=[4, 4, 4])),
+                       ('convert_to_v3', lambda: cppzarr.convert_to_v3(path))):
+        refused(f'chunks [2**60] of a 3D array, {what}', call, 'is too large')
+    if not os.path.exists(os.path.join(path, '.zarray')) or os.path.exists(os.path.join(path, 'zarr.json')):
+        seen.append('chunks [2**60] of a 3D array: convert_to_v3 changed its metadata')
+    short([16])
+    good = np.array_equal(cppzarr.read_zarr(path), vol)
+    cppzarr.convert_to_v3(path)
+    if not good or not np.array_equal(cppzarr.read_zarr(path), vol):
+        seen.append('chunks [16] of a 3D array: other values')
+    # an empty array as zarr-python stores it, its shape as its chunks
+    short([0, 10], [0, 10])
+    if cppzarr.read_zarr(path).shape != (0, 10):
+        seen.append('an empty array with a chunk size of 0 does not read as empty')
+    for s in seen:
+        print('  ' + s)
+    print('chunks with a size of 0 or too large to count are errors  ' + ('OK' if not seen else 'FAIL'))
+    return not seen
 
 
 def test_gpu_error_without_gpu(tmp, why):

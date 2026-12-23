@@ -90,10 +90,10 @@ void mexFunction(int nlhs, mxArray *plhs[],
 
     const uint64_t nDims = Zarr.get_ndims();
     if(hasSubfolders) Zarr.set_subfolders(mexFitAxes(subfoldersVals, nDims, "subfolders"));
-    if(hasChunks) Zarr.set_chunks(mexFitAxes(chunksVals, nDims, "chunks"));
+    if(hasChunks) Zarr.set_chunks(mexChunkSizes(chunksVals, nDims, "chunks"));
     if(hasChunkShape){
         Zarr.set_shard(true);
-        Zarr.set_chunk_shape(mexFitAxes(chunkShapeVals, nDims, "chunk_shape"));
+        Zarr.set_chunk_shape(mexChunkSizes(chunkShapeVals, nDims, "chunk_shape"));
     }
 
     try{

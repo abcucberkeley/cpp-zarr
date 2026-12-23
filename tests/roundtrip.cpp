@@ -528,6 +528,125 @@ int main(int argc, char** argv){
         }
     }
 
+    // Chunks no array can have (a size of 0, more bytes than 63 bits count) are refused when an array is made, by
+    // set_chunkInfo alone, and in metadata: dividing by a size of 0 ended the process.
+    {
+        total++;
+        const std::string path = dir + "/rt_nochunks.zarr";
+        const uint64_t big = (uint64_t)1 << 32;
+        std::string why;
+        // what a call throws ("" when it throws nothing)
+        const auto thrown = [](const std::function<void()> &f) -> std::string {
+            try { f(); } catch (const std::string &e) { return e; } catch (...) { return "another exception"; }
+            return "";
+        };
+        const auto want = [&](const std::string &what, const std::string &e, const std::string &start, const std::string &has) {
+            if (e.rfind(start, 0) != 0 || e.find(has) == std::string::npos) why += "    " + what + ": \"" + e + "\"\n";
+        };
+        const auto clean = [&]() { std::error_code ec; std::filesystem::remove_all(path, ec); };
+        struct Bad { std::vector<uint64_t> chunks, inner; const char* has; };
+        const std::vector<Bad> bads = {{{16, 0}, {}, "16x0 has a size of 0"}, {{0, 16}, {}, "0x16 has a size of 0"}, {{big, big}, {}, "is too large"},
+                                       {{0, 32}, {16, 16}, "0x32 has a size of 0"}, {{0, 32}, {7, 16}, "0x32 has a size of 0"}, {{32, 32}, {16, 0}, "16x0 has a size of 0"},
+                                       {{big, big}, {big, big}, "is too large"}};
+        for (const uint64_t format : {2, 3}) for (const Bad &b : bads) {
+            const std::string what = "v" + std::to_string(format) + (b.inner.empty() ? "" : " shards") + ", " + b.has;
+            clean();
+            const auto make = [&](const bool write) {
+                zarr Z;
+                Z.set_fileName(path); Z.set_zarr_format(format); Z.set_shape({40, 24}); Z.set_chunks(b.chunks);
+                if (!b.inner.empty()) { Z.set_shard(true); Z.set_chunk_shape(b.inner); }
+                if (write) Z.write_zarray();
+                else Z.set_chunkInfo({0, 0}, {40, 24});
+            };
+            want(what + ", made", thrown([&]() { make(true); }), "chunksInvalid:", b.has);
+            if (std::filesystem::exists(path)) why += "    " + what + ": something was written\n";
+            want(what + ", set_chunkInfo", thrown([&]() { make(false); }), "chunksInvalid:", b.has);
+        }
+        // (set_chunk_shape divides by them itself, whether set_shard came before it or not)
+        for (const Bad &b : bads) if (!b.inner.empty() && b.chunks[0] < big) {
+            want(std::string("set_chunk_shape, ") + b.has, thrown([&]() { zarr Z; Z.set_chunks(b.chunks); Z.set_chunk_shape(b.inner); }), "chunksInvalid:", b.has);
+        }
+        want("set_chunk_shape, 2^64-1", thrown([&]() { zarr Z; Z.set_chunks({~(uint64_t)0, 16}); Z.set_chunk_shape({16, 16}); }), "chunksInvalid:", "is too large");
+        // (an axis that the default shape does not have yet when the inner chunks are set)
+        for (const uint64_t format : {2, 3}) {
+            clean();
+            want("v" + std::to_string(format) + ", inner chunks set before the shape", thrown([&]() {
+                zarr Z; Z.set_fileName(path); Z.set_zarr_format(format); Z.set_chunks({32, 32, 32, 32});
+                Z.set_shard(true); Z.set_chunk_shape({16, 16, 16, 0}); Z.set_shape({40, 24, 8, 8}); Z.write_zarray();
+            }), "chunksInvalid:", "inner chunk shape 16x16x16x0 has a size of 0");
+            if (std::filesystem::exists(path)) why += "    inner chunks set before the shape: something was written\n";
+        }
+        // an array that is there stays as it was when a new one in its place is refused
+        const auto textOf = [](const std::string &file) { std::ifstream f(file, std::ios::binary); std::stringstream s; s << f.rdbuf(); return s.str(); };
+        for (const uint64_t format : {2, 3}) for (const uint64_t over : {2, 3}) {
+            if (format == 3 && over == 2) continue;
+            clean();
+            const std::string file = path + (format == 3 ? "/zarr.json" : "/.zarray");
+            { zarr Z; Z.set_fileName(path); Z.set_zarr_format(format); Z.set_shape({40, 24}); Z.set_chunks({17, 19}); Z.write_zarray(); }
+            const std::string was = textOf(file);
+            want("over an array that is there", thrown([&]() { zarr Z; Z.set_fileName(path); Z.set_zarr_format(over); Z.set_shape({40, 24}); Z.set_chunks({16, 0}); Z.write_zarray(); }),
+                 "chunksInvalid:", "16x0 has a size of 0");
+            size_t files = 0;
+            for (const auto &e : std::filesystem::recursive_directory_iterator(path)) { (void)e; files++; }
+            if (was.empty() || textOf(file) != was || files != 1) why += "    a refused write changed the array that was there\n";
+        }
+        // v2 metadata with fewer chunk sizes than axes (the others are 256, then 1), and, as zarr-python stores an empty
+        // array, with a chunk size of 0 along an axis of size 0
+        struct V2 { const char *shape, *chunks, *has; std::vector<uint64_t> opens; };
+        for (const V2 &m : {V2{"[40,24,8]", "[1152921504606846976]", "its chunk shape 1152921504606846976x256x256 is too large", {}}, V2{"[40,24,8,2]", "[16]", "", {16, 256, 256, 1}},
+                            V2{"[0,10]", "[0,10]", "", {1, 10}}, V2{"[10,0]", "[0,0]", "its chunk shape 0x1 has a size of 0", {}}}) {
+            clean();
+            std::filesystem::create_directories(path);
+            { std::ofstream f(path + "/.zarray"); f << "{\"chunks\":" << m.chunks << ",\"compressor\":null,\"dtype\":\"<u2\",\"fill_value\":0,\"filters\":null,\"order\":\"C\",\"shape\":" << m.shape << ",\"zarr_format\":2}"; }
+            const std::string what = std::string("v2 metadata, shape ") + m.shape + ", chunks " + m.chunks;
+            const std::string e = thrown([&]() {
+                zarr Z(path);
+                for (uint64_t d = 0; d < m.opens.size(); d++) if (Z.get_chunks(d) != m.opens[d]) throw std::string("chunks ") + std::to_string(Z.get_chunks(d));
+                Z.convert_to_v3();
+                zarr Z3(path);
+                for (uint64_t d = 0; d < m.opens.size(); d++) if (Z3.get_chunks(d) != m.opens[d]) throw std::string("v3 chunks ") + std::to_string(Z3.get_chunks(d));
+            });
+            if (!m.opens.empty()) { if (!e.empty()) why += "    " + what + ": " + e + "\n"; }
+            else {
+                want(what, e, "metadataUnsupported:", m.has);
+                if (!std::filesystem::exists(path + "/.zarray")) why += "    " + what + ": its .zarray is gone\n";
+            }
+        }
+        // metadata: a good array's with its chunks changed
+        for (const uint64_t format : {2, 3}) for (const std::string to : {"[16,0]", "[4294967296,4294967296]"}) {
+            clean();
+            { zarr Z; Z.set_fileName(path); Z.set_zarr_format(format); Z.set_shape({40, 24}); Z.set_chunks({17, 19}); Z.write_zarray(); }
+            const std::string file = path + (format == 3 ? "/zarr.json" : "/.zarray");
+            std::string text;
+            { std::ifstream f(file); std::stringstream s; s << f.rdbuf(); for (const char c : s.str()) if (c != ' ' && c != '\n') text += c; }
+            const size_t at = text.find("[17,19]");
+            if (at == std::string::npos) { why += "    no chunks in " + file + "\n"; continue; }
+            { std::ofstream f(file); f << text.replace(at, 7, to); }
+            const bool zero = to == "[16,0]";
+            want("v" + std::to_string(format) + " metadata, chunks " + to, thrown([&]() { zarr Z(path); }),
+                 zero && format == 3 ? "metadataIncomplete" : "metadataUnsupported:", zero ? format == 3 ? "" : "16x0 has a size of 0" : "is too large");
+        }
+        // (an array with an axis of size 0 is an empty one, as before, and a 0 in subfolders is an axis without folders)
+        clean();
+        // (its subfolders were made without end; with these the count that wrapped around is small, 32 and 512 folders,
+        // so that this test ends should the fault come back)
+        for (const std::vector<uint64_t> &subfolders : {std::vector<uint64_t>{0, 5}, std::vector<uint64_t>{(uint64_t)1 << 56, 1}}) for (const bool sharded : {false, true}) {
+            clean();
+            const std::string empty = thrown([&]() {
+                zarr Z; Z.set_fileName(path); Z.set_shape({0, 24}); Z.set_chunks({16, 16}); Z.set_subfolders(subfolders);
+                if (sharded) { Z.set_shard(true); Z.set_chunk_shape({8, 8}); }
+                Z.write_zarray();
+                for (const auto &e : std::filesystem::directory_iterator(path)) if (e.is_directory()) throw std::string("it has folders");
+                zarr Zr(path); Zr.set_chunkInfo({0, 0}, {0, 24});
+                if (Zr.get_numChunks()) throw std::string("it has chunks");
+            });
+            if (!empty.empty()) why += "    an empty array: " + empty + "\n";
+        }
+        clean();
+        if (why.empty()) std::printf("PASS  chunks with a size of 0 or too large to count are refused, made or in metadata\n");
+        else { std::printf("FAIL  chunks with a size of 0 or too large to count are refused, made or in metadata\n%s", why.c_str()); failures++; }
+    }
+
     // fill_value robustness: zarr metadata legally contains "Infinity"/"NaN"
     // fill values (zarr-python writes them for float arrays). Infinity used to
     // funnel into std::stoi and throw out_of_range on every read of the store.

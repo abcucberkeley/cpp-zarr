@@ -348,8 +348,10 @@ void zarr::parseZarrJson(){
         zarr_format = 3;
         subfolders.assign(n, 0);
         normalizeDims();
+        checkChunks(shard);
     }
-    catch(const std::string &){
+    catch(const std::string &e){
+        if(e.rfind("chunksInvalid:", 0) == 0) unsupportedV3(e.substr(e.find(':')+1));
         throw;
     }
     catch(...){
@@ -473,9 +475,15 @@ zarr_format(2), subfolders({0,0,0}), shard(false), chunk_shape({1,1,1})
         order = zarray.at("order");
         shape = zarray.at("shape").get<std::vector<uint64_t>>();
         zarr_format = zarray.at("zarr_format");
+        // (a list of chunks shorter than the shape is filled up before it is checked, as it is before it is used)
+        normalizeDims();
+        // (zarr-python stores an empty array's own shape as its chunks: any size does for an axis of size 0)
+        for(uint64_t d = 0; d < shape.size(); d++) if(!shape[d] && !chunks[d]) chunks[d] = 1;
+        checkChunks(shard);
     }
     catch(const std::string &e){
         // (a reason the array cannot be read)
+        if(e.rfind("chunksInvalid:", 0) == 0) throw "metadataUnsupported:"+e.substr(e.find(':')+1);
         if(e.rfind("metadataUnsupported:", 0) == 0) throw;
         throw std::string("metadataIncomplete");
     }
@@ -567,6 +575,7 @@ void zarr::write_zarray(){
     // dimension folders are made ahead: the writer makes them as needed)
     if(zarr_format == 3){
         normalizeDims();
+        checkChunks(shard);
         // (v3Metadata takes a .zattrs's attributes when there is no zarr.json)
         // (whether a .zarray is there by its path, not by opening it: one that may not be read, or that
         // another program holds open without sharing it, is there too)
@@ -586,6 +595,7 @@ void zarr::write_zarray(){
         throw std::string("zarrV3NotWritable:"+fileName);
     }
     normalizeDims();
+    checkChunks(shard);
     createSubfolders();
     set_jsonValues();
     write_jsonValues();
@@ -1006,6 +1016,10 @@ const uint64_t &zarr::get_chunk_shape(const uint64_t &index) const{
 
 void zarr::set_chunk_shape(const std::vector<uint64_t> &chunk_shape){
     this->chunk_shape = chunk_shape;
+    // (sizes the shard layout cannot be worked out with: it divides by them)
+    const auto unusable = [](const uint64_t v){ return !v || v > (uint64_t)std::numeric_limits<int64_t>::max(); };
+    if(std::any_of(chunks.begin(), chunks.end(), unusable) ||
+       std::any_of(chunk_shape.begin(), chunk_shape.end(), unusable)) checkChunks(true);
     // The shard layout for the current shape, keeping the per-axis values as given:
     // they are fit to the number of dimensions once the shape is known (set_shape
     // may come after this; fit to the default 3D shape, the axes after the third
@@ -1074,6 +1088,10 @@ void zarr::createSubfolders(){
     {
         return;
     }
+
+    // An array with an axis of size 0 has no chunks, and so no folders (their count below would wrap around:
+    // folders were made without end)
+    if(std::any_of(shape.begin(), shape.end(), [](uint64_t i){return !i;})) return;
 
     // Use shards instead of chunks when sharding
     if(shard) set_shardData();
@@ -1213,6 +1231,7 @@ void zarr::set_chunkInfo(const std::vector<uint64_t> &startCoords,
         return;
     }
     normalizeDims();
+    checkChunks(shard);
     const uint64_t n = shape.size();
     // A 0-dimensional array (scalar) is a single chunk named "0"
     if(n == 0){
@@ -1288,6 +1307,26 @@ void zarr::set_errString(const std::string &errString){
 
 uint64_t zarr::get_ndims() const{
     return shape.size();
+}
+
+void zarr::checkChunks(const bool sharded) const{
+    const uint64_t bytes = std::max<uint64_t>(dtypeBytes(), 1), most = (uint64_t)std::numeric_limits<int64_t>::max();
+    auto check = [&](const std::vector<uint64_t> &sizes, const std::string &what){
+        std::string dims;
+        bool zero = false, tooBig = false;
+        uint64_t total = bytes;
+        // (values past the array's axes are not used: see normalizeDims)
+        for(uint64_t d = 0; d < std::min(sizes.size(), shape.size()); d++){
+            dims += (d ? "x" : "")+std::to_string(sizes[d]);
+            if(!sizes[d]) zero = true;
+            else if(total > most/sizes[d]) tooBig = true;
+            else total *= sizes[d];
+        }
+        if(zero) throw "chunksInvalid:its "+what+" shape "+dims+" has a size of 0";
+        if(tooBig) throw "chunksInvalid:its "+what+" shape "+dims+" is too large";
+    };
+    check(chunks, sharded ? "shard" : "chunk");
+    if(sharded) check(chunk_shape, "inner chunk");
 }
 
 void zarr::normalizeDims(){

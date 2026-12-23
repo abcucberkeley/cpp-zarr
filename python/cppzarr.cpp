@@ -121,6 +121,9 @@ static std::runtime_error metadataError(const std::string &fileName, const std::
     if (e.rfind("v3Unsupported:", 0) == 0) {
         return std::runtime_error("Cannot write " + fileName + " as a Zarr v3 array: " + e.substr(e.find(':') + 1));
     }
+    if (e.rfind("chunksInvalid:", 0) == 0) {
+        return std::runtime_error("Cannot write " + fileName + ": " + e.substr(e.find(':') + 1));
+    }
     if (e == "unsupportedCompressor") {
         return std::runtime_error("Cannot write " + fileName + ": unsupported compressor");
     }
@@ -357,7 +360,12 @@ static void configureWrite(zarr &Zarr, const std::string &fileName, const std::s
     else {
         Zarr.set_chunks(shards);
         Zarr.set_shard(true);
-        Zarr.set_chunk_shape(chunks);
+        try {
+            Zarr.set_chunk_shape(chunks);
+        }
+        catch (const std::string &e) {
+            throw metadataError(fileName, e);
+        }
     }
 }
 

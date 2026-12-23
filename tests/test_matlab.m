@@ -490,6 +490,70 @@ function test_matlab(mexDir)
     assert(strcmp(caught, 'zarr:zarrayError'), 'writing into incomplete metadata raised "%s", not zarr:zarrayError', caught);
     fprintf('PASS  errors\n');
 
+    % Chunks with a size of 0 (0.5 and -0.0 are cut to it) are refused (MATLAB ended, dividing by it), or too large to
+    % count; a 0 in subfolders is an axis without folders, and an array with an axis of size 0 has none (they were made
+    % without end)
+    fz = fullfile(tmp, 'no_size.zarr');
+    x = reshape(uint16(1:960), 40, 24);
+    calls = {@() createZarrFile(fz, 'shape', [40 24], 'chunks', [16 0]), 'chunks must be at least 1';
+             @() createZarrFile(fz, 'shape', [40 24], 'chunks', [32 32], 'chunk_shape', [0 16], 'zarr_format', 3), 'chunk_shape must be at least 1';
+             @() createZarrFile(fz, 'shape', [40 24], 'chunks', [2^32 2^32]), 'too large';
+             @() createZarrFile(fz, 'shape', [40 24], 'chunks', [2^40 2^40], 'chunk_shape', [16 16], 'zarr_format', 3), 'too large';
+             @() parallelWriteZarr(fz, x, 'chunks', [0 16]), 'chunks must be at least 1';
+             @() parallelWriteZarr(fz, x, 'bbox', [16 0]), 'bbox must be at least 1';
+             @() parallelWriteZarr(fz, x, 'bbox', [2^40 2^40]), 'too large';
+             @() parallelWriteZarr(fz, x, 'chunks', [0.5 16]), 'chunks must be at least 1';
+             @() parallelWriteZarr(fz, x, 'chunks', [16 -0.0]), 'chunks must be at least 1';
+             @() createZarrFile(fz, 'shape', [40 24], 'chunks', [16 -0.0]), 'chunks must be at least 1';
+             @() createZarrFile(fz, 'shape', [40 24], 'chunks', [32 32], 'chunk_shape', [0.5 16], 'zarr_format', 3), 'chunk_shape must be at least 1';
+             @() createZarrFile(fz, 'shape', [40 24], 'chunks', [32 32], 'chunk_shape', [16 -0.0], 'zarr_format', 3), 'chunk_shape must be at least 1';
+             @() parallelWriteZarr(fz, x, 'chunks', [32 32], 'chunk_shape', [16 0], 'zarr_format', 3), 'chunk_shape must be at least 1'};
+    for k = 1:size(calls, 1)
+        caught = 'no error';
+        said = '';
+        try
+            calls{k, 1}();
+        catch e
+            caught = e.identifier;
+            said = e.message;
+        end
+        assert(strcmp(caught, 'zarr:inputError') && contains(said, calls{k, 2}), '%s: %s %s', func2str(calls{k, 1}), caught, said);
+        assert(~isfolder(fz), '%s: something was written', func2str(calls{k, 1}));
+    end
+    % (with these the count that wrapped around is small, 8 and 384 folders, so that this test ends should the fault
+    % come back)
+    for call = {@() createZarrFile(fz, 'subfolders', 2^53), @() createZarrFile(fz, 'shape', [40 0 5], 'chunks', [16 16 5], 'subfolders', [1 2^53 1])}
+        call{1}();
+        d = dir(fz);
+        assert(isfile(fullfile(fz, '.zarray')) && ~any([d.isdir] & ~ismember({d.name}, {'.', '..'})), '%s: folders were made', func2str(call{1}));
+        rmdir(fz, 's');
+    end
+    parallelWriteZarr(fz, x, 'chunks', [16 8], 'subfolders', [0 2]);
+    assert(isequal(parallelReadZarr(fz), x), 'subfolders with a 0');
+    % metadata with a chunk size of 0, and with fewer chunk sizes than axes (the others are 256), too large with them
+    good = regexprep(fileread(fullfile(fz, '.zarray')), '\s', '');
+    for bad = {{'"chunks":[16,0]', 'has a size of 0'}, {'"chunks":[1152921504606846976]', 'is too large'}}
+        text = regexprep(good, '"chunks":\[[^\]]*\]', bad{1}{1});
+        assert(~strcmp(text, good));
+        fid = fopen(fullfile(fz, '.zarray'), 'w');
+        fprintf(fid, '%s', text);
+        fclose(fid);
+        for call = {@() parallelReadZarr(fz), @() parallelWriteZarr(fz, x(1:4, 1:4), 'bbox', [1 1 4 4]), @() convertZarrToV3(fz)}
+            caught = 'no error';
+            said = '';
+            try
+                call{1}();
+            catch e
+                caught = e.identifier;
+                said = e.message;
+            end
+            assert(strcmp(caught, 'zarr:zarrayError') && contains(said, bad{1}{2}), 'metadata, %s: %s %s', func2str(call{1}), caught, said);
+            assert(strcmp(fileread(fullfile(fz, '.zarray')), text), '%s changed the metadata', func2str(call{1}));
+        end
+    end
+    rmdir(fz, 's');
+    fprintf('PASS  chunks with a size of 0\n');
+
     % Options as any class gives them: sparse and uuid as logicals (1 byte, which the mex files read as an
     % 8-byte double before) or numbers of any class, and bbox, chunks and shape in integer classes or single
     % (read as doubles before: garbage); other values are refused

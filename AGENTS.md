@@ -64,10 +64,10 @@ convertZarrToV3('a.zarr'); % rewrites the metadata, keeps the chunks
 
 #### C++
 
-Headers (`src/`; installed with nlohmann/json in the prefix's `include`): `zarr.h`, `parallelreadzarr.h`,
+Headers (`src/`; installed with nlohmann/json in `include`): `zarr.h`, `parallelreadzarr.h`,
 `parallelwritezarr.h`, `helperfunctions.h`, `gpureadzarr.h` (`gpuReadZarr`, `GpuZarrScratch`), `gpuwritezarr.h` (`gpuWriteZarr`). Reads and
-writes return 0, else the reason is in `get_errString()` (`gpuReadZarr`: its `errString`); `zarr(path)` and
-`write_zarray()` throw `std::string`. Build against "Build"'s `install`:
+writes return 0, or set `get_errString()` (`gpuReadZarr`: `errString`); `zarr(path)`, `write_zarray`, `set_chunkInfo`,
+`set_chunk_shape` throw `std::string`. Build against "Build"'s `install`:
 `g++ -std=c++17 <file>.cpp -Iinstall/include -Linstall/lib -lcppZarr -Wl,-rpath,$PWD/install/lib` (no `-fopenmp`).
 
 ```cpp

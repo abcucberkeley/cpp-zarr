@@ -222,7 +222,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
         }
         else if(bboxVals.size() == nDataDims || (bboxVals.size() == 3 && nDataDims < 3)){
             // One value per axis: the chunk size
-            chunksFromBbox = mexFitAxes(bboxVals, nDataDims, "bbox");
+            chunksFromBbox = mexChunkSizes(bboxVals, nDataDims, "bbox");
         }
         else{
             mexErrMsgIdAndTxt("zarr:inputError","bbox must have %d values ([starts ends]) or %d values (chunk size)",
@@ -248,10 +248,10 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
 
     if(hasSubfolders) Zarr.set_subfolders(mexFitAxes(subfoldersVals, nDims, "subfolders"));
-    if(hasChunks) Zarr.set_chunks(mexFitAxes(chunksVals, nDims, "chunks"));
+    if(hasChunks) Zarr.set_chunks(mexChunkSizes(chunksVals, nDims, "chunks"));
     if(hasChunkShape){
         Zarr.set_shard(true);
-        Zarr.set_chunk_shape(mexFitAxes(chunkShapeVals, nDims, "chunk_shape"));
+        Zarr.set_chunk_shape(mexChunkSizes(chunkShapeVals, nDims, "chunk_shape"));
     }
 
     void* zarrC = NULL;

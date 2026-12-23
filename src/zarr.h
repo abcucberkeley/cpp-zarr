@@ -103,6 +103,10 @@ public:
     // ones get chunks 256 on the first three axes and 1 after, subfolders 0 and
     // chunk_shape 1.
     void normalizeDims();
+    // Throws "chunksInvalid:why" for chunks (or inner chunks of shards) no array can have: a size of 0
+    // (dividing by it ended the process), or more bytes than 63 bits count (the size wrapped around,
+    // and memory past a buffer was used).
+    void checkChunks(const bool sharded) const;
 private:
     void parseZarrJson();
     json v3Metadata(const bool existingChunks) const;
