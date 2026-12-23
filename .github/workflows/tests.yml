@@ -271,8 +271,7 @@ jobs:
           cmake --build build-parent --parallel 4
           ctest --test-dir build-parent --output-on-failure
 
-      # (the configure alone: what the other order builds is checked above. One build folder after the other,
-      # as cpp-zarr's CMake unpacks libuuid inside the source tree)
+      # (the configure alone: what the other order builds is checked above)
       - name: Configure with cpp-zarr added first
         run: cmake -S tests/parent_project -B build-parent-first -G "${{ matrix.generator }}" -DCMAKE_BUILD_TYPE=Release -DPARENT_CPPZARR_FIRST=ON
 

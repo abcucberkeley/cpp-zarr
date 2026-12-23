@@ -1,7 +1,7 @@
 # Test arrays made by tests/make_test_arrays.py (zarr-python and TensorStore)
 tests/test_arrays/
 
-# Build and test outputs (CMake, build_mex.m, the Python module built in place, setup.py, CMake's unpacked libuuid)
+# Build and test outputs (CMake, build_mex.m, the Python module built in place, setup.py; libuuid as CMake unpacked it here through 1.9.0)
 build/
 install/
 mex/

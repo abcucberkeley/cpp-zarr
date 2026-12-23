@@ -68,30 +68,39 @@ endif()
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
 if (UNIX)
-    execute_process(
-        COMMAND rm -rf libuuid-1.0.3
-        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/dependencies
-    )
-	execute_process(
-		COMMAND tar -xf libuuid-1.0.3.tar.gz
-    	WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/dependencies
-	)
+    # libuuid is unpacked in the build folder, once: its own build runs in there, so unpacking it anew at a later
+    # configure would take away the library that uuid_external has built and does not build again. (Through 1.9.0 it
+    # was unpacked in the source tree, at every configure: the next build then failed for want of libuuid.a.) Asked
+    # after uuid.h, the last file of the tarball, so that an unpacking cut short is done again. (-o: files of the user
+    # who unpacks, not of the tarball's owner, whom root would restore and fail where that is refused, as in a container.)
+    set(UUID_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/libuuid-1.0.3")
+    if(NOT EXISTS "${UUID_SOURCE_DIR}/uuid.h")
+        set(UUID_TARBALL "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/libuuid-1.0.3.tar.gz")
+        execute_process(
+            COMMAND tar -xof "${UUID_TARBALL}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+            RESULT_VARIABLE UUID_TAR_RESULT
+            ERROR_VARIABLE UUID_TAR_ERROR
+        )
+        if(NOT UUID_TAR_RESULT EQUAL 0 OR NOT EXISTS "${UUID_SOURCE_DIR}/uuid.h")
+            file(REMOVE "${UUID_SOURCE_DIR}/uuid.h")   # (it may be cut short itself, and would count as unpacked next time)
+            message(FATAL_ERROR "cpp-zarr: could not unpack ${UUID_TARBALL} in ${CMAKE_CURRENT_BINARY_DIR} (tar: ${UUID_TAR_RESULT}): ${UUID_TAR_ERROR}")
+        endif()
+    endif()
 
-	include(ExternalProject)
-
-    # Set the path to your Makefile.am
-    set(UUID_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/libuuid-1.0.3/")
+    include(ExternalProject)
 
     # Build the UUID library using Autotools. libuuid 1.0.3 is old C that calls
     # flock() (and similar) without their declaring headers; GCC 14 and recent
     # Clang promote implicit function declarations to hard errors by default, so
     # relax those diagnostics to keep this dependency building.
     ExternalProject_Add(uuid_external
-        SOURCE_DIR ${UUID_SOURCE_DIR}
-        CONFIGURE_COMMAND ${UUID_SOURCE_DIR}/configure --with-pic "CFLAGS=-O2 -fPIC -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion"
+        SOURCE_DIR "${UUID_SOURCE_DIR}"
+        CONFIGURE_COMMAND "${UUID_SOURCE_DIR}/configure" --with-pic "CFLAGS=-O2 -fPIC -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion"
         BUILD_COMMAND make
         INSTALL_COMMAND ""
         BUILD_IN_SOURCE 1
+        BUILD_BYPRODUCTS "${UUID_SOURCE_DIR}/.libs/libuuid.a"   # (Ninja asks who makes it)
     )
 
     # Specify the include directories and link the UUID library
@@ -102,7 +111,7 @@ if (UNIX)
     # systems without libuuid's headers (uuid-dev) build too, and the header always
     # matches the library linked in
     set(UUID_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/uuid_include")
-    configure_file(${UUID_SOURCE_DIR}/uuid.h ${UUID_INCLUDE_DIR}/uuid/uuid.h COPYONLY)
+    configure_file("${UUID_SOURCE_DIR}/uuid.h" "${UUID_INCLUDE_DIR}/uuid/uuid.h" COPYONLY)
 endif()
 
 # ---- Fetched dependencies -------------------------------------------------
