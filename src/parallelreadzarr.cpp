@@ -1679,7 +1679,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     // timepoint of a few inner chunks of each of four shards up to 1.4 times as
     // long from NFS. Shards that need at most 8 MB only when the thread's index
     // read took long, so came from the disk or the server (from the page cache it
-    // takes under 25 us, from VAST over 700 us and from an NVMe drive about 100):
+    // takes under 25 us, over NFS over 700 us and from an NVMe drive about 100):
     // asked for data already in the page cache, NFS made such reads up to 19%
     // slower. (A thread whose index came from the page cache, which another thread
     // may just have read it into, leaves them to one whose index did not.) Bigger
@@ -1688,7 +1688,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     // are read ahead whatever their size when the index read took long, or when a
     // thread's first read of the shard's chunks did (its index may have been cached
     // while its chunks were not). That read 128^3 x 2 hypercubes of 16 time points or one
-    // cold from VAST through a training loader 1.5-1.8 times as fast (1 or 2 loader processes
+    // cold over NFS through a training loader 1.5-1.8 times as fast (1 or 2 loader processes
     // a GPU, at 5 or 3 threads), and big shard regions with 1-4 threads up to 1.6 times as
     // fast; with 6 or more, regions over big shards were up to 3.3 times as slow.
     // (Not inlined: inlined in readChunk, it made one-chunk reads at 8 threads 6% slower, though
@@ -1923,7 +1923,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 }
                 ss.indexRead = true;
                 const double indexTook = std::chrono::duration<double>(std::chrono::steady_clock::now()-indexStart).count();
-                // (from the page cache an index read takes under 25 us, from VAST over 300; tests
+                // (from the page cache an index read takes under 25 us, from the server over 300; tests
                 // take every shard as cold with CPPZARR_READ_COLD=1)
                 static const bool allCold = [](){
                     const char* e = std::getenv("CPPZARR_READ_COLD");
@@ -2332,9 +2332,9 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     //   three NFS servers with 1-4 threads took 1.14-1.41 times as long. (A call of one thread,
     //   whose next chunks are its region's part of the shard, still asks for that whole part: a
     //   6x64x140x400x2 region read with one thread, its shards' indexes cached and their chunks not,
-    //   took 1.06-1.16 times as long from VAST and two other NFS servers asking a thread's 4 MB at a
-    //   time. Calls of more threads keep enough reads going: a hypercube read cold from two other
-    //   NFS servers with 6-8 threads took 1.04-1.08 times as long reading ahead, and from VAST as
+    //   took 1.06-1.16 times as long from three NFS servers asking a thread's 4 MB at a
+    //   time. Calls of more threads keep enough reads going: a hypercube read cold from two
+    //   NFS servers with 6-8 threads took 1.04-1.08 times as long reading ahead, and from a third as
     //   long.)
     // - Chunk files (unsharded arrays, in calls of up to 8 threads with at least 8 chunks a thread,
     //   see readFilesAhead): the read pool opens and reads a thread's next files, in
@@ -2345,21 +2345,21 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     //   processes that share a node share its storage too. 48 one-CPU PetaKit5D tasks reading
     //   from one NFS server with 64 reads each wrote 1.12 times as slow as with 1.7.3 (with 2
     //   reads each 1.04 times) and read as fast either way; and a process with 1 to 8 of a
-    //   24-core node's CPUs read arrays of chunk files from VAST and two other NFS servers as fast
+    //   24-core node's CPUs read arrays of chunk files from three NFS servers as fast
     //   with its share (3 to 21 reads) as with 64. With more threads, calls already kept enough
     //   reads going: reading ahead made them up to 1.4 times as slow.
-    // Batches of 32 and 128 random Cell Observatory hypercubes (1024 inner chunks of 128 KiB in a
-    // shard each) read cold from VAST on a B200's 16 cores, 2 threads a read (read_zarr_batch),
+    // Batches of 32 and 128 random hypercubes (1024 inner chunks of 128 KiB in a
+    // shard each) read cold from an NFS server on a B200's 16 cores, 2 threads a read (read_zarr_batch),
     // took 1.6-2.1 times less time than without reading ahead (17-22 GiB/s, more than at 64
     // threads), batches of single time points as long. Cold reads of a 1536x1536x512 array of zstd
-    // chunks of 64^3 (files) from VAST and two other NFS servers took 1.9-3.1 times less time at 1
+    // chunks of 64^3 (files) from three NFS servers took 1.9-3.1 times less time at 1
     // thread and 1.3-1.6 at 8 (256^3: 1.4-1.8 at 1), and with the files in the page cache 1.2-1.8
     // times less (the pool's opens of them, each asking the server, overlap).
     // Neither reads ahead while the process's reads (this one's and others' at the same time) have
     // more than CPPZARR_READ_AHEAD_THREADS (64) threads: then a thread that finds its shard cold
     // reads it as without this (see readAheadShard), and threads already reading ahead stop asking
     // (read_zarr_batch then also splits a batch as 1.7.3 did, into reads of more threads each). One
-    // process reading those hypercubes from VAST in batches of 32 (16 reads at once) with a B200
+    // process reading those hypercubes from that server in batches of 32 (16 reads at once) with a B200
     // node's cores, reading ahead, read them 2.0-2.8 times as fast as 1.7.3's reads with 32-48
     // threads and 1.45 times with 64, but 0.57-0.85 times as fast with 72-128; with every core of
     // 24- and 48-core nodes 1.7-2.6 times as fast. And shards are read ahead half as far while the
@@ -2401,7 +2401,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         // big as a chunk file of the array can be (as storedRoom), so that the pool's threads only
         // read into it: glibc gives each thread its own malloc
         // arena, and the arenas kept the buffers the pool's threads had made and freed. A process
-        // of 8 threads that read an array of 256^3 chunk files 20 times from VAST or two other NFS
+        // of 8 threads that read an array of 256^3 chunk files 20 times from one of three NFS
         // servers then peaked at 4.1-4.3 GB, against 1.7 GB with 1.7.3 (now 1.8 GB), and a 4-CPU
         // PetaKit5D task at 2.9-3.0 GB instead of 2.3 GB. The buffers are kept for later calls,
         // within a cap (see ReadScratch). (A file bigger than that, not one a Zarr writer makes,

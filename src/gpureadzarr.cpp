@@ -1060,7 +1060,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     const int threads = threadsIn > 0 ? threadsIn : std::max(1, cppzarrCallThreads());
     // The files are read with at least CPPZARR_GPU_READS (128) threads, however few the call has:
     // reading mostly waits on the storage, and cold reads from network storage need many at once
-    // (batches of 4 hypercubes of 128 MiB from VAST, 5 cores: 1.3 times as fast at 32 as at 5;
+    // (batches of 4 hypercubes of 128 MiB over NFS, 5 cores: 1.3 times as fast at 32 as at 5;
     // batches of 512 single time points, 16 cores of a B200 node: 1.33-1.40 times as fast at 128 as
     // at 32, 1.23-1.36 at 64, and as fast from the page cache). Files in memory are read with fewer (see Pool), unless
     // CPPZARR_GPU_READS is set
@@ -1845,7 +1845,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // the reads, in pieces of at most 4 MiB (so that every thread shares big runs), and of
             // 1 MiB (the NFS client's largest read) in runs under 8 MiB, so that small runs keep
             // more reads going: single time points of 128^3 x 2 hypercubes (5 MB runs) read cold
-            // from VAST up to 1.14 times as fast in 1 MiB pieces, but 4 processes reading 42 MB
+            // over NFS up to 1.14 times as fast in 1 MiB pieces, but 4 processes reading 42 MB
             // runs at once were 1.36 times as slow in them
             std::vector<Piece> pieces;
             for(size_t i = 0; i < runs.size(); i++){

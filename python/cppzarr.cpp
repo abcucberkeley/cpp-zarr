@@ -313,7 +313,7 @@ pybind11::array pybind11_read_zarr(const std::string &fileName, const std::vecto
 }
 
 // An array's metadata, read once for all of a batch's reads of it (read_zarr_batch): on network
-// storage each read of an array's metadata waits on the server (about 1 ms from VAST), and a
+// storage each read of an array's metadata waits on the server (about 1 ms over NFS), and a
 // batch often reads many regions of one array
 struct OpenedZarr {
     zarr z;

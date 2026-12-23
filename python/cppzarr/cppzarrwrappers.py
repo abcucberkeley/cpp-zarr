@@ -3366,8 +3366,8 @@ _wait_share = [None]
 # Elements a read's thread works on in a batch: reads of up to this many use one thread each,
 # and larger ones a thread per this many, so that a batch of many reads runs more of them at
 # once, each with fewer threads (a read's own fixed costs, its files' opening and the wait for
-# its first bytes, then overlap with the other reads'): cold batches of 32 and 128 Cell
-# Observatory hypercubes (64M uint16 elements) read from VAST on 16 cores 2.0-2.2 times as fast
+# its first bytes, then overlap with the other reads'): cold batches of 32 and 128
+# hypercubes (64M uint16 elements) read from an NFS server on 16 cores 2.0-2.2 times as fast
 # with 2 threads a read (8 reads at once) as with 8 (2 at once), as fast as with 64 threads, in
 # less CPU time
 _ELEMENTS_PER_THREAD = 32 << 20
@@ -3395,13 +3395,13 @@ def _reads_per_thread():
 
 # Reads of one thread each (of up to _ELEMENTS_PER_THREAD elements, such as single time points) from
 # network storage run up to this many at once for each of a batch's threads, as many as their waiting
-# for the storage calls for: such a read waits for the server before its chunks arrive (from VAST about
+# for the storage calls for: such a read waits for the server before its chunks arrive (over NFS about
 # 1 ms for a shard's index, then for its first bytes), and meanwhile its thread has nothing to decode;
 # from the page cache it hardly waits, and more reads than threads would only take turns on the CPUs.
 # A batch starts with as many as the wait of the batch before called for (the first: one a thread) and,
 # once as many reads as it has threads have ended, keeps threads x (CPU + 2 x wait) / CPU of them going
 # (the reads' own time neither on a CPU nor waiting for one, as the library measures it: Linux), at most
-# half the batch at once: cold batches of 512 single time points of the training data read from VAST
+# half the batch at once: cold batches of 512 single time points of training data read over NFS
 # with 16 threads of a B200 node, 11 of an array as a training loader's batches are or each of another,
 # 1.3-1.5 times as fast as one at once a thread (each array's metadata read once in both). Only in a
 # batch that has had data fetched from the storage, and where more at once have read faster (see
@@ -3504,7 +3504,7 @@ def _readers_wanted(threads, most, cpu, wait):
     # on the CPUs, a warm batch of clustered single time points 1.12 times as slow with 20 readers on 16
     # threads), else threads x (CPU + 2 x wait) / CPU, at most most (twice the wait: reads that wait the
     # same on average do not all wait at once, and as many as would just cover the average read cold
-    # time points from VAST 1.15 times as slow as at 3 a thread)
+    # time points over NFS 1.15 times as slow as at 3 a thread)
     if wait < _LEAST_WAIT_SHARE * cpu:
         return threads
     return max(threads, min(most, math.ceil(threads * (cpu + 2 * wait) / max(cpu, 1e-9))))
@@ -3562,8 +3562,8 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
     # once for the batch, however many of its regions the batch reads.
     # Into GPU memory (every out a CuPy array, a PyTorch tensor on a CUDA device, or an array
     # with __cuda_array_interface__, all on one GPU): the chunks' stored bytes are read on the
-    # host (the files with at least 128 threads at once, since reading mostly waits on the
-    # storage; num_threads threads prepare them) and decompressed on the GPU (nvCOMP: pip install
+    # host (files that wait on the storage with at least 128 threads at once, files in memory
+    # with few; num_threads threads prepare them) and decompressed on the GPU (nvCOMP: pip install
     # "cpp-zarr[gpu]"; without it on the CPU, see gpu_nvcomp_version), all of the batch's at once, with the GPU work after the work on
     # stream (a PyTorch or CuPy stream, or a CUDA stream handle), done when this returns. By default stream
     # is the first out's stream as read_zarr picks it, and the work queued on the other outs' streams is
@@ -3600,7 +3600,7 @@ def read_zarr_batch(requests, order=None, num_threads=None, stream=None, gpu=Fal
         at_once = min(at_once, max(2, -(-len(requests) // _LEAST_ROUNDS)))
     # (reads of more than one thread each share the threads evenly, or run one at a time: 4
     # hypercubes read 3 and 2 threads a read, two at a time, took 1.2 times as long with 5 threads as
-    # one at a time, from the page cache, VAST and two other NFS servers; the read with fewer threads
+    # one at a time, from the page cache and three NFS servers; the read with fewer threads
     # ends the batch)
     while per_read > 1 and at_once > 1 and total % at_once and not many:
         at_once -= 1

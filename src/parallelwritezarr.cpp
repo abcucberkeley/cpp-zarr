@@ -835,7 +835,7 @@ static uint8_t writeZarr(zarr &Zarr, void* zarrArr,
     // compresses with the threads left over as before. With the help and the kept buffers, 16
     // calls of a 512x512x270 uint16 chunk (PetaKit5D's resaving) wrote their file in 0.30-0.71
     // of the time with 12 to 48 threads (on 24- and 48-core nodes, into RAM, a local disk and
-    // VAST), calls of 2 to 4 of them in 0.52-0.91 and all-zero ones in 0.16-0.34; the help alone
+    // over NFS), calls of 2 to 4 of them in 0.52-0.91 and all-zero ones in 0.16-0.34; the help alone
     // 0.51-0.61. (A part of at least 2 MB a thread: with all of a chunk's threads, 4 MB chunks
     // took up to 1.5 times as long.)
     const bool helping = !sharded && !prepared && numWork < numWorkers && sB >= helpMin;
