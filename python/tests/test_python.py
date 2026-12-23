@@ -4860,7 +4860,9 @@ def p5():
         for _ in range(5):
             wr._lent_call(call5, T(), 'r', 900 * MiB, 0)
         return seen
-    context_of = wr._lend_context_of
+    context_of, lend_in = wr._lend_context_of, wr._lend_in
+    # (the driver, where there is one, crashes when told to make a made-up context current)
+    wr._lend_in = lambda context, f, *args: f(*args)
     try:
         got = {}
         for name, bad in (('once', (1,)), ('not in a row', (1, 3)), ('twice', (1, 2))):
@@ -4870,7 +4872,7 @@ def p5():
         wr._lend_context_of = lambda mem: 8
         got['another context'] = calls5(())
     finally:
-        wr._lend_context_of = context_of
+        wr._lend_context_of, wr._lend_in = context_of, lend_in
         wr._lend_misfits.clear()
     return {**got, 'ok': got == {'once': [True, False] + [True] * 4, 'not in a row': [True, False, True, True, False, True, True], 'twice': [True, False] * 2 + [False] * 3,
                                  'another context': [True] * 5} and not wr._lend_unlendable}
@@ -13683,7 +13685,14 @@ def call(i=0):
         cppzarr.read_zarr_batch([(p, None, None, t), (p, None, None, a)])
     else:
         cppzarr.read_zarr(p, out=a, **k)
-    got['the context and device current after are those before'] = (current(), chosen()) == before and before[0] == (0 if bare else own.value or 0) and got.get('the context and device current after are those before', True)
+    want = before
+    if bare and not copied and os.environ.get('CPPZARR_GPU_LEND') == '1':
+        # (what lending asks of CuPy leaves such a thread the GPU's primary context, as CuPy's own calls do: that one, and no other)
+        h = ctypes.c_void_p()
+        ck(cu.cuDevicePrimaryCtxRetain(ctypes.byref(h), 0), 'cuDevicePrimaryCtxRetain')
+        ck(cu.cuDevicePrimaryCtxRelease_v2(0), 'cuDevicePrimaryCtxRelease')
+        want = (h.value, before[1])
+    got['the context and device current after are those before'] = (current(), chosen()) == want and before[0] == (0 if bare else own.value or 0) and got.get('the context and device current after are those before', True)
     # (but for what nvCOMP does: its first call takes the GPU's primary context, whichever is current, as with 1.9.0; and
     # for data that CuPy copies first, from a new thread: it calls cudaSetDevice before the first kernel it compiles, and the thread's
     # device can be put back by that alone, which makes the context, as in 1.9.0)

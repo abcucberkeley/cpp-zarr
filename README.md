@@ -417,6 +417,9 @@ it is in such a context, or if the calling thread is in one on the data's GPU. T
 data's streams is done, and it's compressed on the CPU. It takes the data's whole span: `a[::-1, :, 5]` of a large array
 needs host memory for nearly all of it.
 
+With `CPPZARR_GPU_LEND=1`, a call with CuPy data on a thread that has no current CUDA context can leave the GPU's primary
+one current, as CuPy's own calls do.
+
 In a program with a CUDA context of its own, a read or write isn't sure to wait for work on the default stream of another
 context than its memory's, as in earlier versions. Wait for that work first.
 
