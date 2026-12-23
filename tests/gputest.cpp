@@ -671,6 +671,91 @@ int main(int argc, char** argv){
     }
     printf("%d of %d regions with missing chunks read the same on the GPU\n", (total-before)-(failures-failedBefore), total-before);
     headerChecks(dir);
+    // chunks of 630,000 elements that the GPU gets as one block that is not shuffled (uncompressed, stored in blosc as they are,
+    // whole gzip chunks, decoded on the host: blosclz) or as a few such blocks (blosc's zstd at level 9 without a shuffle: blocks of
+    // 1 MiB; in Zarr v3, as v2 arrays are always written with byte shuffle): placed in pieces of 65,536 elements, the last one
+    // shorter. Then arrays of every type and codec in one call: several groups of such chunks
+    std::vector<std::string> batched;
+    int made = 0;
+    before = total;
+    failedBefore = failures;
+    const std::vector<Case> pieceCases = {{"uint8", "<u1", 8}, {"uint16", "<u2", 16}, {"beuint16", ">u2", 16}, {"half", "<f2", 16},
+                                          {"float", "<f4", 32}, {"double", "<f8", 64}, {"cplx128", "<c16", 128}};
+    for(const Case &c : pieceCases){
+        const std::vector<uint64_t> big = {130, 100, 80}, ch = {100, 90, 70};
+        std::vector<uint8_t> data(big[0]*big[1]*big[2]*(c.bits/8));
+        for(size_t i = 0; i < data.size(); i++) data[i] = (i % 3) ? (uint8_t)((i/97) & 0xff) : (uint8_t)byte(rng);
+        for(const Codec &k : {Codec{"none", 0, 0}, Codec{"zstd", 0, 0}, Codec{"zstd", 0, 9}, Codec{"gzip", 0, 1}, Codec{"blosclz", 1, 5}}){
+            const char* order = k.cname[0] == 'g' ? "C" : "F";
+            const std::string path = dir+"/gpu_pieces_"+c.name+"_"+k.cname+std::to_string(k.clevel)+".zarr";
+            std::error_code ec;
+            fs::remove_all(path, ec);
+            // (the other byte order, which is not written: the same bytes, said to be so afterwards)
+            const bool other = c.dtype[0] == '>';
+            try{
+                zarr Zw(path, ch, 0, (uint64_t)k.clevel, k.cname, "blosc", (uint64_t)k.shuffle, ".", other ? "<"+std::string(c.dtype).substr(1) : std::string(c.dtype), "0", {}, order, big, 2,
+                        {0, 0, 0}, false, {1, 1, 1});
+                if(k.clevel == 9 && !other){
+                    Zw.set_zarr_format(3);
+                    Zw.set_order(order);
+                    Zw.set_dimension_separator("/");
+                }
+                Zw.write_zarray();
+                Zw.set_chunkInfo({0, 0, 0}, big);
+                if(parallelWriteZarr(Zw, data.data(), {0, 0, 0}, big, big, c.bits, false, false, false))
+                    throw std::string("write: ")+Zw.get_errString();
+                if(other){
+                    std::ifstream in(path+"/.zarray", std::ios::binary);
+                    std::string t((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    in.close();
+                    const size_t at = t.find("\"<u2\"");
+                    if(at == std::string::npos) throw std::string("no data type in .zarray");
+                    t[at+1] = '>';
+                    std::ofstream(path+"/.zarray", std::ios::binary) << t;
+                }
+            }
+            catch(const std::string &e){
+                printf("FAIL  %s: %s\n", path.c_str(), e.c_str());
+                failures++;
+                continue;
+            }
+            testArray(path, fs::path(path).filename().string(), rng);
+            if((++made) % 6 == 0) batched.push_back(path);   // (another codec for each type)
+            else fs::remove_all(path, ec);
+        }
+    }
+    {
+        std::vector<zarr> Zs(batched.begin(), batched.end());
+        const std::vector<uint64_t> s = {7, 11, 3}, e = {128, 97, 79}, n = {121, 86, 76};
+        std::vector<GpuRegion> regions;
+        std::vector<std::vector<uint8_t>> refs;
+        for(auto &Z : Zs){
+            const DtypeInfo t = dtypeInfo(Z.get_dtype());
+            refs.emplace_back(n[0]*n[1]*n[2]*t.bytes);
+            Z.set_chunkInfo(s, e);
+            if(parallelReadZarr(Z, refs.back().data(), s, e, n, t.bytes*8, true, false, false)) refs.back().clear();
+            CUdeviceptr d = 0;
+            ck(A->cuMemAlloc(&d, n[0]*n[1]*n[2]*t.bytes), "cuMemAlloc");
+            regions.push_back({&Z, s, e, (void*)(uintptr_t)d});
+        }
+        std::string err;
+        total++;
+        const bool same = !gpuReadZarr(regions, false, nullptr, 4, err);
+        for(size_t i = 0; i < regions.size(); i++){
+            const CUdeviceptr d = (CUdeviceptr)(uintptr_t)regions[i].out;
+            std::vector<uint8_t> got(refs[i].size());
+            if(same){
+                ck(A->cuMemcpyDtoHAsync(got.data(), d, got.size(), nullptr), "cuMemcpyDtoHAsync");
+                ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                if(got.empty() || got != refs[i]) err += " "+fs::path(batched[i]).filename().string()+" differs";
+            }
+            A->cuMemFree(d);
+        }
+        if(!same || !err.empty()){ printf("FAIL  a batch of %zu arrays of chunks placed in pieces: %s\n", regions.size(), err.c_str()); failures++; }
+        std::error_code ec;
+        for(const auto &p : batched) fs::remove_all(p, ec);
+    }
+    printf("%d of %d regions of chunks placed in pieces read the same on the GPU\n", (total-before)-(failures-failedBefore), total-before);
     // a batch: regions of several arrays (different data types and codecs) in one call
     {
         before = total;

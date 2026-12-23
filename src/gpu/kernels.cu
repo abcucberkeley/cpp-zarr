@@ -2,8 +2,9 @@
 // to PTX by gen_kernels_ptx.py into kernels_ptx.h; the CUDA driver compiles that PTX for the GPU
 // it runs on. Plain C kernels, no includes, so that NVRTC compiles them as they are.
 
-// Each block of decoded chunk data (a blosc block, or a whole chunk) is n elements of ts bytes
-// that start at chunk-local element `first` of its chunk, in the chunk's storage order. The
+// Each block of decoded chunk data (a blosc block, a whole chunk, or a piece of either that is
+// not byte-shuffled: placePieces in gpucommon.h) is n elements of ts bytes that start at
+// chunk-local element `first` of its chunk, in the chunk's storage order. The
 // kernel writes each element to its place in its region's output:
 //  - the element's storage-order index is split into coordinates by the chunk's dimensions in
 //    storage order (sdims, slowest first), which saxis maps to the array's axes;

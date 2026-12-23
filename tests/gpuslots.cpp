@@ -106,6 +106,9 @@
 //   B1 Lent's part: the most one part wanted at its planned size, with 8 KiB for the alignment; a part cut for want of
 //      GPU memory does not count (a call that ran only cut parts reports 0); at most needed; a block of that size at an
 //      odd address holds the part, one of the part's bytes alone does not
+// And how a read's blocks are placed (placePieces):
+//   T1 a block of up to 65,536 elements, and a byte-shuffled one of any size, is one row of the table, and so one thread
+//      group's work; a larger one that is not shuffled takes a row for each 65,536 elements begun
 // And one call at a time growing GPU memory in a context (Ctx's growM), against a stand-in driver that keeps the kernels'
 // memory as the real one does (Area below: a launch takes it back when it was lost, or answers out of memory):
 //   L1 a second taker of the growth lock waits while it is held; gives up after its 0.2 s, its
@@ -2496,6 +2499,15 @@ int main(int argc, char** argv){
         files.join();
         check(full && beside2.most > narrowMost && beside2.once, "P7 no files, beside a run with few threads: "+std::to_string(beside2.most)+" threads; "+
               std::to_string(taken)+" in the run beside"+(full ? "" : ", NOT the case to test"));
+    }
+    // T1
+    {
+        const uint64_t P = PlacePiece;
+        const bool whole = placePieces(0, false) == 1 && placePieces(1, false) == 1 && placePieces(P, false) == 1 && placePieces(uint64_t(1) << 33, true) == 1;
+        const bool cut = placePieces(P+1, false) == 2 && placePieces(2*P, false) == 2 && placePieces(128*128*128, false) == 32 &&
+                         placePieces(uint64_t(1) << 33, false) == uint64_t(1) << 17;
+        check(whole && cut, "T1 rows of the placing table: a block of up to 65,536 elements, and a shuffled one of any size, takes one ("+std::to_string(whole)+
+              "); a larger one that is not shuffled a row for each 65,536 begun ("+std::to_string(cut)+")");
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;

@@ -2049,19 +2049,29 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
 
             // ---- the tables the GPU reads, after the data in the staging buffer
-            const uint64_t nb = blocks.size();
+            // (a row a thread group's work: a block, or a piece of an unshuffled one, see placePieces; rowStart: each group's first)
+            std::vector<uint64_t> rowStart(groups.size()+1, 0);
+            uint64_t nb = 0;
+            for(uint64_t gi = 0, i = 0; gi < groups.size(); gi++){
+                for(; i < groupStart[gi+1]; i++) nb += placePieces(blocks[i].nelem, blocks[i].shuffled);
+                rowStart[gi+1] = nb;
+            }
             std::vector<std::pair<const void*, uint64_t>> tables;
             std::vector<uint64_t> bsrc(nb), bfirst(nb);
             std::vector<uint32_t> bnel(nb), bchunk(nb);
             std::vector<uint8_t> bflags(nb);
-            for(size_t i = 0; i < nb; i++){
+            for(size_t i = 0, row = 0; i < blocks.size(); i++){
                 const Block &b = blocks[i];
-                bsrc[i] = b.storedAt >= 0 ? ((uint64_t)b.storedAt | (uint64_t(1) << 63)) : decAt[i];
-                bfirst[i] = b.first;
-                if(b.nelem > 0xffffffffULL) throw Fail(CPPZARR_GPU_ERROR_PREFIX "A chunk block of more than 4G elements is not supported on the GPU");
-                bnel[i] = (uint32_t)b.nelem;
-                bchunk[i] = b.chunk;
-                bflags[i] = b.shuffled ? 1 : 0;
+                const uint64_t src = b.storedAt >= 0 ? ((uint64_t)b.storedAt | (uint64_t(1) << 63)) : decAt[i];
+                const uint64_t pieces = placePieces(b.nelem, b.shuffled), ts = b.nelem ? b.bytes/b.nelem : 0;
+                for(uint64_t k = 0; k < pieces; k++, row++){
+                    const uint64_t e = k*PlacePiece;
+                    bsrc[row] = src+e*ts;
+                    bfirst[row] = b.first+e;
+                    bnel[row] = (uint32_t)(pieces == 1 ? b.nelem : std::min(PlacePiece, b.nelem-e));
+                    bchunk[row] = b.chunk;
+                    bflags[row] = b.shuffled ? 1 : 0;
+                }
             }
             std::vector<uint32_t> creg(nc);
             std::vector<int64_t> corg(nc*ndim);
@@ -2321,7 +2331,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             ck(a, a->cuMemcpyDtoHAsync(slot.small, checks, 16*NCodecs, s), "cuMemcpyDtoHAsync");
             // place every block, group by group
             for(const auto &kv : groups){
-                const uint64_t gi = kv.second, b0 = groupStart[gi], b1 = groupStart[gi+1];
+                const uint64_t gi = kv.second, b0 = rowStart[gi], b1 = rowStart[gi+1];
                 if(b1 == b0) continue;
                 const uint64_t ts = std::get<0>(kv.first);
                 const auto &inner = std::get<1>(kv.first);

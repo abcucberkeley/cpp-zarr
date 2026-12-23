@@ -308,6 +308,15 @@ struct CtxFor {
 // 16-byte aligned
 inline uint64_t al16(uint64_t n){ return (n+15) & ~uint64_t(15); }
 
+// Placing a read's blocks: the kernel gives each row of its table one thread group (kernels.cu, cz_scatter). A block of
+// nelem elements that is not byte-shuffled goes in pieces of PlacePiece elements, a row each, so that a chunk that is one
+// block (uncompressed, compressed by a codec of its own, or decoded on the CPU) is not left to one group's 256 threads. A
+// shuffled one stays whole: the kernel finds an element's bytes by the block's length. How many rows a block takes:
+const uint64_t PlacePiece = uint64_t(1) << 16;
+static inline uint64_t placePieces(const uint64_t nelem, const bool shuffled){
+    return shuffled ? 1 : std::max<uint64_t>(1, (nelem+PlacePiece-1)/PlacePiece);
+}
+
 // Why a GPU of compute capability cc (major * 10 + minor) cannot run cpp-zarr's GPU code: its kernels are PTX
 // for compute capability 7.0 (Volta), which an older GPU cannot load
 static inline std::string oldGpuText(const int cc){
