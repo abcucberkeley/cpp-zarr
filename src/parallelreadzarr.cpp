@@ -505,6 +505,15 @@ struct FileRun {
     }
 };
 
+// blosc2 (2.23.1) picks its shuffle functions at their first use without synchronization: it stores four pointers,
+// then a plain flag. On ARM another thread can see the flag before the pointers, and the first read of a process,
+// with several threads, could call a null one. So the first use is here, by the one thread that loads the library.
+const bool blosc2ShuffleReady = [](){
+    const uint8_t from[4] = {0, 0, 0, 0};
+    uint8_t to[4];
+    return blosc2_unshuffle(2, (int32_t)sizeof(from), from, to) == (int32_t)sizeof(from);
+}();
+
 // blosc2 (2.23.1) carries state in a decoding context from a chunk with its own 32-byte header (both shuffle bits
 // set) to the chunks after it, whose 16-byte headers do not set it again: that the chunk was special (all zeros, one
 // repeated value: parts of the next chunks read as those), the filters' settings (the next shuffled chunks, whole ones
