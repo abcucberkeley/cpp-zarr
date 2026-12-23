@@ -169,6 +169,9 @@
 #include <set>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
@@ -176,6 +179,8 @@
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
 #include "gpureadzarr.h"
+#include "gpuwritezarr.h"
+#include "parallelwritezarr.h"
 
 using namespace czcuda;
 
@@ -306,9 +311,208 @@ std::string thrown(const Api* a, const CUcontext c, Ctx** got = nullptr){
     catch(const std::exception &e){ return e.what(); }
     return "";
 }
+
+#ifdef __linux__
+// ---- W: whole reads and writes short of GPU memory on a GPU that never runs their work (gpuSlotTest --calls <stand-in driver>
+// <folder>, a CTest case and a process of its own; Linux: tests/standincuda.cpp is the driver and nvCOMP there): growBegin
+// queues a kernel before the buffers, and a cuMemFree beside it waits in the driver without a limit, under the context's lock
+//   W1 for each kind of call (reads of raw and zstd chunks, of both at once, with lent memory; writes of raw, lz4 and zstd
+//      chunks, with lent memory, through host memory) and free memory from 1 MiB up in steps, the GPU stopping at the call's
+//      first launch of a kernel, or at its second, third or seventh: no buffer is freed beside work that is queued, and each
+//      call ends soon after its limit, with the timeout's error or the one for want of memory; some timed out
+//   W2 the same where the codec turns out not to start once a tight part has its buffers (another call's start failed): the
+//      call goes to the host, whose bigger buffers replace them
+//   W5 the same for a write whose first try came beside another call, so that its slot kept its buffers, and whose next one
+//      starts the compressor (the kernel) before it frees them, the other call having ended
+//   W3 after a call that timed out: its slot counts as set aside, the next call fails at once and says why, and once the GPU
+//      has run the work none is set aside and a call works
+//   W4 a write whose second part is refused beside its first: both of its slots set aside
+//   W6 an error of a timeout says so once
+//   W7 on a GPU that works, whose driver refuses to make an event for want of memory from growBegin's kernel to the next buffer
+//      made or freed: each call ends right or with the error for want of memory, as no event is needed to learn that the
+//      kernel has ended
+struct Standin {
+    void (*room)(size_t);
+    void (*stall)(int);
+    void (*stallAt)(long, void (*)());
+    long (*beside)();
+    void (*hook)(long, void (*)());
+    long (*scarceEvents)(int);
+    void (*reset)();
+};
+Standin sd;
+Ctx* failing = nullptr;      // (the calls' context; W2: whose codecs another call finds cannot start)
+void codecsFail(){
+    for(auto &x : failing->nvDec) x = NvCannotStart;
+    for(auto &x : failing->nvComp) x = NvCannotStart;
+    sd.stall(1);
+}
+// (W5: the other call under way ends)
+void otherEnds(){ failing->inFlight--; }
+int wholeCalls(const std::string &driver, const std::string &dir){
+    setenv("CPPZARR_NVCOMP_LIBRARY", driver.c_str(), 1);
+    setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
+    for(const char* v : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB", "CPPZARR_GPU_WRITE_PART_MB"}) setenv(v, "2", 1);
+    for(const char* v : {"CPPZARR_NVCOMP", "CPPZARR_GPU_STRICT", "CPPZARR_GPU_WRITE_HOST", "CPPZARR_GPU_LEND", "CPPZARR_GDS"}) unsetenv(v);
+    void* lib = dlopen(driver.c_str(), RTLD_NOW | RTLD_LOCAL);
+    auto get = [&](auto &f, const char* name){ f = reinterpret_cast<std::decay_t<decltype(f)>>(lib ? dlsym(lib, name) : nullptr); return f != nullptr; };
+    std::string why;
+    const Api* a = nullptr;
+    // (the library's load of the driver finds the one loaded here, by its name)
+    if(!get(sd.room, "standinFree") || !get(sd.stall, "standinStall") || !get(sd.stallAt, "standinStallAt") || !get(sd.beside, "standinBeside") ||
+       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
+        const char* e = lib ? nullptr : dlerror();
+        std::printf("FAIL  the stand-in driver was not loaded: %s\n", e ? e : why.c_str());
+        return 1;
+    }
+    const size_t MB = 1 << 20;
+    const std::vector<uint64_t> shape{128, 128, 256}, zero{0, 0, 0};
+    const size_t bytes = 128*128*256*2;
+    std::vector<uint16_t> data(bytes/2);
+    uint64_t x = 88172645463325252ull;
+    for(auto &v : data){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; v = (uint16_t)((x >> 24)&255); }
+    auto array = [&](const std::string &cname, const char* name){
+        zarr z;
+        z.set_fileName(dir+"/slots_"+name+".zarr");
+        z.set_shape(shape);
+        z.set_chunks({32, 32, 32});
+        z.set_cname(cname);
+        z.set_clevel(1);
+        z.write_zarray();
+        z.set_chunkInfo(zero, shape);
+        return z;
+    };
+    for(const char* c : {"none", "zstd"}){
+        zarr z = array(c, c);
+        if(parallelWriteZarr(z, data.data(), zero, shape, shape, 16, true, false)){ std::printf("FAIL  the %s array was not written\n", c); return 1; }
+    }
+    // a kind of call: a read of the arrays named, or a write with the codec named; lent: with a block of 1 MiB lent to it,
+    // too small for its parts; hook: the codecs found not to start once it has its first buffer, the GPU stopping there
+    struct Kind { const char* name; std::vector<const char*> read, write; int most; bool lent, hook, beside; };
+    const std::vector<Kind> kinds = {
+        {"read, raw", {"none"}, {}, 24, false, false, false}, {"read, zstd", {"zstd"}, {}, 100, false, false, false},
+        {"read, both at once", {"none", "zstd"}, {}, 100, false, false, false}, {"read, zstd, memory lent", {"zstd"}, {}, 100, true, false, false},
+        {"write, raw", {}, {"none"}, 36, false, false, false}, {"write, lz4", {}, {"lz4"}, 60, false, false, false}, {"write, zstd", {}, {"zstd"}, 60, false, false, false},
+        {"write, lz4, memory lent", {}, {"lz4"}, 60, true, false, false}, {"write through host memory", {}, {"gzip"}, 24, false, false, false},
+        {"read, zstd not to start", {"zstd"}, {}, 100, false, true, false}, {"write, lz4 not to start", {}, {"lz4"}, 60, false, true, false},
+        {"write, zstd not to start", {}, {"zstd"}, 60, false, true, false},
+        {"write, lz4, another call ending", {}, {"lz4"}, 60, false, false, true}, {"write, zstd, another call ending", {}, {"zstd"}, 60, false, false, true}};
+    bool both = false;
+    std::string twice;
+    for(const Kind &k : kinds){
+        CUdeviceptr out[2] = {0, 0}, block = 0;
+        auto call = [&](){
+            GpuZarrScratch lent;
+            lent.base = (void*)(uintptr_t)block;
+            lent.bytes = MB;
+            GpuZarrScratch* const s = k.lent ? &lent : nullptr;
+            if(!k.write.empty()){
+                zarr z = array(k.write[0], "written");
+                return gpuWriteZarr(z, (const void*)(uintptr_t)out[0], zero, shape, shape, {1, 128, 128*128}, 16, false, false, true, nullptr, s) ?
+                       z.get_errString() : std::string();
+            }
+            std::vector<zarr> z;
+            for(const char* n : k.read) z.emplace_back(dir+"/slots_"+n+".zarr");
+            std::vector<GpuRegion> g(z.size());
+            for(size_t i = 0; i < z.size(); i++){ g[i].array = &z[i]; g[i].out = (void*)(uintptr_t)out[i]; }
+            std::string err;
+            return gpuReadZarr(g, false, nullptr, 1, err, false, s) ? err.empty() ? std::string("?") : err : std::string();
+        };
+        // (the context, its slots with buffers too small for the parts, and f MiB free)
+        auto fresh = [&](const int f){
+            sd.reset();
+            for(CUdeviceptr &o : out) a->cuMemAlloc(&o, bytes);
+            a->cuMemAlloc(&block, MB);
+            {
+                const CUcontext c = memoryContext(a, (void*)(uintptr_t)out[0]);
+                a->cuCtxPushCurrent(c);
+                failing = &context(a, c);
+                Slot &r = takeSlot(*failing);
+                WriteSlot &w1 = takeWriteSlot(*failing), &w2 = takeWriteSlot(*failing);
+                for(CUdeviceptr* p : {&r.comp, &r.dec, &r.work, &w1.din, &w1.unc, &w2.din, &w2.unc}) a->cuMemAlloc(p, 4096);
+                r.compBytes = r.decBytes = r.workBytes = w1.dinBytes = w1.uncBytes = w2.dinBytes = w2.uncBytes = 4096;
+                std::lock_guard<std::mutex> g(failing->m);
+                r.busy = w1.busy = w2.busy = false;
+                CUcontext was;
+                a->cuCtxPopCurrent(&was);
+            }
+            sd.room((size_t)f*MB);
+        };
+        long calls = 0, timeouts = 0, beside = 0, stopped = 0;
+        double longest = 0;
+        std::string other, where, after;
+        for(const int at : {1, 2, 3, 7}) for(int f = 1; f <= k.most && !(k.hook && at > 1) && !(k.beside && at != 2 && at != 3); f += at > 1 && !k.beside ? 2 : 1){
+            fresh(f);
+            const long b0 = sd.beside();
+            if(k.hook) sd.hook(1, codecsFail);
+            else sd.stallAt(at, k.beside ? otherEnds : nullptr);
+            if(k.beside) failing->inFlight++;
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::string e = call();
+            const double took = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+            sd.hook(0, nullptr);
+            calls++;
+            longest = std::max(longest, took);
+            if(sd.beside() > b0){ beside++; where += " "+std::to_string(f)+(at > 1 ? "/"+std::to_string(at) : ""); }
+            const bool timedOut = e.find("within CPPZARR_GPU_TIMEOUT (0.02 s)") != std::string::npos;
+            timeouts += timedOut;
+            const size_t said = e.find("within CPPZARR_GPU_TIMEOUT");
+            if(twice.empty() && timedOut && e.find("within CPPZARR_GPU_TIMEOUT", said+1) != std::string::npos) twice = std::string(k.name)+": \""+e+"\"";
+            both = both || e.find("2 of its 2 sets") != std::string::npos;
+            // (one refused all it asks for may queue nothing, and one may be done before the GPU stops)
+            if(!timedOut && !(e.empty() && (k.hook || at > 1)) && e.find("ot enough GPU memory") == std::string::npos) other = std::to_string(f)+" MiB: \""+e.substr(0, 200)+"\"";
+            if(timedOut && after.empty()){
+                stopped++;
+                const int aside = setAsideOnDevice(a, 0);
+                const std::string e2 = call();
+                sd.stall(0);
+                sd.room((size_t)4096*MB);
+                const int still = setAsideOnDevice(a, 0);
+                const std::string e3 = call();
+                if(aside != 1 || a->setAsideSlots.load() != 0 || still != 0 || e2.find(lostWorkText()) == std::string::npos || !e3.empty())
+                    after = std::to_string(f)+" MiB: set aside "+std::to_string(aside)+", then "+std::to_string(still)+"; the next call \""+e2.substr(0, 80)+
+                            "\"; and then \""+e3.substr(0, 120)+"\"";
+            }
+        }
+        const std::string n = std::string(k.name)+", "+std::to_string(calls)+" calls: ";
+        char t[32];
+        std::snprintf(t, sizeof t, "%.2f", longest);
+        check(!beside && other.empty() && timeouts > 0 && longest < 10, std::string(k.hook ? "W2 " : k.beside ? "W5 " : "W1 ")+n+std::to_string(beside)+" freed memory beside their work"+
+              (beside ? " (at"+where.substr(0, 60)+" MiB free/launch)" : "")+", "+std::to_string(timeouts)+" timed out, the longest took "+t+" s"+(other.empty() ? "" : "; another end at "+other));
+        check(stopped > 0 && after.empty(), "W3 "+std::string(k.name)+": after each of "+std::to_string(stopped)+" timeouts work is set aside, the next call says so, "
+              "and calls work once it has ended"+(after.empty() ? "" : ": NO, at "+after));
+        if(k.hook || k.beside) continue;
+        const long n0 = sd.scarceEvents(0);
+        int ended = 0, shorts = 0;
+        std::string unsure;
+        for(int f = 1; f <= k.most; f++){
+            fresh(f);
+            sd.scarceEvents(1);
+            const std::string e = call();
+            ended += e.empty();
+            shorts += e.find("ot enough GPU memory") != std::string::npos;
+            if(!e.empty() && e.find("ot enough GPU memory") == std::string::npos && unsure.empty()) unsure = std::to_string(f)+" MiB: \""+e.substr(0, 200)+"\"";
+        }
+        const long refused = sd.scarceEvents(0)-n0;
+        check(ended > 0 && unsure.empty(), "W7 "+std::string(k.name)+", "+std::to_string(refused)+" events refused: "+std::to_string(ended)+
+              " calls ended right, "+std::to_string(shorts)+" with the error for want of memory"+(unsure.empty() ? "" : ", BUT at "+unsure));
+    }
+    check(both, "W4 a write whose second part was refused beside its first set both of its slots aside");
+    check(twice.empty(), "W6 an error of a timeout says so once"+(twice.empty() ? std::string() : ": NO, "+twice));
+    sd.reset();
+    std::printf("%d of %d checks of whole calls passed\n", total-failures, total);
+    return failures ? 1 : 0;
+}
+#endif
 }  // namespace
 
-int main(){
+int main(int argc, char** argv){
+#ifdef __linux__
+    if(argc == 4 && std::string(argv[1]) == "--calls") return wholeCalls(argv[2], argv[3]);
+#else
+    (void)argc;
+    (void)argv;
+#endif
     const Api* a = &table();
     const std::string lost = gpuText(lostWorkText());
     Ctx* pa = nullptr;

@@ -760,6 +760,16 @@ if(CPPZARR_BUILD_TESTS)
     target_include_directories(gpuSlotTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
     target_link_libraries(gpuSlotTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX)
     add_test(NAME gpuslots COMMAND gpuSlotTest)
+    # And whole GPU reads and writes short of GPU memory on a GPU that never runs their work, against a stand-in driver and
+    # nvCOMP (tests/standincuda.cpp, built with the driver's name; Linux, no GPU): none frees memory beside its queued work
+    if(UNIX AND NOT APPLE)
+        add_library(standinCuda SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/standincuda.cpp)
+        set_target_properties(standinCuda PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON OUTPUT_NAME cuda SOVERSION 1
+                              LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/standin)
+        target_link_libraries(gpuSlotTest PRIVATE ${CMAKE_DL_LIBS})
+        add_dependencies(gpuSlotTest standinCuda)
+        add_test(NAME gpuslots_calls COMMAND gpuSlotTest --calls $<TARGET_FILE:standinCuda> ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
     # GPU reads and writes beside CUDA graph captures, in a process of their own (tests/gputest.cpp's captureChecks;
     # skipped without an NVIDIA GPU and driver)
     add_test(NAME gpucapture COMMAND gpuTest --capture ${CMAKE_CURRENT_BINARY_DIR})

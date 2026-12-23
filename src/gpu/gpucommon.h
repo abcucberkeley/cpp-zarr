@@ -399,7 +399,7 @@ static inline std::string gpuCallError(std::string err, const std::string &lostW
         gpu = true;
         err.erase(0, std::strlen(CPPZARR_GPU_ERROR_PREFIX));
     }
-    if(!lostWhy.empty() && !saysWorkMayRun(err)) err = lostWhy+": "+err;
+    if(!lostWhy.empty() && !saysWorkMayRun(err) && err.find(lostWhy) == std::string::npos) err = lostWhy+": "+err;
     return gpu ? gpuText(err) : err;
 }
 

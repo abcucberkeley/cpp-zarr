@@ -621,6 +621,15 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             throw;
         }
     };
+    // (before a free of the write's that may follow growBegin's kernel, which does nothing, queued on slot i's stream: after a
+    // part's buffers were refused, in a tight part between its compressor's start and its buffers, and where the write turns
+    // to host memory. The stream's end, with the write's time limit: a free would wait for it without one, holding the
+    // context's lock. Asked first: the wait makes an event, which a driver short of memory may refuse)
+    auto kernelDone = [&](const size_t i){
+        if(!slotUsed[i] || !slots[i]->stream || !a->cuStreamQuery(slots[i]->stream)) return;
+        lostWhy = waitForStreams(a, &slots[i]->stream, 1, timeout, "write", callerDone, ownWork);
+        if(!lostWhy.empty()) throw Fail(lostWhy);
+    };
     int setAsideCount = 0;
     // At the end, and after an error: the GPU work queued so far on the slots' streams ends before the slots are
     // given back, waited for with the same limit, one for both (never without one): if it does not end in time, or the
@@ -935,6 +944,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 catch(const NoGpuMemory &e){
                     guard.release();
                     lent.give(1);
+                    kernelDone(0);
                     if(!tight){
                         tight = true;
                         continue;
@@ -1345,6 +1355,9 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 else if(nvStaleRetry(a, tr)) tr = ask();
                 if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
                 startGuard.release();
+                // (tight, partBuffers frees the buffers that are too small: beside startReady's kernel, and what the sizing
+                // may have queued, see kernelDone)
+                if(tight) kernelDone(&sl == slots[0] ? 0 : 1);
             }
             // (and stage B's tables, for as many pieces as the stored chunks can come to: each chunk's header and
             // block starts, and its streams, or its bytes as they are, in pieces of 64 KiB; and the chunks put
@@ -1805,6 +1818,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     if(parts[k].begun) throw;
                     // (its count in lent memory given back: it counts again as it is tried again)
                     lent.give((tight ? one : k%2)+1);
+                    kernelDone(tight ? one : k%2);
                     const bool first = !tight;
                     tight = true;
                     // (the write's GPU work so far ends first, each wait with the write's time limit: the part before
@@ -1957,6 +1971,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 notOnGpu = "nvCOMP is not available: "+h.why;
                 turn.onCpuNow(true);
                 droppedOwn = false;
+                // (growBegin's kernel may be: see kernelDone)
+                kernelDone(0);
                 return hostWrite();
             }
             stageB(parts[0]);

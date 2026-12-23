@@ -1618,6 +1618,16 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             for(size_t i = 0; i < nc; i++) asWas[i] = {P.chunks[c0+i].at, P.chunks[c0+i].bytes};
             const ReadStats statsWas = stats;
             for(auto &v : q.streamChunk) v.clear();
+            // Before a free of the read's that may follow growBegin's kernel, which does nothing, queued on the part's stream:
+            // after its buffers were refused, and where it is planned again for the host with its buffers made. The stream's
+            // end, with the read's time limit: a free would wait for it without one, holding the context's lock. (Asked first: the
+            // wait makes an event, which a driver short of memory may refuse, and the kernel has mostly ended by now)
+            auto kernelDone = [&](){
+                const CUstream st = pending.back().slot->stream;
+                if(!st || !a->cuStreamQuery(st)) return;
+                lostWhy = waitForStreams(a, &st, 1, timeout, "read", callerDone, ownWork);
+                if(!lostWhy.empty()) throw Fail(lostWhy);
+            };
             // After NoGpuMemory: returns for the part to be tried again (see above), or throws the read's error. dec: the
             // part's decompressors (decNeed; null where it has none yet), for the give-back's question below
             auto again = [&](const NoGpuMemory &e, const bool* dec = nullptr){
@@ -1646,6 +1656,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     }
                     fillsWaited = true;
                 }
+                kernelDone();
                 uint64_t need = e.need, freeB = e.freeB;
                 // (declined: the part fitted after later frees, but was tried again so once already, see below)
                 bool declined = false;
@@ -2140,7 +2151,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             const GrowPlan grow{decNeed, -1, s, timeout, timeoutDflt, turn.waits, startGuard};
             // The part's chunks of the decompressors off names decoded on the host after all, as for a decompressor that could
             // not start before this read, for want of nvCOMP for the reason why (said once on stderr; with CPPZARR_GPU_STRICT
-            // the read fails): the part, and those after it, planned again. None of its GPU work is queued, or it has ended
+            // the read fails): the part, and those after it, planned again. None of its GPU work is queued, or it has ended (kernelDone)
             auto toHost = [&](const std::string &why, const std::function<bool(int)> &off){
                 startGuard.release();
                 if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and chunks of "+P.regions[P.chunks[c0].region].z->get_fileName()+
@@ -2231,6 +2242,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             if(unstarted){
                 const int cannot = nvCannotNow(*cx, decNeed, -1);
                 if(cannot >= 0){
+                    // (not under the growth lock)
+                    startGuard.release();
+                    kernelDone();
                     toHost(nvCannotStartWhy(nvPartName(cannot, true)), [](const int st){ return st == NvCannotStart; });
                     continue;
                 }

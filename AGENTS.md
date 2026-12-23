@@ -182,14 +182,14 @@ at the path their first lines name (and patchelf on Linux), and write to ../linu
 # other writers' arrays for the tests, CI's pins (Python 3.11+, network, seconds)
 python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"') && python tests/make_test_arrays.py
 export CPPZARR_REQUIRE_TEST_ARRAYS=1 # as CI: fail, not skip, without them
-ctest --test-dir build --output-on-failure # ~25 s on 24 cores, 1 GB; writes in build/ (~6 min, network storage)
+ctest --test-dir build --output-on-failure # ~2 min on 4 cores, 1 GB; writes in build/ (~6 min, network storage)
 PYTHONPATH=python python python/tests/test_python.py # ~2 min on 24 cores; ends "cppzarr Python round-trip tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `blosczctx`, `gpuslots` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, and on Linux `gpulost`,
-  `nvcomp_*` (skip without a GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
-- No linter or formatter. Before a commit: the C++ and Python tests pass, and MATLAB's for changes under `mexSrc/`.
+- CTest: `roundtrip`, `blosczctx`, `gpuslots`, on Linux `gpuslots_calls` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
+  `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
+- No linter or formatter. Before a commit: C++ and Python tests pass, and MATLAB's for changes under `mexSrc/`.
 
 ### Tests that CI does not run
 
