@@ -2045,6 +2045,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_own_context(tmp, libs)
         ok = ok and test_gpu_torch_marks(tmp, libs)
         ok = ok and test_gpu_copy_after_stream(tmp, libs)
+        ok = ok and test_gpu_copy_in_other_block(tmp, libs)
 
     if not ok:
         sys.exit("cppzarr Python round-trip test FAILED")
@@ -2423,7 +2424,7 @@ class _TwoGpus:
             def __exit__(self, *e):
                 w.cupy_streams[w.entered.pop()] = Stream.null
             def is_capturing(self):
-                return w.ask('capturing', False)
+                return w.ask('capturing', False, self.ptr)
             def synchronize(self):
                 w.ask('synchronize')
         Stream.__module__ = 'cupy.cuda.stream'
@@ -2443,7 +2444,7 @@ class _TwoGpus:
         def copy(a, *args, **k):
             w.ask('copy')
             return a
-        rt = NS(streamIsCapturing=lambda h: w.ask('capturing', 0), memGetInfo=lambda: w.memory(), streamSynchronize=lambda h: w.ask('synchronize'),
+        rt = NS(streamIsCapturing=lambda h: w.ask('capturing', 0, h), memGetInfo=lambda: w.memory(), streamSynchronize=lambda h: w.ask('synchronize'),
                 eventCreateWithFlags=lambda f: w.ask('event', 1), eventDisableTiming=2, eventRecord=lambda e, h: (w.streams.append(h), w.ask('record')),
                 streamWaitEvent=lambda h, e, f: (w.streams.append(h), w.ask('wait')), eventDestroy=lambda e: w.ask('destroy'), getDevice=lambda: w.device())
         cp = self.cupy = types.ModuleType('cupy')
@@ -2493,7 +2494,7 @@ class _TwoGpus:
                      stream=lambda s: within(lambda: (w.torch_streams[s.device.index], set_stream(s))[0], set_stream),
                      ExternalStream=TorchStream, default_stream=lambda d: TorchStream(0, d), is_initialized=lambda: True,
                      Event=lambda: NS(record=lambda s: (w.streams.append(s.cuda_stream), w.ask('record'))), get_allocator_backend=lambda: 'native',
-                     is_current_stream_capturing=lambda: w.ask('capturing', False), mem_get_info=lambda d: there(d, 'memory', (3, 4)),
+                     is_current_stream_capturing=lambda: w.ask('capturing', False, w.torch_streams[w.torch_device()].cuda_stream), mem_get_info=lambda d: there(d, 'memory', (3, 4)),
                      memory_stats_as_nested_dict=lambda d: {}, memory_reserved=lambda d: 1)
         th._C = NS(_cuda_cudaCachingAllocator_raw_alloc=lambda n, s: w.ask('block', 64), _cuda_cudaCachingAllocator_raw_delete=lambda p: None)
         self.TorchStream, self.TorchDevice = TorchStream, TorchDevice
@@ -2908,6 +2909,7 @@ def test_cupy_context(every=None):
             wrong.append(('the streams of interfaces', w.asked, w.state()))
         # (a copy on the GPU for a write given another stream than the copy's: after the work on that, and that waits for it; the per-thread
         # default stream without CuPy by the driver)
+        copy_of = cp.ascontiguousarray
         for m, given, want in (('cupy', 33, ['wait', 'copy', 'wait']), ('torch', 33, ['wait', 'copy', 'wait']), ('cupy', None, ['copy']), ('torch', 2, ['done', 'copy', 'synchronize'])):
             sys.modules['torch'], sys.modules['cupy'] = th, cp if m == 'cupy' else None
             w.begin(1)
@@ -2919,6 +2921,72 @@ def test_cupy_context(every=None):
             on = 70 if m == 'cupy' else 80
             if w.streams != ([33, on, on, 33] if given == 33 else []):
                 wrong.append(('which stream waits', m, given, w.streams))
+        # (a copy that the library's pool put into a block of another context, the program's own: waited for on the host, on the stream it went on
+        # and in its context, before the write goes on; not one in the data's context, or in one that the driver doesn't name)
+        swap = wr._cupy_swapped
+        # (PyTorch's bfloat16 without ml_dtypes is copied in the thread's context, also in the program's own: that one counts, not the data's)
+        in_primary, in_any = ((1, 1, OWN, 1), (1, 0, OWN, 1), (1, 1, 1, 0), (1, 1, 0, 0), (1, 0, 0, 0), (2, 1, OWN, 1), (2, 1, 1, 0)), ((1, OWN, OWN, 1), (OWN, 1, 1, 1), (OWN, OWN, 1, 1), (OWN, 1, OWN, 0), (OWN, OWN, OWN, 0))
+        for m, how in (('cupy', 'reversed'), ('cupy', 'big-endian'), ('torch', 'repeated'), ('torch', 'marked'), ('torch', 'bfloat16')):
+            sys.modules['torch'], sys.modules['cupy'] = th, cp if m == 'cupy' else None
+            for now, there, block, waits in in_primary + (in_any if how == 'bfloat16' else ()):
+                for given in (None, 33, 2):
+                    # (2: the thread is on the other GPU)
+                    w.begin(now, now == 2)
+                    before = w.state()
+                    a, made = w.array(m, 0, there), w.array(m, 0, block)
+                    copied = lambda *x: w.ask('copy') or made
+                    a.contiguous, cp.ascontiguousarray, wr._cupy_swapped = copied, copied, copied
+                    if how == 'marked':
+                        a.is_conj, a.is_neg, a.resolve_conj = lambda: True, lambda: False, lambda: types.SimpleNamespace(resolve_neg=lambda: a)
+                    on = w.Stream(70) if m == 'cupy' else w.TorchStream(80, 0)
+                    on.synchronize = lambda: w.ask('synchronize', None, 'the copy')
+                    w.cupy_streams[0] = w.torch_streams[0] = on
+                    try:
+                        got = wr._gpu_ready(a, None, given, (0, {'big-endian': '>i2', 'bfloat16': how}.get(how, '<i2'), (2, 2), (2, 1) if how in ('big-endian', 'marked') else (0, 1)))
+                    finally:
+                        cp.ascontiguousarray, wr._cupy_swapped = copy_of, swap
+                    # (PyTorch alone has a wait of its own for the per-thread default stream)
+                    want = waits + (m == 'torch' and given == 2)
+                    after = [(x[0], x[2]) for x in w.asked[[x[0] for x in w.asked].index('copy') + 1:] if x[-1] == 'the copy']
+                    if got is not made or after != [('synchronize', 1 if now == 2 else now)] * want or w.state()[:-1] != before[:-1]:
+                        wrong.append(('a copy in a block of another context', m, how, now, there, block, given, w.asked))
+        # (and the library is given the default stream then, not one that is made in the data's context; the stream given is asked about as ever,
+        # a capture on it refused before anything is copied or written)
+        real = wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._lend_off, wr._lent_call
+        gave, lent = [], []
+        # (what _lent_call is given too, and the stream that its recheck asks about: the one given)
+        wr._lent_call = lambda *x, **k: (lent.append(x[4]), isinstance(want, str) or k['recheck'](), lent.append(w.asked[-1][-1]), real[3](*x, **k))[3]
+        wr.pybind11_write_zarr_gpu, wr._find_nvcomp = lambda *x: gave.append(x[16]) or ('', 0, 0), lambda: None
+        try:
+            for m in ('cupy', 'torch'):
+                sys.modules['torch'], sys.modules['cupy'] = th, cp if m == 'cupy' else None
+                for off in (True, False):
+                    for block, given, current, want in ((OWN, 33, 70, 0), (OWN, 70, 70, 0), (OWN, 2, 70, 2), (OWN, 0, 70, 0), (OWN, None, 0, 0), (1, 33, 70, 33), (1, 70, 70, 70), (0, 33, 70, 33), (OWN, 33, 70, 'refused')) + (() if off else ((OWN, 33, 70, 'refused later'),)):
+                        a, made = w.array(m, 0, 1), w.array(m, 0, block)
+                        for x, step in ((a, 0), (made, 2)):
+                            ptr = 4096 * (1 if x is a else block)
+                            x.__cuda_array_interface__ = {'data': (ptr, False), 'shape': (2, 2), 'typestr': '<i2', 'strides': (step * 2, 2), 'version': 3}
+                            x.is_cuda, x.shape, x.ndim, x.stride, x.dtype = True, (2, 2), 2, lambda step=step: (step, 1), np.dtype('<i2') if m == 'cupy' else 'torch.int16'
+                        a.contiguous = cp.ascontiguousarray = lambda *x: w.ask('copy') or made
+                        w.begin(1)
+                        w.cupy_streams[0] = w.torch_streams[0] = w.Stream(current) if m == 'cupy' else w.TorchStream(current, 0)
+                        w.belongs, wr._lend_off = {33: 1, 70: 1}, off
+                        del gave[:], lent[:]
+                        if want in ('refused', 'refused later'):
+                            # (a capture on the stream given, from the start or, lending, begun by another thread during the copy)
+                            w.ask = lambda n, r=None, *x: type(w).ask(w, n, r, *x) if n != 'capturing' or x != (33,) or want != 'refused' and 'copy' not in [y[0] for y in w.asked] else type(w).ask(w, n, 1, *x)
+                        try:
+                            wr.write_zarr('no such array', a, chunks=[2, 2], stream=given)
+                            got = list(gave)
+                        except wr.GpuError as e:
+                            got = ('refused later' if 'copy' in [x[0] for x in w.asked] else 'refused') if 'is being captured' in str(e) and not gave else str(e)
+                        finally:
+                            w.__dict__.pop('ask', None)
+                        if got != (want if isinstance(want, str) else [want]) or not off and not isinstance(want, str) and (lent[:1] != [want] or given == 33 and lent[1:] != [33]):
+                            wrong.append(('the stream of a copy in a block of another context', m, off, block, given, current, want, got, w.asked))
+        finally:
+            wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._lend_off, wr._lent_call = real
+            cp.ascontiguousarray, w.belongs = copy_of, {}
         # (CuPy is not imported where PyTorch alone is loaded)
         sys.modules['torch'] = th
         sys.modules.pop('cupy', None)
@@ -3060,7 +3128,7 @@ def test_cupy_context(every=None):
                 w.begin(OWN)
                 before = w.state()
                 came = interrupted(lambda: wr._host_copy(a, None, (ptr, '<i2', z.shape, (-3, 1))), k)
-                if w.state() != before or not k and [(x[0], x[2]) for x in w.asked if x[4:] == (70,)] != [('recorded', of), ('done', of)]:
+                if w.state() != before or not k and [(x[0], x[2]) for x in w.asked if x[0] != 'capturing' and x[4:] == (70,)] != [('recorded', of), ('done', of)]:
                     wrong.append(('a stream of another context, the data copied', there, of, k, came, before, w.state(), w.asked))
                 if k and came is None:
                     break
@@ -13855,6 +13923,134 @@ print(json.dumps([ran, bad]))
         if bad:
             wrong[lib] = bad
     print(f"GPU writes of data copied first go after the work on stream= ({ran} writes)  {'OK' if ran and not wrong else f'FAIL {wrong}'}")
+    return bool(ran) and not wrong
+
+
+def test_gpu_copy_in_other_block(tmp, libs):
+    """Writes of data that is copied first, all in the GPU's primary context, where the pool of CuPy or PyTorch has kept blocks of memory from
+    when the program had a CUDA context of its own current, and puts the copy into one: the file gets the copy's values, while the work that
+    fills the data is still queued before it, on the default stream, a current one and one given (the library waited on the default stream of
+    the block's context, which doesn't follow the copy, so the file got what the block had held before, without an error; and it could not use
+    a stream given). A write given a stream that is being captured is refused, and one while a stream of the block's context is, as its default
+    stream can't be used then; the captures end well."""
+    code = r"""
+import ctypes, json, os, sys
+import numpy as np, cppzarr, cppzarr.cppzarrwrappers as wr
+d, lib = sys.argv[1:3]
+cu, V, U = ctypes.CDLL('libcuda.so.1'), ctypes.c_void_p, ctypes.c_uint64
+x = np.ascontiguousarray((np.arange(256 ** 3, dtype=np.uint32) * 7 % 30011 + 1).astype(np.int16).reshape(256, 256, 256))
+z = (x[:, :, ::2] + 2j * x[:, :, 1::2]).astype(np.complex64)
+bad, ran, own, first, blocking = [], 0, V(), V(), V()
+def ck(r):
+    assert not r, r
+def current():
+    c = V()
+    ck(cu.cuCtxGetCurrent(ctypes.byref(c)))
+    return c.value
+def context_of(ptr):
+    c = V()
+    ck(cu.cuPointerGetAttribute(ctypes.byref(c), 1, U(ptr)))
+    return c.value
+if lib == 'cupy':
+    import cupy
+    late = cupy.RawKernel('''extern "C" __global__ void late(const short* a, short* b, long long n, long long t) {
+        long long s = clock64(); while (clock64() - s < t); for (long long i = 0; i < n; ++i) b[i] = a[i]; }''', 'late')
+    filled, full = cupy.asarray(x), cupy.zeros_like(cupy.asarray(x))
+    late((1,), (1,), (filled, full, 8, 1))
+    cases = [('reversed', full[:, ::-1], x[:, ::-1]), ('big-endian', full.view('>i2'), x.byteswap())]
+    default, s, handle = cupy.cuda.Stream.null, cupy.cuda.Stream(non_blocking=True), lambda s: s.ptr
+    empty, clear, ptr = lambda n: cupy.empty(n, np.uint8), cupy.get_default_memory_pool().free_all_blocks, lambda a: a.data.ptr
+    use = lambda s: s.use()
+    def fill(s):
+        full.fill(0)
+        cupy.cuda.get_current_stream().synchronize()
+        late((1,), (1,), (filled, full, 8, 400_000_000), stream=s)
+        late((1,), (1,), (filled, full, x.size, 1), stream=s)
+        return not s.done
+else:
+    import torch
+    filled, zfilled, m = torch.from_numpy(x).cuda(), torch.from_numpy(z).cuda(), torch.rand(6144, 6144, device='cuda')
+    full, zfull = torch.zeros_like(filled), torch.zeros_like(zfilled)
+    torch.mm(m, m)
+    cases = [('repeated', full[:, :1].expand(256, 256, 256), np.repeat(x[:, :1], 256, axis=1)), ('marked', zfull.conj(), np.conj(z))]
+    default, s, handle = torch.cuda.default_stream(), torch.cuda.Stream(), lambda s: s.cuda_stream
+    empty, clear, ptr = lambda n: torch.empty(n, dtype=torch.uint8, device='cuda'), torch.cuda.empty_cache, lambda a: a.data_ptr()
+    use = torch.cuda.set_stream
+    def fill(s):
+        full.zero_()
+        zfull.zero_()
+        torch.cuda.current_stream().synchronize()
+        with torch.cuda.stream(s):
+            for _ in range(20):
+                torch.mm(m, m)
+            full.copy_(filled)
+            zfull.copy_(zfilled)
+        return not s.query()
+ready, blocks = wr._gpu_ready, []
+def noted(*args):
+    a = ready(*args)
+    blocks.append(context_of(ptr(a)))
+    return a
+wr._gpu_ready = noted
+first.value = current()
+ck(cu.cuCtxCreate_v2(ctypes.byref(own), 0, 0))
+ck(cu.cuStreamCreate(ctypes.byref(blocking), 0))
+ck(cu.cuCtxSetCurrent(first))
+for on, now, given, captured in (('the default stream', default, None, None), ('a current stream', s, None, None), ('a stream given', default, s, None), ('a stream given and current', s, s, None),
+                                 ('a stream given that is captured', default, s, V(handle(s))), ('a capture in the other context', default, None, blocking),
+                                 ('a stream given, a capture in the other context', default, s, blocking)):
+    use(now)
+    fill(given or now)
+    ck(cu.cuCtxSynchronize())
+    for name, a, want in cases:
+        for turn in range(3):
+            del blocks[:]
+            clear()
+            ck(cu.cuCtxSetCurrent(own))
+            kept = [empty(want.nbytes) for _ in range(3)]
+            for b in kept:
+                ck(cu.cuMemsetD8_v2(U(ptr(b)), 0x55, ctypes.c_size_t(want.nbytes)))
+            ck(cu.cuCtxSynchronize())
+            del kept, b
+            ck(cu.cuCtxSetCurrent(first))
+            w = os.path.join(d, f'block_{lib}_{ran}.zarr')
+            pending = captured is not None or fill(given or now)
+            if captured is not None:
+                ck(cu.cuStreamBeginCapture_v2(captured, 1))
+            try:
+                cppzarr.write_zarr(w, a, chunks=[128, 128, 128], **({} if given is None else {'stream': given}))
+                r = 'right' if np.array_equal(cppzarr.read_zarr(w), want) else 'WRONG VALUES'
+            except cppzarr.GpuError as e:
+                r = f'refused: {e}'
+            except Exception as e:
+                r = f'{type(e).__name__}: {e}'
+            left = os.path.exists(w)
+            if captured is not None:
+                graph = V()
+                ended = cu.cuStreamEndCapture(captured, ctypes.byref(graph))
+                if graph.value:
+                    ck(cu.cuGraphDestroy(graph))
+                refused = r.startswith('refused') and ('is being captured' in r and not left if captured is not blocking else 'captured' in r)
+                r = 'right' if refused and not ended else f'{r} (the capture ended with {ended}, a file: {left})'
+            # (nothing may still use the blocks when the next turn frees them, also after an error)
+            ck(cu.cuCtxSynchronize())
+            ran += 1
+            block = blocks == [own.value] or captured is not None and captured is not blocking
+            if r != 'right' or not pending or not block or current() != first.value:
+                bad.append([name, on, turn, r[:250], 'the work was queued' if pending else 'THE WORK HAD ENDED', 'in such a block' if block else 'IN NO SUCH BLOCK', current() == first.value])
+print(json.dumps([ran, bad]))
+"""
+    wrong, ran = {}, 0
+    for lib in [l for l in ('cupy', 'torch') if l in libs]:
+        r = subprocess.run([sys.executable, '-c', code, tmp, lib], capture_output=True, text=True, timeout=600)
+        try:
+            n, bad = json.loads(r.stdout.strip().splitlines()[-1])
+            ran += n
+        except (ValueError, IndexError):
+            bad = r.stderr[-300:]
+        if bad:
+            wrong[lib] = bad
+    print(f"GPU writes of data copied into a block of memory of another CUDA context ({ran} writes)  {'OK' if ran and not wrong else f'FAIL {wrong}'}")
     return bool(ran) and not wrong
 
 

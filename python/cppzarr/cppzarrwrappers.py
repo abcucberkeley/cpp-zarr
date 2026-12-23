@@ -327,7 +327,18 @@ def _gpu_ready(a, refused=None, stream=None, cd=None):
             _synchronize_stream(_current_stream(given), _device_of(given))
         else:
             _wait_on_gpu(waiter, copied_on, _device_of(a))
+    if _copied_apart(a, given):
+        _synchronize_stream(_current_stream(given), _device_of(given))
     return a
+
+
+def _copied_apart(copy, a):
+    # Whether copy, made of GPU data a, is in another CUDA context than the one the copying ran in (the thread's own on a's GPU, else the
+    # GPU's primary one): the pool had a block from when that one was current. The library waits on a stream in the context of the memory it
+    # is given, so not after that copy: it is waited for on the host. (Memory that the driver names no context for is the primary one's)
+    device, (now, on) = _device_of(a), _driver_context()
+    primary = _primary_context(device)
+    return (_lend_context_of(copy) or primary) != (now if on == device else primary)
 
 
 def _cupy_swapped(a):
@@ -4509,6 +4520,8 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
             # (the stream given, being captured by any thread: GpuError as the library would raise it, nothing lent; with
             # CPPZARR_GPU_LEND=0 the library alone checks it)
             _check_given(handle, data, 'write on given')
+        # (a copy in another context has been waited for, and the library can't use a stream of the one it was made in there: on the default one)
+        on = 0 if handle > 2 and data is not given and _copied_apart(data, given) else handle
         # (last: see _read_gpu; keep_data: what the binding keeps when the write's work may still read the data, the data
         # given and any copy made of it here)
         last = [None]
@@ -4540,7 +4553,7 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                 holder = last[0] = []
                 got = pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords,
                                               cname, clevel, order, chunks, dimension_separator, crop, zarr_format,
-                                              shards or [], threads, handle, bool(uuid), bool(sparse),
+                                              shards or [], threads, on, bool(uuid), bool(sparse),
                                               lend, 0, 0, holder, keep_data, _kept_after_lost_work)
                 err, needed = got[0], got[1]
                 if device is not None and len(got) > 4 and got[4]:
@@ -4577,9 +4590,9 @@ def write_zarr(file_name, data, start_coords=None, end_coords=None, cname='zstd'
                 last[0] = holder
                 return pybind11_write_zarr_gpu(file_name, ptr, typestr, list(shape), list(strides), start_coords, end_coords, cname,
                                                clevel, order, chunks, dimension_separator, crop, zarr_format, shards or [], threads,
-                                               handle, bool(uuid), bool(sparse), lend, lptr, nb, holder, keep_data,
+                                               on, bool(uuid), bool(sparse), lend, lptr, nb, holder, keep_data,
                                                _kept_after_lost_work)
-            _lent_call(run, data, 'w', nbytes, handle, recheck=recheck, small=small, got=failed, codec=codec)
+            _lent_call(run, data, 'w', nbytes, on, recheck=recheck, small=small, got=failed, codec=codec)
             last[0] = None
         except _LibraryError as e:
             # (when the write's GPU work may still read the data, the binding has kept it (keep_data), so that no pool hands
