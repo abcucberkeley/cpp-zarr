@@ -11,7 +11,8 @@ For every binary given (files, folders, wheels, zip and tar archives), checks th
   (default 1.2.11.zlib-ng), and no version string of a forbidden version is, in any binary (default 1.2, 1.3
   and 1.4: stock zlib 1.2.x, 1.3, 1.3.x and 1.4. A version is forbidden with everything under it: 1.4 is
   "1.4" and "1.4.1", and not "1.40". Version strings are two to four numbers: stock zlib's are "1.3", "1.4",
-  "1.3.1" and "1.2.3.4"; two numbers alone only right after the end of another string);
+  "1.3.1" and "1.2.3.4"; two numbers alone only right after the end of another string, and in a PE file only
+  in its data);
 - no binary exports a zlib symbol, needs one from another library (an undefined symbol, or on Windows a
   name it imports from a DLL), or names a zlib library to load. (--allow-exports lets zlib exports pass:
   through 1.8.2 the Windows DLL, whose linker exports every global symbol of a DLL that marks none,
@@ -97,7 +98,8 @@ DEFLATE_DISTANCE_BITS = struct.pack('<30i', 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 
 # version strings: two to four numbers (stock zlib's are "1.3", "1.4", "1.3.1", "1.2.3.4"), and what a zlib.h
 # gives as ZLIB_VERSION when it is zlib-ng's. Two numbers alone are four bytes, which code and tables hold by
 # chance ("5.22" and a zero byte, in the middle of an instruction): they count as a version string only right
-# after the end of another string, where a compiler puts a string constant.
+# after the end of another string, where a compiler puts a string constant. (In a PE file also only in its data:
+# see in_data.)
 VERSION_STRING = re.compile(rb'(?<![\x20-\x7e])(\d{1,3}(?:\.\d{1,3}){2,3})\x00|(?<=\x00)(\d{1,3}\.\d{1,3})\x00')
 HEADER_VERSION = re.compile(rb'(?<![\x20-\x7e])(\d{1,3}\.\d{1,3}\.\d{1,3}\.zlib-ng)\x00')
 LIBRARY_NAME = re.compile(rb'(?<![0-9A-Za-z_])(libz(-ng)?\.so|libz(-ng)?[.0-9]*\.dylib|zlib1?\.dll|zlib-ng2?\.dll|libz(-ng)?\.dll)', re.I)
@@ -215,6 +217,22 @@ def texts(pattern, data):
     return [m.group(1).decode() for m in pattern.finditer(data)]
 
 
+def in_data(data, fmt):
+    # Whether a string at an offset of the file can be a string constant: in a PE file, in .rdata or .data. Its .pdata lists
+    # where each function begins and ends, in four bytes each, the last one 0 below 16 MB: one at 0x342e31 reads as the end
+    # of a string, "1.4" and a zero byte, and which addresses there are changes with every change to the code
+    if fmt != 'PE':
+        return lambda at: True
+    pe = struct.unpack_from('<I', data, 0x3c)[0]
+    nsect, optsize = struct.unpack_from('<H', data, pe + 6)[0], struct.unpack_from('<H', data, pe + 20)[0]
+    parts = []
+    for o in range(pe + 24 + optsize, pe + 24 + optsize + 40 * nsect, 40):
+        if data[o:o + 8].rstrip(b'\0') in (b'.rdata', b'.data'):
+            size, start = struct.unpack_from('<II', data, o + 16)
+            parts.append((start, start + size))
+    return lambda at: any(a <= at < b for a, b in parts)
+
+
 def forbidden(version, versions):
     # the version itself and everything under it: 1.4 is 1.4 and 1.4.1, and not 1.40
     return any(version == v or version.startswith(v + '.') for v in versions)
@@ -231,7 +249,9 @@ def check(path, shown, a, nm):
     macho = fmt == 'Mach-O'
     syms = symbols(nm, [], path, macho)
     deflates, inflates, ngs = texts(DEFLATE, data), texts(INFLATE, data), texts(ZLIB_NG, data)
-    versions = sorted({(m.group(1) or m.group(2)).decode() for m in VERSION_STRING.finditer(data)})
+    constant = in_data(data, fmt)
+    versions = sorted({(m.group(1) or m.group(2)).decode() for m in VERSION_STRING.finditer(data)
+                       if m.group(1) or constant(m.start(2))})
     headers = sorted({m.group(1).decode() for m in HEADER_VERSION.finditer(data)})
     distances, lengths, bits = data.count(INFLATE_DISTANCES), data.count(INFLATE_LENGTHS), data.count(DEFLATE_DISTANCE_BITS)
     if syms is None:
