@@ -151,7 +151,7 @@ tests/  C++ tests (CTest), test_matlab.m, make_test_arrays.py; parent_project/: 
 ### Build
 
 GCC with OpenMP (Linux; macOS: Homebrew `gcc@13`, as CI: Apple Clang has no OpenMP) or MinGW-w64 (Windows,
-MSYS2 UCRT64 in CI). CMake 3.14+. The first configure downloads c-blosc, c-blosc2, zstd and nlohmann/json.
+MSYS2 UCRT64 in CI). CMake 3.16.3+. The first configure fetches c-blosc, c-blosc2, zstd and nlohmann/json.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCPPZARR_BUILD_TESTS=ON -DCMAKE_INSTALL_LIBDIR=lib # 10-30 s, downloads
