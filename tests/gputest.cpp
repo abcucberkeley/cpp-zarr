@@ -423,6 +423,104 @@ static void captureChecks(const std::string &dir){
     fs::remove_all(dir+"/gpu_capture_w.zarr", ec);
 }
 
+// Chunks whose blosc header the library's own writer does not make (blosc2's 32-byte header, delta, a shuffle by
+// another number of bytes than the item size, other versions, a stored chunk with a wrong size): the GPU gives the
+// CPU's values, and an error where the CPU gives one. The blocks' bytes are stored as they are after the filters.
+static void headerChecks(const std::string &dir){
+    typedef std::vector<uint8_t> Bytes;
+    const std::vector<uint64_t> shape = {64, 64, 64};
+    const uint32_t size = 64*64*64*2, blocksize = 32768;
+    Bytes data(size);
+    for(uint32_t i = 0; i < size/2; i++){ const uint16_t v = (uint16_t)(700+(i*7)%1023+((i/512)*(i/512))%5); memcpy(&data[2*i], &v, 2); }
+    // (header 32: the shuffle's bytes go in the header, 0: the item size; header 16: always the item size)
+    auto chunk = [&](const int header, const int version, const int ts, const bool delta, const bool shuffle, const int by){
+        Bytes c(header, 0);
+        auto put = [&](const size_t at, const uint32_t v){ memcpy(&c[at], &v, 4); };
+        c[0] = (uint8_t)version; c[1] = 1; c[3] = (uint8_t)ts;
+        c[2] = (uint8_t)(0x10 | (1 << 5) | (header == 32 ? 0x5 : (delta ? 0x8 : 0) | (shuffle ? 0x1 : 0)));   // (lz4, blocks not split)
+        put(4, size); put(8, blocksize);
+        if(header == 32){
+            if(delta) c[16+4] = 3;
+            if(shuffle){ c[16+5] = 1; c[24+5] = (uint8_t)by; }
+        }
+        const uint32_t n = size/blocksize, g = by ? by : ts;
+        c.resize(header+4*n);
+        for(uint32_t b = 0; b < n; b++){
+            put(header+4*b, (uint32_t)c.size());
+            const uint8_t* d = data.data()+(size_t)b*blocksize;
+            Bytes x(d, d+blocksize);
+            if(delta) for(uint32_t i = b ? 0 : ts; i < blocksize; i++) x[i] ^= b ? data[i] : data[i-ts];
+            Bytes y = x;
+            if(shuffle) for(uint32_t i = 0; i < blocksize/g; i++) for(uint32_t k = 0; k < g; k++) y[k*(blocksize/g)+i] = x[i*g+k];
+            const size_t at = c.size();
+            c.resize(at+4);
+            put(at, blocksize);
+            c.insert(c.end(), y.begin(), y.end());
+        }
+        put(12, (uint32_t)c.size());
+        return c;
+    };
+    // (whether the CPU must read it, 1, or refuse it, 0; -1: either, the GPU as the CPU)
+    struct Header { std::string name; Bytes bytes; int reads; };
+    std::vector<Header> headers;
+    for(const int by : {0, 1, 2, 4, 8}) headers.push_back({"32-byte header, shuffle by "+std::to_string(by), chunk(32, 5, 2, false, true, by), 1});
+    headers.push_back({"32-byte header, item size 1, shuffle by 2", chunk(32, 5, 1, false, true, 2), 1});
+    for(const int header : {16, 32})
+        for(const bool shuffle : {false, true})
+            headers.push_back({std::to_string(header)+"-byte header, delta"+(shuffle ? " and a shuffle" : ""), chunk(header, 5, 2, true, shuffle, 0), 1});
+    for(const int header : {16, 32})
+        for(const int version : {1, 2, 3, 4, 5, 6, 200})
+            headers.push_back({std::to_string(header)+"-byte header, version "+std::to_string(version), chunk(header, version, 2, false, true, 0), version > 5 ? 0 : -1});
+    for(const int off : {0, -5000, 1000}){
+        Bytes c(16, 0);
+        const uint32_t cbytes = 16+size+off;
+        c[0] = 5; c[1] = 1; c[2] = 0x33; c[3] = 2;
+        memcpy(&c[4], &size, 4); memcpy(&c[8], &blocksize, 4); memcpy(&c[12], &cbytes, 4);
+        c.insert(c.end(), data.begin(), data.end());
+        c.resize(c.size()+std::max(off, 0));
+        headers.push_back({"stored as it is, its size off by "+std::to_string(off), c, off ? 0 : 1});
+    }
+    const std::string path = dir+"/gpu_headers.zarr";
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    zarr Zw(path, shape, 0, 5, "lz4", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+    Zw.write_zarray();
+    Zw.set_chunkInfo({0, 0, 0}, shape);
+    if(parallelWriteZarr(Zw, data.data(), {0, 0, 0}, shape, shape, 16, false, false, false)){
+        printf("FAIL  %s: %s\n", path.c_str(), Zw.get_errString().c_str());
+        total++; failures++;
+        return;
+    }
+    fs::path file;
+    for(const auto &e : fs::directory_iterator(path)) if(e.path().filename().string()[0] != '.') file = e.path();
+    const int before = total, failedBefore = failures;
+    CUdeviceptr d = 0;
+    ck(A->cuMemAlloc(&d, size), "cuMemAlloc");
+    for(const Header &h : headers){
+        total++;
+        std::ofstream(file, std::ios::binary | std::ios::trunc).write((const char*)h.bytes.data(), (std::streamsize)h.bytes.size());
+        zarr Z(path);
+        Z.set_chunkInfo({0, 0, 0}, shape);
+        Bytes cpu(size, 0xab), gpu(size, 0xcd);
+        const bool cpuReads = !parallelReadZarr(Z, cpu.data(), {0, 0, 0}, shape, shape, 16, true, false, false);
+        ck(A->cuMemsetD8Async(d, 0xcd, size, nullptr), "cuMemsetD8Async");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+        std::vector<GpuRegion> regions{{&Z, {0, 0, 0}, shape, (void*)(uintptr_t)d}};
+        std::string err;
+        const bool gpuReads = !gpuReadZarr(regions, false, nullptr, 4, err);
+        ck(A->cuMemcpyDtoHAsync(gpu.data(), d, size, nullptr), "cuMemcpyDtoHAsync");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+        const bool cpuOk = h.reads < 0 || (cpuReads == (h.reads == 1) && (!cpuReads || cpu == data));
+        if(cpuOk && gpuReads == cpuReads && (!cpuReads || gpu == cpu)) continue;
+        printf("FAIL  %s: the CPU %s, the GPU %s\n", h.name.c_str(), !cpuReads ? "gives an error" : cpu == data ? "reads it right" : "reads other values",
+               !gpuReads ? ("gives an error: "+err).c_str() : gpu == data ? "reads it right" : "reads other values");
+        failures++;
+    }
+    A->cuMemFree(d);
+    fs::remove_all(path, ec);
+    printf("%d of %d chunks with other blosc headers read on the GPU as on the CPU\n", (total-before)-(failures-failedBefore), total-before);
+}
+
 int main(int argc, char** argv){
     // (gpuTest --capture <dir>: the capture checks only, in a process of their own; see captureChecks)
     const bool captureOnly = argc > 1 && std::string(argv[1]) == "--capture";
@@ -572,6 +670,7 @@ int main(int argc, char** argv){
         testArray(p, fs::path(p).filename().string()+" (missing chunks)", rng);
     }
     printf("%d of %d regions with missing chunks read the same on the GPU\n", (total-before)-(failures-failedBefore), total-before);
+    headerChecks(dir);
     // a batch: regions of several arrays (different data types and codecs) in one call
     {
         before = total;

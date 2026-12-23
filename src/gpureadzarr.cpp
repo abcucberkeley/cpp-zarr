@@ -555,9 +555,10 @@ bool bloscPlan(const uint8_t* c, const uint64_t at, const uint64_t size, const u
     if(size < 16) return false;
     const uint8_t ver = c[0], flags = c[2], ts = c[3];
     const uint64_t nbytes = rd32(c+4), blocksize = rd32(c+8), cbytes = rd32(c+12);
-    if(nbytes != chunkBytes || cbytes > size || ts == 0) return false;
+    // (version 5 is blosc2's newest header here; the host refuses newer ones)
+    if(nbytes != chunkBytes || cbytes > size || ts == 0 || ver > 5) return false;
     // (blosc's shuffle unit is its typesize: the GPU unshuffles whole elements only)
-    const bool extended = ver >= 3 && (flags & 0x5) == 0x5;
+    const bool extended = ver >= 4 && (flags & 0x5) == 0x5;
     const uint64_t hdr = extended ? 32 : 16;
     if(extended){
         if(size < 32) return false;
@@ -572,13 +573,15 @@ bool bloscPlan(const uint8_t* c, const uint64_t at, const uint64_t size, const u
         // (any blosc2 flag: a dictionary, big-endian data, special values (zeros, NaNs, a
         // repeated value), lazy chunks; and user codecs)
         if(c[31] != 0 || ((flags >> 5) & 0x7) > 5) return false;
+        // (a shuffle by another number of bytes than the type size)
+        if(c[29] != 0 && c[29] != ts) return false;
         (void)shuffles;
     }
-    else if(flags & 0x4) return false;             // (bitshuffle)
+    else if(flags & 0xc) return false;             // (bitshuffle, delta)
     const bool shuffle = extended ? (c[16+5] == 1) : (flags & 0x1) != 0;
     if(shuffle && ts != elemBytes && ts > 1) return false;
     if(flags & 0x2){                               // memcpyed: the data after the header, as it is
-        if(hdr+nbytes > size) return false;
+        if(cbytes != hdr+nbytes) return false;
         blocks.push_back({chunk, 0, nbytes/elemBytes, nbytes, false, (int64_t)(at+hdr)});
         return true;
     }
