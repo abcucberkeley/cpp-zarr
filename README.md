@@ -404,11 +404,25 @@ it copies, waits for or queues anything, whatever stream it is given ("the curre
 is being captured into a CUDA graph ..."): such a copy would be recorded into the caller's graph instead of run. A
 write that needs such a copy while its current stream is the legacy default stream and a blocking stream is being
 captured raises `GpuError` in the same way. A write given `stream=` another stream waits there, on the GPU, for
-such a copy (given the per-thread default stream without CuPy, on the host), and checks that stream first; `gpu=True` given `stream=` checks it before CuPy makes the array: one
+such a copy (given the per-thread default stream without CuPy, on the host), which itself goes after the work on that stream, and checks that stream first; `gpu=True` given `stream=` checks it before CuPy makes the array: one
 being captured (or the legacy default stream beside a blocking capture) raises `GpuError`, nothing queued. `gpu=True`'s CuPy array is allocated with the thread's capture mode relaxed
 too: should CuPy's memory pool free its cached blocks to retry after running out of memory while another thread
 captures, CUDA no longer refuses that. Memory the caller allocates itself beside a capture (a tensor for `out=`) is its
 own library's business.
+
+#### Programs with a CUDA context of their own
+A program can make a CUDA context of its own (`cuCtxCreate`) beside the GPU's primary one, which PyTorch and CuPy use.
+GPU reads and writes leave it current. Data that must be copied before it is written (see above) goes to host memory if
+it is in such a context, or if the calling thread is in one on the data's GPU. The copy is made once the work on the
+data's streams is done, and it's compressed on the CPU. It takes the data's whole span: `a[::-1, :, 5]` of a large array
+needs host memory for nearly all of it.
+
+In a program with a CUDA context of its own, a read or write isn't sure to wait for work on the default stream of another
+context than its memory's, as in earlier versions. Wait for that work first.
+
+In a program with a CUDA context of its own, a write that must copy its data first (reversed, repeated or converted, for
+example) can raise `GpuError` while a graph is being captured in one of the contexts, since it can't tell whether work on
+the data is still pending.
 
 #### Write from GPU memory
 Data in GPU memory (a CuPy array, a PyTorch CUDA tensor, or anything with
@@ -417,7 +431,9 @@ are: the chunks are put together and compressed on the GPU with nvCOMP, and only
 chunks come back to host memory, where the call's threads write their files as for data in host
 memory (shards, writes into existing arrays, all-zero chunks left out). A CuPy array in the other
 byte order (a view such as `.view('>u2')`) is swapped into a native copy on the GPU first (through
-1.9.0 it could be written with its bytes unswapped). For data on the GPU anyway,
+1.9.0 it could be written with its bytes unswapped). A tensor that PyTorch only marks as conjugated or
+negated (`z.conj()`, `z.conj().imag`) is written with the mark applied (through 1.9.0 without it); as
+`out=` of a read it is refused. For data on the GPU anyway,
 that is much faster than copying it to host memory and writing it from there, and takes less of
 the CPU.
 ````
@@ -624,8 +640,8 @@ still have timed-out work running on a GPU, neither wrapper asks an allocator th
 refusal frees the cache, which waits for that work): each asks the other's `_gpu_lost_work`, without importing it.
 
 With CPPZARR_GPU_LEND=1 the library still keeps its own GPU buffers for calls that need less than 64 MiB (a few chunks),
-calls on other GPU memory where the process uses neither allocator on that GPU or whose memory is in a CUDA context of
-its own, C++ calls that lend it no memory, and the MATLAB functions; pinned host memory is kept in every case. Those C++
+calls on other GPU memory where the process uses neither allocator on that GPU, a call that the allocator gives cached
+memory of another CUDA context than its array's (after two in a row, it is not asked for such arrays again), C++ calls that lend it no memory, and the MATLAB functions; pinned host memory is kept in every case. Those C++
 calls and MATLAB functions, in a process whose Python calls borrow, cannot use what these leave in PyTorch's or CuPy's
 cache and can fail for want of GPU memory sooner: leave borrowing off in such a process, or lend the C++ calls memory of
 the same allocator (`GpuZarrScratch`).
