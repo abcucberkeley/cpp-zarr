@@ -1980,6 +1980,7 @@ print(json.dumps(res))
         ok = ok and good
 
     ok = ok and test_unreadable_chunks(tmp, rng)
+    ok = ok and test_blosc2_chunks(tmp, rng)
     ok = ok and test_batch_late_readers(tmp)
     # Reading into GPU memory (with an NVIDIA GPU and CuPy or PyTorch; with nvCOMP or without): the same
     # values as reading into host memory, for every data type and codec, sharded or not,
@@ -2251,6 +2252,37 @@ def test_unreadable_chunks(tmp, rng):
     print(f"chunks that are there but not whole or not readable are errors, not values ({cases} reads and writes)  "
           f"{'OK' if ok else f'FAIL ({len(seen)})'}")
     return ok
+
+
+def test_blosc2_chunks(tmp, rng):
+    """A chunk with blosc2's own 32-byte header (all zeros, or one repeated value: python-blosc2 writes them) reads as it is,
+    and so do the arrays read after it, or beside it in a batch, with chunks under and over 1 MB."""
+    def array(name, shape, chunk):
+        path = os.path.join(tmp, f'blosc2_{name}.zarr')
+        x = rng.integers(0, 1000, shape).astype(np.uint16)
+        cppzarr.write_zarr(path, x, cname='lz4', chunks=list(chunk), order='C', dimension_separator='.')
+        return path, x
+
+    good = True
+    goods = [array('small', (40, 40, 40), (32, 32, 32)), array('big', (64, 128, 128), (64, 128, 128))]
+    for shape, chunk in (((40, 40, 40), (32, 32, 32)), ((128, 128, 128), (64, 128, 128))):
+        nbytes = 2 * chunk[0] * chunk[1] * chunk[2]
+        for value in (0, 0x0807):
+            path, x = array('special', shape, chunk)
+            stored = b'' if value == 0 else value.to_bytes(2, 'little')
+            header = bytes([5, 1, 5, 2]) + b''.join(n.to_bytes(4, 'little') for n in (nbytes, 16384, 32 + len(stored)))
+            with open(os.path.join(path, '0.0.0'), 'wb') as f:
+                f.write(header + bytes(15) + bytes([(1 if value == 0 else 3) << 4]) + stored)
+            x[:chunk[0], :chunk[1], :chunk[2]] = value
+            for threads in (1, 4):
+                right = [np.array_equal(cppzarr.read_zarr(p, num_threads=threads), y) for p, y in [(path, x)] + goods + goods]
+                batch = cppzarr.read_zarr_batch([(p, [0] * 3, list(y.shape)) for p, y in [(path, x)] + goods] * 2, num_threads=threads)
+                right += [np.array_equal(a, y) for a, (_, y) in zip(batch, ([(path, x)] + goods) * 2)]
+                if not all(right):
+                    print(f'  chunks of {nbytes} bytes, value {value}, {threads} threads: {right}')
+                good = good and all(right)
+    print(f"chunks with blosc2's own header, and the reads after them  {'OK' if good else 'FAIL'}")
+    return good
 
 
 def test_batch_late_readers(tmp):

@@ -3932,6 +3932,296 @@ int main(int argc, char** argv){
             return ok;
         });
 
+        // Chunks with blosc2's own 32-byte header (cpp-zarr and c-blosc do not write them), made here byte by byte: a
+        // special one (1 all zeros, 2 NaNs, 3 one repeated value, 4 no values), or the array's data d in blocks of bs
+        // bytes stored as they are after the filters: delta, then a shuffle of items of group bytes (0: the item size);
+        // with header 16, those with the 16-byte header, which has a bit for delta too
+        auto blosc2Chunk = [](const Bytes& d, uint32_t bs, uint8_t ts, int special, bool delta, bool shuffle, uint8_t group, uint32_t header = 32){
+            Bytes c(header, 0);
+            auto put = [&](size_t at, uint32_t v){ std::memcpy(c.data() + at, &v, 4); };
+            c[0] = 5; c[1] = 1; c[2] = 0x5; c[3] = ts;
+            put(4, (uint32_t)d.size()); put(8, bs);
+            if (special){
+                c[31] = (uint8_t)(special << 4);
+                if (special == 3) c.insert(c.end(), d.begin(), d.begin() + ts);
+                put(12, (uint32_t)c.size());
+                return c;
+            }
+            c[2] |= 0x10 | (1 << 5);   // (one stream a block; lz4)
+            if (header == 16) c[2] = 0x10 | (1 << 5) | (delta ? 0x8 : 0) | (shuffle ? 0x1 : 0);
+            else {
+                if (delta) c[16+4] = 3;
+                if (shuffle){ c[16+5] = 1; c[24+5] = group; }
+            }
+            const uint32_t n = (uint32_t)(d.size()/bs), g = group ? group : ts;
+            c.resize(header + 4*n);
+            for (uint32_t b = 0; b < n; b++){
+                put(header + 4*b, (uint32_t)c.size());
+                Bytes x(d.begin() + (size_t)b*bs, d.begin() + (size_t)(b+1)*bs);
+                if (delta) for (uint32_t i = b ? 0 : ts; i < bs; i++) x[i] ^= b ? d[i] : d[i - ts];
+                Bytes y = x;
+                if (shuffle) for (uint32_t i = 0; i < bs/g; i++) for (uint32_t k = 0; k < g; k++) y[k*(bs/g) + i] = x[i*g + k];
+                c.insert(c.end(), (const uint8_t*)&bs, (const uint8_t*)&bs + 4);
+                c.insert(c.end(), y.begin(), y.end());
+            }
+            put(12, (uint32_t)c.size());
+            return c;
+        };
+        const std::vector<Bad> goodArrs = {
+            {"b2_lz4_F", 2, {70, 40, 36}, {32, 32, 32}, {}, "F", "lz4"},
+            {"b2_zstd_C", 3, {70, 40, 36}, {32, 32, 32}, {}, "C", "zstd"},
+            {"b2_big_lz4_F", 2, {130, 250, 70}, {128, 128, 64}, {}, "F", "lz4"},
+            {"b2_big_zlib_C", 3, {130, 250, 70}, {128, 128, 64}, {}, "C", "zlib"},
+            {"b2_big_shard_F", 3, {130, 250, 70}, {256, 256, 64}, {128, 128, 64}, "F", "zstd"},
+            {"b2_side_big_F", 2, {2, 1024, 600}, {1, 1024, 512}, {}, "F", "blosclz"},
+        };
+        // Reads of all of an array and of a part of each of its chunks, with and without contexts, in both orders:
+        // whether they fail (fails), or give its data
+        auto readsAre = [&](const Bad& c, const Arr& a, bool fails, const std::string& what, const std::vector<bool>& contexts = {true, false}){
+            const V& ch = c.inner.empty() ? c.chunks : c.inner;
+            const int slow = c.order[0] == 'F' ? 2 : 0;
+            V s = {0, 0, 0}, e = a.shape;
+            s[slow] = ch[slow]/3;
+            e[slow] = ch[slow]/2;
+            bool ok = true;
+            for (int threads : {1, 8}) for (bool ctx : contexts) for (bool cOrder : {false, true}) for (bool part : {false, true}){
+                omp_set_num_threads(threads);
+                const V from = part ? s : V{0, 0, 0}, to = part ? e : a.shape, rs = {to[0]-from[0], to[1]-from[1], to[2]-from[2]};
+                std::vector<uint16_t> got(rs[0]*rs[1]*rs[2], 0xABCD);
+                zarr Z(a.path);
+                Z.set_chunkInfo(from, to);
+                const bool failed = parallelReadZarr(Z, got.data(), from, to, rs, 16, ctx, false, cOrder) != 0;
+                uint64_t wrong = 0;
+                if (!failed) for (uint64_t z = 0; z < rs[2]; z++) for (uint64_t y = 0; y < rs[1]; y++) for (uint64_t x = 0; x < rs[0]; x++)
+                    wrong += got[cOrder ? z + rs[2]*(y + rs[1]*x) : x + rs[0]*(y + rs[1]*z)] !=
+                             a.data[(from[0]+x) + (from[1]+y)*a.shape[0] + (from[2]+z)*a.shape[0]*a.shape[1]];
+                if (failed == fails && !wrong) continue;
+                std::fprintf(stderr, "    %s, %s: %s read, %s order, %d threads%s: %s, %llu elements wrong\n", c.name, what.c_str(), part ? "part" : "whole",
+                             cOrder ? "C" : "F", threads, ctx ? "" : ", no contexts", failed ? Z.get_errString().c_str() : "no error", (unsigned long long)wrong);
+                ok = false;
+            }
+            omp_set_num_threads(maxThreads);
+            return ok;
+        };
+        // The first chunk's bytes as its codec gets them, from or into the array's data
+        auto chunkBytes = [](const Bad& c, Arr& a, Bytes& d, bool into){
+            const V& ch = c.inner.empty() ? c.chunks : c.inner;
+            d.resize(2*ch[0]*ch[1]*ch[2]);
+            for (uint64_t z = 0; z < ch[2]; z++) for (uint64_t y = 0; y < ch[1]; y++) for (uint64_t x = 0; x < ch[0]; x++){
+                uint8_t* const p = d.data() + 2*(c.order[0] == 'F' ? x + ch[0]*(y + ch[1]*z) : z + ch[2]*(y + ch[1]*x));
+                uint16_t& v = a.data[x + y*a.shape[0] + z*a.shape[0]*a.shape[1]];
+                if (into) std::memcpy(&v, p, 2); else std::memcpy(p, &v, 2);
+            }
+        };
+        std::vector<Arr> goods;
+        // (goodArrs' first four)
+        for (const Bad& c : goodArrs) if (c.inner.empty() && c.chunks[0] > 1) goods.push_back(makeArr(std::string(c.name) + "_good", c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp));
+        auto goodsRead = [&](const std::string& after){
+            bool ok = true;
+            for (size_t i = 0; i < goods.size(); i++) ok = readsAre(goodArrs[i], goods[i], false, "after " + after, {true}) && ok;
+            return ok;
+        };
+
+        check("chunks with blosc2's own header (special values, filters with settings, delta) read right, and so do the chunks read after them, in the same array and in others; one marked as holding no values is an error", [&](){
+            struct Kind { const char* name; uint8_t ts; int special; bool delta, shuffle; uint8_t group; uint32_t header; };
+            const std::vector<Kind> kinds = {
+                {"all zeros", 2, 1, false, false, 0, 32}, {"NaNs", 4, 2, false, false, 0, 32}, {"one repeated value", 2, 3, false, false, 0, 32},
+                {"no values", 2, 4, false, false, 0, 32}, {"a shuffle", 2, 0, false, true, 0, 32}, {"a shuffle by 4 bytes", 2, 0, false, true, 4, 32},
+                {"delta", 2, 0, true, false, 0, 32}, {"delta and a shuffle", 2, 0, true, true, 0, 32},
+                {"delta, 16-byte header", 2, 0, true, false, 0, 16}, {"delta and a shuffle, 16-byte header", 2, 0, true, true, 0, 16},
+            };
+            bool ok = true;
+            for (const Bad& c : goodArrs) for (const Kind& k : kinds){
+                Arr a = makeArr(c.name, c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp);
+                Bytes d;
+                chunkBytes(c, a, d, false);
+                const uint8_t nan[4] = {0, 0, 0xc0, 0x7f};
+                if (k.special) for (size_t i = 0; i < d.size(); i++) d[i] = k.special == 1 ? 0 : k.special == 2 ? nan[i%4] : (uint8_t)(7 + i%2);
+                toFile(firstFile(c, a), fileWith(c, bytesOf(firstFile(c, a)), blosc2Chunk(d, d.size() > (1 << 20) ? 32768 : 16384, k.ts, k.special, k.delta, k.shuffle, k.group, k.header)));
+                chunkBytes(c, a, d, true);
+                ok = readsAre(c, a, k.special == 4, k.name) && ok;
+                ok = goodsRead(std::string(c.name) + ", " + k.name) && ok;
+                if (k.special != 4) continue;
+                // (a write into part of it reads it first)
+                zarr Z(a.path);
+                Z.set_chunkInfo({0, 1, 1}, {1, 3, 4});
+                std::vector<uint16_t> B(6, 9);
+                if (parallelWriteZarr(Z, B.data(), {0, 1, 1}, {1, 3, 4}, {1, 2, 3}, 16, true, true, false)) continue;
+                std::fprintf(stderr, "    %s: a region write into a chunk of no values gave no error\n", c.name);
+                ok = false;
+            }
+            return ok;
+        });
+
+        check("the arrays read after a small blosc chunk with a flipped bit read right, whether that chunk gave an error or other values", [&](){
+            // (the bit makes the header blosc2's, whose byte 31, a value's low byte here, says whether the chunk is a
+            // special one; such a chunk of these reads as zeros or as one value, without an error)
+            std::mt19937 rng(5);
+            int wrong = 0, special = 0, quiet = 0, k = 0;
+            omp_set_num_threads(1);
+            for (const V& s : {V{32, 32, 32}, V{64, 64, 32}, V{64, 64, 64}}) for (int i = 0; i < 16; i++, k++){
+                const Bad c = {"b2_small", 2, s, s, {}, "F", "lz4"};
+                Arr a = makeArr(c.name, c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp);
+                for (uint16_t& v : a.data) v = (uint16_t)(1000 + rng()%256);
+                zarr Z(a.path);
+                Z.set_chunkInfo({0, 0, 0}, s);
+                if (parallelWriteZarr(Z, a.data.data(), {0, 0, 0}, s, s, 16, true, false, false)) throw std::string("write: ") + Z.get_errString();
+                Bytes chunk = bytesOf(firstFile(c, a));
+                chunk[2] ^= 0x04;
+                special += (chunk[2] & 0x5) == 0x5 && ((chunk[31] >> 4) & 7) >= 1 && ((chunk[31] >> 4) & 7) <= 3;
+                toFile(firstFile(c, a), chunk);
+                std::vector<uint16_t> got(a.data.size());
+                zarr R(a.path);
+                R.set_chunkInfo({0, 0, 0}, s);
+                quiet += !parallelReadZarr(R, got.data(), {0, 0, 0}, s, s, 16, true, false, false);
+                const Arr& g = goods[k%goods.size()];
+                if (!regionOk(g, {0, 0, 0}, {32, 32, g.shape[2]}, false)) wrong++;
+            }
+            omp_set_num_threads(maxThreads);
+            if (!wrong && special) return true;
+            std::fprintf(stderr, "    %d of %d good reads were wrong; %d of the damaged chunks were special ones, %d gave no error\n", wrong, k, special, quiet);
+            return false;
+        });
+
+        check("good arrays read again and again in two threads read right while a third reads a damaged chunk and chunks in blosc2's own format", [&](){
+            // (each read takes a context from the pool, which can be one that another thread's read has just given back;
+            // a read that began after that one can get it too, from the third thread's read; and after the third thread
+            // has ended, reads in this thread and in a new one)
+            const Bad c = goodArrs[2];
+            std::vector<Arr> odd;
+            for (int k = 0; k < 3; k++){
+                Arr a = makeArr("b2_beside" + std::to_string(k), c.fmt, c.chunks, c.chunks, c.inner, c.order, c.comp);
+                Bytes chunk = bytesOf(firstFile(c, a)), d;
+                chunkBytes(c, a, d, false);
+                if (k == 0) chunk[2] ^= 0x04;
+                if (k == 1) std::fill(d.begin(), d.end(), (uint8_t)0);
+                if (k) chunk = blosc2Chunk(d, 32768, 2, k == 1 ? 1 : 0, false, true, k == 1 ? 0 : 4);
+                chunkBytes(c, a, d, true);
+                toFile(firstFile(c, a), chunk);
+                odd.push_back(a);
+            }
+            std::atomic<bool> done{false};
+            std::atomic<int> wrongGood{0}, wrongOdd{0}, others{0}, goodReads{0};
+            std::thread other([&]{
+                omp_set_num_threads(1);
+                while (!done) for (int k = 0; k < 3; k++){
+                    if (regionOk(odd[k], {0, 0, 0}, odd[k].shape, false) != (k > 0)) wrongOdd++;
+                    others++;
+                }
+            });
+            auto good = [&](int thread){
+                omp_set_num_threads(1);
+                // (at least 200, and until the third thread has read each of its arrays twice, which a busy machine may start late)
+                for (int k = 0; k < 200 || (others < 6 && k < 100000); k++){
+                    const Arr& a = goods[(k + thread)%2 ? 0 : 2];
+                    if (!regionOk(a, {0, 0, 0}, {32, 32, a.shape[2]}, false)) wrongGood++;
+                    goodReads++;
+                }
+            };
+            std::thread good0(good, 0), good1(good, 1);
+            good0.join();
+            good1.join();
+            done = true;
+            other.join();
+            const int beside = wrongGood;
+            auto after = [&]{
+                omp_set_num_threads(1);
+                for (int g : {0, 2}) if (!regionOk(goods[g], {0, 0, 0}, {32, 32, goods[g].shape[2]}, false)) wrongGood++;
+            };
+            after();
+            omp_set_num_threads(maxThreads);
+            std::thread(after).join();
+            if (!wrongGood && !wrongOdd && others >= 6) return true;
+            std::fprintf(stderr, "    %d of %d good reads were wrong beside %d others (%d of them not as they should be), and %d of 4 after them\n", beside, goodReads.load(), others.load(), wrongOdd.load(), wrongGood - beside);
+            return false;
+        });
+
+#ifdef __linux__
+        check("a read without contexts of chunks with blosc2's own header starts no threads for each of them", [&](){
+            // (each of the 8 reading threads started 8 more for its chunk, up to 64 at a time)
+            const Bad c = {"b2_threads", 2, {256, 256, 128}, {64, 64, 64}, {}, "F", "lz4"};
+            Arr a = makeArr(c.name, c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp);
+            Bytes d;
+            chunkBytes(c, a, d, false);
+            const Bytes chunk = blosc2Chunk(d, 32768, 2, 0, false, true, 0);
+            for (int z = 0; z < 2; z++) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
+                toFile(a.path + "/" + std::to_string(x) + "/" + std::to_string(y) + "/" + std::to_string(z), chunk);
+            for (uint64_t z = 0; z < 128; z++) for (uint64_t y = 0; y < 256; y++) for (uint64_t x = 0; x < 256; x++)
+                a.data[x + 256*(y + 256*z)] = a.data[x%64 + 256*(y%64 + 256*(z%64))];
+            auto threads = []{
+                int k = 0;
+                std::error_code ec;
+                for (std::filesystem::directory_iterator it("/proc/self/task", ec), end; !ec && it != end; it.increment(ec)) k++;
+                return k;
+            };
+            omp_set_num_threads(8);
+            std::vector<uint16_t> got(a.data.size());
+            auto read = [&]{
+                zarr Z(a.path);
+                Z.set_chunkInfo({0, 0, 0}, a.shape);
+                return !parallelReadZarr(Z, got.data(), {0, 0, 0}, a.shape, a.shape, 16, false, false, false) && got == a.data;
+            };
+            bool ok = read();
+            const int before = threads();
+            std::atomic<bool> done{false};
+            std::atomic<int> most{0}, counts{0};
+            std::thread counter([&]{
+                while (!done){
+                    most = std::max(most.load(), threads());
+                    counts++;
+                }
+            });
+            for (int k = 0; k < 20 || (k < 2000 && counts < 200); k++) ok = read() && ok;
+            done = true;
+            counter.join();
+            omp_set_num_threads(maxThreads);
+            // (the counter, the team where it was not there before, and blosc's own 8)
+            if (ok && most <= before + 1 + 8 + 8) return true;
+            std::fprintf(stderr, "    %s; at most %d threads in %d counts, %d before\n", ok ? "read right" : "read wrong", most.load(), counts.load(), before);
+            return false;
+        });
+#endif
+
+        check("a blosc chunk with a flipped bit in its header's flags (blosc2's header; stored as it is), or too short for its number of blocks, is an error, and the chunks read after it read right", [&](){
+            bool ok = true;
+            {
+                // (a chunk of one value, a few KB, whose block size says 64 bytes: 32768 blocks)
+                const Bad c = {"b2_blocks", 2, {128, 128, 64}, {128, 128, 64}, {}, "F", "lz4"};
+                Arr a = makeArr(c.name, c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp);
+                std::fill(a.data.begin(), a.data.end(), (uint16_t)7);
+                zarr Z(a.path);
+                Z.set_chunkInfo({0, 0, 0}, a.shape);
+                if (parallelWriteZarr(Z, a.data.data(), {0, 0, 0}, a.shape, a.shape, 16, true, false, false)) throw std::string("write: ") + Z.get_errString();
+                Bytes chunk = bytesOf(firstFile(c, a));
+                const uint32_t bs = 64;
+                std::memcpy(chunk.data() + 8, &bs, 4);
+                toFile(firstFile(c, a), chunk);
+                ok = chunk.size() < 4*32768 && readsAre(c, a, true, "a block size of 64 bytes") && goodsRead("a block size of 64 bytes");
+            }
+            for (const char* comp : {"lz4", "zstd", "blosclz", "zlib"}) for (Bad c : goodArrs) for (uint8_t bit : {0x04, 0x02}){
+                c.comp = comp;
+                const Arr a = makeArr(c.name, c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp);
+                const Bytes good = bytesOf(firstFile(c, a));
+                Bytes chunk = good;
+                if (!c.inner.empty()){
+                    uint64_t e[2];
+                    std::memcpy(e, good.data() + good.size() - 16*(c.chunks[0]/c.inner[0])*(c.chunks[1]/c.inner[1])*(c.chunks[2]/c.inner[2]) - 4, 16);
+                    chunk.assign(good.begin() + e[0], good.begin() + e[0] + e[1]);
+                }
+                if ((chunk[2] & 0x7) != 1){
+                    std::fprintf(stderr, "    %s, %s: the chunk is not shuffled and compressed\n", c.name, comp);
+                    ok = false;
+                    continue;
+                }
+                chunk[2] ^= bit;
+                toFile(firstFile(c, a), fileWith(c, good, chunk));
+                const std::string what = std::string(comp) + ", bit " + std::to_string(bit) + " flipped";
+                ok = readsAre(c, a, true, what) && ok;
+                ok = goodsRead(std::string(c.name) + ", " + what) && ok;
+            }
+            return ok;
+        });
+
         check("sparse reads leave out chunks that are all zeros in the region, also when decoded in pieces, 1, 8 and 16 threads", [&](){
             // Chunks (x, y, z) with x+y even hold zeros; a sparse read leaves their part of the
             // output as it was (marked here), and copies the rest

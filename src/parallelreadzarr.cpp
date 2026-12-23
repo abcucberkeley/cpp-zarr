@@ -505,6 +505,29 @@ struct FileRun {
     }
 };
 
+// blosc2 (2.23.1) carries state in a decoding context from a chunk with its own 32-byte header (both shuffle bits
+// set) to the chunks after it, whose 16-byte headers do not set it again: that the chunk was special (all zeros, one
+// repeated value: parts of the next chunks read as those), the filters' settings (the next shuffled chunks, whole ones
+// too, came out unshuffled by another item size) and the dictionary. A chunk with one flipped bit can have such a
+// header. So a context that decodes one chunk after another (the readers', which lie in a pool of the process and
+// serve any thread, and blosc2's global one) is given chunks with the 16-byte header only (all that c-blosc writes),
+// and each other chunk a context of its own.
+inline bool bloscExtended(const uint8_t* src, const int64_t len){
+    return len >= BLOSC_MIN_HEADER_LENGTH && (src[BLOSC2_CHUNK_FLAGS] & 0x5) == 0x5;
+}
+// The delta filter's blocks need the chunk's first: such a chunk is decoded whole, by one thread
+inline bool bloscDelta(const uint8_t* src, const int64_t len){
+    if(!bloscExtended(src, len)) return len >= BLOSC_MIN_HEADER_LENGTH && (src[BLOSC2_CHUNK_FLAGS] & BLOSC_DODELTA) != 0;
+    return len >= BLOSC_EXTENDED_HEADER_LENGTH &&
+           memchr(src+BLOSC2_CHUNK_FILTER_CODES, BLOSC_DELTA, BLOSC2_MAX_FILTERS) != nullptr;
+}
+// blosc2's special chunk without values: it decodes to nothing, and blosc2 says it made a whole chunk
+inline bool bloscUnset(const uint8_t* src, const int64_t len){
+    return bloscExtended(src, len) && len >= BLOSC_EXTENDED_HEADER_LENGTH &&
+           ((src[BLOSC2_CHUNK_BLOSC2_FLAGS] >> 4) & BLOSC2_SPECIAL_MASK) == BLOSC2_SPECIAL_UNINIT;
+}
+const char* const bloscUnsetWhy = "holds no values (a blosc2 chunk marked as not initialized)";
+
 // A reader thread's buffers and decoders, kept in a pool between calls (see
 // ScratchPool). Buffers over 1 MB (and the decoder used with them) are not kept, but for the
 // read-ahead's (see shrink).
@@ -2005,8 +2028,21 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
             if(decodedOk) made = n;
         }
         else if(compressor == "blosc"){
+            if(bloscUnset(src, len)){
+                fail(std::string("Decompression error: the chunk ")+bloscUnsetWhy+". ChunkName: "+
+                     Zarr.get_fileName()+"/"+subfolderName+"/"+name+"\n");
+                return false;
+            }
             bool done = false;
-            if(useCtx && (from > 0 || to < sB) && len >= BLOSC_MIN_HEADER_LENGTH){
+            // (see bloscExtended; with one thread, without contexts too: the chunks are read in parallel already)
+            std::unique_ptr<blosc2_context, void (*)(blosc2_context*)> own(nullptr, blosc2_free_ctx);
+            const bool delta = bloscDelta(src, len);
+            if(delta || bloscExtended(src, len)){
+                own.reset(blosc2_create_dctx(BLOSC2_DPARAMS_DEFAULTS));
+                if(!own) throw std::bad_alloc();
+                dctx = own.get();
+            }
+            if(useCtx && !delta && (from > 0 || to < sB) && len >= BLOSC_MIN_HEADER_LENGTH){
                 int32_t nbytes = 0, blocksize = 0;
                 if(blosc2_cbuffer_sizes(src, &nbytes, nullptr, &blocksize) >= 0 && (uint64_t)nbytes == sB && blocksize > 0){
                     const uint64_t bs = (uint64_t)blocksize, nBlocks = (sB+bs-1)/bs;
@@ -2025,8 +2061,8 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 }
             }
             if(!done){
-                const int n = useCtx ? blosc2_decompress_ctx(dctx, src, (int32_t)len, dst, (int32_t)sB)
-                                     : blosc2_decompress(src, (int32_t)len, dst, (int32_t)sB);
+                const int n = useCtx || own ? blosc2_decompress_ctx(dctx, src, (int32_t)len, dst, (int32_t)sB)
+                                            : blosc2_decompress(src, (int32_t)len, dst, (int32_t)sB);
                 decodedOk = n >= 0;
                 if(decodedOk) made = (uint64_t)n;
             }
@@ -2141,13 +2177,20 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                          sliceBytes < sB && (int64_t)sliceAxis == outSlow;
     // The unit a fusable chunk (len stored bytes at src) is decoded in: whole blocks that
     // hold whole slices, at most 1 MB, and blosc's item size, which ranges are counted in.
-    // Returns 0 for a chunk that is to be decoded whole.
+    // Returns 0 for a chunk that is to be decoded whole, among them one with blosc2's own header (see
+    // bloscExtended), one stored as it is (memcpyed) whose size is not a chunk's and the header's, and one too short
+    // for the table of its blocks: blosc2 checks those only when it decodes whole (the table's for shuffled chunks),
+    // and parts of them were read from past the end of the chunk's bytes.
     auto fusedUnit = [&](const uint8_t* src, const int64_t len, uint64_t &typesize) -> uint64_t {
-        int32_t nbytes = 0, blocksize = 0;
+        int32_t nbytes = 0, cbytes = 0, blocksize = 0;
         size_t ts = 0;
         int flags = 0;
-        if(len < BLOSC_MIN_HEADER_LENGTH || blosc2_cbuffer_sizes(src, &nbytes, nullptr, &blocksize) < 0 ||
+        if(len < BLOSC_MIN_HEADER_LENGTH || blosc2_cbuffer_sizes(src, &nbytes, &cbytes, &blocksize) < 0 ||
            (uint64_t)nbytes != sB || blocksize <= 0) return 0;
+        if(bloscExtended(src, len) || bloscDelta(src, len) ||
+           ((src[BLOSC2_CHUNK_FLAGS] & BLOSC_MEMCPYED) && (uint64_t)cbytes != sB+BLOSC_MIN_HEADER_LENGTH)) return 0;
+        if(!(src[BLOSC2_CHUNK_FLAGS] & BLOSC_MEMCPYED) &&
+           (uint64_t)len < BLOSC_MIN_HEADER_LENGTH+4*((sB+(uint64_t)blocksize-1)/(uint64_t)blocksize)) return 0;
         blosc1_cbuffer_metainfo(src, &ts, &flags);
         const uint64_t bs = (uint64_t)blocksize;
         uint64_t a = bs, b = sliceBytes;
@@ -2900,7 +2943,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
             pieceFrom[i] = from;
             pieceTo[i] = to;
             int32_t nbytes = 0, blocksize = 0;
-            if(compressor == "blosc" && len >= BLOSC_MIN_HEADER_LENGTH &&
+            if(compressor == "blosc" && len >= BLOSC_MIN_HEADER_LENGTH && !bloscDelta(data, len) &&
                blosc2_cbuffer_sizes(data, &nbytes, nullptr, &blocksize) >= 0 && (uint64_t)nbytes == sB && blocksize > 0){
                 const uint64_t bs = (uint64_t)blocksize;
                 const uint64_t blocks = (to+bs-1)/bs-from/bs;
@@ -3076,7 +3119,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                                 pieceFrom[i] = from;
                                 pieceTo[i] = to;
                                 int32_t nbytes = 0, blocksize = 0;
-                                if(compressor == "blosc" && len >= BLOSC_MIN_HEADER_LENGTH &&
+                                if(compressor == "blosc" && len >= BLOSC_MIN_HEADER_LENGTH && !bloscDelta(data, len) &&
                                    blosc2_cbuffer_sizes(data, &nbytes, nullptr, &blocksize) >= 0 && (uint64_t)nbytes == sB && blocksize > 0){
                                     const uint64_t bs = (uint64_t)blocksize;
                                     const uint64_t blocks = (to+bs-1)/bs-from/bs;
@@ -3483,6 +3526,10 @@ uint8_t decodeChunk(const std::string &compressor, const bool chunkChecksum,
         return 0;
     }
     if(compressor == "blosc"){
+        if(bloscUnset(in, (int64_t)srcLen)){
+            why = bloscUnsetWhy;
+            return 1;
+        }
         blosc2_context* dctx = blosc2_create_dctx(BLOSC2_DPARAMS_DEFAULTS);
         const int n = blosc2_decompress_ctx(dctx, in, (int32_t)srcLen, dst, (int32_t)dstLen);
         blosc2_free_ctx(dctx);
