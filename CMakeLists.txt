@@ -532,6 +532,12 @@ if(WIN32)
         pthread_cond_broadcast=blosc_win32_pthread_cond_broadcast)
 endif()
 
+# c-blosc compresses each block with ZSTD_compress, which makes a zstd context and frees it every time. Its one call
+# goes to a function of cpp-zarr's instead (src/blosczctx.h), which uses the context a writer thread keeps, and
+# calls ZSTD_compress where there is none. For blosc_static's sources alone: c-blosc2 and zstd are compiled as before.
+target_compile_definitions(blosc_static PRIVATE ZSTD_compress=cppzarrBloscZstdCompress)
+target_sources(blosc_static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/blosczctx.c")
+
 # ---- cpp-zarr shared library ----------------------------------------------
 
 set(SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -614,6 +620,9 @@ if(MINGW)
     # Nor the library's own functions that pathutil.h marks CPPZARR_LOCAL (hidden on Linux and macOS), by their
     # mangled names, one option each (CMake and GCC split a linker option at its commas): mkdirRecursive(const char*)
     target_link_options(cppZarr_shared PRIVATE "LINKER:--exclude-symbols=_Z14mkdirRecursivePKc")
+    # (and the two of blosczctx.h)
+    target_link_options(cppZarr_shared PRIVATE "LINKER:--exclude-symbols=cppzarrSetBloscZctx"
+        "LINKER:--exclude-symbols=cppzarrBloscZstdCompress")
 endif()
 # CPPZARR_PRIVATE_RUNTIME (Linux and macOS, on by default, as cpp-tiff's CPPTIFF_PRIVATE_RUNTIME is): keep the
 # library's static C++ runtime, and the nlohmann/json code it builds in, out of its exports. Exported, programs and
@@ -711,6 +720,14 @@ if(CPPZARR_BUILD_TESTS)
     target_compile_definitions(roundtripTest PRIVATE CPPZARR_TEST_ARRAYS="${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arrays")
     target_link_libraries(roundtripTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX)
     add_test(NAME roundtrip COMMAND roundtripTest ${CMAKE_CURRENT_BINARY_DIR})
+    # The zstd context blosc's blocks are compressed with (src/blosczctx.h): the same bytes as c-blosc's own calls, by
+    # itself (blosc and zstd linked into the test) and in the library's writes, and, on Linux, that writes keep it
+    add_executable(bloscZctxTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/blosczctx.cpp)
+    set_target_properties(bloscZctxTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(bloscZctxTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include ${cblosc_SOURCE_DIR}/blosc)
+    # (blosc and zstd before the library, which exports its own on Windows and macOS: the test's calls would go to those)
+    target_link_libraries(bloscZctxTest PRIVATE blosc_static zstdstaticCPPZARR cppZarr_shared OpenMP::OpenMP_CXX)
+    add_test(NAME blosczctx COMMAND bloscZctxTest ${CMAKE_CURRENT_BINARY_DIR})
     # GPU reads against the CPU reader (skipped without an NVIDIA GPU and driver; with CPPZARR_NVCOMP=0, without nvCOMP)
     add_executable(gpuTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gputest.cpp)
     set_target_properties(gpuTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

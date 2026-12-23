@@ -715,7 +715,9 @@ cppzarr.write_zarr('filename.zarr', im[100:200,100:200,100:200], start_coords=[0
 # default 1024, or an eighth of the memory the process may use if that is less: its job's memory
 # limit, its address-space limit or the machine's memory; writes' first), so that a big array
 # written or read a few chunks at a time does not allocate them again every call. On Linux the
-# system may take them back while they are idle, when it or the job runs short of memory. With
+# system may take them back while they are idle, when it or the job runs short of memory. Not
+# counted there: the zstd context each writer thread keeps, with cname='zstd' about 0.2 MB at
+# clevel 1 and 3 MB at 4 and 5. With
 # fewer chunks of 4 MB or more than threads, every thread helps put the chunks together. A
 # long-lived process that is done reading and writing for a while can free them, and the memory
 # kept for the new arrays reads make (see "Threads, reading into an array" above):

@@ -23,6 +23,7 @@
 #include <malloc.h>
 #endif
 #include "blosc.h"
+#include "blosczctx.h"
 #include "parallelreadzarr.h"
 #include "parallelwritezarr.h"
 #include "helperfunctions.h"
@@ -106,7 +107,8 @@ namespace {
 const uint64_t helpMin = CPPZARR_WRITE_HELP_MIN;
 
 // A writer thread's buffers and zstd encoder, kept in a pool between calls (see
-// ScratchPool). An encoder over 8 MB is not kept, nor buffers for chunks over 1 MB once all
+// ScratchPool); the encoder compresses the blocks of blosc's zstd too (blosczctx.h: 0.2 MB at
+// blosc level 1, 3.1 MB at 4 and 5). An encoder over 8 MB is not kept, nor buffers for chunks over 1 MB once all
 // kept buffers would add up to more than keptBufferCap() (an eighth of the memory the process
 // may use, at most 1 GiB, so that a job sized close to what it needs is not pushed over its
 // limit): a write of a big chunk at a time (one 512x512x270 uint16 chunk a call, as
@@ -915,7 +917,8 @@ static uint8_t writeZarr(zarr &Zarr, void* zarrArr,
                 scratch->buffers(sB, chunkCCap);
                 chunkUnC = scratch->unc.get();
                 chunkC = scratch->comp.get();
-                if(compressor == "zstd"){
+                // (for blosc's zstd too, whose blocks it compresses one after another: see blosczctx.h)
+                if(compressor == "zstd" || (compressor == "blosc" && Zarr.get_cname() == "zstd")){
                     if(!scratch->zctx) scratch->zctx = ZSTD_createCCtx();
                     zctx = scratch->zctx;
                 }
@@ -1071,6 +1074,8 @@ static uint8_t writeZarr(zarr &Zarr, void* zarrArr,
                 csize = sB;
             }
             else if(compressor == "blosc"){
+                // (blosc's own threads, with nBloscThreads > 1, make contexts of their own)
+                const BloscZctx bloscZctx(zctx);
                 csize = blosc_compress_ctx(Zarr.get_clevel(), bloscShuffle, bytes, sB, chunkUnC, chunkC, sB+BLOSC_MAX_OVERHEAD,Zarr.get_cname().c_str(),bloscBlocksize,nBloscThreads);
                 // A non-positive return means blosc could not compress the chunk
                 // (e.g. it exceeds BLOSC_MAX_BUFFERSIZE). Fail loudly instead of
