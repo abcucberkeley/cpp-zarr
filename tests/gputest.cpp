@@ -1543,6 +1543,42 @@ int main(int argc, char** argv){
         printf("%d of %d warm-call checks passed\n", (total-before)-(failures-failedBefore), total-before);
     }
 
+    // Reads of files in memory come down to few of the pool's threads, for the files' sizes and shards' indexes and for the
+    // chunks (Pool in gpucommon.h, tests/gpuslots.cpp's P1 to P4): 512 chunk files in /dev/shm
+#ifdef __linux__
+    {
+        char shm[] = "/dev/shm/gpuTestXXXXXX";
+        // (with nvidia-fs loaded the library reads the chunks through cuFile by itself, not with the pool's few threads)
+        if(std::getenv("CPPZARR_GPU_READS") || std::getenv("CPPZARR_GDS") || nvidiaFsLoaded()) printf("the threads for files in memory: not checked (CPPZARR_GPU_READS or CPPZARR_GDS is set, or nvidia-fs is loaded)\n");
+        else if(!mkdtemp(shm)) printf("the threads for files in memory: not checked (no folder in /dev/shm)\n");
+        else{
+            total++;
+            const std::vector<uint64_t> cube{64, 64, 64};
+            std::vector<uint8_t> data(64*64*64);
+            for(auto &v : data) v = (uint8_t)byte(rng);
+            bool good = true, few = false;
+            int reads = 0;
+            try{
+                zarr Zw(std::string(shm)+"/a.zarr", {8, 8, 8}, 0, 1, "zstd", "blosc", 1, ".", "<u1", "0", {}, "F", cube, 2, {0, 0, 0}, false, {1, 1, 1});
+                Zw.write_zarray();
+                Zw.set_chunkInfo({0, 0, 0}, cube);
+                if(parallelWriteZarr(Zw, data.data(), {0, 0, 0}, cube, cube, 8, false, false, false)) throw std::string("write: ")+Zw.get_errString();
+                zarr Z(std::string(shm)+"/a.zarr");
+                for(; reads < 300 && good && !few; reads++){
+                    good = compare(Z, {0, 0, 0}, cube, false, "files in memory");
+                    few = pool().narrow(Pool::Index) && pool().narrow(Pool::Data);
+                }
+            }
+            catch(const std::string &e){ printf("FAIL  files in memory: %s\n", e.c_str()); good = false; }
+            if(!good || !few) failures++;
+            if(good) printf("%s  files in memory: few of the pool's threads for %s after %d reads\n", few ? "ok  " : "FAIL", few ? "both kinds" :
+                            pool().narrow(Pool::Index) ? "the sizes only" : pool().narrow(Pool::Data) ? "the chunks only" : "neither kind", reads);
+            std::error_code ec;
+            fs::remove_all(shm, ec);
+        }
+    }
+#endif
+
     // The nvCOMP the reads above used (loaded by the first of them that needed it), and what the run expected
     {
         total++;

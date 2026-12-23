@@ -97,7 +97,7 @@ int main(){
 | `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its work (default 30 + 1 per 50 MB; `0`: none, turn waits too; other waits keep the default) |
 | `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | GPU read parts: at least 32 MB, about 64; write parts 256; smaller when memory is short |
-| `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU reads' file threads (128); GPUDirect Storage (`src/gpureadzarr.h`) |
+| `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU file readers (cold: 128+); GPUDirect Storage (`src/gpureadzarr.h`) |
 | `CPPZARR_GPU_LEND` | `1`: GPU calls borrow from PyTorch or CuPy (see GPU; read at the first GPU call) |
 | `CPPZARR_GPU_PROFILE` | `1`: each GPU call's times and buffer sizes (stderr) |
 

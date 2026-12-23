@@ -1062,11 +1062,11 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // reading mostly waits on the storage, and cold reads from network storage need many at once
     // (batches of 4 hypercubes of 128 MiB from VAST, 5 cores: 1.3 times as fast at 32 as at 5;
     // batches of 512 single time points, 16 cores of a B200 node: 1.33-1.40 times as fast at 128 as
-    // at 32, 1.23-1.36 at 64, and as fast from the page cache)
-    static const int minReaders = [](){
-        const char* e = std::getenv("CPPZARR_GPU_READS");
-        return e ? std::max(1, std::atoi(e)) : 128;
-    }();
+    // at 32, 1.23-1.36 at 64, and as fast from the page cache). Files in memory are read with fewer (see Pool), unless
+    // CPPZARR_GPU_READS is set
+    static const char* const readsSet = std::getenv("CPPZARR_GPU_READS");
+    static const int minReaders = readsSet ? std::max(1, std::atoi(readsSet)) : 128;
+    const Pool::Files indexes = readsSet ? Pool::NoFiles : Pool::Index, chunksData = readsSet ? Pool::NoFiles : Pool::Data;
     const int readers = std::max(threads, minReaders);
     // The time limit of the read's own GPU work (CPPZARR_GPU_TIMEOUT, see gpuTimeout; set once the outputs' bytes are
     // known; timeoutDflt: the limit it has by default), and an event recorded on the stream as the call starts: the clock starts once the work the caller
@@ -1302,7 +1302,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         planFiles(P);
         std::string err = pool().run((int64_t)P.files.size(), readers, [&](int64_t i){
             findChunks(*P.files[i], P.regions[P.files[i]->region]);
-        });
+        }, indexes);
         if(!err.empty()) throw Fail(err);
         for(const auto &f : P.files) if(!f->error.empty()) throw Fail("The shard "+f->path+" "+f->error+" (it may be damaged, or not match the array's metadata)");
         // (in file and offset order)
@@ -1893,7 +1893,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     File f;
                     if(!f.open(*r.path) || !f.readAt(r.off+p.off, slot.host+r.at+p.off, p.bytes))
                         throw Fail("The file "+*r.path+" could not be read");
-                });
+                }, chunksData);
             }
             stats.read += now()-r0;
             if(!err.empty()) throw Fail(err);

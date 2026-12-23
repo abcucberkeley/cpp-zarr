@@ -7,14 +7,98 @@
 #ifndef _WIN32
 #include <pthread.h>
 #endif
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 
 namespace czcuda {
 
 // ---------------------------------------------------------------- host threads
+// Whether the calling thread waited on the storage since at, which is set to now: it slept, and did nothing, though it had
+// a CPU, for longer than it computed and than 50 us. Not any sleep: reads of files in memory sleep too, 15 to 20 us where
+// two threads read one page of a tmpfs. And not the time it waited for a CPU, milliseconds with many more threads than CPUs:
+// without that taken off, runs of files in memory went back to every thread now and then. It is asked only of an item that
+// seems to have waited, as the asking takes longer than a small file's copy, and so counts from when the thread last asked:
+// after a time of files in memory each thread's first item from the storage may be missed (not where take asked as the item
+// began). Where the kernel does not say, 0.
+// Not Linux: always, so that no run has few threads.
+namespace {
+struct ThreadTimes { int64_t wall = 0, cpu = 0, sleeps = 0; };
+#ifdef __linux__
+// The time the calling thread waited for a CPU so far, in ns
+int64_t queuedNs(){
+    char t[96];
+    const int fd = open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
+    if(fd < 0) return 0;
+    const ssize_t n = read(fd, t, sizeof(t)-1);
+    close(fd);
+    t[n > 0 ? n : 0] = 0;
+    long long ran = 0, queued = 0;
+    return std::sscanf(t, "%lld %lld", &ran, &queued) == 2 ? queued : 0;
+}
+thread_local int64_t queuedBefore = 0;   // (as last asked)
+#endif
+void take(ThreadTimes &t, const bool queued = false){
+#ifdef __linux__
+    if(queued) queuedBefore = queuedNs();
+    timespec w{}, c{};
+    rusage u{};
+    clock_gettime(CLOCK_MONOTONIC, &w);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c);
+    getrusage(RUSAGE_THREAD, &u);
+    t.wall = (int64_t)w.tv_sec*1000000000+w.tv_nsec;
+    t.cpu = (int64_t)c.tv_sec*1000000000+c.tv_nsec;
+    t.sleeps = u.ru_nvcsw;
+#else
+    (void)t;
+    (void)queued;
+#endif
+}
+bool storageWait(ThreadTimes &at){
+#ifdef __linux__
+    const ThreadTimes was = at;
+    take(at);
+    const int64_t cpu = at.cpu-was.cpu, least = std::max<int64_t>(cpu, 50000), waited = at.wall-was.wall-cpu;
+    if(at.sleeps == was.sleeps || waited <= least) return false;
+    const int64_t queued = queuedNs(), since = queued-queuedBefore;
+    queuedBefore = queued;
+    return waited-since > least;
+#else
+    (void)at;
+    return true;
+#endif
+}
+}  // namespace
+
+// The first job that takes one more of the pool's threads, or the end (under m)
+std::deque<std::shared_ptr<Pool::Job>>::iterator Pool::joinable(){
+    return std::find_if(jobs.begin(), jobs.end(), [&](const std::shared_ptr<Job> &j){ return j->wide.load() || (fewIn < few && j->next.load() < j->n); });
+}
+
+// All the threads a job asked for, from now on
+void Pool::widen(Job &j){
+    std::lock_guard<std::mutex> g(m);
+    if(j.wide.exchange(true)) return;
+    // (those in it no longer count, which leaves room in others)
+    for(int k = j.want-j.joined+j.counted; k > 0; k--) cv.notify_one();
+    fewIn -= j.counted;
+    j.counted = 0;
+}
+
 void Pool::work(Job &j){
+    const bool reads = few > 0 && j.files != NoFiles;
+    ThreadTimes at;
+    if(reads && !j.wide.load()) take(at);
     while(true){
         const int64_t i = j.next.fetch_add(1);
         if(i >= j.n) return;
+        // (how many items the look at this one counts for: with few threads each is looked at, to find the first that waits;
+        // with all of them one in 16, as asking after every item took reads from the storage 3 to 4% longer)
+        const int counts = !reads ? 0 : !j.wide.load() ? 1 : looks(i, j.turn) ? 16 : 0;
+        if(counts > 1) take(at, true);
         try{
             (*j.fn)(i);
         }
@@ -26,6 +110,17 @@ void Pool::work(Job &j){
             std::lock_guard<std::mutex> g(j.dm);
             if(j.error.empty()) j.error = e;
         }
+        if(counts){
+            // (kept without a lock: an update lost to another thread's at the same moment makes a later run begin with few threads,
+            // or with all, that need not)
+            std::atomic<int> &w = waits[j.files];
+            const int recent = w.load(std::memory_order_relaxed);
+            if(storageWait(at)){
+                w.store(std::min(512, recent+32*counts), std::memory_order_relaxed);
+                if(!j.wide.load()) widen(j);
+            }
+            else if(recent > 0) w.store(recent-counts, std::memory_order_relaxed);
+        }
         if(j.done.fetch_add(1)+1 == j.n){
             std::lock_guard<std::mutex> g(j.dm);
             j.dcv.notify_all();
@@ -34,32 +129,37 @@ void Pool::work(Job &j){
 }
 
 void Pool::worker(){
+    std::unique_lock<std::mutex> lk(m);
     while(true){
-        std::shared_ptr<Job> j;
-        {
-            std::unique_lock<std::mutex> lk(m);
-            cv.wait(lk, [&]{ return !jobs.empty(); });
-            j = jobs.front();
-            if(++j->joined >= j->want) jobs.pop_front();
-        }
+        auto it = jobs.end();
+        cv.wait(lk, [&]{ return (it = joinable()) != jobs.end(); });
+        const std::shared_ptr<Job> j = *it;
+        if(++j->joined >= j->want) jobs.erase(it);
+        if(!j->wide.load()){ j->counted++; fewIn++; }
+        lk.unlock();
         work(*j);
+        lk.lock();
+        if(j->counted > 0){ j->counted--; fewIn--; }
     }
 }
 
-std::string Pool::run(const int64_t n, int width, const std::function<void(int64_t)> &fn){
+std::string Pool::run(const int64_t n, int width, const std::function<void(int64_t)> &fn, const Files files){
     if(n <= 0) return "";
     width = (int)std::max<int64_t>(1, std::min<int64_t>(width, n));
     auto j = std::make_shared<Job>();
     j->fn = &fn;
     j->n = n;
     j->want = width-1;
+    j->files = j->want > 0 ? files : NoFiles;
+    j->wide.store(j->files == NoFiles || !narrow(files));
     if(width > 1){
         std::lock_guard<std::mutex> g(m);
         while((int)threads.size() < std::min(width-1, 512)) threads.emplace_back([this]{ worker(); });
+        if(j->files != NoFiles) j->turn = turns[j->files]++;
         jobs.push_back(j);
         // (as many threads as join it: woken all for every job, the threads of a wide pool
         // cost small reads more than they gave)
-        for(int k = 0; k < j->want; k++) cv.notify_one();
+        for(int k = j->wide.load() ? j->want : std::min(j->want, few-fewIn); k > 0; k--) cv.notify_one();
     }
     work(*j);
     {
@@ -76,7 +176,14 @@ std::string Pool::run(const int64_t n, int width, const std::function<void(int64
 }
 
 Pool& pool(){
-    static Pool* p = new Pool();   // (never destroyed: its threads may outlive static destruction)
+    // (few: 7, with the calling thread 8, which read arrays in memory as fast as 128 on an A100, 1 to 8 reads at once: zstd ones
+    // with 4, 8, 32 and 128 CPUs, lz4 and uncompressed ones with 32; with 16 a training step beside them was slower. Never
+    // destroyed: its threads may outlive static destruction)
+#ifdef __linux__
+    static Pool* p = new Pool(7);
+#else
+    static Pool* p = new Pool;
+#endif
     return *p;
 }
 

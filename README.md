@@ -367,7 +367,13 @@ process's first GPU read or write. A GpuError's `work_may_still_run` is True whe
 use the memory, as above: then `out` must not be reused, even for a read on the CPU. Arrays with checksums (Zarr v3's
 crc32c codec) are checked on the CPU before anything goes to the GPU. For GPU reads, num_threads
 sets the threads that prepare the chunks; the files are read with at least 128 threads at once
-(CPPZARR_GPU_READS), since reading mostly waits on the storage.
+(CPPZARR_GPU_READS), since reading mostly waits on the storage. With CPPZARR_GPU_READS unset, on Linux, files that are
+already in memory are read by 7 threads for all of the process's GPU reads together, beside the threads that call
+them: they are read as fast (zstd, lz4 and uncompressed ones, on an A100), and the CPUs are left to the program, such
+as a training step beside them. The process's first reads, and those that wait on the storage, have all 128; so do
+files in memory on NFS, where every open asks the server. This goes by the reads just before: a program that reads
+files in memory and from the storage in turn mostly keeps all the threads. CPPZARR_GPU_READS=128 has them read by 128
+always.
 
 GPU reads and writes run beside CUDA graph captures (`torch.cuda.graph`, CuPy's `Stream.begin_capture`,
 cuStreamBeginCapture) and leave them valid: a reader thread can feed a training loop that captures and replays graphs.

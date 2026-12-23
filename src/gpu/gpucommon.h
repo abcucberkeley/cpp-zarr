@@ -28,12 +28,27 @@ namespace czcuda {
 // A pool of threads that persist between calls (so that small reads do not start threads), on
 // which a call runs fn(i) for i in [0, n) with up to `width` threads, the calling one among
 // them. Several calls can use it at once.
+// A run that reads files (Files) has many more threads than there are CPUs, as they mostly wait on the storage. Files in
+// memory are copied instead: a few threads read them as fast, and the many kept every CPU busy, so that a training step
+// beside them waited for its CPU. So the runs that find no file to wait for have few of the pool's threads, all of them
+// together, beside the calling ones; a run has all it asked for from its first item that waited on the storage (storageWait),
+// and from its start while such items are recent (waits), as when the process begins.
 class Pool {
+public:
+    // (what a run's items read: no files, shards' indexes and files' sizes, or the stored chunks. The chunks go by their own
+    // recent waits. The indexes and sizes go by both: they can be in memory while the chunks are not, and with few threads
+    // they took a read from the storage longer than with all)
+    enum Files { NoFiles = -1, Index = 0, Data = 1 };
+private:
     struct Job {
         const std::function<void(int64_t)>* fn = nullptr;
         int64_t n = 0;
         std::atomic<int64_t> next{0}, done{0};
         int want = 0, joined = 0;
+        Files files = NoFiles;
+        int64_t turn = 0;            // (its number among the runs of its kind)
+        std::atomic<bool> wide{true};
+        int counted = 0;             // (the pool's threads in it that count as the few: none once it is wide)
         std::mutex dm;
         std::condition_variable dcv;
         std::string error;
@@ -42,13 +57,30 @@ class Pool {
     std::condition_variable cv;
     std::deque<std::shared_ptr<Job>> jobs;
     std::vector<std::thread> threads;
+    const int few;
+    int fewIn = 0;                   // (the pool's threads in runs that are not wide, under m)
+    // (by Files: how many items more that waited for nothing until runs begin with few threads: up to 512, a 256 MiB read
+    // of 64^3 chunks; one that waited adds 32, so that a single one among files in memory is soon forgotten. In runs with all
+    // their threads one item in 16 is looked at and counts for 16, either way)
+    std::atomic<int> waits[2] = {{512}, {512}};
+    int64_t turns[2] = {0, 0};       // (by Files: the runs so far, under m)
 
-    static void work(Job &j);
+    std::deque<std::shared_ptr<Job>>::iterator joinable();
+    void widen(Job &j);
+    void work(Job &j);
     void worker();
 public:
+    // (few: 0 for no limit)
+    explicit Pool(const int few = 0) : few(few) {}
     ~Pool(){ for(auto &t : threads) t.detach(); }
     // Runs fn for every i; returns the first error an fn threw, or ""
-    std::string run(const int64_t n, int width, const std::function<void(int64_t)> &fn);
+    std::string run(const int64_t n, int width, const std::function<void(int64_t)> &fn, Files files = NoFiles);
+    // Whether a run with all its threads looks at item i: one in 16, another one in each 16 and in each run, every item once in
+    // 16 runs. With the same places each time those were, on some grids of chunks, just the few files in memory where a box
+    // overlaps the one read before it, and the many from the storage were read with few threads
+    static bool looks(const int64_t i, const int64_t turn){ return (i+i/16*5+turn)%16 == 0; }
+    // (for the tests: whether a run that reads files begins with few threads now)
+    bool narrow(Files files) const { return few > 0 && waits[Data].load() <= 0 && (files == Data || waits[Index].load() <= 0); }
 };
 Pool& pool();
 

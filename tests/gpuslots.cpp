@@ -140,6 +140,21 @@
 //   L11 one call's waits share one limit, 0.6 s: the first had after 0.4 s, the second, for a call that does not end, gives
 //      up 0.2 s later; with no time left and no other call under way a wait still succeeds; the same with a wait for the
 //      growth lock between two for the turn; and with the limit 0 the lock's wait ends after its default, the turn's does not
+// And the threads GPU reads read their files with (Pool), of a pool with few set to 7, a run of 128 items for 128 threads:
+//   P1 the pool's first run has more than the few; after 512 items that did not wait (Linux) two runs at once have at most 7
+//      of the pool's threads together, beside the calling ones, and every item runs once
+//   P2 then items that sleep 30 ms, as reads from the storage: more than the few threads in the same run, and again from the
+//      start of the next; and back to the few after items that do not wait, with none of them lost: 4 to 8 threads at once
+//      with the calling one, the most of five runs
+//   P3 a run that reads no files, and any run of a pool with no limit, has every thread it asked for, however many items did
+//      not wait; and an item's error is returned, the others run
+//   P4 the chunks' runs go by the chunks' waits alone; those of shards' indexes and files' sizes by both: every thread while the
+//      chunks wait, though they themselves do not, and few again once the chunks are in memory
+//   P5 a run with all its threads looks at one item in 16, which counts for the 16, as looking at each would make reads from
+//      the storage slower: the pool comes down to the few while only items that are not looked at wait, and keeps every
+//      thread while one waits of the 8 that are; a run with few threads looks at every item
+//   P6 the item looked at is another one from run to run, each once in 16 runs, so that no grid of chunks can hide those that
+//      wait: where all but every 8th do, as with a box that overlaps the one before by a chunk, every run keeps every thread
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -2130,6 +2145,112 @@ int main(){
                   "L8 the reserve asked under the lock: the codec started meanwhile "+started.log+"; not started short of "+std::to_string(not1.need >> 20)+
                   " MiB; the lock not had: '"+late.busyWhy+"', and with nothing to start "+lateGrow.log);
         }
+    }
+    // P1 to P6
+    {
+        typedef Pool::Files Files;
+        // (the most items under way at once, and whether each ran once: us of work, or of sleep, where given of those items only)
+        struct Seen { int most; bool once; std::string err; };
+        std::atomic<int> in{0}, peak{0};
+        auto look = [&](Pool &p, const Files files, const int us, const bool sleeps, const int64_t bad = -1,
+                        const std::function<bool(int64_t)> &only = [](int64_t){ return true; }){
+            std::vector<std::atomic<int>> ran(128);
+            for(auto &r : ran) r = 0;
+            const std::string err = p.run(128, 128, [&](int64_t i){
+                const int n = ++in;
+                for(int was = peak; n > was && !peak.compare_exchange_weak(was, n);){}
+                ran[i]++;
+                if(!only(i));
+                else if(sleeps) std::this_thread::sleep_for(std::chrono::microseconds(us));
+                else for(const auto t = std::chrono::steady_clock::now(); std::chrono::steady_clock::now()-t < std::chrono::microseconds(us);){}
+                in--;
+                if(i == bad) throw Fail("item "+std::to_string(i));
+            }, files);
+            return Seen{peak.exchange(0), std::all_of(ran.begin(), ran.end(), [](const std::atomic<int> &r){ return r == 1; }), err};
+        };
+    #ifdef __linux__
+        const bool limits = true;
+    #else
+        const bool limits = false;
+    #endif
+        // (never destroyed, as the library's: their threads wait on them)
+        Pool &p = *new Pool(7), &all = *new Pool();
+        // (runs of files in memory until the pool has come down to the few, at most n; how many)
+        auto settle = [&](Pool &q, const Files files, const int n){ int k = 0; for(; k < n && !q.narrow(files); k++) look(q, files, 20, false); return k; };
+        // (30 ms each: on a loaded machine the threads take that long to start)
+        const Seen first = look(p, Pool::Data, 30000, true);
+        const int runs = settle(p, Pool::Data, 100);
+        const bool few = p.narrow(Pool::Data) == limits;
+        Seen two[2];
+        {
+            // (the most of both runs together: 7 and the two calling threads)
+            std::thread other([&](){ two[1] = look(p, Pool::Data, 1000, false); });
+            two[0] = look(p, Pool::Data, 1000, false);
+            other.join();
+        }
+        const int most = std::max(two[0].most, two[1].most);
+        check(first.most > 16 && first.once && few && two[0].once && two[1].once && (!limits || most <= 9),
+              "P1 at first "+std::to_string(first.most)+" of 128 threads; files in memory, after "+std::to_string(runs)+" runs "+std::to_string(most)+" for two at once");
+        settle(p, Pool::Data, 100);
+        const Seen cold = look(p, Pool::Data, 30000, true);
+        const bool wide = !p.narrow(Pool::Data);
+        const Seen cold2 = look(p, Pool::Data, 30000, true);
+        const int back = settle(p, Pool::Data, 100);
+        const bool again = p.narrow(Pool::Data) == limits;
+        int left = 0;
+        for(int k = 0; k < 5; k++){
+            // (the pool's threads asleep again, so that the run has to wake its few)
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            left = std::max(left, look(p, Pool::Data, 1000, false).most);
+        }
+        check(cold.most > 16 && cold.once && wide && cold2.most > 16 && cold2.once && again && left >= 4 && (!limits || left <= 8),
+              "P2 items that wait: "+std::to_string(cold.most)+" threads in the run that finds them, "+std::to_string(cold2.most)+" in the next; few again after "+
+              std::to_string(back)+" runs: "+std::to_string(left));
+        const Seen host = look(p, Pool::NoFiles, 5000, true, 5);
+        settle(all, Pool::Data, 6);
+        const Seen unlimited = look(all, Pool::Data, 5000, true);
+        check(host.most > 16 && host.once && host.err == "item 5" && unlimited.most > 16 && !all.narrow(Pool::Data),
+              "P3 no files: "+std::to_string(host.most)+" threads; no limit: "+std::to_string(unlimited.most)+"; an item's error: "+host.err);
+        const bool unread = !p.narrow(Pool::Index) && p.narrow(Pool::Data) == limits;
+        settle(p, Pool::Index, 100);
+        const bool both = p.narrow(Pool::Index) == limits && p.narrow(Pool::Data) == limits;
+        look(p, Pool::Data, 5000, true);
+        const bool beside = !p.narrow(Pool::Index) && !p.narrow(Pool::Data);
+        settle(p, Pool::Data, 100);
+        const bool after = p.narrow(Pool::Index) == limits && p.narrow(Pool::Data) == limits;
+        check(unread && both && beside && after, std::string("P4 shards' indexes ")+(unread ? "not yet read: every thread, the chunks few; " : "NOT READ: WRONG; ")+
+              (both ? "read: few; " : "READ: WRONG; ")+(beside ? "every thread while the chunks wait; " : "WHILE THE CHUNKS WAIT: WRONG; ")+(after ? "few again after" : "AFTER: WRONG"));
+        Pool &q = *new Pool(7), &r = *new Pool(7);
+        // (which items wait, by their place and the run's number)
+        const std::function<bool(int64_t, int64_t)> others = [](int64_t i, int64_t run){ return !Pool::looks(i, run); },
+                                                    one = [](int64_t i, int64_t run){ return i < 16 && Pool::looks(i, run); };
+        // (runs until few threads, at most 40; before each the threads wait for a CPU, more threads than CPUs working: time that a
+        // look must not take for the item's, as it would if it did not ask for it as the item begins)
+        auto until = [&](Pool &x, const std::function<bool(int64_t, int64_t)> &only){
+            int k = 0;
+            for(; k < 40 && !x.narrow(Pool::Data); k++){
+                look(x, Pool::NoFiles, 300, false);
+                look(x, Pool::Data, 500, true, -1, [&](int64_t i){ return only(i, k); });
+            }
+            return k;
+        };
+        const int passed = until(q, others), kept = until(r, one);
+        // (that wait counts for 16 too: a run without any still leaves the next every thread)
+        look(r, Pool::Data, 20, false);
+        const Seen found = look(q, Pool::Data, 30000, true, -1, [&](int64_t i){ return others(i, passed); });
+        check((passed < 40) == limits && kept == 40 && !r.narrow(Pool::Data) && found.most > 16,
+              "P5 waits at the 15 items of 16 not looked at: few threads after "+std::to_string(passed)+" runs, then "+std::to_string(found.most)+
+              " in one that finds such a wait; at one of the 8 looked at: every thread for "+std::to_string(kept)+" runs of 40"+(r.narrow(Pool::Data) ? ", but few after one more" : ""));
+        // (how often each of 1,024 items is looked at in 16 runs from any one on, and how many of each 16 items in a run)
+        bool once = true;
+        for(int64_t run = 0; run < 64; run++) for(int64_t i = 0; i < 1024; i++){
+            int runs16 = 0, items16 = 0;
+            for(int64_t k = 0; k < 16; k++){ runs16 += Pool::looks(i, run+k); items16 += Pool::looks(i/16*16+k, run); }
+            once = once && runs16 == 1 && items16 == 1;
+        }
+        const int edge = until(*new Pool(7), [](int64_t i, int64_t){ return i%8 != 0; });
+        check(once && edge == 40, std::string("P6 one item in each 16 looked at, and each item once in 16 runs")+(once ? "" : ": NO")+
+              "; all but every 8th wait: every thread for "+std::to_string(edge)+" runs of 40");
     }
     std::printf("%d of %d slot checks passed\n", total-failures, total);
     return failures ? 1 : 0;

@@ -59,7 +59,8 @@
 // time went, and its GPU buffers' sizes, to stderr); CPPZARR_GPU_PART_MB (a read goes to the GPU in up to 4 parts of at least
 // this many MB of stored bytes, 32 by default, so that reading the next part overlaps the GPU's
 // work on the one before; a read short of GPU memory cuts its parts down to a quarter of it); CPPZARR_GPU_READS (the files are read with at least this many threads
-// at once, 128 by default: reading mostly waits on the storage); CPPZARR_GPU_PART_MAX_MB (bigger
+// at once, 128 by default: reading mostly waits on the storage; unset, on Linux, 7 beside the
+// calling ones for files in memory, except on NFS; see Pool in gpu/gpucommon.h); CPPZARR_GPU_PART_MAX_MB (bigger
 // reads go in parts of about this many MB (up to a chunk more), 64 by default, so that a read's own GPU buffers stay
 // small next to its outputs).
 //
@@ -160,7 +161,7 @@ struct GpuRegion {
 // done: 0, or 1 with the reason in errString. threads: the host threads that prepare the
 // chunks for the GPU (0: the call's threads, as for parallelReadZarr); the files are read with at
 // least CPPZARR_GPU_READS (128) at once, more for slow storage helping more than it costs, since
-// a read waits more than it computes. The regions are read together: one decompression and one
+// a read waits more than it computes (fewer for files in memory: see CPPZARR_GPU_READS above). The regions are read together: one decompression and one
 // placement for all of their chunks, which a GPU does best in big batches.
 // float16AsFloat32: float16 and bfloat16 arrays are read as float32 (their regions' memory
 // holds float32s), for callers with no 16-bit floats (MATLAB), as its CPU reads do.
