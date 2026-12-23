@@ -554,6 +554,99 @@ function test_matlab(mexDir)
     assert(strcmp(caught, 'zarr:inputError'), 'a bbox of characters was accepted (%s)', caught);
     fprintf('PASS  options of any class\n');
 
+    % Sparse arrays hold their nonzero values only: read as all of their elements, as every version before did,
+    % the memory after those went into the file (or MATLAB crashed). Refused before anything is created or
+    % changed, whatever the class, the nonzeros and the options; full(data) is written. Options likewise
+    S = sparse([1 3 40], [2 5 24], [1.5 2 3], 40, 24);
+    data = {S, S ~= 0, S * (1 + 2i), sparse(40, 24), sparse(40, 24) ~= 0, S(:, 2)};
+    more = {{}, {'dtype', 'single'}, {'dtype', 'uint16'}, {'zarr_format', 3}};
+    fn = fullfile(tmp, 'sparse_new.zarr');
+    fe = fullfile(tmp, 'sparse_into.zarr');
+    parallelWriteZarr(fe, reshape(1:960, 40, 24), 'chunks', [16 16]);
+    held = folderBytes(fe);
+    for k = 1:numel(data)
+        box = [1 1 size(data{k})];
+        for m = 1:numel(more)
+            what = sprintf('sparse data %d with options %d', k, m);
+            assertRefused(@() parallelWriteZarr(fn, data{k}, more{m}{:}), 'full(data)', what);
+            assertRefused(@() parallelWriteZarr(fn, data{k}, 'bbox', box, more{m}{:}), 'full(data)', [what ', bbox']);
+            assert(~exist(fn, 'dir') && ~exist(fn, 'file'), '%s: refused, but made the array', what);
+            assertRefused(@() parallelWriteZarr(fe, data{k}, more{m}{:}), 'full(data)', [what ', existing array']);
+            assertRefused(@() parallelWriteZarr(fe, data{k}, 'bbox', box, more{m}{:}), 'full(data)', [what ', bbox, existing array']);
+            assert(isequal(folderBytes(fe), held), '%s: refused, but changed the array', what);
+        end
+        parallelWriteZarr(fn, full(data{k}));
+        assert(isequal(parallelReadZarr(fn), full(data{k})), 'full(sparse data %d) mismatch', k);
+        rmdir(fn, 's');
+    end
+    x = uint16(reshape(1:960, 40, 24));
+    for opt = {'chunks', 'subfolders', 'chunk_shape'}
+        assertRefused(@() parallelWriteZarr(fn, x, opt{1}, sparse([16 0])), [opt{1} ' cannot be a sparse array'], ['a sparse ' opt{1}]);
+        assertRefused(@() createZarrFile(fn, 'shape', [40 24], opt{1}, sparse([16 0])), [opt{1} ' cannot be a sparse array'], ['createZarrFile, a sparse ' opt{1}]);
+    end
+    assertRefused(@() parallelWriteZarr(fn, x, 'bbox', sparse([1 1 40 24])), 'bbox cannot be a sparse array', 'writing with a sparse bbox');
+    assertRefused(@() createZarrFile(fn, 'shape', sparse([40 0 24])), 'shape cannot be a sparse array', 'a sparse shape');
+    assert(~exist(fn, 'dir') && ~exist(fn, 'file'), 'a sparse option was refused, but the array was made');
+    assertRefused(@() parallelReadZarr(fe, 'bbox', sparse([1 1 40 24])), 'bbox cannot be a sparse array', 'reading with a sparse bbox');
+    % (one true or false may be sparse, as an element of a sparse array is: false read as true at times)
+    tf = [true false];
+    for k = 1:200
+        want = tf(1 + mod(k, 2));
+        parallelWriteZarr(fn, zeros(4, 4), 'chunks', [4 4], 'dimension_separator', '.', 'sparse', sparse(want));
+        assert(isfile(fullfile(fn, '0.0')) == ~want, '''sparse'', sparse(%d) read as %d', want, ~want);
+        rmdir(fn, 's');
+    end
+    fprintf('PASS  sparse data and options are refused\n');
+
+    % Values no size or index can be (NaN, infinite, negative, beyond 2^53), cast to any whole number before, are
+    % refused in every option that takes numbers, with nothing made; a bbox start of 0 keeps its own error, and
+    % fractions are cut off
+    vals = {NaN, Inf, -Inf, -1, -0.5, 1e300, 2^54, single(NaN), single(Inf), int32(-5), int64(-1), intmax('uint64')};
+    for k = 1:numel(vals)
+        v = vals{k};
+        pair = cast([16 16], class(v));
+        for at = 1:2
+            c = pair;
+            c(at) = v;
+            what = sprintf('%s %g in place %d', class(v), double(v), at);
+            for opt = {'chunks', 'subfolders', 'chunk_shape'}
+                assertRefused(@() parallelWriteZarr(fn, x, opt{1}, c), [opt{1} ' must be finite numbers'], [what ' of ' opt{1}]);
+                assertRefused(@() createZarrFile(fn, 'shape', [40 24], opt{1}, c), [opt{1} ' must be finite numbers'], ['createZarrFile, ' what ' of ' opt{1}]);
+            end
+            assertRefused(@() createZarrFile(fn, 'shape', c), 'shape must be finite numbers', [what ' of shape']);
+        end
+        for at = 1:4
+            b = cast([1 1 40 24], class(v));
+            b(at) = v;
+            what = sprintf('%s %g in place %d of bbox', class(v), double(v), at);
+            assertRefused(@() parallelWriteZarr(fn, x, 'bbox', b), 'bbox must be finite numbers', [what ', new array']);
+            assertRefused(@() parallelWriteZarr(fe, x, 'bbox', b), 'bbox must be finite numbers', [what ', existing array']);
+            assertRefused(@() parallelReadZarr(fe, 'bbox', b), 'bbox must be finite numbers', [what ', read']);
+        end
+    end
+    assertRefused(@() parallelReadZarr(fe, 'bbox', [0 1 40 24]), 'Lower bounds must be at least 1', 'reading with a bbox start of 0');
+    assertRefused(@() parallelWriteZarr(fe, x, 'bbox', [1 0 40 24]), 'Lower bounds must be at least 1', 'writing with a bbox start of 0');
+    for v = {NaN, single(NaN), Inf, -Inf}
+        assertRefused(@() parallelReadZarr(fe, 'threads', v{1}), 'threads must be', 'reading with threads not finite');
+        assertRefused(@() parallelWriteZarr(fn, x, 'threads', v{1}), 'threads must be', 'threads not finite');
+        assertRefused(@() parallelWriteZarr(fn, x, 'clevel', v{1}), 'clevel must be', 'clevel not finite');
+        assertRefused(@() parallelWriteZarr(fn, x, 'zarr_format', v{1}), 'zarr_format must be', 'zarr_format not finite');
+        assertRefused(@() createZarrFile(fn, 'clevel', v{1}), 'clevel must be', 'createZarrFile, clevel not finite');
+        assertRefused(@() createZarrFile(fn, 'zarr_format', v{1}), 'zarr_format must be', 'createZarrFile, zarr_format not finite');
+    end
+    assert(~exist(fn, 'dir') && ~exist(fn, 'file') && isequal(folderBytes(fe), held), 'a value was refused, but files were written');
+    y = parallelReadZarr(fe);
+    assert(isequal(parallelReadZarr(fe, 'bbox', [1.9 2.5 9.9 8.1]), y(1:9, 2:8)), 'a bbox of fractions is not cut off');
+    % string objects ("..."), where text is taken as a character vector: an error
+    assertRefused(@() parallelReadZarr(string(fe)), 'must be a string', 'reading a file name as a string object');
+    assertRefused(@() parallelWriteZarr(string(fn), x), 'must be a string', 'writing a file name as a string object');
+    assertRefused(@() createZarrFile(string(fn)), 'must be a string', 'creating a file name as a string object');
+    assertRefused(@() convertZarrToV3(string(fe)), 'must be a string', 'converting a file name as a string object');
+    assertRefused(@() parallelWriteZarr(fn, x, "chunks", [16 16]), 'is not a string', 'an option''s name as a string object');
+    assertRefused(@() parallelWriteZarr(fn, x, 'cname', "zstd"), 'cname must be a string', 'a text value as a string object');
+    assert(~exist(fn, 'dir') && isequal(folderBytes(fe), held), 'a string object was refused, but files were written');
+    fprintf('PASS  option values that are no size or index, and string objects, are refused\n');
+
     % paths: a ~ that is not first, spaces, parentheses, $ and backquotes in folder names kept as they are, and
     % (Linux and macOS) a leading ~ expanded to the home folder: arrays written, read, written into, converted to
     % Zarr v3 and created there (a write into "run~2 copy" went to "run~2" before)
@@ -1119,7 +1212,52 @@ function checkGpuWrites(tmp)
         refused = true;
     end
     assert(refused, 'parallelWriteZarrGPU wrote an array that is not a gpuArray');
+    % and sparse gpuArrays, with nothing created or changed
+    S = sparse([1 3 40], [2 5 24], [1.5 2 3], 40, 24);
+    fn = fullfile(tmp, 'gw_sparse.zarr');
+    fe = fullfile(tmp, 'gw_sparse_into.zarr');
+    parallelWriteZarr(fe, reshape(1:960, 40, 24), 'chunks', [16 16]);
+    held = folderBytes(fe);
+    % (they hold doubles only)
+    for v = {S, S * (1 + 2i), sparse(40, 24)}
+        g = gpuArray(v{1});
+        assert(issparse(g), 'gpuArray(sparse) is not sparse');
+        for more = {{}, {'dtype', 'single'}}
+            assertRefused(@() parallelWriteZarrGPU(fn, g, more{1}{:}), 'full(data)', 'a sparse gpuArray');
+            assertRefused(@() parallelWriteZarrGPU(fe, g, 'bbox', [1 1 40 24], more{1}{:}), 'full(data)', 'a sparse gpuArray, bbox');
+        end
+        assert(~exist(fn, 'dir') && isequal(folderBytes(fe), held), 'a sparse gpuArray was refused, but files were written');
+        parallelWriteZarrGPU(fn, full(g));
+        assert(isequal(parallelReadZarr(fn), full(v{1})), 'full(sparse gpuArray) mismatch');
+        rmdir(fn, 's');
+    end
     fprintf('PASS  GPU writes (%d)\n', n);
+end
+
+function assertRefused(call, words, what)
+% call fails with zarr:inputError and an error that has the words
+    caught = 'no error';
+    said = '';
+    try
+        call();
+    catch e
+        caught = e.identifier;
+        said = e.message;
+    end
+    assert(strcmp(caught, 'zarr:inputError') && contains(said, words), '%s: %s %s', what, caught, said);
+end
+
+function b = folderBytes(p)
+% The name and bytes of every file under a folder
+    files = dir(fullfile(p, '**', '*'));
+    files = files(~[files.isdir]);
+    b = cell(numel(files), 2);
+    for k = 1:numel(files)
+        b{k, 1} = fullfile(files(k).folder, files(k).name);
+        fid = fopen(b{k, 1}, 'r');
+        b{k, 2} = fread(fid, Inf, 'uint8=>uint8');
+        fclose(fid);
+    end
 end
 
 function checkSameArrays(fc, fg)

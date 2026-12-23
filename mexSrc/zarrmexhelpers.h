@@ -40,26 +40,35 @@ static inline void mexReleaseBuffersAtClear(void (*also)() = nullptr){
 // A numeric vector option (bbox, chunks, shape, ...): its values as whole numbers, each read in the array's
 // own class (read through mxGetPr as doubles, the values of an integer, single or logical array were garbage,
 // and those of a smaller class took the bytes after them along). An empty value of any class is no values.
-template <typename T> static void mexValuesOf(const mxArray* a, std::vector<uint64_t> &v){
+// A sparse array is refused: its data is its nonzero values only, fewer than its elements. So is a value that
+// is not finite, negative or beyond 2^53, which as a whole number would be any number; fractions are cut off.
+template <typename T> static void mexValuesOf(const mxArray* a, std::vector<uint64_t> &v, const char* name){
     const T* p = (const T*)mxGetData(a);
-    for(size_t i = 0; i < v.size(); i++) v[i] = (uint64_t)p[i];
+    for(size_t i = 0; i < v.size(); i++){
+        // (NaN fails every comparison)
+        if(!((double)p[i] >= 0 && (double)p[i] <= 9007199254740992.0)){
+            mexErrMsgIdAndTxt("zarr:inputError","%s must be finite numbers from 0 to 2^53 (value %d is %g)\n",name,(int)(i+1),(double)p[i]);
+        }
+        v[i] = (uint64_t)p[i];
+    }
 }
 static std::vector<uint64_t> mexVector(const mxArray* a, const char* name){
     std::vector<uint64_t> v(mxGetNumberOfElements(a));
     if(v.empty()) return v;
+    if(mxIsSparse(a)) mexErrMsgIdAndTxt("zarr:inputError","%s cannot be a sparse array: pass full(%s)\n",name,name);
     if(mxIsComplex(a)) mexErrMsgIdAndTxt("zarr:inputError","%s must be real numbers\n",name);
     switch(mxGetClassID(a)){
-        case mxDOUBLE_CLASS: mexValuesOf<double>(a, v); break;
-        case mxSINGLE_CLASS: mexValuesOf<float>(a, v); break;
-        case mxINT8_CLASS:   mexValuesOf<int8_t>(a, v); break;
-        case mxUINT8_CLASS:  mexValuesOf<uint8_t>(a, v); break;
-        case mxINT16_CLASS:  mexValuesOf<int16_t>(a, v); break;
-        case mxUINT16_CLASS: mexValuesOf<uint16_t>(a, v); break;
-        case mxINT32_CLASS:  mexValuesOf<int32_t>(a, v); break;
-        case mxUINT32_CLASS: mexValuesOf<uint32_t>(a, v); break;
-        case mxINT64_CLASS:  mexValuesOf<int64_t>(a, v); break;
-        case mxUINT64_CLASS: mexValuesOf<uint64_t>(a, v); break;
-        case mxLOGICAL_CLASS: mexValuesOf<mxLogical>(a, v); break;
+        case mxDOUBLE_CLASS: mexValuesOf<double>(a, v, name); break;
+        case mxSINGLE_CLASS: mexValuesOf<float>(a, v, name); break;
+        case mxINT8_CLASS:   mexValuesOf<int8_t>(a, v, name); break;
+        case mxUINT8_CLASS:  mexValuesOf<uint8_t>(a, v, name); break;
+        case mxINT16_CLASS:  mexValuesOf<int16_t>(a, v, name); break;
+        case mxUINT16_CLASS: mexValuesOf<uint16_t>(a, v, name); break;
+        case mxINT32_CLASS:  mexValuesOf<int32_t>(a, v, name); break;
+        case mxUINT32_CLASS: mexValuesOf<uint32_t>(a, v, name); break;
+        case mxINT64_CLASS:  mexValuesOf<int64_t>(a, v, name); break;
+        case mxUINT64_CLASS: mexValuesOf<uint64_t>(a, v, name); break;
+        case mxLOGICAL_CLASS: mexValuesOf<mxLogical>(a, v, name); break;
         default: mexErrMsgIdAndTxt("zarr:inputError","%s must be numbers\n",name);
     }
     return v;
@@ -118,6 +127,8 @@ static bool mexBool(const mxArray* a, const char* name){
     if(!(mxIsLogical(a) || (mxIsNumeric(a) && !mxIsComplex(a))) || mxGetNumberOfElements(a) != 1){
         mexErrMsgIdAndTxt("zarr:inputError","%s must be true or false (one logical or number)\n",name);
     }
+    // (a sparse false stores no value: what its data held read as true at times)
+    if(mxIsSparse(a)) return mxGetJc(a)[1] != 0;
     if(mxIsLogical(a)) return mxGetLogicals(a)[0];
     return mxGetScalar(a) != 0;
 }

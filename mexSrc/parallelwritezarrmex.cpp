@@ -75,8 +75,11 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
     MexGpuData gpuData(prhs[1]);
     if(!gpuData.elems) mexErrMsgIdAndTxt("zarr:inputError","All input data axes must be of at least size 1");
+    if(mxGPUIsSparse(gpuData.g)) mexErrMsgIdAndTxt("zarr:inputError","Sparse data cannot be written: pass full(data)");
 #else
     if(mxIsEmpty(prhs[1])) mexErrMsgIdAndTxt("zarr:inputError","All input data axes must be of at least size 1");
+    // (a sparse array's data is its nonzero values only: read as all of its elements, memory past them was written)
+    if(mxIsSparse(prhs[1])) mexErrMsgIdAndTxt("zarr:inputError","Sparse data cannot be written: pass full(data)");
 #endif
 
     std::vector<uint64_t> startCoords;
