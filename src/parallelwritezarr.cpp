@@ -989,11 +989,13 @@ static uint8_t writeZarr(zarr &Zarr, void* zarrArr,
                 if(file.is_open()){
                     file.seekg(0, std::ios::end);
                     const std::streamoff len = file.tellg();
-                    stored.resize((size_t)len);
+                    std::string why;
+                    // (a folder in the chunk file's place has size -1, or a huge one)
+                    try{ stored.resize((size_t)len); }
+                    catch(const std::exception &e){ file.setstate(std::ios::failbit); why = "no buffer for its "+std::to_string(len)+" bytes: "+e.what(); }
                     file.seekg(0, std::ios::beg);
                     file.read(reinterpret_cast<char*>(stored.data()), len);
                     file.close();
-                    std::string why;
                     if(!file || decodeChunk(compressor, chunkChecksum, stored.data(), stored.size(), chunkUnC, sB, why)){
                         reportError("Error in Writer Read. Chunk: "+name+(why.empty() ? std::string() : " ("+why+")")+"\n");
                         return false;

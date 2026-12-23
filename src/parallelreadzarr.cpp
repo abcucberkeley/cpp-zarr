@@ -1990,15 +1990,19 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     // place of dst, which has room for all of it: blosc decodes only the blocks they
     // are in (with contexts; straight into dst, with a mask of the blocks to leave out),
     // the other codecs all of the chunk. Reports an error and returns false if it cannot
-    // be decoded.
+    // be decoded, or decodes to fewer bytes than a chunk (the rest of dst would keep what
+    // the buffer held before, such as another chunk's elements).
     auto decodeChunkRange = [&](ReadScratch &sc, blosc2_context* dctx, const uint8_t* src, const int64_t len,
                                 uint8_t* dst, const uint64_t from, const uint64_t to,
                                 const std::string &subfolderName, const std::string &name) -> bool {
         bool decodedOk = true;
         int uncErr = 0;
+        // The bytes it decoded to, where the codec reports no error
+        uint64_t made = sB;
         if(compressor == "zstd"){
             const size_t n = ZSTD_decompressDCtx(sc.zctx, dst, sB, src, (size_t)len);
-            decodedOk = !ZSTD_isError(n) && n == sB;
+            decodedOk = !ZSTD_isError(n);
+            if(decodedOk) made = n;
         }
         else if(compressor == "blosc"){
             bool done = false;
@@ -2024,11 +2028,13 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 const int n = useCtx ? blosc2_decompress_ctx(dctx, src, (int32_t)len, dst, (int32_t)sB)
                                      : blosc2_decompress(src, (int32_t)len, dst, (int32_t)sB);
                 decodedOk = n >= 0;
+                if(decodedOk) made = (uint64_t)n;
             }
         }
         else if(compressor == "gzip"){
             // gzip or zlib streams (header detected), possibly several gzip members
-            uint64_t used = 0, made = 0;
+            uint64_t used = 0;
+            made = 0;
             decodedOk = len > 0;
             while(decodedOk && used < (uint64_t)len){
                 z_stream stream;
@@ -2052,6 +2058,11 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         if(!decodedOk){
             fail("Decompression error. Error code: "+std::to_string(uncErr)+" ChunkName: "+
                  Zarr.get_fileName()+"/"+subfolderName+"/"+name+"\n");
+        }
+        else if(made != sB){
+            fail("Decompression error: the chunk decompressed to "+std::to_string(made)+" bytes instead of "+std::to_string(sB)+
+                 ". ChunkName: "+Zarr.get_fileName()+"/"+subfolderName+"/"+name+"\n");
+            return false;
         }
         return decodedOk;
     };
@@ -3476,7 +3487,8 @@ uint8_t decodeChunk(const std::string &compressor, const bool chunkChecksum,
         const int n = blosc2_decompress_ctx(dctx, in, (int32_t)srcLen, dst, (int32_t)dstLen);
         blosc2_free_ctx(dctx);
         if(n != (int)dstLen){
-            why = "could not be decompressed (blosc error "+std::to_string(n)+")";
+            why = n < 0 ? "could not be decompressed (blosc error "+std::to_string(n)+")" :
+                          "decompressed to "+std::to_string(n)+" bytes instead of "+std::to_string(dstLen);
             return 1;
         }
         return 0;

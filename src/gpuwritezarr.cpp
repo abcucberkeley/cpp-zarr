@@ -1240,7 +1240,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                             }
                             present[k] = 1;
                         }
-                        catch(const std::exception &e){ errs[k] = std::string("Write error: ")+e.what(); }
+                        catch(const std::exception &e){ errs[k] = std::string("Write error: ")+e.what()+" (chunk "+name+")"; }
                     }
                 }
                 for(const auto &e : errs) if(!e.empty()) throw Fail(e);

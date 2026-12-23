@@ -3620,6 +3620,199 @@ int main(int argc, char** argv){
             return ok;
         });
 
+        // A chunk whose stored bytes are not a whole chunk's is an error that names it, however it is decoded:
+        // the rest of the chunk was read as what the thread's buffer held before (another chunk's elements)
+        // where a blosc or gzip chunk decompressed to fewer bytes than a chunk. The arrays take each way a chunk
+        // is decoded: whole and by blocks, big chunks in parts as they are copied and in pieces, chunks side by
+        // side together (3 channels), inner chunks of shards; the regions are the whole array and the
+        // first and last quarter of the chunk, and a region is written into it, which reads it first. The
+        // chunk is the array's first; its first half and its second, as chunks of their own, are what an array
+        // of its shape and of chunks half as long holds.
+        struct Bad { const char* name; int fmt; V shape, chunks, inner; const char* order; const char* comp; };
+        const std::vector<Bad> badArrs = {
+            {"bad_lz4_F", 2, {70, 40, 36}, {32, 32, 32}, {}, "F", "lz4"},
+            {"bad_zstd_C", 3, {70, 40, 36}, {32, 32, 32}, {}, "C", "zstd"},
+            {"bad_zlib_C", 2, {70, 40, 36}, {32, 32, 32}, {}, "C", "zlib"},
+            {"bad_gzip_F", 2, {70, 40, 36}, {32, 32, 32}, {}, "F", "gzip"},
+            {"bad_gzip_C", 3, {70, 40, 36}, {32, 32, 32}, {}, "C", "gzip"},
+            {"bad_codec_F", 2, {70, 40, 36}, {32, 32, 32}, {}, "F", "zstd-codec"},
+            {"bad_none_F", 2, {70, 40, 36}, {32, 32, 32}, {}, "F", "none"},
+            {"bad_shard_zstd_C", 3, {70, 40, 36}, {64, 64, 64}, {32, 32, 32}, "C", "zstd"},
+            {"bad_shard_gzip_F", 2, {70, 40, 36}, {64, 64, 64}, {32, 32, 32}, "F", "gzip"},
+            {"bad_big_zstd_F", 2, {300, 260, 70}, {128, 128, 64}, {}, "F", "zstd"},
+            {"bad_big_lz4_C", 3, {300, 260, 70}, {128, 128, 64}, {}, "C", "lz4"},
+            {"bad_big_odd_F", 2, {300, 260, 70}, {150, 130, 64}, {}, "F", "lz4"},
+            {"bad_big_gzip_F", 2, {300, 260, 70}, {128, 128, 64}, {}, "F", "gzip"},
+            {"bad_big_codec_F", 2, {300, 260, 70}, {128, 128, 64}, {}, "F", "zstd-codec"},
+            {"bad_big_none_F", 2, {300, 260, 70}, {128, 128, 64}, {}, "F", "none"},
+            {"bad_big_shard_F", 3, {300, 260, 70}, {256, 256, 64}, {128, 128, 64}, "F", "lz4"},
+            {"bad_side_lz4_F", 2, {3, 130, 70}, {1, 64, 64}, {}, "F", "lz4"},
+            {"bad_side_gzip_F", 2, {3, 130, 70}, {1, 64, 64}, {}, "F", "gzip"},
+            {"bad_side_big_F", 2, {3, 1024, 600}, {1, 1024, 512}, {}, "F", "zstd"},
+        };
+        typedef std::vector<uint8_t> Bytes;
+        auto bytesOf = [](const std::string& f){
+            std::ifstream in(f, std::ios::binary);
+            return Bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        auto toFile = [](const std::string& f, const Bytes& b){
+            std::ofstream(f, std::ios::binary | std::ios::trunc).write((const char*)b.data(), (std::streamsize)b.size());
+        };
+        auto firstFile = [](const Bad& c, const Arr& a){ return a.path + (c.fmt == 3 ? "/c/0/0/0" : "/0/0/0"); };
+        // The first chunk's file with b as the chunk's stored bytes (good: the file as written): the file itself, or
+        // the shard with b after its chunks and in its index
+        auto fileWith = [](const Bad& c, const Bytes& good, const Bytes& b){
+            if (c.inner.empty()) return b;
+            const uint64_t entries = 16*(c.chunks[0]/c.inner[0])*(c.chunks[1]/c.inner[1])*(c.chunks[2]/c.inner[2]);
+            const uint64_t at = good.size() - entries - 4, first[2] = {at, b.size()};
+            Bytes out(good.begin(), good.begin() + at), index(good.begin() + at, good.end() - 4);
+            std::memcpy(index.data(), first, 16);
+            const uint32_t crc = crc32c(index.data(), index.size());
+            out.insert(out.end(), b.begin(), b.end());
+            out.insert(out.end(), index.begin(), index.end());
+            out.insert(out.end(), (const uint8_t*)&crc, (const uint8_t*)&crc + 4);
+            return out;
+        };
+        // The stored bytes of the first chunk's halves (parts 2), or quarters (4)
+        auto partsOf = [&](const Bad& c, uint64_t parts){
+            Bad d = c;
+            d.shape = d.chunks = c.inner.empty() ? c.chunks : c.inner;
+            d.inner.clear();
+            const int slow = c.order[0] == 'F' ? 2 : 0;
+            d.chunks[slow] /= parts;
+            const Arr a = makeArr("bad_parts", 2, d.shape, d.chunks, {}, d.order, d.comp);
+            std::vector<Bytes> out;
+            for (uint64_t k = 0; k < parts; k++) out.push_back(bytesOf(a.path + (slow ? "/0/0/" + std::to_string(k) : "/" + std::to_string(k) + "/0/0")));
+            return out;
+        };
+        // Whether every read that takes in the first chunk fails with an error that names it and holds text, a write
+        // of a region of it too, with the array's files as they were, and the array's last chunk still reads
+        auto refused = [&](const Bad& c, const Arr& a, const std::string& what, const char* text){
+            bool ok = true;
+            auto named = [&](const std::string& e){
+                return (e.find("0.0.0") != std::string::npos || e.find("0/0/0") != std::string::npos) && e.find(a.path) != std::string::npos;
+            };
+            const V& ch = c.inner.empty() ? c.chunks : c.inner;
+            const int slow = c.order[0] == 'F' ? 2 : 0;
+            V lo = {0, 0, 0}, hi = ch, from = {0, 0, 0}, to = ch;
+            if (ch[0] == 1) hi[0] = to[0] = a.shape[0];   // (chunks side by side: all of them)
+            hi[slow] = ch[slow]/4;
+            from[slow] = ch[slow] - ch[slow]/4;
+            for (int threads : {1, 8, 16}) for (bool ctx : {true, false}) for (bool cOrder : {false, true})
+            for (const auto& r : std::vector<std::pair<V, V>>{{{0, 0, 0}, a.shape}, {lo, hi}, {from, to}}){
+                omp_set_num_threads(threads);
+                const V &s = r.first, &e = r.second, rs = {e[0]-s[0], e[1]-s[1], e[2]-s[2]};
+                std::vector<uint16_t> got(rs[0]*rs[1]*rs[2]);
+                zarr Z(a.path);
+                Z.set_chunkInfo(s, e);
+                const bool failed = parallelReadZarr(Z, got.data(), s, e, rs, 16, ctx, false, cOrder) != 0;
+                const std::string why = failed ? Z.get_errString() : "no error";
+                if (failed && named(why) && why.find(text) != std::string::npos) continue;
+                std::fprintf(stderr, "    %s, %s: read of [%d %d %d]-[%d %d %d], %s order, %d threads%s: %s\n", c.name, what.c_str(), (int)s[0],
+                             (int)s[1], (int)s[2], (int)e[0], (int)e[1], (int)e[2], cOrder ? "C" : "F", threads, ctx ? "" : ", no contexts", why.c_str());
+                ok = false;
+            }
+            omp_set_num_threads(maxThreads);
+            auto files = [&]{
+                std::set<std::pair<std::string, Bytes>> out;
+                for (const auto& f : std::filesystem::recursive_directory_iterator(a.path))
+                    out.insert({f.path().string(), f.is_regular_file() ? bytesOf(f.path().string()) : Bytes()});
+                return out;
+            };
+            const auto before = files();
+            for (bool uuid : {true, false}){
+                const V s = {0, 1, 1}, e = {1, 3, 4};
+                std::vector<uint16_t> B(6, 9);
+                zarr Z(a.path);
+                Z.set_chunkInfo(s, e);
+                const bool failed = parallelWriteZarr(Z, B.data(), s, e, {1, 2, 3}, 16, uuid, true, false) != 0;
+                const std::string why = failed ? Z.get_errString() : "no error";
+                // (a write names the chunk, or its shard)
+                if (failed && (why.find("0.0.0") != std::string::npos || why.find("0/0/0") != std::string::npos) && files() == before) continue;
+                std::fprintf(stderr, "    %s, %s: a region write%s: %s\n", c.name, what.c_str(), files() == before ? "" : " changed the array's files", why.c_str());
+                ok = false;
+            }
+            V last = {0, 0, 0};
+            for (int d = 0; d < 3; d++) last[d] = (a.shape[d]-1)/ch[d]*ch[d];
+            if (!regionOk(a, last, a.shape, false)){
+                std::fprintf(stderr, "    %s, %s: the array's last chunk did not read right\n", c.name, what.c_str());
+                ok = false;
+            }
+            return ok;
+        };
+
+        check("a blosc, gzip or zstd chunk that decompresses to fewer bytes than a chunk is reported, with the bytes it gave, not read; one of two gzip members that make a whole chunk reads", [&](){
+            // (no bytes at all: what blosc makes of them is a header alone)
+            const Bytes noBlosc = {2, 1, 0x33, 1, 0, 0, 0, 0, 1, 0, 0, 0, 16, 0, 0, 0};
+            const Bytes noGzip = {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            bool ok = true;
+            for (const Bad& c : badArrs){
+                const std::string comp = c.comp;
+                if (comp == "none") continue;
+                Arr a = makeArr(c.name, c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp);
+                const V& ch = c.inner.empty() ? c.chunks : c.inner;
+                const uint64_t sB = 2*ch[0]*ch[1]*ch[2];
+                const Bytes good = bytesOf(firstFile(c, a));
+                const std::vector<Bytes> half = partsOf(c, 2), quarter = partsOf(c, 4);
+                auto gives = [&](uint64_t n){ return std::to_string(n) + " bytes instead of " + std::to_string(sB); };
+                toFile(firstFile(c, a), fileWith(c, good, half[0]));
+                ok = refused(c, a, "half a chunk", gives(sB/2).c_str()) && ok;
+                if (comp != "zstd-codec"){
+                    toFile(firstFile(c, a), fileWith(c, good, comp == "gzip" ? noGzip : noBlosc));
+                    ok = refused(c, a, "a chunk of no bytes", gives(0).c_str()) && ok;
+                }
+                if (comp != "gzip") continue;
+                Bytes two = quarter[0];
+                two.insert(two.end(), quarter[1].begin(), quarter[1].end());
+                toFile(firstFile(c, a), fileWith(c, good, two));
+                ok = refused(c, a, "two gzip members of a quarter each", gives(sB/2).c_str()) && ok;
+                two = half[0];
+                two.insert(two.end(), half[1].begin(), half[1].end());
+                toFile(firstFile(c, a), fileWith(c, good, two));
+                for (int threads : {1, 8, 16}){
+                    omp_set_num_threads(threads);
+                    if (regionOk(a, {0, 0, 0}, a.shape, false) && regionOk(a, {0, 1, 1}, {1, 30, 31}, true)) continue;
+                    std::fprintf(stderr, "    %s: two gzip members that make a whole chunk did not read right with %d threads\n", c.name, threads);
+                    ok = false;
+                }
+                omp_set_num_threads(maxThreads);
+                // (and written into)
+                std::vector<uint16_t> B(6, 9);
+                zarr Z(a.path);
+                Z.set_chunkInfo({0, 1, 1}, {1, 3, 4});
+                if (parallelWriteZarr(Z, B.data(), {0, 1, 1}, {1, 3, 4}, {1, 2, 3}, 16, true, true, false)) throw std::string("write: ") + Z.get_errString();
+                for (uint64_t z = 1; z < 4; z++) for (uint64_t y = 1; y < 3; y++) a.data[y*a.shape[0] + z*a.shape[0]*a.shape[1]] = 9;
+                if (!regionOk(a, {0, 0, 0}, a.shape, false)){
+                    std::fprintf(stderr, "    %s: a region written into a chunk of two gzip members did not read right\n", c.name);
+                    ok = false;
+                }
+            }
+            return ok;
+        });
+
+        check("a chunk of no stored bytes, or cut short after a few, in its middle or by its last byte, is reported, not read, and so is a folder in a chunk file's place", [&](){
+            bool ok = true;
+            for (const Bad& c : badArrs){
+                const Arr a = makeArr(c.name, c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp);
+                const Bytes good = bytesOf(firstFile(c, a));
+                Bytes chunk = good;
+                if (!c.inner.empty()){
+                    uint64_t e[2];
+                    const uint64_t entries = 16*(c.chunks[0]/c.inner[0])*(c.chunks[1]/c.inner[1])*(c.chunks[2]/c.inner[2]);
+                    std::memcpy(e, good.data() + good.size() - entries - 4, 16);
+                    chunk.assign(good.begin() + e[0], good.begin() + e[0] + e[1]);
+                }
+                for (uint64_t n : {(uint64_t)0, (uint64_t)5, (uint64_t)14, (uint64_t)chunk.size()/2, (uint64_t)chunk.size()-1}){
+                    toFile(firstFile(c, a), fileWith(c, good, Bytes(chunk.begin(), chunk.begin() + n)));
+                    ok = refused(c, a, "cut to " + std::to_string(n) + " of " + std::to_string(chunk.size()) + " bytes", "") && ok;
+                }
+                std::filesystem::remove(firstFile(c, a));
+                std::filesystem::create_directory(firstFile(c, a));
+                ok = refused(c, a, "a folder", "") && ok;
+            }
+            return ok;
+        });
+
         check("sparse reads leave out chunks that are all zeros in the region, also when decoded in pieces, 1, 8 and 16 threads", [&](){
             // Chunks (x, y, z) with x+y even hold zeros; a sparse read leaves their part of the
             // output as it was (marked here), and copies the rest

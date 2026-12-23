@@ -15,6 +15,7 @@ against the freshly built+installed wheel, so it also verifies the wheel imports
 bundles its native library. Exits non-zero on any failure.
 """
 import atexit
+import gzip
 import json
 import os
 import platform
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 import numpy as np
 import cppzarr
@@ -1977,6 +1979,7 @@ print(json.dumps(res))
               f"{'OK' if good else 'FAIL'}{'' if good else f' ({seen})'}")
         ok = ok and good
 
+    ok = ok and test_unreadable_chunks(tmp, rng)
     ok = ok and test_batch_late_readers(tmp)
     # Reading into GPU memory (with an NVIDIA GPU and CuPy or PyTorch; with nvCOMP or without): the same
     # values as reading into host memory, for every data type and codec, sharded or not,
@@ -2038,6 +2041,215 @@ print(json.dumps(res))
     if not ok:
         sys.exit("cppzarr Python round-trip test FAILED")
     print("cppzarr Python round-trip tests PASSED")
+
+
+def test_unreadable_chunks(tmp, rng):
+    """A chunk that is there but is not a whole chunk is an error, not the fill value, nor what the buffers held
+    before: only a chunk file (or shard, or a shard's entry) that is not there reads as the fill value. Whole reads, reads
+    of regions, batches (1 and 4 threads) and writes of a region of the chunk (which read it first, and leave every file
+    as it was), of v2 and v3 arrays, sharded or not, of each compressor. The chunk: a valid one of fewer bytes than a chunk's
+    (gzip and zlib also in two members), one of no bytes, one cut short; a file nobody may read, a folder in its place,
+    a folder of its path nobody may search; the shard: no bytes, cut in its chunks and in its index, an index entry
+    past its end. A read into an array (out=) and a write name the chunk or its shard."""
+    fill = 7
+    shape, chunk, shard = (40, 24, 18), [16, 16, 8], [32, 16, 16]
+    data = (rng.integers(0, 50, shape) + 1000).astype(np.uint16)
+    chunk_bytes = 16 * 16 * 8 * 2
+    codecs = {'zstd': 'zstd', 'lz4': 'lz4', 'blosc zlib': 'zlib', 'gzip': 'gzip', 'none': 'none', 'zstd codec': 'zstd', 'zlib codec': 'zlib'}
+    seen = []
+    cases = 0
+
+    def crc32c(b):
+        c = 0xffffffff
+        for x in b:
+            c ^= x
+            for _ in range(8):
+                c = (c >> 1) ^ (0x82f63b78 if c & 1 else 0)
+        return (c ^ 0xffffffff).to_bytes(4, 'little')
+
+    def files(path):
+        return {os.path.join(r, f): open(os.path.join(r, f), 'rb').read() for r, _, fs in os.walk(path) for f in fs}
+
+    def make(codec, zf, sharded):
+        path = os.path.join(tmp, 'unreadable.zarr')
+        shutil.rmtree(path, ignore_errors=True)
+        cppzarr.create_zarr(path, shape, dtype=np.uint16, cname=codecs[codec], chunks=chunk, shards=shard if sharded else None,
+                            zarr_format=zf, order='C', dimension_separator='/')
+        m = os.path.join(path, 'zarr.json' if zf == 3 else '.zarray')
+        meta = load_json(m)
+        meta['fill_value'] = fill
+        if codec.endswith(' codec'):
+            if zf == 2:
+                meta['compressor'] = {'id': codec.split()[0], 'level': 1}
+            else:
+                at = meta['codecs'][0]['configuration'] if sharded else meta
+                at['codecs'] = [c for c in at['codecs'] if c['name'] != 'blosc'] + [{'name': 'zstd', 'configuration': {'level': 1, 'checksum': False}}]
+        with open(m, 'w') as f:
+            json.dump(meta, f)
+        cppzarr.write_zarr(path, data, start_coords=[0, 0, 0], end_coords=list(shape))
+        return path, os.path.join(path, *(['c'] if zf == 3 else []), '0', '0', '0')
+
+    def refused(path, what, names=('0/0/0', '0.0.0')):
+        """Every way of reading the first chunk fails, and so does writing into it, with an error that has one of names."""
+        nonlocal cases
+        good = True
+        region = ([1, 2, 1], [9, 12, 7])
+        before = None
+        for th in (1, 4):
+            for s, e in ((None, None), region):
+                n = shape if s is None else tuple(b - a for a, b in zip(s, e))
+                for into in (None, np.zeros(n, np.uint16), np.zeros(n, np.uint16, order='F')):
+                    for way in ('read', 'batch'):
+                        cases += 1
+                        try:
+                            if way == 'read':
+                                got = cppzarr.read_zarr(path, s, e, num_threads=th, out=into)
+                            else:
+                                other = ([32, 16, 8], [40, 24, 16])
+                                got = cppzarr.read_zarr_batch([(path, *other) + ((None,) if into is None else (np.zeros((8, 8, 8), np.uint16),)),
+                                                               (path, s, e, into)], num_threads=th)[1]
+                            want = data if s is None else data[tuple(slice(a, b) for a, b in zip(s, e))]
+                            held = 'the right values' if np.array_equal(got, want) else 'the fill value' if (got[:8, :10, :6] == fill).all() else 'other values'
+                            why = f'no error, {held}'
+                        except Exception as x:
+                            why = str(x)
+                            if into is None or any(n in why.replace('\\', '/') for n in names):
+                                continue
+                        seen.append(f'{what}: {way} of {"all" if s is None else "a region"}, {th} threads{"" if into is None else ", out="}: {why}')
+                        good = False
+        for uuid in (True, False):
+            cases += 1
+            try:
+                cppzarr.write_zarr(path, np.full((3, 2, 4), 9, np.uint16), start_coords=[1, 1, 1], end_coords=[4, 3, 5], uuid=uuid)
+                why = 'no error'
+            except Exception as x:
+                why = str(x)
+                if any(n in why.replace('\\', '/') for n in names):
+                    continue
+            seen.append(f'{what}: a region written: {why}')
+            good = False
+        return good
+
+    def damaged(path, file, what, content):
+        with open(file, 'rb') as f:
+            was = f.read()
+        with open(file, 'wb') as f:
+            f.write(content)
+        before = files(path)
+        good = refused(path, what)
+        if files(path) != before:
+            seen.append(f'{what}: the write that failed changed the array\'s files')
+            good = False
+        with open(file, 'wb') as f:
+            f.write(was)
+        return good
+
+    def valid(codec, raw):
+        """raw's bytes as codec stores them."""
+        if codec == 'gzip':
+            return gzip.compress(raw, 1)
+        if codec == 'zlib codec':
+            return zlib.compress(raw, 1)
+        if codec == 'none':
+            return raw
+        if not raw:
+            # (a frame of no bytes; blosc's header alone)
+            return bytes.fromhex('28b52ffd2000010000') if codec == 'zstd codec' else bytes.fromhex('02013301000000000100000010000000')
+        p = os.path.join(tmp, 'unreadable_part.zarr')
+        shutil.rmtree(p, ignore_errors=True)
+        cppzarr.create_zarr(p, [len(raw) // 2], dtype=np.uint16, cname=codecs[codec], chunks=[len(raw) // 2], dimension_separator='.')
+        if codec == 'zstd codec':
+            meta = load_json(os.path.join(p, '.zarray'))
+            meta['compressor'] = {'id': 'zstd', 'level': 1}
+            with open(os.path.join(p, '.zarray'), 'w') as f:
+                json.dump(meta, f)
+        part = np.frombuffer(raw, np.uint16)
+        cppzarr.write_zarr(p, part, start_coords=[0], end_coords=[len(part)])
+        with open(os.path.join(p, '0'), 'rb') as f:
+            return f.read()
+
+    ok = True
+    raw = data[:16, :16, :8].tobytes()
+    assert len(raw) == chunk_bytes
+    for codec in codecs:
+        for zf, sharded in ((2, False), (3, False), (3, True)):
+            if codec == 'zlib codec' and zf == 3:
+                continue
+            name = f'{codec}, v{zf}{" shards" if sharded else ""}'
+            path, file = make(codec, zf, sharded)
+            with open(file, 'rb') as f:
+                whole = f.read()
+            entries = 16 * 4 if sharded else 0   # (2x1x2 inner chunks)
+            index = whole[len(whole) - entries - 4:-4] if sharded else b''
+            if sharded:
+                off, n = (int.from_bytes(index[i:i + 8], 'little') for i in (0, 8))
+                stored = whole[off:off + n]
+            else:
+                stored = whole
+
+            def with_chunk(b, at=None):
+                if not sharded:
+                    return b
+                body = whole[:len(whole) - entries - 4]
+                i = (len(body) if at is None else at).to_bytes(8, 'little') + len(b).to_bytes(8, 'little') + index[16:]
+                return body + b + i + crc32c(i)
+
+            good = np.array_equal(cppzarr.read_zarr(path), data)
+            bad = {'of no bytes': b'', 'of its first 5 bytes': stored[:5], 'of its first 14 bytes': stored[:14],
+                   'of its first half': stored[:len(stored) // 2], 'without its last byte': stored[:-1],
+                   'valid, of half a chunk': valid(codec, raw[:chunk_bytes // 2]), 'valid, of no elements': valid(codec, b'')}
+            if codec in ('gzip', 'zlib codec'):
+                bad['valid, of two members of a quarter each'] = valid(codec, raw[:chunk_bytes // 4]) + valid(codec, raw[chunk_bytes // 4:chunk_bytes // 2])
+            for what, b in bad.items():
+                good = damaged(path, file, f'{name}: a chunk {what}', with_chunk(b)) and good
+            if codec in ('gzip', 'zlib codec'):
+                # (two members that make a whole chunk read, and are written into)
+                with open(file, 'wb') as f:
+                    f.write(with_chunk(valid(codec, raw[:1000]) + valid(codec, raw[1000:])))
+                two = np.array_equal(cppzarr.read_zarr(path), data) and np.array_equal(cppzarr.read_zarr_batch([(path, [1, 2, 3], [9, 9, 8])])[0], data[1:9, 2:9, 3:8])
+                cppzarr.write_zarr(path, data[1:4, 1:3, 1:5], start_coords=[1, 1, 1], end_coords=[4, 3, 5])
+                two = two and np.array_equal(cppzarr.read_zarr(path), data)
+                if not two:
+                    seen.append(f'{name}: a chunk of two members')
+                good = good and two
+                with open(file, 'wb') as f:
+                    f.write(whole)
+            if sharded:
+                past = with_chunk(stored, at=len(whole) + 1000)
+                for what, b in {'of no bytes': b'', 'cut in its chunks': whole[:len(whole) // 3], 'cut in its index': whole[:-entries // 2],
+                                'without its last byte': whole[:-1], 'with an index entry past its end': past}.items():
+                    good = damaged(path, file, f'{name}: a shard {what}', b) and good
+            # a folder in the file's place; then (POSIX, not as root) a file nobody may read, and a folder of the path
+            # nobody may search: the file cannot be seen, which is not that it is not there
+            os.rename(file, file + '_away')
+            os.mkdir(file)
+            good = refused(path, f'{name}: a folder in the file\'s place') and good
+            os.rmdir(file)
+            got = cppzarr.read_zarr(path)
+            covered = tuple(slice(0, n) for n in (shard if sharded else chunk))
+            want = data.copy()
+            want[covered] = fill
+            if not np.array_equal(got, want):
+                seen.append(f'{name}: a file that is not there does not read as the fill value')
+                good = False
+            os.rename(file + '_away', file)
+            if os.name == 'posix' and os.geteuid() != 0:
+                # (the folder holds the chunks beside it too: the error names the one it came to first)
+                for what, p, names in ((f'{name}: a file nobody may read', file, ('0/0/0',)),
+                                       (f'{name}: a folder of the path nobody may search', os.path.dirname(file), ('0/0/',))):
+                    mode = os.stat(p).st_mode & 0o777
+                    os.chmod(p, 0)
+                    try:
+                        good = refused(path, what, names) and good
+                    finally:
+                        os.chmod(p, mode)
+            good = good and np.array_equal(cppzarr.read_zarr(path), data)
+            ok = ok and good
+    for s in seen[:40]:
+        print('  ' + s)
+    print(f"chunks that are there but not whole or not readable are errors, not values ({cases} reads and writes)  "
+          f"{'OK' if ok else f'FAIL ({len(seen)})'}")
+    return ok
 
 
 def test_batch_late_readers(tmp):
