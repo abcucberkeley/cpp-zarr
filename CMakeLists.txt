@@ -771,8 +771,8 @@ if(CPPZARR_BUILD_TESTS)
         target_include_directories(noThrowTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
         target_link_libraries(noThrowTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
         add_test(NAME nothrow COMMAND noThrowTest ${CMAKE_CURRENT_BINARY_DIR})
-        # Children forked during a process's first read or write (tests/firstfork.cpp; the program exports its own fopen, which
-        # comes before the C library's)
+        # Children forked during a process's first read or write (tests/firstfork.cpp; the program exports its own fopen,
+        # pthread_mutex_lock and pthread_mutex_unlock, which come before the C library's)
         add_executable(firstForkTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/firstfork.cpp)
         set_target_properties(firstForkTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON ENABLE_EXPORTS ON)
         target_include_directories(firstForkTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
