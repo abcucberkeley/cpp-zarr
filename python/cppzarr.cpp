@@ -30,7 +30,8 @@ using cppzarr_gil::GilReleased;
 // (the library's own, not in its installed headers, src/gpu/gpucommon.h: whether any CUDA context of a device still has
 // GPU work of a read or write that may still run: 1, 0, or -1 when it cannot tell; see pybind11_gpu_set_aside_on)
 // apiIfLoaded (src/gpu/cudaapi.h): null until a call has loaded the driver
-namespace czcuda { struct Api; int setAsideOnDevice(const Api* a, int ordinal); const Api* apiIfLoaded(); }
+namespace czcuda { struct Api; int setAsideOnDevice(const Api* a, int ordinal); const Api* apiIfLoaded();
+                   const char* endedText(const Api* a, int r, const std::string &text); }
 
 // The NumPy dtype for an array's data type: bfloat16 is ml_dtypes' type, the others
 // NumPy's own
@@ -899,6 +900,12 @@ PYBIND11_MODULE(cppzarr, m) {
 	m.def("pybind11_gpu_set_aside_any", []() { return czcuda::setAsideOnDevice(nullptr, -1); },
 	      "1 while a GPU read's or write's work may still run anywhere in the process as far as the library counts (a slot "
 	      "set aside, or a context it cannot tell about), else 0; three atomic loads");
+
+	// (without the GIL: it may load the driver)
+	m.def("pybind11_gpu_ended_text", [](const int code, const std::string &text) { return std::string(czcuda::endedText(nullptr, code, text)); },
+	      pybind11::arg("code"), pybind11::arg("text"), pybind11::call_guard<GilReleased>(),
+	      "What the text of a CUDA error that PyTorch or CuPy met ends with where nothing in the process can use the GPU after it, "
+	      "else '': by its number, or with -1 by its text");
 
 	m.def("pybind11_kept_bytes", []() { return std::make_tuple(keptBufferBytes(), keptReadBufferBytes(), keptBufferCap()); },
 	      "The bytes of the buffers reads and writes keep between calls, those of the reads, and the most kept");

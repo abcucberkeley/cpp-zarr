@@ -11,7 +11,8 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
-from .cppzarr import (pybind11_convert_to_v3, pybind11_default_threads, pybind11_gpu_available, pybind11_gpu_set_aside_any,
+from .cppzarr import (pybind11_convert_to_v3, pybind11_default_threads, pybind11_gpu_available, pybind11_gpu_ended_text,
+                      pybind11_gpu_set_aside_any,
                       pybind11_gpu_set_aside_on,
                       pybind11_gpu_set_cufile, pybind11_gpu_set_nvcomp,
                       pybind11_last_read_times, pybind11_on_network, pybind11_open_zarrs, pybind11_read_times_available,
@@ -432,8 +433,7 @@ def _check_library_stream(module, device, what, mem=None):
                             "stream= a non-blocking stream, make one current, or read once the capture has ended "
                             f"({type(e).__name__}: {e})")
         elif _from_gpu_library(e):
-            raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of {whose} could not be checked "
-                           f"({type(e).__name__}: {e})") from e
+            raise _library_error(f'the current stream of {whose} could not be checked', e) from e
         else:
             raise
     if capturing:
@@ -740,7 +740,7 @@ def _host_copy(a, stream, cd):
         _lend_in(c, checked, w)
     code = next(filter(None, (_lend_in(c, waited, w) for c, w in places)), 0) or _lend_in(context, copied)
     if code:
-        raise GpuError(f'{_GPU_ERROR_PREFIX}the data, in a CUDA context of its own, could not be copied to host memory (CUDA error {code})')
+        raise GpuError(f'{_GPU_ERROR_PREFIX}the data, in a CUDA context of its own, could not be copied to host memory (CUDA error {code}){pybind11_gpu_ended_text(code, "")}')
     data = np.ndarray(shape, dt, data, -low, [s * dt.itemsize for s in strides])
     for marked, apply in zip(_marks(a), (np.conj, np.negative)):
         data = np.asarray(apply(data)) if marked else data
@@ -3470,7 +3470,7 @@ def _read_gpu(requests, order, num_threads, stream):
                 raise
             except Exception as e:
                 if _from_gpu_library(e):
-                    raise GpuError(f'{_GPU_ERROR_PREFIX}the stream to read on could not be found ({type(e).__name__}: {e})') from e
+                    raise _library_error('the stream to read on could not be found', e) from e
                 raise
         else:
             handle = _gpu_library_call('the stream to read on could not be found', lambda: _default_read_stream(outs, keys),
@@ -3643,6 +3643,14 @@ def _from_gpu_library(e):
             (isinstance(e, RuntimeError) and 'CUDA' in str(e)))
 
 
+def _library_error(what, e):
+    # The GpuError for an error e of CuPy or PyTorch (what: what could not be done); after one that ends the CUDA context it says, in the
+    # library's own words, that only a new process can use the GPU (by the error's number, CuPy's status and PyTorch's error_code, or its text)
+    code = getattr(e, 'status', getattr(e, 'error_code', None))
+    ended = pybind11_gpu_ended_text(code if isinstance(code, int) and code > 0 else -1, str(e))
+    return GpuError(f'{_GPU_ERROR_PREFIX}{what} ({type(e).__name__}: {e}){ended}')
+
+
 def _gpu_library_call(what, call, relaxed=False):
     # call() (CuPy's or PyTorch's work before or around a GPU read or write), its failures from the GPU library
     # raised as GpuError (nothing of the library ran: work_may_still_run False), others as they are.
@@ -3657,7 +3665,7 @@ def _gpu_library_call(what, call, relaxed=False):
         raise
     except Exception as e:
         if _from_gpu_library(e):
-            raise GpuError(f'{_GPU_ERROR_PREFIX}{what} ({type(e).__name__}: {e})') from e
+            raise _library_error(what, e) from e
         raise
     finally:
         if mode >= 0:

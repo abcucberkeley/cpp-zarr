@@ -206,7 +206,7 @@ std::vector<std::unique_ptr<Ctx>> &ctxs = *new (ctxsRoom.bytes) std::vector<std:
 }  // namespace
 
 void ck(const Api* a, CUresult r, const char* what){
-    if(r) throw Fail(gpuText(std::string(what)+": "+errorText(a, r)));
+    if(r) throw Fail(gpuText(std::string(what)+": "+errorText(a, r)+endedText(r)));
 }
 
 // Whether the context's kernels and buffers are still its own: not after it was reset or
@@ -293,7 +293,7 @@ Ctx& context(const Api* a, CUcontext c){
     int opts[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */};
     void* vals[2] = {log, (void*)(uintptr_t)sizeof(log)};
     const CUresult r = a->cuModuleLoadDataEx(&x->mod, ptx.c_str(), 2, opts, vals);
-    if(r) throw Fail(CPPZARR_GPU_ERROR_PREFIX "The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
+    if(r) throw Fail(CPPZARR_GPU_ERROR_PREFIX "The GPU kernels could not be loaded ("+errorText(a, r)+endedText(r)+(log[0] ? ": "+std::string(log) : "")+
                      "): the NVIDIA driver may be too old");
     ck(a, a->cuModuleGetFunction(&x->scatter32, x->mod, "cz_scatter32"), "cuModuleGetFunction");
     ck(a, a->cuModuleGetFunction(&x->scatter64, x->mod, "cz_scatter64"), "cuModuleGetFunction");
@@ -382,6 +382,17 @@ void releaseGpuBuffers(const Api* a){
             s->dinBytes = s->uncBytes = s->compBytes = s->workBytes = s->tempBytes = s->dopsBytes = s->packedBytes = 0;
         }
     }
+}
+
+const char* endedText(const Api* a, const CUresult r, const std::string &text){
+    if(r >= 0) return endedText(r);
+    if(!a) a = api(nullptr);
+    if(!a || !a->cuGetErrorString) return "";
+    for(int e = 1; e < 1000; e++){
+        const char* s = nullptr;
+        if(endsContext(e) && !a->cuGetErrorString(e, &s) && s && *s && text.find(s) != std::string::npos) return endedText(e);
+    }
+    return "";
 }
 
 int setAsideOnDevice(const Api* given, const int ordinal){
@@ -517,8 +528,10 @@ CUcontext memoryContext(const Api* a, const void* p){
 
 bool isGpuMemory(const Api* a, const void* p){
     unsigned int mt = 0;
-    return !a->cuPointerGetAttribute(&mt, 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */, (CUdeviceptr)(uintptr_t)p) &&
-           (mt == 2 /* DEVICE */ || mt == 4 /* UNIFIED */);
+    const CUresult r = a->cuPointerGetAttribute(&mt, 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */, (CUdeviceptr)(uintptr_t)p);
+    // (after an error that ended the CUDA context every call fails: that says nothing about p)
+    if(endsContext(r)) ck(a, r, "cuPointerGetAttribute");
+    return !r && (mt == 2 /* DEVICE */ || mt == 4 /* UNIFIED */);
 }
 
 }  // namespace czcuda

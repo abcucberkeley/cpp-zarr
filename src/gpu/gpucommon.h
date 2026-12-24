@@ -386,9 +386,32 @@ static inline std::string timeoutText(const char* what, const double timeout, co
 // "could not confirm that the GPU finished this <what> (<error>); its work may still write into out" (a write: "read
 // the data"). (work false, as timeoutText's: "could not confirm that the streams of this <what> are idle (<error>); it
 // had queued no GPU work, so nothing of it writes into out".)
-static inline std::string unconfirmedText(const char* what, const std::string &cudaError, const bool work = true){
-    if(!work) return std::string("could not confirm that the streams of this ")+what+" are idle ("+cudaError+")"+noWorkText(what);
+// After an error that ends the CUDA context (endsContext) "until that work ends" would be wrong, and what the caller can do is
+// another thing: the text says so, and ends with the same words about the work.
+static inline bool endsContext(const CUresult r){
+    // (a fault that the GPU contained; an illegal address, a launch's time limit, an assertion; a stack error, an illegal
+    // instruction, a misaligned address, a wrong address space, a program counter out of range, a failed launch; tensor memory
+    // not given back; the MPS server ended this client; an error of a device outside CUDA: the ones of which the driver's
+    // documentation says that the process, or for the assertion the context, cannot use CUDA any more)
+    for(const int e : {226, 700, 702, 710, 714, 715, 716, 717, 718, 719, 721, 810, 911}) if(r == e) return true;
+    return false;
+}
+// What the error of a driver call that failed with r ends with, for those errors: every call after the one that met it fails so
+#define CPPZARR_GPU_ENDED_WORDS " (after this error nothing in this process can use the GPU any more: start a new process)"
+static inline const char* endedText(const CUresult r){ return endsContext(r) ? CPPZARR_GPU_ENDED_WORDS : ""; }
+// The same for an error that PyTorch or CuPy met: by its number (CUDA's runtime has the driver's for these), or, where the
+// library gives none (-1: PyTorch before 2.8), by whether its text has the driver's words for one of them (a null: the
+// driver's own table, loaded if need be)
+const char* endedText(const Api* a, CUresult r, const std::string &text);
+static inline std::string unconfirmedText(const char* what, const CUresult r, const std::string &cudaError, const bool work = true){
     const bool read = !std::strcmp(what, "read");
+    if(endsContext(r))
+        return std::string("this ")+what+" ended with a CUDA error ("+cudaError+") after which nothing in this process can use the GPU any "
+               "more, PyTorch, CuPy and MATLAB included; what they hold in GPU memory is lost. Start a new process. The cause can be "+
+               (!work ? "other GPU work of this program (it had queued no GPU work)." : read ?
+                "a damaged file or other GPU work of this program: to find out, read the file in a new process on the CPU, or with "
+                "CPPZARR_NVCOMP=0 (its work may still write into out)." : "other GPU work of this program (its work may still read the data).");
+    if(!work) return std::string("could not confirm that the streams of this ")+what+" are idle ("+cudaError+")"+noWorkText(what);
     return std::string("could not confirm that the GPU finished this ")+what+" ("+cudaError+"); its work may still "+
            (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
            what+"'s GPU buffers are set aside, and GPU reads and writes fail until that work ends)";
@@ -408,7 +431,12 @@ static inline std::string gpuCallError(std::string err, const std::string &lostW
         gpu = true;
         err.erase(0, std::strlen(CPPZARR_GPU_ERROR_PREFIX));
     }
-    if(!lostWhy.empty() && !saysWorkMayRun(err) && err.find(lostWhy) == std::string::npos) err = lostWhy+": "+err;
+    if(!lostWhy.empty() && !saysWorkMayRun(err) && err.find(lostWhy) == std::string::npos){
+        // (once is enough: unconfirmedText says it at length)
+        const size_t words = lostWhy.find("nothing in this process can use the GPU any more") != std::string::npos ? err.find(CPPZARR_GPU_ENDED_WORDS) : std::string::npos;
+        if(words != std::string::npos) err.erase(words, std::strlen(CPPZARR_GPU_ENDED_WORDS));
+        err = lostWhy+(lostWhy.back() == '.' ? " " : ": ")+err;
+    }
     return gpu ? gpuText(err) : err;
 }
 
@@ -426,12 +454,12 @@ static inline void waitFor(const Api* a, CUevent ev, const double timeout, const
         const CUresult r = a->cuEventQuery(ev);
         if(r == 0) return;
         // (a CUDA error, not the clock: whether the work has ended is not known)
-        if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, errorText(a, r), work));
+        if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, r, errorText(a, r), work));
         // (the clock starts once the caller's work before the call is done: only the call's own work is timed)
         if(!started){
             const CUresult q = a->cuEventQuery(after);
             if(q == 0){ started = true; t0 = std::chrono::steady_clock::now(); }
-            else if(q != 600) throw Fail(unconfirmedText(what, errorText(a, q), work));
+            else if(q != 600) throw Fail(unconfirmedText(what, q, errorText(a, q), work));
         }
         else if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > timeout)
             throw Fail(timeoutText(what, timeout, work));
@@ -471,7 +499,7 @@ CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream*
     CUevent end = nullptr;
     if(first && !r) r = a->cuEventCreate(&end, 0x2 /* CU_EVENT_DISABLE_TIMING */);
     if(first && !r) r = a->cuEventRecord(end, first);
-    if(r) why = unconfirmedText(what, errorText(a, r), work);
+    if(r) why = unconfirmedText(what, r, errorText(a, r), work);
     else if(first){
         try{ waitFor(a, end, timeout, what, after, work); }
         catch(const std::exception &e){ why = e.what(); }

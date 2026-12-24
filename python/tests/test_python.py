@@ -1995,6 +1995,7 @@ print(json.dumps(res))
     ok = ok and test_lend_line(tmp)
     ok = ok and test_region_write_garbage(tmp)
     ok = ok and test_cupy_context()
+    ok = ok and test_gpu_context_ended(tmp)
     gpu_ok, why = cppzarr.gpu_available()
     libs = []
     if gpu_ok:
@@ -2676,6 +2677,60 @@ def test_region_write_garbage(tmp):
         if wr._metadata_codec(meta) != want:
             wrong.append((meta, wr._metadata_codec(meta), want))
     print(f"region writes leave nothing for the garbage collector  {'OK' if not wrong else f'FAIL {wrong}'}")
+    return not wrong
+
+
+def test_gpu_context_ended(tmp):
+    """Where CuPy or PyTorch answer the question for the current stream with an error that ends the CUDA context, a read (out=, gpu=True)
+    and a write end with the library's words, "start a new process"; with another error they do not. On stand-ins (_TwoGpus), no GPU."""
+    wr, w = cppzarr.cppzarrwrappers, _TwoGpus()
+    words = ' (after this error nothing in this process can use the GPU any more: start a new process)'
+    mods, driver = {k: sys.modules.get(k) for k in ('cupy', 'torch')}, wr._lend_driver
+    path, wrong, calls = os.path.join(tmp, 'gpu_ended.zarr'), [], 0
+    cppzarr.write_zarr(path, np.zeros(2, np.int16))
+    # (as CuPy's CUDARuntimeError and PyTorch's AcceleratorError are)
+    kinds = {'cupy': type('CUDARuntimeError', (RuntimeError,), {'__module__': 'cupy_backends.cuda.api.runtime'}),
+             'torch': type('AcceleratorError', (RuntimeError,), {'__module__': 'torch'})}
+    ask = w.ask
+    try:
+        wr._lend_driver = lambda: w.driver
+        for m in ('cupy', 'torch'):
+            sys.modules['cupy'], sys.modules['torch'] = (w.cupy, None) if m == 'cupy' else (None, w.torch)
+            a = w.array(m, 0)
+            if m == 'cupy':
+                a.__cuda_array_interface__ = {'shape': (2,), 'typestr': '<i2', 'data': (4096, False), 'version': 3, 'stream': 70}
+            else:
+                a.is_cuda, a.dtype, a.stride = True, 'torch.int16', lambda: (1,)
+            todo = {'a read, out=': lambda: cppzarr.read_zarr(path, out=a), 'a write': lambda: cppzarr.write_zarr(path + 'w', a)}
+            if m == 'cupy':
+                todo['a read, gpu=True'] = lambda: cppzarr.read_zarr(path, gpu=True)
+            for code in (226, 700, 719, 721, 1, 400, 709):
+                e = kinds[m]('CUDA error: a stand-in error')
+                setattr(e, 'status' if m == 'cupy' else 'error_code', code)
+                def failing(what, answer=None, *more):
+                    if what == 'capturing':
+                        raise e
+                    return ask(what, answer, *more)
+                w.ask = failing
+                for what, call in todo.items():
+                    w.begin(1)
+                    calls += 1
+                    try:
+                        call()
+                        got = 'no error'
+                    except cppzarr.GpuError as g:
+                        got = str(g) + (' WORK' if g.work_may_still_run else '')
+                    except Exception as x:
+                        got = f'{type(x).__name__}: {x}'
+                    if 'could not be checked' not in got or 'a stand-in error' not in got or got.endswith(words) != (code in (226, 700, 719, 721)) or got.count(words) > 1:
+                        wrong.append((m, code, what, got))
+    finally:
+        w.ask, wr._lend_driver = ask, driver
+        for k, v in mods.items():
+            sys.modules.pop(k, None)
+            if v is not None:
+                sys.modules[k] = v
+    print(f"{calls} GPU calls whose stream cannot be asked for say when only a new process helps  {'OK' if not wrong else f'FAIL {wrong[:3]}'}")
     return not wrong
 
 

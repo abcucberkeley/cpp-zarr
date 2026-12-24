@@ -1384,11 +1384,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     try{
         // the outputs' context (the same for all), made current for the call
         for(const auto &g : regionsIn){
-            unsigned int mt = 0;
-            if(a->cuPointerGetAttribute(&mt, 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */, (CUdeviceptr)(uintptr_t)g.out) ||
-               (mt != 2 /* DEVICE */ && mt != 4 /* UNIFIED */)){
-                throw Fail("The output for "+g.array->get_fileName()+" is not GPU memory");
-            }
+            if(!isGpuMemory(a, g.out)) throw Fail("The output for "+g.array->get_fileName()+" is not GPU memory");
             const CUcontext c = memoryContext(a, g.out);
             if(ctx && c != ctx) throw Fail("All outputs of one GPU read must be on the same GPU");
             ctx = c;

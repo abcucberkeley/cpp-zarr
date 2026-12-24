@@ -45,7 +45,8 @@ bool gpuWriteAvailable(std::string &why);
 // threads (OpenMP's, as for parallelWriteZarr). An error that says "its work may still read the data"
 // (its GPU work did not finish within CPPZARR_GPU_TIMEOUT, "the GPU did not finish this write within
 // ...", or the wait for it ended in a CUDA error, "could not confirm that the GPU finished this write
-// ...") returns while that work may still read data: keep it alive and do not change or reuse it (the
+// ...", or, after one that ends the CUDA context for the whole process, "this write ended with a CUDA
+// error ...") returns while that work may still read data: keep it alive and do not change or reuse it (the
 // write's GPU buffers in use are set aside until it has ended; until then GPU reads and writes in that
 // CUDA context fail at once, as after a read's, see gpureadzarr.h). After any other error the write's GPU work has
 // finished (each wait for it has a limit of its own, and after an error the write waits for it once

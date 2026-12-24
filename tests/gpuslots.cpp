@@ -359,6 +359,11 @@ std::string thrown(const Api* a, const CUcontext c, Ctx** got = nullptr){
 //      a lent block of the bytes needed; and a chunk that would need more than 16 times its bytes and 64 KiB never reaches it
 //      (Should such a chunk's stream get past zstdFrameOk all the same, its part's zstd chunks all go to the host. No file does that:
 //      shown once with zstdFrameOk's return for it taken out, when these checks still pass, and fail with workBytes' 0 ignored as well)
+//   W9 after an error that ends the CUDA context (700, 702, 710, 714-719, 810, 911) a read and a write say that nothing in the
+//      process can use the GPU any more, why that can be and what to do, and still whether their work may use the caller's memory: "its work may still
+//      ..." (Python's work_may_still_run True) where the call had queued work of its own when the context ended, "it had queued no
+//      GPU work" (False) where it had not, as when the kernel is one of its buffers' making. The two texts look alike but for that.
+//      Every later read and write says as well that only a new process can use the GPU
 struct Standin {
     void (*room)(size_t);
     void (*stall)(int);
@@ -368,6 +373,7 @@ struct Standin {
     long (*scarceEvents)(int);
     void (*reset)();
     void (*work)(long*, long*, long*);
+    void (*end)(int);
     long (*empty)(long*);
 };
 Standin sd;
@@ -406,6 +412,9 @@ void codecsFail(){
 }
 // (W5: the other call under way ends)
 void otherEnds(){ failing->inFlight--; }
+// (W9: the kernel launched now ends the context)
+int endsWith = 0;
+void contextEnds(){ sd.end(endsWith); }
 int wholeCalls(const std::string &driver, const std::string &dir){
     setenv("CPPZARR_NVCOMP_LIBRARY", driver.c_str(), 1);
     setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
@@ -417,7 +426,7 @@ int wholeCalls(const std::string &driver, const std::string &dir){
     const Api* a = nullptr;
     // (the library's load of the driver finds the one loaded here, by its name)
     if(!get(sd.room, "standinFree") || !get(sd.stall, "standinStall") || !get(sd.stallAt, "standinStallAt") || !get(sd.beside, "standinBeside") ||
-       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !get(sd.empty, "standinEmpty") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
+       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !get(sd.end, "standinEnd") || !get(sd.empty, "standinEmpty") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
         const char* e = lib ? nullptr : dlerror();
         std::printf("FAIL  the stand-in driver was not loaded: %s\n", e ? e : why.c_str());
         return 1;
@@ -951,6 +960,66 @@ int wholeCalls(const std::string &driver, const std::string &dir){
         a->cuMemFree(out);
         setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
         for(const char* p : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) setenv(p, "2", 1);
+    }
+    {
+        std::string bad;
+        for(int r = 1; r < 1000 && bad.empty(); r++){
+            const bool ends = r == 226 || r == 721 || r == 700 || r == 702 || r == 710 || (r > 713 && r < 720) || r == 810 || r == 911;
+            for(const char* what : {"read", "write"}){
+                const std::string t = unconfirmedText(what, r, "e");
+                if(endsContext(r) != ends || (t.find("nothing in this process can use the GPU any more") != std::string::npos) != ends ||
+                   (t.find("until that work ends") == std::string::npos) != ends || !saysWorkMayRun(t) || saysWorkMayRun(unconfirmedText(what, r, "e", false)) ||
+                   (t.find("CPPZARR_NVCOMP=0") != std::string::npos) != (ends && what[0] == 'r')) bad = std::to_string(r)+": "+t;
+            }
+        }
+        // (an error of PyTorch or CuPy: by its number, or by the driver's words for it)
+        Api named;
+        named.cuGetErrorString = +[](CUresult r, const char** s) -> CUresult {
+            static char t[32];
+            std::snprintf(t, sizeof t, "error %d of the driver", r);
+            *s = t;
+            return r == 911 ? 1 : 0;
+        };
+        for(int r = 1; r < 1000 && bad.empty(); r++){
+            const std::string said = "CUDA error: error "+std::to_string(r)+" of the driver\nMore";
+            if(std::string(endedText(&named, r, "")) != endedText(r) || std::string(endedText(&named, -1, said)) != endedText(r == 911 ? 1 : r)) bad = "by its words: "+std::to_string(r);
+        }
+        check(bad.empty(), "W9 the errors that end the CUDA context are told from the others"+(bad.empty() ? "" : ": NO, "+bad));
+        setenv("CPPZARR_GPU_TIMEOUT", "30", 1);
+        for(const char* what : {"read", "write"}) for(const int r : {719, 700}) for(const int at : {1, 2, 4}){
+            const bool reads = what[0] == 'r';
+            sd.reset();
+            sd.room((size_t)4096*MB);
+            CUdeviceptr out = 0;
+            a->cuMemAlloc(&out, bytes);
+            auto call = [&](const bool reads){
+                std::string err;
+                if(!reads){
+                    zarr z = array("zstd", "written");
+                    return gpuWriteZarr(z, (const void*)(uintptr_t)out, zero, shape, shape, {1, 128, 128*128}, 16, false, false, true, nullptr) ? z.get_errString() : std::string();
+                }
+                zarr z(dir+"/slots_zstd.zarr");
+                std::vector<GpuRegion> g(1);
+                g[0].array = &z;
+                g[0].out = (void*)(uintptr_t)out;
+                return gpuReadZarr(g, false, nullptr, 1, err, false) ? err.empty() ? std::string("?") : err : std::string();
+            };
+            endsWith = r;
+            sd.stallAt(at, contextEnds);
+            const std::string e = call(reads), second = call(true), third = call(false);
+            const std::string words = "(after this error nothing in this process can use the GPU any more: start a new process)";
+            // (the first kernel, for a write the second too, runs before the call has queued work of its own on the caller's memory)
+            const bool queued = at > (reads ? 1 : 2);
+            const bool ok = e.find(std::string(CPPZARR_GPU_ERROR_PREFIX "this ")+what+" ended with a CUDA error (a stand-in error) after which nothing in this process can use the GPU any more, "
+                                   "PyTorch, CuPy and MATLAB included; what they hold in GPU memory is lost. Start a new process. The cause can be ") == 0 && saysWorkMayRun(e) == queued && (e.find("it had queued no GPU work") == std::string::npos) == queued &&
+                            e.find("until that work ends") == std::string::npos && e.find("ended with a CUDA error", 60) == std::string::npos &&
+                            (e.find("read the file in a new process on the CPU, or with CPPZARR_NVCOMP=0 (its work may still write into out).") != std::string::npos) == (reads && queued);
+            bool later = e.find(words) == std::string::npos;    // (the first says it at length)
+            for(const std::string &t : {second, third}) later = later && t.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) == 0 && t.find(words) != std::string::npos && !saysWorkMayRun(t);
+            check(ok && later, std::string("W9 a ")+what+" whose kernel "+std::to_string(at)+" ends the context ("+std::to_string(r)+") says so: \""+e+"\"; a read after it: \""+second+"\", a write: \""+third+"\"");
+        }
+        setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
+        sd.reset();
     }
     check(twice.empty(), "W6 an error of a timeout says so once"+(twice.empty() ? std::string() : ": NO, "+twice));
     sd.reset();

@@ -41,6 +41,7 @@ bool stall = false;
 long launches = 0;                              // (> 0: the launch from now that nothing is run from)
 long beside = 0;
 long hookIn = 0;
+int ended = 0;                                  // (the error that ended the context: see standinEnd)
 bool scarce = false, barred = false;            // (see standinScarceEvents; whether an event is refused now)
 long noEvent = 0;                               // (events refused)
 void (*hook)() = nullptr, (*stopped)() = nullptr;
@@ -173,10 +174,13 @@ API void standinHook(long n, void (*f)()){ Lock g(m); hookIn = n; hook = f; }
 // Whether events are refused, for want of memory, from each launch of growBegin's kernel to the next buffer made or freed: as a
 // driver may that is short of memory just then. Returns how many were so far
 API long standinScarceEvents(int on){ Lock g(m); scarce = on != 0; barred = false; return noEvent; }
+// The context ended by error r (a kernel's, such as 719): from now on its launches, events, queries and buffers fail with it
+API void standinEnd(int r){ Lock g(m); ended = r; }
 // The context as after a reset: its buffers gone, those made later with other IDs
 API void standinReset(){
     Lock g(m);
     stall = scarce = barred = false;
+    ended = 0;
     launches = 0;
     runAll();
     for(auto &b : blocks) std::free((void*)(uintptr_t)b.first);
@@ -194,6 +198,7 @@ API int cuMemAlloc_v2(unsigned long long* p, size_t n){
     void (*f)() = nullptr;
     {
         Lock g(m);
+        if(ended) return ended;
         size_t &sum = n > page/2 ? big : small;
         const size_t was = held(), b = n > page/2 ? (n+page-1)/page*page : n;
         sum += b;
@@ -224,6 +229,7 @@ API int cuMemFree_v2(unsigned long long p){
 API int cuMemGetInfo_v2(size_t* f, size_t* t){ Lock g(m); *f = device > held() ? device-held() : 0; *t = device; return 0; }
 API int cuPointerGetAttribute(void* out, int what, unsigned long long p){
     Lock g(m);
+    if(ended) return ended;
     auto it = blocks.upper_bound(p);
     if(it == blocks.begin() || (--it, p >= it->first+it->second)) return 1;
     if(what == 1) *(void**)out = theCtx;
@@ -246,6 +252,7 @@ API int cuModuleGetFunction(void** o, void*, const char* name){ *o = handle(); L
 API int cuModuleGetLoadingMode(int* mode){ *mode = 2; return 0; }
 API int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* s, void** args, void**){
     Lock g(m);
+    if(ended) return ended;
     // (growBegin's kernel, which has nothing to do: its arguments are 0)
     barred = scarce && !*(const uint64_t*)args[0];
     if(launches > 0 && --launches == 0){
@@ -287,10 +294,11 @@ API int cuMemcpyDtoDAsync_v2(unsigned long long d, unsigned long long s, size_t 
 API int cuMemsetD8Async(unsigned long long d, unsigned char v, size_t n, void* st){ return push(st, [=](){ std::memset((void*)(uintptr_t)d, v, n); return true; }); }
 API int cuStreamCreate(void** o, unsigned){ *o = handle(); return 0; }
 API int cuStreamSynchronize(void*){ Lock g(m); runAll(); return 0; }
-API int cuStreamQuery(void* s){ Lock g(m); runAll(); return queues[s].empty() ? 0 : 600; }
-API int cuEventCreate(void** o, unsigned){ { Lock g(m); if(barred){ noEvent++; return 2; } } *o = handle(); Lock g(m); events[*o] = {0, 0}; live.insert(*o); return 0; }
+API int cuStreamQuery(void* s){ Lock g(m); if(ended) return ended; runAll(); return queues[s].empty() ? 0 : 600; }
+API int cuEventCreate(void** o, unsigned){ { Lock g(m); if(ended) return ended; if(barred){ noEvent++; return 2; } } *o = handle(); Lock g(m); events[*o] = {0, 0}; live.insert(*o); return 0; }
 API int cuEventRecord(void* e, void* s){
     Lock g(m);
+    if(ended) return ended;
     if(noEventOf(e)) return 400;
     const long n = ++events[e].first;
     return push(s, [=](){ events[e].second = std::max(events[e].second, n); return true; }, false);
@@ -301,7 +309,7 @@ API int cuStreamWaitEvent(void* s, void* e, unsigned){
     const long n = events[e].first;
     return push(s, [=](){ return events[e].second >= n; }, false);
 }
-API int cuEventQuery(void* e){ Lock g(m); if(noEventOf(e)) return 400; runAll(); return events[e].second >= events[e].first ? 0 : 600; }
+API int cuEventQuery(void* e){ Lock g(m); if(ended) return ended; if(noEventOf(e)) return 400; runAll(); return events[e].second >= events[e].first ? 0 : 600; }
 API int cuEventSynchronize(void* e){ Lock g(m); if(noEventOf(e)) return 400; runAll(); return 0; }
 API int cuEventDestroy_v2(void* e){ Lock g(m); return live.erase(e) ? 0 : 400; }
 API int cuEventElapsedTime(float* t, void* e, void* f){ Lock g(m); if(noEventOf(e) || noEventOf(f)) return 400; *t = 0; return 0; }

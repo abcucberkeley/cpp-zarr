@@ -168,7 +168,8 @@ struct GpuRegion {
 // holds float32s), for callers with no 16-bit floats (MATLAB), as its CPU reads do.
 // An error that says "its work may still write into out" (its GPU work did not finish within
 // CPPZARR_GPU_TIMEOUT, "the GPU did not finish this read within ...", or the wait for it ended in a
-// CUDA error, "could not confirm that the GPU finished this read ...") returns while that work may
+// CUDA error, "could not confirm that the GPU finished this read ...", or, after one that ends the CUDA
+// context for the whole process, "this read ended with a CUDA error ...") returns while that work may
 // still write into the regions' memory: keep that memory alive and do not reuse it (the read's GPU
 // buffers are set aside until that work has ended). Until it has, every GPU read and write in that
 // CUDA context (for PyTorch's, CuPy's and MATLAB's memory: on that GPU) begun after that call returned
