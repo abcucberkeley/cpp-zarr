@@ -1,7 +1,8 @@
 // The library as its process ends, and as modules that use it are loaded and unloaded (src/atend.h; Linux and macOS):
 // - a process whose main returns while detached threads read or write ends well (exit code 0, no signal, nothing on
 //   stderr), many of them, at different times after the first calls;
-// - so does a child forked beside such calls, when a thread of it calls exit() while the thread that forked goes on calling;
+// - so does a child forked beside such calls, when a thread of it calls exit() while the thread that forked goes on calling
+//   (macOS: forked between the calls);
 // - a call made after the library's own end (from an exit handler registered before it was loaded), in the process and in a
 //   child forked there, still works: its pools are empty, not gone;
 // - a module linked to it loaded, used and unloaded 100 times leaves no more threads or memory than 10 times, and fork()
@@ -46,21 +47,35 @@ static int endsBeside(const std::string &what, const int k, const bool inChild){
     const Use use = load(h);
     if(!use) return 5;
     // (never destroyed either: the threads use them to the end)
-    std::atomic<int> &ready = *new std::atomic<int>(0);
+    std::atomic<int> &ready = *new std::atomic<int>(0), &calling = *new std::atomic<int>(0);
+    std::atomic<bool> &held = *new std::atomic<bool>(false);
     const int n = 6;
-    for(int i = 0; i < n; i++) std::thread([&ready, use, what, i, k]{
+    for(int i = 0; i < n; i++) std::thread([&ready, &calling, &held, use, what, i, k]{
         const std::string path = dir+"/atend"+(what == "read" ? "" : "_"+std::to_string(k)+"_"+std::to_string(i))+".zarr";
         for(int c = 0;; c++){
+            calling++;
+            while(held){
+                calling--;
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                calling++;
+            }
             if(use(what.c_str(), path.c_str(), 2, 0)){
                 std::fprintf(stderr, "a call failed\n");
                 _exit(3);
             }
+            calling--;
             if(!c) ready++;
         }
     }).detach();
     while(ready < n) std::this_thread::sleep_for(std::chrono::microseconds(100));
     std::this_thread::sleep_for(std::chrono::microseconds(k%40*100));
     if(!inChild) return 0;
+#ifdef __APPLE__
+    // (macOS's C library takes a lock of its own to open a stream and doesn't free it in a child forked meanwhile, whose first
+    // fopen then waits for ever: the fork is made while no thread is in a call)
+    held = true;
+    while(calling) std::this_thread::sleep_for(std::chrono::microseconds(100));
+#endif
     const pid_t child = fork();
     if(!child){
         alarm(60);
@@ -80,6 +95,7 @@ static int endsBeside(const std::string &what, const int k, const bool inChild){
             called = true;
         }
     }
+    held = false;
     int st = 0;
     if(waitpid(child, &st, 0) != child) _exit(10);
     if(WIFSIGNALED(st)) std::fprintf(stderr, "the child ended with signal %d\n", WTERMSIG(st));
@@ -185,13 +201,19 @@ int main(int argc, char** argv){
     dir = argv[1];
     const int runs = argc > 3 ? std::atoi(argv[3]) : 100;
     bool ok = true;
-    int64_t first = 0, last = 0;
+    int64_t first = 0, last = 0, kept = 0;
     int threadsFirst = 0, threadsLast = 0, times = 100;
     bool stays = true;
     for(int i = 1; i <= times; i++){
         void* h = nullptr;
         const Use use = load(h);
         if(!use || use("write", (dir+"/atend.zarr").c_str(), 4, 0) || use("read", (dir+"/atend.zarr").c_str(), 4, 0)) return 1;
+        // (measured without the buffers that the library keeps for later calls: on few CPUs their number still grows after 10
+        // loads, until each thread of a call has had one at the same time. What is kept has a limit of its own)
+        if(i == 10 || i == times){
+            kept = heapInUse();
+            if(use("read", (dir+"/atend.zarr").c_str(), 4, 1)) return 1;
+        }
         dlclose(h);
         // (said at once: if it was unloaded and its fork handlers were left, the fork crashes)
         if(stays && !isMapped("libcppZarr")){
@@ -206,9 +228,9 @@ int main(int argc, char** argv){
         (i == 10 ? first : last) = heapInUse();
         (i == 10 ? threadsFirst : threadsLast) = threadsNow();
     }
-    const bool same = last <= first+(64 << 10) && threadsLast <= threadsFirst && ok && stays;
-    std::printf("loaded, used and unloaded %d times: %s (%s; heap in use %lld KB after 10, %lld KB after all; threads %d, %d)\n", times,
-                same ? "OK" : "FAIL", stays ? "the library stays loaded" : "the library was unloaded", (long long)first/1024, (long long)last/1024, threadsFirst, threadsLast);
+    const bool same = last <= first+(64 << 10) && kept <= (8 << 20) && threadsLast <= threadsFirst && ok && stays;
+    std::printf("loaded, used and unloaded %d times: %s (%s; heap in use %lld KB after 10, %lld KB after all, %lld KB with the kept buffers; threads %d, %d)\n", times,
+                same ? "OK" : "FAIL", stays ? "the library stays loaded" : "the library was unloaded", (long long)first/1024, (long long)last/1024, (long long)kept/1024, threadsFirst, threadsLast);
     std::string how;
     const bool lateOk = endsWell({"--late", module, dir}, how);
     std::printf("used after its end, in the process and in a child forked there: %s%s%s\n", lateOk ? "OK" : "FAIL", how.empty() ? "" : "; ", how.c_str());

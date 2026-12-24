@@ -124,8 +124,9 @@ Others in `src/` and the tests are for measurements and tests only ("Test" sets 
 
 - A call uses `num_threads` (Python), else `OMP_NUM_THREADS`, else every CPU the process may use; MATLAB on Linux
   `maxNumCompThreads`. `read_zarr_batch` shares one thread budget.
-- Python calls release the GIL; forked children (DataLoader) read and write too. Give each thread or process a share
-  of the CPUs (all on every CPU is far slower). Free-threaded Pythons: the GIL comes on.
+- Python calls release the GIL; forked children (DataLoader) read and write too (macOS: fork only while no thread
+  reads or writes). Give each thread or process a share of the CPUs (all on every CPU is far slower). Free-threaded
+  Pythons: the GIL comes on.
 
 ### Limits and pitfalls
 
