@@ -3482,12 +3482,11 @@ def test_read_marker(tmp):
     """The marker the GPU read's binding puts in its holder before the library is entered, and the GIL: a request it refuses
     (a missing array, a shape or a data type not the region's) raises its error and leaves the holder empty, whatever was
     in it before staying; a call that enters the library, with no GPU to be seen, leaves the marker, False and the result.
-    And the read gives the GIL up once: beside a Python thread that never lets it go of itself, a call that returns at
-    once waits one switch interval for it, as the same call without a holder does, not two (it took the GIL again just
-    before the library, to put the marker in: of several reads at once each waited there for the others' Python). A child
-    process, no GPU"""
+    And the read gives the GIL up once, with the marker in: a Python thread that never lets the GIL go of itself runs
+    whenever the read waits for it, and sees the marker each time (the read took the GIL again just before the library, to
+    put the marker in: of several reads at once each waited there for the others' Python). A child process, no GPU"""
     code = """
-import json, os, sys, threading, time
+import json, os, sys, threading
 import numpy as np
 import cppzarr
 from cppzarr import cppzarrwrappers as wr
@@ -3511,22 +3510,28 @@ def wrt(h): return write(q, A, '<u2', N, [128, 16, 2], [0, 0, 0], N, 'zstd', 1, 
 for name, call in (('entered, read', rd), ('entered, write', wrt)):
     h = []; r = call(h)
     res[name] = [len(h) == 3 and h[0] is None and h[1] is False and h[2] == r and r[0].startswith('GPU: '), r[0][:200], repr(h)[:200]]
-# (the same call with no holder waits once. Medians of 7 in turn, so that a loaded machine slows both; 1000 regions, so that
-# the library does not return before the other thread has seen the GIL free. On a loaded machine it still can, the other
-# thread not on a CPU then, and that call waits not at all: so one wait counts as an interval at least)
-stop = threading.Event()
+# (what the other thread sees of a call's holder: its length at each of the call's waits, 1 with the marker in, 0 before. Not
+# the time the calls take: a wait can end late, one of 0.1 s after up to 0.23 s on CI's macOS machines, and on a loaded
+# machine many calls don't wait at all, the other thread not on a CPU while the GIL is free: those it sees nothing of, and
+# they are made again. Such a machine can also stop the reading thread for an interval before the call: so 5 of 7. 1000
+# regions, so that the other thread has time to take the GIL)
+stop, now, seen = threading.Event(), None, set()
 def spin():
-    while not stop.is_set(): pass
-old, interval = sys.getswitchinterval(), 0.1; sys.setswitchinterval(interval)
+    while not stop.is_set():
+        h = now
+        if h is not None: seen.add(len(h))
+old = sys.getswitchinterval(); sys.setswitchinterval(0.1)
 t = threading.Thread(target=spin, daemon=True); t.start()
-took = {'holder': [], 'none': []}
-for _ in range(7):
-    for name in took:
-        at = time.perf_counter(); read([good] * 1000, 'C', 1, 0, -1, 0, 0, [] if name == 'holder' else None, [], [])
-        took[name].append(time.perf_counter() - at)
+calls, made = [], 0
+while len(calls) < 7 and made < 500:
+    seen, h, made = set(), [], made + 1
+    now = h; read([good] * 1000, 'C', 1, 0, -1, 0, 0, h, [], []); now = None
+    seen.discard(3)  # (the other thread stopped with the holder in hand and went on after the call)
+    if seen: calls.append(sorted(seen))
 sys.setswitchinterval(old); stop.set(); t.join(10)
-a, b = (sorted(took[k])[3] for k in ('holder', 'none'))
-res['the GIL given up once'] = [a < 1.5 * max(b, interval), f'{a:.3f} s with a holder, {b:.3f} s with none, a switch interval {interval} s', '']
+once = calls.count([1])
+res['the GIL given up once'] = [len(calls) == 7 and once >= 5,
+                                f'once, with the marker in, in {once} of {len(calls)} calls seen, {made} made', repr(calls)]
 print(json.dumps(res))
 """
     try:
