@@ -1395,7 +1395,13 @@ int main(int argc, char** argv){
                     // turn among them)
                     evMade = 0;
                     evGone = 0;
+                    // (a write strict, where nvCOMP is there: through host memory for want of GPU memory it would show nothing)
+                    const char* const sw = std::getenv("CPPZARR_GPU_STRICT");
+                    const std::string strictWas = sw ? sw : "";
+                    std::string nvV, nvWhy;
+                    if(writing && gpuZarrNvcompVersion(nvV, nvWhy)) setEnv("CPPZARR_GPU_STRICT", "1");
                     const uint8_t rm = writing ? writeFile(pMw, shMw, dM, nullptr, em) : readFile(pMr, shMr, oM, em);
+                    setEnv("CPPZARR_GPU_STRICT", strictWas.c_str());
                     const long netEvents = evMade.load()-evGone.load();
                     evenEvents += netEvents == 0;
                     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now()-tStart).count();

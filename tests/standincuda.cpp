@@ -8,7 +8,7 @@
 // is counted (standinBeside) and made.
 // With standinReal(1) (tests/gpuagain.cpp) the values are real too: the kernels run, one block after another, from their own
 // source (src/gpu/kernels.cu), and zstd streams are decompressed by zstd itself; standinFail then makes nvCOMP fail on some
-// of them
+// of them. A compression then stores each stream as it is, so that the files written hold the data (tests/gpushort.cpp)
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -48,6 +48,10 @@ long noEvent = 0;                               // (events refused)
 void (*hook)() = nullptr, (*stopped)() = nullptr;
 thread_local void* current = nullptr;
 void* const theCtx = (void*)(uintptr_t)0xC0;
+bool taken = false;
+int noEvents = 0;     // (see standinTaken, standinNoEvents)
+bool noPageable = false;                        // (see standinNoPageable)
+long pageable = 0;                              // (copies to host memory that is not pinned)
 typedef std::lock_guard<std::recursive_mutex> Lock;
 size_t held(){ return big+(small+page-1)/page*page; }
 std::set<void*> &live = *new std::set<void*>();   // (the events there are: a call with another one, or with none, is an error, as the driver's)
@@ -120,6 +124,24 @@ void roomFor(const bool zstd, const void* const* in, const size_t* bytes, const 
 }
 std::map<void*, std::string> &kernels = *new std::map<void*, std::string>();           // (the functions given out: their names)
 struct Opts { char b[64]; };
+// A stream as it is: for zstd in a frame of raw blocks, for lz4 with a size that says it did not get smaller. Its bytes
+size_t stored(const bool zstd, const uint8_t* in, const size_t n, uint8_t* out){
+    if(!zstd) return n+1;
+    const uint8_t head[5] = {0x28, 0xB5, 0x2F, 0xFD, 0xE0};
+    const uint64_t size = n;
+    std::memcpy(out, head, 5);
+    std::memcpy(out+5, &size, 8);
+    size_t o = 13;
+    for(size_t at = 0;;){
+        const size_t b = std::min<size_t>(n-at, 128 << 10);
+        const uint32_t h = (uint32_t)(b << 3)|(at+b == n);
+        std::memcpy(out+o, &h, 3);
+        std::memcpy(out+o+3, in+at, b);
+        o += 3+b;
+        at += b;
+        if(at == n) return o;
+    }
+}
 struct Alignments { size_t input, output, temp; };
 
 // ---- the kernels, run here: each block's 4 threads one after another, the last first (cz_gather's thread 0 needs what the
@@ -216,10 +238,10 @@ API void standinWork(long* calls, long* more, long* less){ Lock g(m); *calls = z
 // The last one's bytes: given; by nvCOMP's size call; what its frames need with nvCOMP 6.1; the careful size, for an nvCOMP not known
 API void standinWorkLast(uint64_t* v){ Lock g(m); std::copy(zstdLast, zstdLast+4, v); }
 API long standinSpare(size_t* least){ Lock g(m); const long was = spareSeen; *least = spareLeast; spareLeast = ~size_t(0); spareSeen = 0; return was; }
-// Whether the kernels and the zstd decompressions are real
+// Whether the kernels and the zstd decompressions are real, and compressions store their streams as they are
 API void standinReal(int on){ Lock g(m); real = on != 0; }
 // Real zstd decompressions from now on: the stream number `at` from now (-1: every stream) fails, in one of the ways 1 to 5, or a check of the output does (6 to 9); 0: none.
-// Compressions (not real): 2: nothing is said about them. The streams given to the decompressor since the last call
+// Compressions: 2: nothing is said about them. The streams given to the decompressor since the last call
 API long standinFail(int how, long at){ Lock g(m); const long was = asked; asked = 0; failHow = how; failAt = at; spoilNext = false; lateAt = nullptr; return was; }
 // The streams of the decompressions run so far, and those of them of 0 bytes
 API long standinEmpty(long* all){ Lock g(m); if(all) *all = streamsRun; return streamsEmpty; }
@@ -234,10 +256,20 @@ API void standinHook(long n, void (*f)()){ Lock g(m); hookIn = n; hook = f; }
 API long standinScarceEvents(int on){ Lock g(m); scarce = on != 0; barred = false; return noEvent; }
 // The context ended by error r (a kernel's, such as 719): from now on its launches, events, queries and buffers fail with it
 API void standinEnd(int r){ Lock g(m); ended = r; }
+// Whether GPU memory that is freed is other code's at once; and whether no event can be made, as on a GPU with nothing free
+// (-n: the next n)
+API void standinTaken(int on){ Lock g(m); taken = on != 0; }
+API void standinNoEvents(int on){ Lock g(m); noEvents = on; }
+// The copies so far to host memory that is not pinned (a write that goes through host memory makes them), and the bytes free
+API long standinPageable(){ Lock g(m); return pageable; }
+// Whether they fail
+API void standinNoPageable(int on){ Lock g(m); noPageable = on != 0; }
+API size_t standinNowFree(){ Lock g(m); return device > held() ? device-held() : 0; }
 // The context as after a reset: its buffers gone, those made later with other IDs
 API void standinReset(){
     Lock g(m);
-    stall = scarce = barred = false;
+    stall = scarce = barred = taken = false;
+    noEvents = 0;
     ended = 0;
     launches = 0;
     runAll();
@@ -277,8 +309,10 @@ API int cuMemFree_v2(unsigned long long p){
     auto it = blocks.find(p);
     if(it == blocks.end()) return 1;
     barred = false;
+    const size_t was = held();
     if(it->second > page/2) big -= (it->second+page-1)/page*page;
     else small -= it->second;
+    if(taken) device -= std::min(device, was-held());
     // (the work queued still names it: its memory is left alone then)
     if(!queued()) std::free((void*)(uintptr_t)p);
     blocks.erase(it);
@@ -343,6 +377,8 @@ API int cuMemcpyDtoHAsync_v2(void* d, unsigned long long s, size_t n, void* st){
     auto it = pinned.upper_bound((uint64_t)(uintptr_t)d);
     if(it != pinned.begin() && (--it, (uint64_t)(uintptr_t)d < it->first+it->second))
         return push(st, [=](){ std::memcpy(d, (void*)(uintptr_t)s, n); return true; });
+    pageable++;
+    if(noPageable) return 999;
     runAll();
     if(!queues[st].empty()) beside++;
     std::memcpy(d, (void*)(uintptr_t)s, n);
@@ -353,7 +389,7 @@ API int cuMemsetD8Async(unsigned long long d, unsigned char v, size_t n, void* s
 API int cuStreamCreate(void** o, unsigned){ *o = handle(); return 0; }
 API int cuStreamSynchronize(void*){ Lock g(m); runAll(); return 0; }
 API int cuStreamQuery(void* s){ Lock g(m); if(ended) return ended; runAll(); return queues[s].empty() ? 0 : 600; }
-API int cuEventCreate(void** o, unsigned){ { Lock g(m); if(ended) return ended; if(barred){ noEvent++; return 2; } } *o = handle(); Lock g(m); events[*o] = {0, 0}; live.insert(*o); return 0; }
+API int cuEventCreate(void** o, unsigned){ { Lock g(m); if(ended) return ended; if(barred || noEvents){ noEvent++; if(noEvents < 0) noEvents++; return 2; } } *o = handle(); Lock g(m); events[*o] = {0, 0}; live.insert(*o); return 0; }
 API int cuEventRecord(void* e, void* s){
     Lock g(m);
     if(ended) return ended;
@@ -384,8 +420,8 @@ API int nvcompBatched##CODEC##DecompressAsync(const void* const* in, const size_
 API int nvcompBatched##CODEC##CompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##CompressGetMaxOutputChunkSize(size_t n, Opts, size_t* b){ *b = n+n/255+64; return 0; } \
 API int nvcompBatched##CODEC##CompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = total; return 0; } \
-API int nvcompBatched##CODEC##CompressAsync(const void* const*, const size_t*, size_t, size_t n, void*, size_t, void* const*, size_t* bytes, Opts, int* status, void* s){ \
-    return push(s, [=](){ if(failHow == 2) return true; std::fill(bytes, bytes+n, (size_t)64); if(status) std::fill(status, status+n, 0); return true; }); }
+API int nvcompBatched##CODEC##CompressAsync(const void* const* in, const size_t* len, size_t, size_t n, void*, size_t, void* const* out, size_t* bytes, Opts, int* status, void* s){ \
+    return push(s, [=](){ if(failHow == 2) return true; if(real) for(size_t i = 0; i < n; i++) bytes[i] = stored(#CODEC[0] == 'Z', (const uint8_t*)in[i], len[i], (uint8_t*)out[i]); else std::fill(bytes, bytes+n, (size_t)64); if(status) std::fill(status, status+n, 0); return true; }); }
 NVCOMP(Zstd, 3.21)
 NVCOMP(LZ4, 0)
 NVCOMP(Deflate, 1)

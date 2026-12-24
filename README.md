@@ -368,7 +368,8 @@ A C or C++ program should end or join its threads that read or write GPU memory 
 any more once the program is exiting, and a call still in it can crash. The same holds for daemon threads in Python: join them
 before the program ends.
 A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
-than compute capability 7.0, a CUDA error, too little GPU memory, a timeout, the work of an earlier call
+than compute capability 7.0, a CUDA error, too little GPU memory (a write then mostly works through host memory),
+a timeout, the work of an earlier call
 that timed out still running on that GPU, CPPZARR_GPU_STRICT=1 without a usable nvCOMP (or its start on that GPU), a child made by fork() after the parent used CUDA,
 a stream that cannot be followed beside a CUDA graph capture (below), a region beyond the GPU path's own size
 limits) raises `cppzarr.GpuError`, a RuntimeError whose message
@@ -531,12 +532,12 @@ stream checked again for a capture begun meanwhile, so the wait never fails a ca
 waited for nor held: a free waits for the GPU work of its own CUDA context alone, measured on a V100 and a TITAN V.
 On one GPU, two calls short of memory go one after the other, and new calls wait at its gate through both turns;
 CPPZARR_GPU_PROFILE=1 says how long a call waited there).
-Then it fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
-(57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
+
+Then a write goes through host memory (below), and a read fails with a `cppzarr.GpuError`, "GPU: Not enough GPU
+memory for this read (57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
 (`work_may_still_run` False) and none of its GPU buffers kept (while other GPU reads or writes are under way,
 they are freed later). With 64 MiB free a 256 MiB read of blosc zstd
-chunks still fails, as nvCOMP needs work memory for its smallest part too; a write needs more, because nvCOMP's compressor takes about 0.65 GiB
-however small the part (the same write worked with 1 GiB free). The library cannot free what other code
+chunks still fails, as nvCOMP needs work memory for its smallest part too. The library cannot free what other code
 holds. Memory that PyTorch's or CuPy's allocator caches counts as used until
 `torch.cuda.empty_cache()` or `cupy.get_default_memory_pool().free_all_blocks()` gives it back (in MATLAB, clearing
 gpuArrays that are no longer needed), which the error says (while the work of a call that timed out may still run it
@@ -551,6 +552,20 @@ which CuPy makes before the read. The memory the driver keeps for the kernels th
 process, and a kernel launched before it is back finds no memory: the library then launches once more, and where other
 code has taken that room, the call fails with the same error, "(... MiB more needed, ... MiB free, for the GPU kernels'
 own memory)", keeping no GPU buffer.
+
+A write needs more GPU memory than a read, because nvCOMP's zstd compressor takes about 0.65 GiB on an
+A100 however small the part. A write that finds less for its smallest part copies its data to host memory and
+compresses it there: the files are those of a write from a NumPy array. It is slower, and keeps no GPU buffer.
+It says so once on stderr ("cpp-zarr: GPU memory is too short for this write's smallest part (...), so this GPU write
+copies its data to host memory and compresses it on the CPU ..."). The copy takes no GPU memory where the data has no
+gaps, in any order of its axes; a view with gaps (`t[:, ::2]`) needs room for one plane, the data's size over the length
+of its last axis, and fails with the sized error where that is not free either. The data, and two buffers of a chunk's
+size for each thread, must fit in host memory beside what the program already holds and what the machine and its job have
+left; else the write fails with the sized error too.
+What still fails: with CPPZARR_GPU_STRICT=1 every such write; a process's first GPU call where the GPU has no room for
+the library's kernels and streams; and a write the kernels' own memory is lost for once its work is queued. With
+CPPZARR_GPU_LEND=1 a write borrows first, and goes through host memory only where no allocator had what it needed in its
+turn. In C++ a write given a `GpuZarrScratch` gets the sized error: lend it more, or call again without one.
 
 PyTorch loads its own GPU kernels at the first operation that needs them, which takes up to about 75 MiB of GPU memory
 outside its allocator. If less is free at that moment, it fails with "CUDA error: out of memory", and its kernels stay
@@ -677,8 +692,8 @@ among it), and gives back to the device what it caches when it must refuse (CuPy
 free and no block that holds as much came back to the pool, is not asked: it is made to give back its free blocks on that
 GPU, as below); given none, it runs with none. Where the
 error counted nvCOMP's start ("N MiB of it for nvCOMP's start") and it gets none, it runs borrowing nothing:
-where only nvCOMP's start lacks room, that codec's work on the CPU, and the sized error where
-the buffers do not fit alone; the library then keeps its own buffers after the call, as such calls do. A call that borrows whose setup (the
+where only nvCOMP's start lacks room, that codec's work on the CPU, and where
+the buffers do not fit alone the sized error, or for a write host memory, as above; the library then keeps its own buffers after the call, as such calls do. A call that borrows whose setup (the
 streams and events a slot makes at its first use) finds no GPU memory is first made again after its allocators gave
 what they cache on that GPU back to the device, at most once a second for each GPU (see below). The error of a call that fails all the same says what the Python wrapper asked that library's allocator for, and
 what it got, when it ran the call once more.
@@ -700,7 +715,7 @@ room for the start and the call's own buffers, so that a block does not take the
 code holds still leaves too little, the call does the codec's work on the CPU as above; where the device has the start's
 room but not the call's buffers beside it, the run once more lends it those (or, when its allocators have none to give,
 borrows nothing, as without borrowing: where only nvCOMP's start lacks room, that codec's work on the CPU, and
-the sized error where the buffers do not fit alone).
+where the buffers do not fit alone the sized error, or for a write host memory).
 Where every allocator the call may borrow from says it caches nothing free on that GPU (PyTorch's reserved memory less
 its active and inactive split blocks, what `torch.cuda.empty_cache()` would free; CuPy's pool's free bytes; one that
 cannot say counts as caching) and the call holds no block of theirs, there is nothing to give back: the wrapper says so
@@ -780,7 +795,7 @@ Set them before the program starts, since most are read once. [AGENTS.md](AGENTS
 | `CPPZARR_KEEP_MB` | host memory kept between calls, in MB (1024, or an eighth of the memory the process may use; `0`: none) |
 | `CPPZARR_GPU_LEND` | `1`: GPU calls from Python borrow idle GPU memory of PyTorch or CuPy (see "Borrow GPU memory from PyTorch or CuPy") |
 | `CPPZARR_NVCOMP`, `CPPZARR_NVCOMP_LIBRARY` | `0`: do not use nvCOMP, so the CPU decompresses and compresses; the nvCOMP library file to load |
-| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail where they would use the CPU for want of nvCOMP, or because nvCOMP failed |
+| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail where they would use the CPU for want of nvCOMP or, a write, of GPU memory, or because nvCOMP failed |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its own GPU work (30 plus 1 per 50 MB; `0`: no limit) |
 | `CPPZARR_GPU_READS` | threads that read files for a GPU read (128, and 7 for files already in memory) |
 | `CPPZARR_CUFILE_LIBRARY` | the libcufile file to load for GPUDirect Storage, used where its nvidia-fs driver is loaded (`CPPZARR_GDS=0`: never) |
@@ -953,7 +968,8 @@ im = parallelReadZarrGPU('path/to/file.zarr', 'bbox', [1 1 1 100 100 50]);
 ````
 % As parallelWriteZarr, with the same options, compressing on the GPU (Linux; needs the Parallel
 % Computing Toolbox and an NVIDIA GPU, and to compress on the GPU nvCOMP, as parallelReadZarrGPU:
-% without it the data is copied to host memory and written as parallelWriteZarr writes it). Data of another class than
+% without it the data is copied to host memory and written as parallelWriteZarr writes it; so is a write that lacks the
+% GPU memory for its smallest part, which only stderr says, once). Data of another class than
 % the array's data type is converted on the host and written from there: cast it on the GPU first,
 % as uint16(im), to keep the write on the GPU.
 im = gpuArray(uint16(randi(1000, 512, 512, 512)));

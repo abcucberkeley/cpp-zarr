@@ -1411,6 +1411,53 @@ uint64_t processMemoryBudget(){
     return budget;
 }
 
+#ifdef __linux__
+namespace {
+// The number after a name at the start of a line of a file ("MemAvailable: 123 kB"); false where there is none
+bool namedNumber(const std::string &file, const std::string &name, double &v){
+    std::ifstream f(file);
+    std::string line;
+    while(std::getline(f, line)) if(line.size() > name.size() && line.compare(0, name.size(), name) == 0 && (line[name.size()] == ' ' || line[name.size()] == ':')){
+        v = std::strtod(line.c_str()+name.size()+1, nullptr);
+        return true;
+    }
+    return false;
+}
+}
+#endif
+
+uint64_t hostMemoryLeft(const std::string &proc, const std::vector<std::string>* cgroups){
+    uint64_t left = processMemoryBudget();
+#ifdef __linux__
+    const auto atMost = [&](const double have, const double held){ left = (uint64_t)std::min((double)left, std::max(0.0, have-held)); };
+    const double page = (double)sysconf(_SC_PAGE_SIZE);
+    double space, resident, available;
+    std::ifstream f(proc+"/self/statm");
+    if(f >> space >> resident){
+        atMost((double)left, resident*page);
+        struct rlimit r;
+        if(getrlimit(RLIMIT_AS, &r) == 0 && r.rlim_cur != RLIM_INFINITY) atMost((double)r.rlim_cur, space*page);
+    }
+    if(namedNumber(proc+"/meminfo", "MemAvailable", available)) atMost(available*1024, 0);
+    for(const std::string &d : cgroups ? *cgroups : cgroupFolders("memory")){
+        // (v2's names, then v1's, whose total_ counts are those with the folders below, as its use is. Not the cache's whole
+        // size: that has the files of /dev/shm in it, which the system cannot drop)
+        double limit, used, active, inactive;
+        const std::string stat = d+"/memory.stat";
+        if(firstNumber(d+"/memory.max", limit) && firstNumber(d+"/memory.current", used) &&
+           namedNumber(stat, "active_file", active) && namedNumber(stat, "inactive_file", inactive)) atMost(limit, used-active-inactive);
+        if(firstNumber(d+"/memory.limit_in_bytes", limit) && limit < 1e18 && firstNumber(d+"/memory.usage_in_bytes", used) &&
+           namedNumber(stat, "total_active_file", active) && namedNumber(stat, "total_inactive_file", inactive)) atMost(limit, used-active-inactive);
+    }
+#else
+    (void)proc;
+    (void)cgroups;
+#endif
+    const char* e = std::getenv("CPPZARR_HOST_LEFT_MB");
+    if(e && *e) left = std::min(left, envBytes(std::atof(e), 1 << 20));
+    return left;
+}
+
 namespace {
 std::atomic<uint64_t> keptAll{0}, keptReads{0};
 }

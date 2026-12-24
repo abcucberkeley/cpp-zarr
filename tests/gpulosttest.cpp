@@ -120,6 +120,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -127,6 +128,7 @@
 #include <thread>
 #include <vector>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
@@ -1303,9 +1305,10 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         freeFill();
         const bool againW = !r && cpuReadsAs(wp, sBig, vBig);
         const bool nvW = haveNvcomp();
-        const bool bigW = (nvW ? rw != 0 : true) && (!rw || (sized(rw, ew, "write") && marked(ew)));
+        // (not strict it goes through host memory)
+        const bool bigW = nvW && strict ? sized(rw, ew, "write") && marked(ew) : !rw && cpuReadsAs(wq, sOne, vOne);
         check(warmW && bigW && againW && t1 == t0 && t2 == t0 && g2+2*mbB >= g0,
-              tag+": X marked"+(nvW ? "" : " (no nvCOMP)")+", filled to "+mib(g0)+" free: a one-chunk write "+(rw ? "failed" : "worked")+(bigW ? "" : " (not the marked sized error)")+
+              tag+": X marked"+(nvW ? "" : " (no nvCOMP)")+", filled to "+mib(g0)+" free: a one-chunk write "+(rw ? "failed" : "worked")+(bigW ? "" : nvW && strict ? " (not the marked sized error)" : " (NOT right)")+
               ", then the warm write "+(againW ? "right" : "FAILED: "+err.substr(0, 160))+"; slots' MiB "+mib(t0)+" / "+mib(t1)+" / "+mib(t2)+
               ", free "+mib(g0)+" / "+mib(g1)+" / "+mib(g2)+(rw ? "; "+ew.substr(0, 700) : std::string()));
         std::error_code ec;

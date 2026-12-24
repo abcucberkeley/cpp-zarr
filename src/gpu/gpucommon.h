@@ -1455,8 +1455,10 @@ struct RoomTurn {
     // (the first chunk of the part the call last waited at, -1: none; see mayWait)
     int64_t waitedAt = -1;
     explicit RoomTurn(const Api* api) : a(api) {}
-    ~RoomTurn(){
-        if(held) c->roomTurn.unlock();
+    ~RoomTurn(){ end(); }
+    // Its turn given on and the gate let down: the call ends, or needs the GPU no more
+    void end(){
+        if(held){ held = false; c->roomTurn.unlock(); }
         lowerGate();
     }
     // The gate let down: the call has made its frees and its part's buffers after its turn (or ends)

@@ -339,7 +339,7 @@ std::string thrown(const Api* a, const CUcontext c, Ctx** got = nullptr){
 //   W1 for each kind of call (reads of raw and zstd chunks, of both at once, with lent memory; writes of raw, lz4 and zstd
 //      chunks, with lent memory, through host memory) and free memory from 1 MiB up in steps, the GPU stopping at the call's
 //      first launch of a kernel, or at its second, third or seventh: no buffer is freed beside work that is queued, and each
-//      call ends soon after its limit, with the timeout's error or the one for want of memory; some timed out
+//      call ends soon after its limit, with the timeout's error or the one for want of memory, or goes through host memory (a write); some timed out
 //   W2 the same where the codec turns out not to start once a tight part has its buffers (another call's start failed): the
 //      call goes to the host, whose bigger buffers replace them
 //   W5 the same for a write whose first try came beside another call, so that its slot kept its buffers, and whose next one
@@ -376,6 +376,7 @@ struct Standin {
     long (*spare)(size_t*);
     void (*end)(int);
     long (*empty)(long*);
+    long (*pageable)();
 };
 Standin sd;
 // A blosc chunk of zlib's with one byte changed in a stream that still decodes to its size (of block b: as many as there are if
@@ -427,7 +428,8 @@ int wholeCalls(const std::string &driver, const std::string &dir){
     const Api* a = nullptr;
     // (the library's load of the driver finds the one loaded here, by its name)
     if(!get(sd.room, "standinFree") || !get(sd.stall, "standinStall") || !get(sd.stallAt, "standinStallAt") || !get(sd.beside, "standinBeside") ||
-       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !get(sd.spare, "standinSpare") || !get(sd.end, "standinEnd") || !get(sd.empty, "standinEmpty") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
+       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !get(sd.spare, "standinSpare") || !get(sd.end, "standinEnd") || !get(sd.empty, "standinEmpty") ||
+       !get(sd.pageable, "standinPageable") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
         const char* e = lib ? nullptr : dlerror();
         std::printf("FAIL  the stand-in driver was not loaded: %s\n", e ? e : why.c_str());
         return 1;
@@ -510,7 +512,7 @@ int wholeCalls(const std::string &driver, const std::string &dir){
         std::string other, where, after;
         for(const int at : {1, 2, 3, 7}) for(int f = 1; f <= k.most && !(k.hook && at > 1) && !(k.beside && at != 2 && at != 3); f += at > 1 && !k.beside ? 2 : 1){
             fresh(f);
-            const long b0 = sd.beside();
+            const long b0 = sd.beside(), h0 = sd.pageable();
             if(k.hook) sd.hook(1, codecsFail);
             else sd.stallAt(at, k.beside ? otherEnds : nullptr);
             if(k.beside) failing->inFlight++;
@@ -526,8 +528,9 @@ int wholeCalls(const std::string &driver, const std::string &dir){
             const size_t said = e.find("within CPPZARR_GPU_TIMEOUT");
             if(twice.empty() && timedOut && e.find("within CPPZARR_GPU_TIMEOUT", said+1) != std::string::npos) twice = std::string(k.name)+": \""+e+"\"";
             both = both || e.find("2 of its 2 sets") != std::string::npos;
-            // (one refused all it asks for may queue nothing, and one may be done before the GPU stops)
-            if(!timedOut && !(e.empty() && (k.hook || at > 1)) && e.find("ot enough GPU memory") == std::string::npos) other = std::to_string(f)+" MiB: \""+e.substr(0, 200)+"\"";
+            // (one refused all it asks for may queue nothing, one may be done before the GPU stops, and a write whose smallest
+            // part has no room copies its data to the host with no kernel)
+            if(!timedOut && !(e.empty() && (k.hook || at > 1 || (!k.write.empty() && !k.lent && sd.pageable() > h0))) && e.find("ot enough GPU memory") == std::string::npos) other = std::to_string(f)+" MiB: \""+e.substr(0, 200)+"\"";
             if(timedOut && after.empty()){
                 stopped++;
                 const int aside = setAsideOnDevice(a, 0);
@@ -1083,6 +1086,7 @@ int wholeCalls(const std::string &driver, const std::string &dir){
 // build are both known; the careful size, 1.5 times the newest version's, for another build of a known version, one without
 // a build id, and another version. Each in a process of its own, as nvCOMP is loaded once in one
 int builds(const char* known, const char* other, const char* none, const std::string &dir){
+    unsetenv("CPPZARR_NVCOMP");     // (the stand-in is loaded also where the tests run without nvCOMP)
     const std::vector<uint64_t> shape{256, 128, 128}, zero{0, 0, 0};
     {
         // (random colors of three bytes each, 1,024 of them: zstd makes many short sequences of them)

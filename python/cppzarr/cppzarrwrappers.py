@@ -2944,7 +2944,8 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
     # (_lend_lose), in the finally: also when an exception (an interrupt) was raised as the binding returned such an
     # outcome; so is a run once more that lent nothing (lend -1). A call that ended otherwise, while its GPU has a pause or kept
     # entries, asks whether it is clear (_lend_done), in the finally
-    # A nested call (_lend_inside) is one library call lending nothing, whatever it returns: a second would be no other
+    # A nested call (_lend_inside) is one library call lending nothing: a second would be no other. But a write short of GPU
+    # memory is made once more with no GpuZarrScratch, which the library then takes through host memory (_lend_no_more)
     state, lends = [False, False, 0, False, False], []
     try:
         _lent_call_once(state, lends, call, mem, kind, nbytes, stream, check_capture, recheck, small, got, codec)
@@ -2966,6 +2967,13 @@ def _lent_call(call, mem, kind, nbytes, stream, check_capture=False, recheck=Non
                 lend.leave()
 
 
+def _lend_no_more(err, kind, lend):
+    # Whether a call that lends ended as a write that the library takes through host memory once it is given no GpuZarrScratch
+    # (mode -1): short of GPU memory, with no work running, and not with CPPZARR_GPU_STRICT=1
+    return (bool(err) and kind == 'w' and lend.mode >= 0 and err.startswith(_GPU_ERROR_PREFIX + 'Not enough GPU memory') and
+            not _work_may_run(err) and not _lend_strict())
+
+
 def _lent_call_once(state, lends, call, mem, kind, nbytes, stream, check_capture, recheck, small, got, codec):
     # _lent_call itself; state: see _lend_called; lends: gets the call's _Lend
     lend = None
@@ -2976,6 +2984,10 @@ def _lent_call_once(state, lends, call, mem, kind, nbytes, stream, check_capture
         if nested:
             err, needed, _ = _lend_called(call, lend.mode, 0, 0, state)
             lend.learn(needed, state[2])
+            if _lend_no_more(err, kind, lend):
+                # (through host memory, as the last run below)
+                lend.mode = -1
+                err, needed, _ = _lend_called(call, -1, 0, 0, state)
             if err:
                 raise _LibraryError(err)
             return
@@ -3039,6 +3051,16 @@ def _lent_call_once(state, lends, call, mem, kind, nbytes, stream, check_capture
                 lend.learnt(err, needed, state)
                 err, needed = _lend_refused_scratch(call, lend, mem, err, needed, state)
                 err, needed = _lend_give_back(call, lend, mem, err, needed, state, last=True)
+        if _lend_no_more(err, kind, lend):
+            # (a write that no allocator had the memory for, not even in its turn: made a last time lending nothing, as
+            # CPPZARR_GPU_LEND=0 makes it. The library then takes it through host memory and compresses it on the CPU,
+            # which it leaves to its caller while it is given a GpuZarrScratch. Its block given back first, and its place in
+            # the line: it borrows no more, and the calls behind it need not wait for the CPU. Nothing is learnt from it:
+            # the next write of its kind asks the allocators first, as this one did)
+            lend.give()
+            lend.leave()
+            lend.mode, unlent = -1, True
+            err, needed, _ = _lend_called(call, -1, 0, 0, state)
         # (what was asked of the allocators, also when it then ran lending nothing; not after a block the library
         # refused, _lend_refused_scratch)
         if err and tries and (lend.mode >= 0 or unlent):
@@ -3597,8 +3619,9 @@ _GPU_ERROR_PREFIX = 'GPU: '
 class GpuError(RuntimeError):
     """A GPU read or write (read_zarr, read_zarr_batch or write_zarr with GPU memory) that failed because the GPU
     path could not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork()
-    after the parent used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU
-    work not finished within CPPZARR_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier
+    after the parent used CUDA, a CUDA error, too little GPU memory (a write then goes
+    through host memory where it can) or pinned host memory, nvCOMP failing to run, its GPU work not finished within
+    CPPZARR_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier
     call that timed out still running on that GPU ("the GPU is still running the work of an earlier call that timed
     out, so GPU reads and writes cannot run until it ends": such calls on that GPU fail at once, touching no GPU
     memory, until it ends, while those on other GPUs go on; if it never does, only a new process frees that GPU's

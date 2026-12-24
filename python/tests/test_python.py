@@ -4254,6 +4254,9 @@ def band_call(runs, values=VALUES, delay=0.0):
             err, needed = '', BW
         elif left >= BS:
             err, needed = '', BP
+        elif mode < 0:
+            # (lending nothing, a write goes through host memory)
+            err, needed = '', 0
         else:
             err = (f'GPU: Not enough GPU memory for this write ({BS >> 20} MiB more needed, {left >> 20} MiB free, for its '
                    f'smallest part' + (f', {nbytes >> 20} MiB lent to it' if nbytes else '') + '): a stand-in')
@@ -4288,7 +4291,8 @@ except TypeError as e:
 reset(10000 * MiB)
 band_one(); band_one(); band_one()
 # B1 a sweep of free memory: one library call wherever a call with no block runs (BS free or more), never a block
-# below BP; below BS the sized error, as with lending off
+# below BP; below BS, once its run in its turn has failed too, a last one lending nothing, which the library takes through host
+# memory, as with lending off
 rows, bad = [], []
 for lv in (600, 640, 648, 652, 660, 700, 800, 870, 966, 1100, 1211, 1228, 1232, 1300, 2000, 2440, 2460, 3000):
     reset(lv * MiB)
@@ -4296,7 +4300,7 @@ for lv in (600, 640, 648, 652, 660, 700, 800, 870, 966, 1100, 1211, 1228, 1232, 
     given = [n for _, n, ok in asks if ok]
     rows.append((lv, runs, given, err[:40]))
     whole = BW >> 20 if lv * MiB >= BW else BP >> 20 if lv * MiB >= BP else 0
-    ok = (len(runs) == 1 and not err and given == ([whole] if whole else [])) if lv * MiB >= BS else (bool(err) and len(runs) <= 2)
+    ok = (len(runs) == 1 and not err and given == ([whole] if whole else [])) if lv * MiB >= BS else (not err and runs == [(0, 0), (0, 0), (-1, 0)])
     if not ok or any(g < BP >> 20 for g in given):
         bad.append(lv)
 band['B1 sweep'] = {'rows': rows, 'bad levels': bad, 'ok': not bad}
@@ -4956,6 +4960,50 @@ g_check('P1 the sized error every time: 2 library calls', p1)
 def p2():
     m, e, s = p_seq(SIZED + WORDS.format('lz4 compressor'), 'w')
     return {'modes': m, 'error': e[:80], 'secs': round(s, 3), 'ok': 2 <= len(m) <= 9 and e.startswith('_LibraryError: GPU: Not enough') and s < 2}
+def p_last():
+    # (a write with the sized error in its run in its turn too: a last run, lending nothing, out of the line; with
+    # CPPZARR_GPU_STRICT=1, a read, and a write whose work may still run: none)
+    err = 'GPU: Not enough GPU memory for this write (9 MiB more needed, 1 MiB free, for its smallest part): x'
+    got, was = {}, os.environ.pop('CPPZARR_GPU_STRICT', None)
+    def go(kind, mend=True, nested=False):
+        seen, me = [], threading.get_ident()
+        def call(mode, ptr, nbytes, holder=None):
+            t = wr._lend_turns.get(0)
+            seen.append((mode, nbytes, len(t.flying) + len(t.queue) if t is not None else 0))
+            r = ('' if mode < 0 and mend else err, 80 * MiB, 0)
+            if holder is not None:
+                holder.extend([None, False, r])
+            return r
+        asks.clear()
+        try:
+            if nested:
+                wr._lend_inside[me] = 1
+            wr._lent_call(call, T(), kind, 80 * MiB, 0)
+            return seen, ''
+        except Exception as e:
+            return seen, str(e)
+        finally:
+            if nested:
+                wr._lend_inside.pop(me, None)
+    try:
+        got['works'], got['fails'], got['read'] = go('w'), go('w', False), go('r')
+        # (made inside one of the wrapper's own requests of an allocator: one run, and that last one)
+        inside = [go('w', nested=True), go('w', False, True), go('r', nested=True)]
+        os.environ['CPPZARR_GPU_STRICT'] = '1'
+        got['strict'] = go('w')
+        inside.append(go('w', nested=True))
+    finally:
+        os.environ.pop('CPPZARR_GPU_STRICT', None)
+        if was is not None:
+            os.environ['CPPZARR_GPU_STRICT'] = was
+    modes = {k: [x[0] for x in v[0]] for k, v in got.items()}
+    nested = [([x[0] >= 0 for x in seen], e == '', not e or e.startswith(err)) for seen, e in inside]
+    return {'got': {k: (v[0], v[1][:60]) for k, v in got.items()}, 'nested': [(s, e[:60]) for s, e in inside],
+            'ok': nested == [([True, False], True, True), ([True, False], False, True), ([True], False, True), ([True], False, True)] and
+            all(len(modes[k]) == 3 and modes[k][2] == -1 and min(modes[k][:2]) >= 0 for k in ('works', 'fails')) and
+            all(len(modes[k]) == 2 and min(modes[k]) >= 0 for k in ('read', 'strict')) and not got['works'][1] and got['works'][0][-1][1:] == (0, 0) and
+            all(got[k][1].startswith(err) and 'ran it once more in its turn' in got[k][1] for k in ('fails', 'read', 'strict'))}
+g_check('P1b a write no allocator has the memory for: a last run, lending nothing, also inside a request of an allocator', p_last)
 g_check('P2 the give-back words every time: at most 9 library calls', p2)
 def p3():
     m, e, s = p_seq(SETUPERR + SETUP)
@@ -5616,7 +5664,7 @@ def s15():
     # (the start's room looked for in the call's second run alone. (i) the cache can give the 152 MiB that run then needs:
     # lent; (ii) it cannot (64): it refuses, its cache goes back to the device, and the run with nothing lent works. The
     # other order: the first run names the start, the second does not look: two runs at most. And a binding that names
-    # the start in every run, or in all but the first: 2 and 3 runs, the error raised)
+    # the start in every run, or in all but the first: 2 and 3 runs, the error raised; a write once more, lending nothing)
     got = {}
     with modelled() as env:
         d = 140
@@ -5649,7 +5697,7 @@ def s15():
                         e = ''
                     except Exception as x:
                         e = str(x)[:40]
-                    got[f'{how} {m} {tag}'] = (len(seen), e)
+                    got[f'{how} {m} {tag}'] = (len(seen), seen[-1], e)
                     d += 1
     ends = lambda v: [x[2] if isinstance(x, tuple) else x for x in v]
     def ok(k, v):
@@ -5659,7 +5707,8 @@ def s15():
             return ends(v) == ['short', 'start', 'cpu'] and [x[0] for x in v] == [1, 0, -1]
         if k.endswith('other order'):
             return ends(v) == ['start', 'cpu'] and v[1][0] == -1
-        return v == ((2 if k.endswith('always') else 3), 'GPU: Not enough GPU memory for this read')
+        w = k.startswith('w')
+        return v == ((2 if k.endswith('always') else 3) + w, -1 if w else 0, 'GPU: Not enough GPU memory for this read')
     bad = {k: v for k, v in got.items() if not ok(k, v)}
     return {'bad': bad, 'cases': len(got), 'one': got['r torch ii'], 'ok': not bad and len(got) == 20}
 s_check("start 15 a run once more that alone names the start is made a last time", s15)
@@ -11883,7 +11932,8 @@ def test_gpu_memory(tmp, libs):
     write's) rather than fail; two reads at once with room for little more than one both work, and four with room
     for little more than one read's smallest parts take turns and all work; memory that PyTorch
     caches is named in the error, and the read works once it is emptied; a write with 0.6 of what it takes works and
-    reads back the same, and with next to none fails as a read does; at the end gpu_release_buffers() gives back
+    reads back the same, and so does one with next to none, through host memory, which with CPPZARR_GPU_STRICT=1 fails as
+    a read does; neither keeps GPU memory; at the end gpu_release_buffers() gives back
     everything. Needs CuPy and PyTorch and a GPU with 12 GiB free; skipped, with a note, otherwise."""
     if 'cupy' not in libs or 'torch' not in libs:
         print("GPU reads and writes short of GPU memory  skipped (needs both CuPy and PyTorch with CUDA)")
@@ -12082,23 +12132,30 @@ good = read_ok() and good
 reset()
 res['the caller\'s cache'] = [good, why]
 
-# writes: with 0.6 of what one takes at ease it works; with next to nothing, the sized error, nothing kept
+# writes: with 0.6 of what one takes at ease it works on the GPU (strict, so that host memory does not hide that it did not);
+# with next to nothing through host memory, and strict the sized error (nvCOMP has started: the shortage is of the write's
+# own buffers); nothing kept. (Without nvCOMP a strict zstd write fails for want of that)
 bad = []
-for frac in (0.6, 0):
+strict = os.environ.get('CPPZARR_GPU_STRICT')
+for frac, on, fails in ((0.6, nvcomp, False), (0, False, False)) + (((0, True, True),) if nvcomp else ()):
+    os.environ['CPPZARR_GPU_STRICT'] = '1' if on else '0'
     blocks = fill_to(int(need_w * frac) if frac else 4 * MiB)
     f = free()
     try:
         if not write_ok('short'):
             bad.append(f'{frac}: wrong values')
-        elif not frac and nvcomp:
-            bad.append('a write with 4 MiB free worked')
+        elif fails:
+            bad.append('a write with 4 MiB free worked with CPPZARR_GPU_STRICT=1')
     except cppzarr.GpuError as e:
-        if frac or not sized(e, 'write'):
+        if not fails or not sized(e, 'write'):
             bad.append(f'{frac}: {str(e)[:200]}')
-        if f - free() > 2 * MiB:
-            bad.append(f'{frac}: {(f - free()) >> 20} MiB kept after the failure')
+    if not frac and nvcomp and f - free() > 2 * MiB:
+        bad.append(f'{frac}: {(f - free()) >> 20} MiB kept')
     unfill(blocks)
     reset()
+os.environ.pop('CPPZARR_GPU_STRICT')
+if strict is not None:
+    os.environ['CPPZARR_GPU_STRICT'] = strict
 if not write_ok('after'):
     bad.append('the write after is wrong')
 res['writes short of memory'] = [not bad, str(bad)]
@@ -12664,6 +12721,9 @@ def error():
               "lets the library borrow it. Set it only if the program allocates no GPU memory while reads or writes run and leaves some "
               "free: see README.md")
     bad, seen = [], []
+    # (strict: a write would go through host memory instead)
+    was = os.environ.get('CPPZARR_GPU_STRICT')
+    if nv: os.environ['CPPZARR_GPU_STRICT'] = '1'
     for lib, mk in (('PyTorch', T), ("CuPy's pool", E)):
         o = mk(BOX[128], dtype=np.uint16); rd(o); g = mk(BOX[32], dtype=np.uint16); g[...] = 3
         def wr_(): cppzarr.write_zarr(os.path.join(tmp, 'x.zarr'), g, chunks=[64, 64, 64], cname='zstd', num_threads=4)
@@ -12684,6 +12744,8 @@ def error():
             elif not e.endswith(ADVICE) or e.count('CPPZARR_GPU_LEND') != 1: bad.append((lib, op, 'not named', e[-300:]))
         drop(); rd(o); wr_()
         if not right(o): bad.append((lib, 'after'))
+    os.environ.pop('CPPZARR_GPU_STRICT', None)
+    if was is not None: os.environ['CPPZARR_GPU_STRICT'] = was
     return not bad, (seen if not bad else bad[:4])
 if sys.argv[2] == 'off': case('error', error)
 def files(q): return {os.path.relpath(os.path.join(d, f), q): open(os.path.join(d, f), 'rb').read() for d, _, fs in os.walk(q) for f in fs}

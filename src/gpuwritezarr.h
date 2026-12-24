@@ -65,8 +65,12 @@ bool gpuWriteAvailable(std::string &why);
 // the library's idle buffers freed, parts cut down to 8 MB of chunk data (a quarter of
 // CPPZARR_GPU_WRITE_PART_MB when that is less) or one chunk, or one shard in a crop write of a sharded array;
 // through host memory, thinner slabs. nvCOMP's compressor takes its own memory however small the part (0.65 GiB for
-// zstd on an A100 with nvCOMP 6.1), so a write fails, "GPU: Not enough GPU memory for this write (...)", with
-// more memory free than a read does.
+// zstd on an A100 with nvCOMP 6.1), so a write lacks memory where a read does not. One whose smallest part has no room,
+// after its wait for the other calls, goes through host memory: its data copied there (as it lies, with no GPU memory, when
+// it has no gaps; else in slabs of one plane at the least) and written by parallelWriteZarr, all of it again when parts
+// before were written; it says so once on stderr and keeps no GPU buffer. It fails instead, "GPU: Not enough GPU memory for
+// this write (...)", with CPPZARR_GPU_STRICT=1, when given a GpuZarrScratch (its caller lends it more, or calls again
+// with none), and where there is no room for a slab either.
 uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
                      const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
                      const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,

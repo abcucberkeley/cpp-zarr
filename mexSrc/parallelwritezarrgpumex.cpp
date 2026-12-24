@@ -7,5 +7,6 @@
 // nvCOMP 5 or 6 (see gpureadzarr.h; setenv('CPPZARR_NVCOMP_LIBRARY', <libnvcomp file>) before the
 // first write tells it where nvCOMP is): without nvCOMP (or GPU memory for its start) the data is copied to
 // host memory and written as parallelWriteZarr writes it, with the warning zarr:noNvcomp.
+// A write that lacks the GPU memory for its smallest part goes the same way, said once on stderr alone.
 #define CPPZARR_MEX_GPU
 #include "parallelwritezarrmex.cpp"

@@ -1563,6 +1563,10 @@ int main(int argc, char** argv){
         }
         {
             total++;
+            // (strict, where nvCOMP is there: a write that went through host memory for want of GPU memory would not show)
+            const char* const sw = getenv("CPPZARR_GPU_STRICT");
+            const std::string strictWas = sw ? sw : "";
+            if(withNvcomp) setEnv("CPPZARR_GPU_STRICT", "1");
             std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)needWrite*0.6));
             uint64_t fb = freeNow();
             w = write(err);
@@ -1578,7 +1582,16 @@ int main(int argc, char** argv){
             fb = freeNow();
             w = write(err);
             const size_t h = held();
+            std::string err2;
+            setEnv("CPPZARR_GPU_STRICT", "");
+            const uint8_t w2 = write(err2);
+            const size_t h2 = held();
+            const bool right2 = !w2 && wroteRight();
+            setEnv("CPPZARR_GPU_STRICT", strictWas.c_str());
             unfill(blocks);
+            total++;
+            if(!right2 || (withNvcomp && h2)){ printf("FAIL  the same write without CPPZARR_GPU_STRICT: %s; %zu bytes of GPU buffers held\n", w2 ? err2.c_str() : right2 ? "right" : "different data", h2); failures++; }
+            else printf("ok    the same write without CPPZARR_GPU_STRICT goes through host memory and writes the data\n");
             if(!w && !withNvcomp && wroteRight()) printf("ok    a write with %llu MiB free writes the data (without nvCOMP)\n", (unsigned long long)(fb >> 20));
             else if(!w || !sized(err, "write") || h){ printf("FAIL  a write with %llu MiB free: %s; %zu bytes of GPU buffers held\n", (unsigned long long)(fb >> 20), w ? err.c_str() : "it worked", h); failures++; }
             else printf("ok    a write with %llu MiB free fails with its sizes and keeps no GPU buffer\n", (unsigned long long)(fb >> 20));

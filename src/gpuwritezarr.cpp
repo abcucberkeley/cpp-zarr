@@ -48,6 +48,34 @@ uint64_t maxStream(const int codec){
 typedef std::tuple<std::string, int, int, uint64_t, uint64_t, uint64_t> HeaderKey;
 struct Headers : Known<std::map<HeaderKey, std::array<uint8_t, 16>>> {};
 Headers &headers = lasting<Headers>();
+
+// A write that lacks the GPU memory for its smallest part and goes through host memory says so, once in a process
+void noteShortWrite(const std::string &why){
+    static std::once_flag once;
+    std::call_once(once, [&](){
+        std::fprintf(stderr, "cpp-zarr: %s, so this GPU write copies its data to host memory and compresses it on the CPU, as others will that "
+                     "find too little, which can be much slower; CPPZARR_GPU_STRICT=1 makes them fail instead%s\n", why.c_str(),
+                     envOn("CPPZARR_GPU_LEND") ? "" : ". In Python, if PyTorch or CuPy holds memory idle on this GPU, CPPZARR_GPU_LEND=1, set before "
+                     "the process's first GPU read or write, lets them borrow it: see README.md");
+    });
+}
+
+// Whether a region of this shape, strides elements apart along each axis, fills one block of memory without gaps, in any
+// order of its axes; own: its strides then, those of its axes of one element among them (they mean nothing)
+bool isDense(const std::vector<uint64_t> &shape, const std::vector<uint64_t> &strides, std::vector<uint64_t> &own){
+    std::vector<size_t> axes;
+    own.assign(shape.size(), 1);
+    for(size_t d = 0; d < shape.size(); d++) if(shape[d] > 1) axes.push_back(d);
+    std::sort(axes.begin(), axes.end(), [&](const size_t x, const size_t y){ return strides[x] < strides[y]; });
+    uint64_t n = 1;
+    for(const size_t d : axes){
+        if(strides[d] != n) return false;
+        own[d] = n;
+        n *= shape[d];
+    }
+    return true;
+}
+
 // blosc's header for a write's chunks: what blosc_compress_ctx writes for them (the block size,
 // shuffle, whether blocks are split into their bytes' streams, the codec), found by compressing
 // zeros as long as a chunk, with the chunk's size in it. Bigger chunks take 4 MiB, whose blocks
@@ -527,10 +555,10 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
     // came beside another call keeps those of the slot it goes on in, and lets them go at a later one, see beginPart)
     bool droppedOwn = false;
     RoomTurn turn(a);
-    // (a write whose compressor's start finds no room before any of its parts is queued goes through host memory: thrown
-    // from its first part's stage A or ladder to where the parts begin; startTries: the parts tried again because the
-    // memory came back while the start lacked it)
-    struct ToHost { std::string why; };
+    // (a write whose compressor's start finds no room before any of its parts is queued goes through host memory, and so
+    // does one whose smallest part has none (smallest), at any part: thrown from a part's stage A or ladder to where the
+    // parts begin; startTries: the parts tried again because the memory came back while the start lacked it)
+    struct ToHost { std::string why; bool smallest; };
     int startTries = 0;
     // GPU memory lent to the write (scratch, see GpuZarrScratch): its two slots' parts' places in it (owners 1 and 2), and
     // what they needed; lending: a scratch whose call makes no buffers of its own to keep (keep false). mine: the buffers
@@ -899,14 +927,33 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
 
         // ---- the region copied to host memory in F order, in slabs along its last axis (each
         // put together on the GPU), then written as parallelWriteZarr writes it: for codecs the GPU does not compress,
-        // without nvCOMP, and for a write whose compressor's start finds no room before any of its parts is queued
+        // without nvCOMP, for a write whose compressor's start finds no room before any of its parts is queued, and for one
+        // whose smallest part has none (direct). Data without gaps needs no slab: direct, or where the GPU lacks the memory
+        // for one, it is copied as it lies, which takes no GPU memory
+        bool direct = false;
+        // (whether the host has room, beside what is held now, for the data and the two buffers of a chunk's size that
+        // parallelWriteZarr has for each thread, of no more threads than chunks. Asked by a write that lacks the GPU memory
+        // for its smallest part, or for a slab: without that room it keeps its error, rather than have the system end the
+        // process)
+        uint64_t hostBytes = ts;
+        for(uint64_t d = 0; d < nDims; d++) hostBytes *= writeShape[d];
+        auto hostHasRoom = [&](){
+            const uint64_t left = hostMemoryLeft();
+            const uint64_t threads = std::min<uint64_t>((uint64_t)std::max(1, cppzarrCallThreads()), std::max<uint64_t>(1, Zarr.get_numChunks()));
+            return hostBytes <= left && threads <= (left-hostBytes)/(2*celems*ts);
+        };
         auto hostWrite = [&]() -> uint8_t {
             uint64_t elems = 1;
             for(uint64_t d = 0; d < nDims; d++) elems *= writeShape[d];
             const uint64_t depth = nDims ? writeShape[nDims-1] : 1, plane = elems/depth;
             std::unique_ptr<uint8_t[]> host(new (std::nothrow) uint8_t[std::max<uint64_t>(elems*ts, 1)]);
-            if(!host) throw Fail("Not enough host memory to write "+Zarr.get_fileName()+" from the GPU ("+std::to_string(elems*ts >> 20)+
+            if(!host) throw Fail(std::string(direct ? CPPZARR_GPU_ERROR_PREFIX : "")+"Not enough host memory to write "+Zarr.get_fileName()+" from the GPU ("+std::to_string(elems*ts >> 20)+
                                  " MiB, through host memory: "+notOnGpu+")");
+            // (not for a write lent memory where its slabs lack it: its caller lends it more, or calls again with none; nor for
+            // a strict one, which fails there as before)
+            std::vector<uint64_t> hStrides;
+            const bool dense = isDense(writeShape, inStrides, hStrides);
+            direct = direct && dense;
             uint64_t per = std::max<uint64_t>(1, std::min<uint64_t>(depth, (uint64_t(256) << 20)/std::max<uint64_t>(plane*ts, 1)));
             WriteSlot &sl = *slots[0];
             // (its stream made as setup: see setupWithRoom)
@@ -930,7 +977,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             const uint64_t per0 = per;
             NvStartGuard guard;
             const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard};
-            for(;;){
+            while(!direct){
                 const size_t need[3] = {(size_t)tabBytes, (size_t)(per*plane*ts), 16};
                 CUdeviceptr* const ptr[3] = {&sl.din, &sl.unc, &sl.work};
                 size_t* const have[3] = {&sl.dinBytes, &sl.uncBytes, &sl.workBytes};
@@ -965,6 +1012,10 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                         per = (per+1)/2;
                         continue;
                     }
+                    if(dense && !scratch && !envOn("CPPZARR_GPU_STRICT") && hostHasRoom()){
+                        direct = true;
+                        break;
+                    }
                     // (also where the write waited at its first part and then turned to the CPU: RoomTurn's onCpuNow)
                     if(turn.mayWait(waited, 0) && (!freedIdle || cx->inFlight.load()-cx->waiting.load() > 1)){
                         waited = true;
@@ -989,8 +1040,16 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                     throw Fail(noMemoryText(a, cx, "write", e, freedIdle, true, false, lending, lent.room(), asked));
                 }
             }
+            if(direct){
+                // (once the caller's work on the data is done: the copy into pageable memory would wait for it with no limit.
+                // Nothing else is on the stream)
+                turn.lowerGate();
+                wait(callerDone);
+                ownWork = true;
+                ck(a, a->cuMemcpyDtoHAsync(host.get(), (CUdeviceptr)(uintptr_t)data, elems*ts, s), "cuMemcpyDtoHAsync");
+            }
             const CUdeviceptr din = v.p[0], unc = v.p[1], work = v.p[2];
-            for(uint64_t z0 = 0; z0 < depth; z0 += per){
+            for(uint64_t z0 = 0; z0 < depth && !direct; z0 += per){
                 const uint64_t k = std::min(per, depth-z0);
                 if(nDims) g[4*nd1] = (int64_t)k;
                 std::vector<int64_t> corg(nd1, 0);
@@ -1026,14 +1085,17 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             allDone = true;
             release();
             if(!lostWhy.empty()) throw Fail(lostWhy);
-            std::vector<uint64_t> fStrides(nDims);
-            uint64_t acc = 1;
-            for(uint64_t d = 0; d < nDims; d++){ fStrides[d] = acc; acc *= writeShape[d]; }
+            // (its GPU work is done: a call that waits for its turn has it now, not once the files are written)
+            turn.end();
+            if(!direct){
+                uint64_t acc = 1;
+                for(uint64_t d = 0; d < nDims; d++){ hStrides[d] = acc; acc *= writeShape[d]; }
+            }
             const double h1 = now();
-            const uint8_t r = parallelWriteZarr(Zarr, host.get(), startCoords, endCoords, writeShape, fStrides, bits, useUuid, crop, sparse);
+            const uint8_t r = parallelWriteZarr(Zarr, host.get(), startCoords, endCoords, writeShape, hStrides, bits, useUuid, crop, sparse);
             if(prof) fprintf(stderr, "cppzarr GPU write: %s through host memory (%s): copied in %.1f ms, written in %.1f ms%s\n",
                              Zarr.get_fileName().c_str(), notOnGpu.c_str(), h1, now()-h1,
-                             !scratch ? "" : v.from == 1 ? " | its slabs in lent memory" : v.from == 2 ? " | its slabs in buffers of its own" :
+                             direct ? " | with no GPU memory" : !scratch ? "" : v.from == 1 ? " | its slabs in lent memory" : v.from == 2 ? " | its slabs in buffers of its own" :
                              " | its slabs in its slot's buffers");
             return r;
         };
@@ -1300,7 +1362,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                 a->noteNoNvcomp(why);
                 // (what the write reports as needed is the host route's from here on, as where the ladder turns to the CPU)
                 lent.restart();
-                throw ToHost{why};
+                throw ToHost{why, false};
             };
             // (a compressor whose start failed in another call, while this one waited at the guard or after this
             // write chose the GPU's route: as for one that could not start before it. A relaxed load once the compressor
@@ -1747,8 +1809,10 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         // minPart of chunk bytes (8 MB, or a quarter of CPPZARR_GPU_WRITE_PART_MB when that is less) or one chunk (in
         // a crop write of a sharded array, one shard); the parts after it are
         // cut to the size that fit (partCap). A write whose smallest part still lacks the memory waits for the
-        // other calls under way to end (RoomTurn: their buffers are then freed for it), and fails with what it needs
-        // after that: once at a part, and again at a later one, as a read (RoomTurn's mayWait). The files are the same whatever the parts (nvCOMP compresses each chunk's streams on their own).
+        // other calls under way to end (RoomTurn: their buffers are then freed for it), once at a part, and again at a
+        // later one, as a read (RoomTurn's mayWait). After that the whole write goes through host memory (hostWrite; said once
+        // on stderr), or fails with what it needs: with CPPZARR_GPU_STRICT, and one given a GpuZarrScratch, whose caller can
+        // lend it more, or call again without one. The files are the same whatever the parts (nvCOMP compresses each chunk's streams on their own).
         const uint64_t minPart = std::min<uint64_t>(8000000, std::max<uint64_t>(1, maxBytes/4));
         size_t one = 0;                  // (tight: the slot every part uses)
         auto partBytesOf = [&](const Part &p){
@@ -1953,40 +2017,55 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                             // wanted on the GPU's: as a read's turn to the CPU, GpuZarrScratch's item 10)
                             lent.restart();
                             startShortCpu = true;
-                            throw ToHost{why};
+                            throw ToHost{why, false};
                         }
                     }
                     // (the start alone lacked room when first asked, and now its buffers do too, taken by another call between
                     // the two questions: the wait passed over above, still once a part)
                     if(skipped && !startShortOnly && waitTurn()) continue;
+                    // (its slots keep no GPU buffer either way: GPU memory is what lacks)
                     noMemory = true;
+                    if(!scratch && !strictW && hostHasRoom()){
+                        const auto mib = [](const uint64_t b){ return std::to_string((b+(1 << 20)-1) >> 20); };
+                        const std::string w = "GPU memory is too short for "+(e.setup || e.area || !need ? std::string("this write") :
+                                              "this write's smallest part ("+std::to_string(freeB >> 20)+" MiB free of the "+mib(need)+" MiB more that it needs)");
+                        noteShortWrite(w);
+                        throw ToHost{w, true};
+                    }
                     throw Fail(noMemoryText(a, cx, "write", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra, e.area), freedIdle,
                                             !e.setup && !e.area && !startOnly, false, lending, lent.room(), asked));
                 }
             }
         };
-        if(!parts.empty()){
-            try{ beginPart(0); }
-            catch(const ToHost &h){
-                // (nvCOMP's compressor cannot start for this write: through host memory, nothing of its parts queued)
-                onGpu = false;
-                notOnGpu = "nvCOMP is not available: "+h.why;
-                turn.onCpuNow(true);
-                droppedOwn = false;
-                // (growBegin's kernel may be: see kernelDone)
-                kernelDone(0);
-                return hostWrite();
+        try{
+            if(!parts.empty()){
+                beginPart(0);
+                stageB(parts[0]);
             }
-            stageB(parts[0]);
+            for(size_t k = 0; k < parts.size(); k++){
+                // (tight: the next part begins once this one's files are written)
+                if(!tight && k+1 < parts.size()) beginPart(k+1);
+                if(!parts[k].filed) stageC(parts[k]);
+                if(k+1 < parts.size()){
+                    if(!parts[k+1].begun) beginPart(k+1);
+                    stageB(parts[k+1]);
+                }
+            }
         }
-        for(size_t k = 0; k < parts.size(); k++){
-            // (tight: the next part begins once this one's files are written)
-            if(!tight && k+1 < parts.size()) beginPart(k+1);
-            if(!parts[k].filed) stageC(parts[k]);
-            if(k+1 < parts.size()){
-                if(!parts[k+1].begun) beginPart(k+1);
-                stageB(parts[k+1]);
-            }
+        catch(const ToHost &h){
+            // (nvCOMP's compressor cannot start for this write, with nothing of its parts queued; or its smallest part has no
+            // room, with the parts before it filed: all of it through host memory, their chunks written once more, the shards
+            // begun closed first)
+            onGpu = false;
+            notOnGpu = (h.smallest ? "" : "nvCOMP is not available: ")+h.why;
+            direct = h.smallest;
+            for(auto &kv : shardFiles) if(!kv.second.done) kv.second.abandon(useUuid);
+            shardFiles.clear();
+            turn.onCpuNow(true);
+            droppedOwn = false;
+            // (growBegin's kernel may be: see kernelDone)
+            kernelDone(0);
+            return hostWrite();
         }
         stats.parts = parts.size();
         for(const auto &kv : shardFiles) if(!kv.second.done) throw Fail("Write error: the shard "+kv.second.path+" was not finished");

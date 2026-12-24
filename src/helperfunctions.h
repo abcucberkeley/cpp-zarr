@@ -57,6 +57,12 @@ double processCpuShare();
 // least of its cgroup's and their parents': Slurm sets a job's on a parent), its
 // address-space limit (ulimit -v) and the machine's physical memory, of those it can find
 uint64_t processMemoryBudget();
+// How much of it is left now, beside what is held (read anew at each call): the least of that budget less the process's
+// resident memory, its address-space limit less its address space, the memory the machine has available, and each memory
+// limit of its cgroup and their parents less what is used there, whose page cache counts as free (but not /dev/shm's
+// files). A number that cannot be read is left out. CPPZARR_HOST_LEFT_MB, for tests: no more than that. (proc and cgroups,
+// for tests too: folders to read in place of /proc and of the cgroup's)
+uint64_t hostMemoryLeft(const std::string &proc = "/proc", const std::vector<std::string>* cgroups = nullptr);
 
 // The buffers for chunks over 1 MB that reads and writes keep between calls, so that later
 // calls need not map and fault in new ones, counted together: the bytes kept now, those of

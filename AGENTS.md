@@ -94,7 +94,7 @@ int main(){
 | `CPPZARR_MADVISE_HUGEPAGE`, `CPPZARR_OUTPUTS`, `CPPZARR_OUTPUT_MIN_MB`, `CPPZARR_OUTPUT_KEEP`; `CPPZARR_READ_AHEAD_MB`, `CPPZARR_READS`, `CPPZARR_READ_AHEAD_THREADS`, `CPPZARR_BATCH_READS_PER_THREAD` | huge pages, mapping and keeping of new read outputs; read-ahead on network storage (Linux; `README.md`) |
 | `CPPZARR_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
 | `CPPZARR_NVCOMP_LIBRARY`, `CPPZARR_NVCOMP` | the libnvcomp file to load (else the `gpu` extra's); `0`: never load nvCOMP |
-| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP, or where nvCOMP fails |
+| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP or GPU memory, or where nvCOMP fails |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its work, but not inside nvCOMP (default 30 + 1 per 50 MB; `0`: none, turn waits too; other waits keep the default) |
 | `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | GPU read parts: at least 32 MB, about 64; write parts 256; smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU file readers (cold: 128+); GPUDirect Storage (`src/gpureadzarr.h`) |
@@ -116,8 +116,8 @@ Others in `src/` and the tests are for measurements and tests only ("Test" sets 
 - End or join threads (Python: daemon ones too) that read or write GPU memory before the program ends: nvCOMP can crash then.
 - GPU calls run beside CUDA graph captures (`torch.cuda.graph`) and leave them valid; on the captured stream (the default
   one there) they raise `GpuError`: `README.md`.
-- Calls keep their GPU buffers for the next (1.1 GiB after a 1 GiB read). Short of memory, they wait their turn, use
-  smaller parts, then raise `GpuError`. `CPPZARR_GPU_LEND=1`: they borrow from PyTorch's or CuPy's allocator; set it
+- Calls keep their GPU buffers for the next (1.1 GiB after a 1 GiB read). Short of memory they wait their turn, use
+  smaller parts, then reads raise `GpuError`, writes use the CPU. `CPPZARR_GPU_LEND=1`: they borrow from PyTorch or CuPy; set it
   only where the program allocates no GPU memory while they run: its own requests can fail (`README.md`).
 
 ### Threads and memory
@@ -180,7 +180,7 @@ MEX files: `.github/scripts/build_mex.m` (MATLAB line under "Test") builds all s
 # other writers' arrays, CI's pins (Python 3.11+, network)
 python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"') && python tests/make_test_arrays.py
 export CPPZARR_REQUIRE_TEST_ARRAYS=1 # as CI: fail, not skip, without them
-ctest --test-dir build --output-on-failure # ~2 min on 4 cores; writes in build/
+ctest --test-dir build --output-on-failure # ~3.5 min on 4 cores; writes in build/
 PYTHONPATH=python python python/tests/test_python.py # ~2 min on 24 cores; ends "cppzarr Python round-trip tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
