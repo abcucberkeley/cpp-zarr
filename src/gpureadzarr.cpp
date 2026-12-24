@@ -500,7 +500,7 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
 }
 
 // Whether a zstd stream is one whole frame that decodes to `want` bytes, as far as its structure
-// tells. Checked: the magic number, the header (reserved bits, no dictionary, a window of at most 128 MiB, the content
+// tells. Checked: the magic number, the header (reserved bits, no dictionary, no checksum of the content, a window of at most 128 MiB, the content
 // size when it is there), every block's type and size and a compressed block's layout
 // (zstdBlockOk), and that the blocks end where the stream does. A stream that fails is decoded on the host.
 // work: what the stream holds is added to it, for nvCOMP's work memory; a stream that
@@ -512,6 +512,7 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzar
     if(fhd & 0x08) return false;                               // (reserved)
     const int fcsFlag = fhd >> 6, single = (fhd >> 5) & 1, checksum = (fhd >> 2) & 1, did = fhd & 3;
     if(did) return false;                                      // (a dictionary)
+    if(checksum) return false;                                 // (the content's: the host compares it, nvCOMP does not)
     uint64_t q = 5;
     uint64_t window = 0;
     if(!single){
@@ -556,7 +557,6 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzar
         if(made > want) return false;
         if(last) break;
     }
-    if(checksum) q += 4;
     if(q != n || upTo < want) return false;
     return cppzarr_zstdwork::addFrame(work, p, (size_t)n, want);
 }

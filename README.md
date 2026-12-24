@@ -366,7 +366,9 @@ CPU then reports as the damage it is. Damaged data can end a GPU read with a CUD
 use the GPU any more. Where data may be damaged, read it on the CPU, or set CPPZARR_NVCOMP=0 before the
 process's first GPU read or write. A GpuError's `work_may_still_run` is True when the call's GPU work may still
 use the memory, as above: then `out` must not be reused, even for a read on the CPU. Arrays with checksums (Zarr v3's
-crc32c codec) are checked on the CPU before anything goes to the GPU. For GPU reads, num_threads
+crc32c codec) are checked on the CPU before anything goes to the GPU. nvCOMP does not compare the checksums that some codecs keep
+themselves: chunks whose zstd frames carry one (Zarr v3's zstd codec with `checksum: true`) are decoded on the CPU, which compares
+it; those of the gzip and zlib codecs, and of blosc's zlib, are not compared on the GPU. For GPU reads, num_threads
 sets the threads that prepare the chunks; the files are read with at least 128 threads at once
 (CPPZARR_GPU_READS), since reading mostly waits on the storage. With CPPZARR_GPU_READS unset, on Linux, files that are
 already in memory are read by 7 threads for all of the process's GPU reads together, beside the threads that call

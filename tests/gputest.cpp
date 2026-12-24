@@ -34,6 +34,7 @@
 #define ZSTDWORK_NAMESPACE gputest_zstdwork
 #include "gpu/zstdwork.h"
 #include "bloscblocks.h"
+#include "checkedframes.h"
 #ifdef __linux__
     #include <dlfcn.h>
 #endif
@@ -603,6 +604,83 @@ static void blockChecks(const std::string &dir){
     printf("%d of %d chunks with their blocks in other places, or damaged, read as on the CPU (%zu streams by nvCOMP)\n", (total-before)-(failures-failedBefore), total-before, all);
 }
 
+// Zstd frames that end with a checksum of their content, in Zarr v2, v3 and a v3 shard: decoded on the CPU, which compares it; the same
+// without one by nvCOMP. One that does not match is the CPU's error
+typedef int (*Compress)(const void* const*, const size_t*, size_t, size_t, void*, size_t, void* const*, size_t*, NvcompOpts, int*, void*);
+static Compress compress = nullptr;
+static size_t compressed = 0;
+static int countCompressed(const void* const* in, const size_t* bytes, size_t largest, size_t n, void* temp, size_t tempBytes, void* const* out, size_t* got,
+                           NvcompOpts o, int* status, void* s){
+    compressed += n;
+    return compress(in, bytes, largest, n, temp, tempBytes, out, got, o, status, s);
+}
+
+static void checksumChecks(const std::string &dir){
+    const int before = total, failedBefore = failures;
+    const std::string path = dir+"/gpu_checked.zarr";
+    const std::vector<uint64_t> shape = checkedframes::shape();
+    const std::vector<uint16_t> want = checkedframes::values();
+    const size_t bytes = 2*want.size();
+    bloscblocks::Counter counter(A);
+    CUdeviceptr d = 0;
+    ck(A->cuMemAlloc(&d, bytes), "cuMemAlloc");
+    for(const int kind : {0, 1, 2}) for(const int how : {0, 1, 2}){
+        // (how 0: no checksum; 1: a checksum; 2: another one)
+        total++;
+        checkedframes::write(path, kind, how > 0, how == 2);
+        zarr Z(path);
+        Z.set_chunkInfo({0, 0, 0}, shape);
+        std::vector<uint16_t> cpu(want.size()), gpu(want.size());
+        const bool cpuReads = !parallelReadZarr(Z, cpu.data(), {0, 0, 0}, shape, shape, 16, true, false, false);
+        const size_t n0 = counter.n(), toGpu = !how && counter.there(Zstd) ? 2 : 0;
+        std::vector<GpuRegion> regions{{&Z, {0, 0, 0}, shape, (void*)(uintptr_t)d}};
+        std::string err;
+        const bool gpuReads = !gpuReadZarr(regions, false, nullptr, 2, err);
+        const size_t given = counter.n()-n0;
+        ck(A->cuMemcpyDtoHAsync(gpu.data(), d, bytes, nullptr), "cuMemcpyDtoHAsync");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+        const bool good = how < 2;
+        if(given == toGpu && cpuReads == good && gpuReads == good && (good ? cpu == want && gpu == want : err.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) != 0)) continue;
+        failures++;
+        printf("FAIL  plain zstd, %s%s: %zu of %zu streams to nvCOMP; the CPU %s, the GPU %s\n", kind == 0 ? "v2" : kind == 1 ? "v3" : "a v3 shard", how == 2 ? ", another checksum" : how ? ", a checksum" : "", given, toGpu,
+               !cpuReads ? "gives an error" : cpu == want ? "reads it right" : "reads other values", !gpuReads ? ("gives an error: "+err).c_str() : gpu == want ? "reads it right" : "reads other values");
+    }
+    // (and the frames that nvCOMP itself writes go to it when they are read: they carry none)
+    NvcompApi &nv = const_cast<Api*>(A)->nv;
+    if(nv.compressAsync[Zstd] && nv.decompressAsync[Zstd]) for(const bool blosc : {false, true}){
+        total++;
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        zarr Z(path, {32, 32, 32}, 0, 1, "zstd", blosc ? "blosc" : "zstd", 1, ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+        Z.write_zarray();
+        Z.set_chunkInfo({0, 0, 0}, shape);
+        ck(A->cuMemcpyHtoDAsync(d, want.data(), bytes, nullptr), "cuMemcpyHtoDAsync");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+        compress = nv.compressAsync[Zstd];
+        nv.compressAsync[Zstd] = countCompressed;
+        compressed = 0;
+        const bool wrote = !gpuWriteZarr(Z, (const void*)(uintptr_t)d, {0, 0, 0}, shape, shape, {1, shape[0], shape[0]*shape[1]}, 16, false, false, true, nullptr);
+        nv.compressAsync[Zstd] = compress;
+        ck(A->cuMemsetD8Async(d, 0, bytes, nullptr), "cuMemsetD8Async");
+        const size_t n0 = counter.n();
+        std::vector<uint16_t> gpu(want.size());
+        std::vector<GpuRegion> regions{{&Z, {0, 0, 0}, shape, (void*)(uintptr_t)d}};
+        std::string err;
+        const bool gpuReads = wrote && !gpuReadZarr(regions, false, nullptr, 2, err);
+        const size_t given = counter.n()-n0;
+        ck(A->cuMemcpyDtoHAsync(gpu.data(), d, bytes, nullptr), "cuMemcpyDtoHAsync");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+        printf("%s written on the GPU: %zu streams by nvCOMP, %zu of them read by it\n", blosc ? "blosc's zstd" : "plain zstd", compressed, given);
+        if(gpuReads && gpu == want && compressed && given == compressed) continue;
+        failures++;
+        printf("FAIL  %s written on the GPU: %s\n", blosc ? "blosc's zstd" : "plain zstd", !wrote ? Z.get_errString().c_str() : !gpuReads ? err.c_str() : gpu != want ? "other values" : "not every stream was read by nvCOMP");
+    }
+    A->cuMemFree(d);
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    printf("%d of %d reads of zstd frames with and without a checksum of their content as on the CPU\n", (total-before)-(failures-failedBefore), total-before);
+}
+
 // The memory nvCOMP's zstd decompressor works in. It asks for about 3.2 times the decoded bytes whatever the data, and for data
 // of high levels it can need more (many short matches: about 4 times; many small blocks: 6.4 times, the most seen in a writer's ordinary output): given less its kernel stops
 // with an error that ends the process's CUDA context (719), so without src/gpu/zstdwork.h's size these reads fail and all after
@@ -1040,6 +1118,7 @@ int main(int argc, char** argv){
     printf("%d of %d regions with missing chunks read the same on the GPU\n", (total-before)-(failures-failedBefore), total-before);
     headerChecks(dir);
     blockChecks(dir);
+    checksumChecks(dir);
     // chunks of 630,000 elements that the GPU gets as one block that is not shuffled (uncompressed, stored in blosc as they are,
     // whole gzip chunks, decoded on the host: blosclz) or as a few such blocks (blosc's zstd at level 9 without a shuffle: blocks of
     // 1 MiB; in Zarr v3, as v2 arrays are always written with byte shuffle): placed in pieces of 65,536 elements, the last one

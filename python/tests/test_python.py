@@ -2044,6 +2044,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_current_stream(tmp, libs)
         ok = ok and test_gpu_own_context(tmp, libs)
         ok = ok and test_gpu_work_memory(tmp, libs)
+        ok = ok and test_gpu_checksums(tmp, libs)
         ok = ok and test_gpu_torch_marks(tmp, libs)
         ok = ok and test_gpu_copy_after_stream(tmp, libs)
         ok = ok and test_gpu_copy_in_other_block(tmp, libs)
@@ -13824,6 +13825,100 @@ print('right')
         if r.stdout.strip().splitlines()[-1:] != ['right']:
             bad[lib] = (r.stdout + r.stderr)[-300:]
     print(f"GPU reads of zstd data that needs much work memory  {'OK' if not bad else f'FAIL {bad}'}")
+    return not bad
+
+
+def _checked_frame(b, spoiled):
+    """A zstd frame of raw blocks that holds the bytes b, with a checksum of its content (RFC 8878: the low 4 bytes of its XXH64);
+    spoiled: with another last byte of it"""
+    P1, P2, P3, P4 = 11400714785074694791, 14029467366897019727, 1609587929392839161, 9650029242287828579
+    M = (1 << 64) - 1
+
+    def rot(x, r):
+        return ((x << r) | (x >> (64 - r))) & M
+
+    def step(acc, w):
+        return rot((acc + w * P2) & M, 31) * P1 & M
+    n = len(b)
+    assert n >= 32 and n % 32 == 0
+    v = [(P1 + P2) & M, P2, 0, -P1 & M]
+    w = np.frombuffer(b, '<u8').tolist()
+    for i in range(0, len(w), 4):
+        v = [step(v[k], w[i + k]) for k in range(4)]
+    h = sum(rot(v[k], (1, 7, 12, 18)[k]) for k in range(4)) & M
+    for k in range(4):
+        h = ((h ^ step(0, v[k])) * P1 + P4) & M
+    h = (h + n) & M
+    h = (h ^ (h >> 33)) * P2 & M
+    h = (h ^ (h >> 29)) * P3 & M
+    h ^= h >> 32
+    f = (0xFD2FB528).to_bytes(4, 'little') + bytes([0xA4]) + n.to_bytes(4, 'little')
+    parts = [b[i:i + (1 << 17)] for i in range(0, n, 1 << 17)]
+    for i, c in enumerate(parts):
+        f += (len(c) << 3 | (i == len(parts) - 1)).to_bytes(3, 'little') + c
+    end = bytearray((h & 0xFFFFFFFF).to_bytes(4, 'little'))
+    end[3] ^= 0x5A if spoiled else 0
+    return f + bytes(end)
+
+
+def test_gpu_checksums(tmp, libs):
+    """Chunks whose zstd frames carry a checksum of their content, in Zarr v2, v3 and a v3 shard: read right by the CPU and the GPU, and
+    where one does not match, an error of the file, not of the GPU, from out= and gpu=True alike (nvCOMP does not compare it)"""
+    import cupy
+    n = 32
+    a = (np.add.outer(np.add.outer(np.arange(2 * n) * 7, np.arange(n) * 3), np.arange(n))).astype('<u2')
+    bad = []
+    for kind in ('v2', 'v3', 'v3 shard'):
+        for spoiled in (False, True):
+            f = os.path.join(tmp, f'gpu_checksums_{kind.replace(" ", "_")}{int(spoiled)}.zarr')
+            os.makedirs(f)
+            c = [_checked_frame(a[i * n:i * n + n].tobytes(), spoiled and i == 1) for i in (0, 1)]
+            if kind == 'v2':
+                meta = {'zarr_format': 2, 'shape': [2 * n, n, n], 'chunks': [n] * 3, 'dtype': '<u2', 'order': 'C', 'fill_value': 0,
+                        'filters': None, 'dimension_separator': '.', 'compressor': {'id': 'zstd', 'level': 1, 'checksum': True}}
+                files = {'0.0.0': c[0], '1.0.0': c[1]}
+            else:
+                little = {'name': 'bytes', 'configuration': {'endian': 'little'}}
+                codecs = [little, {'name': 'zstd', 'configuration': {'level': 1, 'checksum': True}}]
+                files = {'c.0.0.0': c[0], 'c.1.0.0': c[1]}
+                if kind == 'v3 shard':
+                    codecs = [{'name': 'sharding_indexed', 'configuration': {'chunk_shape': [n] * 3, 'codecs': codecs, 'index_location': 'end',
+                                                                             'index_codecs': [little]}}]
+                    files = {'c.0.0.0': c[0] + c[1] + np.array([0, len(c[0]), len(c[0]), len(c[1])], '<u8').tobytes()}
+                meta = {'zarr_format': 3, 'node_type': 'array', 'shape': [2 * n, n, n], 'data_type': 'uint16', 'fill_value': 0, 'attributes': {},
+                        'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '.'}}, 'codecs': codecs,
+                        'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [2 * n if kind == 'v3 shard' else n, n, n]}}}
+            with open(os.path.join(f, '.zarray' if kind == 'v2' else 'zarr.json'), 'w') as g:
+                json.dump(meta, g)
+            for name, b in files.items():
+                with open(os.path.join(f, name), 'wb') as g:
+                    g.write(b)
+            for name in ['the CPU', 'gpu=True', 'out=, cupy'] + ['out=, torch'] * ('torch' in libs):
+                try:
+                    if name == 'the CPU':
+                        r = cppzarr.read_zarr(f)
+                    elif name == 'gpu=True':
+                        r = cupy.asnumpy(cppzarr.read_zarr(f, gpu=True))
+                    elif name == 'out=, cupy':
+                        o = cupy.zeros(a.shape, 'u2')
+                        cppzarr.read_zarr(f, out=o)
+                        r = cupy.asnumpy(o)
+                    else:
+                        import torch
+                        if not hasattr(torch, 'uint16'):
+                            continue
+                        o = torch.zeros(a.shape, dtype=torch.uint16, device='cuda')
+                        cppzarr.read_zarr(f, out=o)
+                        r = o.cpu().numpy()
+                    r = 'right' if np.array_equal(r, a) else 'other values'
+                except cppzarr.GpuError as e:
+                    r = f'a GpuError: {e}'
+                except RuntimeError as e:
+                    # (the plain CPU read has one message for every failed read)
+                    r = 'the error' if 'could not be decompressed' in str(e) or name == 'the CPU' and 'Failed to read the zarr file' in str(e) else str(e)
+                if r != ('the error' if spoiled else 'right'):
+                    bad.append(f'{kind}{", another checksum" if spoiled else ""}, {name}: {r[:160]}')
+    print(f"GPU reads of zstd frames with a checksum of their content  {'OK' if not bad else f'FAIL {bad}'}")
     return not bad
 
 

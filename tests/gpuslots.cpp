@@ -187,6 +187,9 @@
 #include <unistd.h>
 #endif
 #include "bloscblocks.h"
+#ifdef __linux__
+#include "checkedframes.h"
+#endif
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
 #define ZSTDWORK_NAMESPACE gpuslots_zstdwork
@@ -350,6 +353,7 @@ std::string thrown(const Api* a, const CUcontext c, Ctx** got = nullptr){
 //      kernel has ended
 //   W11 blosc chunks with their blocks in another order in the file, or with a shorter last one: which go to nvCOMP
 //   W13 no stream of 0 bytes goes to nvCOMP, whatever the codec
+//   W14 zstd frames with a checksum of their content are the CPU's, which compares it
 //   W8 nvCOMP is given the work memory a read's zstd chunks need by their headers, where that is more than its size call says
 //      (8-bit RGB of 1,024 colors with clevel 9): in one part and in several, with new buffers, kept ones, the call's own and
 //      a lent block of the bytes needed; and a chunk that would need more than 16 times its bytes and 64 KiB never reaches it
@@ -922,6 +926,27 @@ int wholeCalls(const std::string &driver, const std::string &dir){
             long all = 0;
             const long empty = sd.empty(&all);
             check(bad.empty() && !empty && all > 0, "W13 no stream of 0 bytes among the "+std::to_string(all)+" for nvCOMP"+(empty ? ": NO, "+std::to_string(empty) : "")+(bad.empty() ? "" : ": NO,"+bad));
+        }
+        {
+            const std::string to = dir+"/slots_checked.zarr";
+            std::string bad;
+            for(const int kind : {0, 1, 2}) for(const int how : {0, 1, 2}){
+                // (how 0: no checksum; 1: a checksum; 2: another one)
+                checkedframes::write(to, kind, how > 0, how == 2);
+                bloscblocks::Counter counter(a);
+                const size_t n0 = counter.n();
+                zarr y(to);
+                std::vector<GpuRegion> g(1);
+                g[0].array = &y;
+                g[0].out = (void*)(uintptr_t)out;
+                std::string err;
+                const bool failed = gpuReadZarr(g, false, nullptr, 1, err) != 0;
+                const size_t got = counter.n()-n0, want2 = how ? 0 : 2;
+                if(got != want2 || failed != (how == 2) || (failed && err.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) == 0))
+                    bad += std::string(" ")+(kind == 0 ? "v2" : kind == 1 ? "v3" : "a v3 shard")+(how == 2 ? ", another checksum" : how ? ", a checksum" : "")+": "+std::to_string(got)+" of "+std::to_string(want2)+" streams for nvCOMP, "+(failed ? err : "no error")+";";
+            }
+            std::filesystem::remove_all(to);
+            check(bad.empty(), "W14 zstd frames with a checksum of their content are decoded on the CPU, and one that does not match is its error"+(bad.empty() ? "" : ": NO,"+bad));
         }
         a->cuMemFree(out);
         setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
