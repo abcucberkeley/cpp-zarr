@@ -548,6 +548,28 @@ inline bool bloscUnset(const uint8_t* src, const int64_t len){
     return bloscExtended(src, len) && len >= BLOSC_EXTENDED_HEADER_LENGTH &&
            ((src[BLOSC2_CHUNK_BLOSC2_FLAGS] >> 4) & BLOSC2_SPECIAL_MASK) == BLOSC2_SPECIAL_UNINIT;
 }
+// A chunk that blosc2 must not be given: an error as those it reports. First, one whose header does not fit its len
+// stored bytes in a way that blosc2 (2.23.1) does not look for, so that it would read outside them: a decoded size
+// below zero (the number of blocks is then below zero too, and the size of a dictionary, after 4 bytes for each
+// block, is read from before the chunk); more stored bytes than there are, in a chunk marked as left on disk (its one
+// repeated value is read from after the chunk's end); and a table of blocks, 4 bytes each, longer than the chunk
+// (blosc2 counts its bytes in 32 bits, too few from 2^29 blocks on). No writer makes such a chunk: a sound one holds
+// the bytes and the table that its header says. Second, one of a codec other than blosc's own five. blosc2 has some
+// more, which it knows once a read without contexts has set it up: one copies from places that the chunk gives,
+// without a check, others are loaded from other packages by running Python, which a file must not bring about, and
+// the rest need more than a chunk. (With contexts alone, such chunks always were an error.)
+inline bool bloscMisfit(const uint8_t* src, const int64_t len){
+    int32_t nbytes = 0, cbytes = 0, blocksize = 0;
+    if(len < BLOSC_MIN_HEADER_LENGTH || blosc2_cbuffer_sizes(src, &nbytes, &cbytes, &blocksize) < 0) return false;
+    if(nbytes < 0 || cbytes > len) return true;
+    // (chunks without a table: stored as they are, and special ones)
+    const bool extended = bloscExtended(src, len);
+    if((src[BLOSC2_CHUNK_FLAGS] & BLOSC_MEMCPYED) || (extended && (len < BLOSC_EXTENDED_HEADER_LENGTH ||
+       ((src[BLOSC2_CHUNK_BLOSC2_FLAGS] >> 4) & BLOSC2_SPECIAL_MASK) != 0))) return false;
+    if((src[BLOSC2_CHUNK_FLAGS] >> 5) == BLOSC_UDCODEC_FORMAT) return true;
+    const int64_t nBlocks = ((int64_t)nbytes+blocksize-1)/blocksize;
+    return (extended ? BLOSC_EXTENDED_HEADER_LENGTH : BLOSC_MIN_HEADER_LENGTH)+4*nBlocks > len;
+}
 const char* const bloscUnsetWhy = "holds no values (a blosc2 chunk marked as not initialized)";
 
 // A reader thread's buffers and decoders, kept in a pool between calls (see
@@ -2057,7 +2079,9 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                      Zarr.get_fileName()+"/"+subfolderName+"/"+name+"\n");
                 return false;
             }
-            bool done = false;
+            // (a chunk that blosc2 must not be given)
+            bool done = bloscMisfit(src, len);
+            decodedOk = !done;
             // (see bloscExtended; with one thread, without contexts too: the chunks are read in parallel already)
             std::unique_ptr<blosc2_context, void (*)(blosc2_context*)> own(nullptr, blosc2_free_ctx);
             const bool delta = bloscDelta(src, len);
@@ -2066,7 +2090,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 if(!own) throw std::bad_alloc();
                 dctx = own.get();
             }
-            if(useCtx && !delta && (from > 0 || to < sB) && len >= BLOSC_MIN_HEADER_LENGTH){
+            if(!done && useCtx && !delta && (from > 0 || to < sB) && len >= BLOSC_MIN_HEADER_LENGTH){
                 int32_t nbytes = 0, blocksize = 0;
                 if(blosc2_cbuffer_sizes(src, &nbytes, nullptr, &blocksize) >= 0 && (uint64_t)nbytes == sB && blocksize > 0){
                     const uint64_t bs = (uint64_t)blocksize, nBlocks = (sB+bs-1)/bs;
@@ -3555,7 +3579,8 @@ uint8_t decodeChunk(const std::string &compressor, const bool chunkChecksum,
             return 1;
         }
         blosc2_context* dctx = blosc2_create_dctx(BLOSC2_DPARAMS_DEFAULTS);
-        const int n = blosc2_decompress_ctx(dctx, in, (int32_t)srcLen, dst, (int32_t)dstLen);
+        const int n = bloscMisfit(in, (int64_t)srcLen) ? BLOSC2_ERROR_INVALID_HEADER :
+                      blosc2_decompress_ctx(dctx, in, (int32_t)srcLen, dst, (int32_t)dstLen);
         blosc2_free_ctx(dctx);
         if(n != (int)dstLen){
             why = n < 0 ? "could not be decompressed (blosc error "+std::to_string(n)+")" :

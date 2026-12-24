@@ -4222,6 +4222,65 @@ int main(int argc, char** argv){
             return ok;
         });
 
+        check("a blosc chunk whose header does not fit its bytes (a decoded size below zero and a dictionary; a repeated value past its end), or whose codec is not one of the library's, is an error, and the chunks read after it read right", [&](){
+            // (with blosc2's own header. The first kind is refused from the header alone: the place its dictionary's size
+            // would be read at, 4 bytes for each of its blocks, lies up to 1 GB before the chunk. The second is marked
+            // as left on disk, which keeps blosc2 from comparing its size with the bytes there are. The third is sound, in
+            // a codec that blosc2 has beside blosc's five and that trusts what the chunk says: blocks of rows of 128 bytes
+            // in cells of 4 x 4, each cell one repeated value)
+            struct Fault { std::string what; int32_t nbytes, blocksize; uint8_t codec; };
+            std::vector<Fault> faults;
+            for (int32_t mb : {1, 16, 256, 1024}) faults.push_back({"a dictionary " + std::to_string(mb) + " MB before the chunk", -(mb << 18)*4, 4, 0});
+            faults.push_back({"a repeated value past the end", 0, 0, 0});
+            faults.push_back({"another codec", 0, 0, 6});
+            faults.push_back({"snappy, which is not built in", 0, 0, 2});
+            bool ok = true;
+            for (const Bad& c : goodArrs) for (const Fault& f : faults){
+                Arr a = makeArr(c.name, c.fmt, c.shape, c.chunks, c.inner, c.order, c.comp);
+                Bytes d;
+                chunkBytes(c, a, d, false);
+                const uint32_t bs = d.size() > (1 << 20) ? 32768 : 16384;
+                Bytes chunk = blosc2Chunk(d, bs, 2, f.nbytes || f.codec ? 0 : 3, false, false, 0);
+                if (f.nbytes){
+                    std::memcpy(chunk.data() + 4, &f.nbytes, 4);
+                    std::memcpy(chunk.data() + 8, &f.blocksize, 4);
+                    chunk[31] |= 0x1;
+                }
+                else if (f.codec){
+                    const uint32_t n = (uint32_t)(d.size()/bs), dims[2] = {bs/128, 128}, len = 9 + 2*(bs/16);
+                    chunk.resize(32 + 4*n);
+                    chunk[2] = (uint8_t)(0x5 | 0x10 | (f.codec << 5));
+                    chunk[22] = 32;
+                    chunk[23] = 4;
+                    for (uint32_t b = 0; b < n; b++){
+                        const uint32_t at = (uint32_t)chunk.size();
+                        std::memcpy(chunk.data() + 32 + 4*b, &at, 4);
+                        chunk.insert(chunk.end(), (const uint8_t*)&len, (const uint8_t*)&len + 4);
+                        chunk.push_back(2);
+                        chunk.insert(chunk.end(), (const uint8_t*)dims, (const uint8_t*)dims + 8);
+                        for (uint32_t i = 0; i < bs/16; i++){ chunk.push_back(0x40); chunk.push_back(7); }
+                    }
+                    const uint32_t size = (uint32_t)chunk.size();
+                    std::memcpy(chunk.data() + 12, &size, 4);
+                }
+                else {
+                    chunk[31] |= 0x8;
+                    chunk.resize(32);
+                }
+                toFile(firstFile(c, a), fileWith(c, bytesOf(firstFile(c, a)), chunk));
+                ok = readsAre(c, a, true, f.what) && ok;
+                ok = goodsRead(std::string(c.name) + ", " + f.what) && ok;
+                // (a write into part of it reads it first)
+                zarr Z(a.path);
+                Z.set_chunkInfo({0, 1, 1}, {1, 3, 4});
+                std::vector<uint16_t> B(6, 9);
+                if (parallelWriteZarr(Z, B.data(), {0, 1, 1}, {1, 3, 4}, {1, 2, 3}, 16, true, true, false)) continue;
+                std::fprintf(stderr, "    %s, %s: a region write into the chunk gave no error\n", c.name, f.what.c_str());
+                ok = false;
+            }
+            return ok;
+        });
+
         check("sparse reads leave out chunks that are all zeros in the region, also when decoded in pieces, 1, 8 and 16 threads", [&](){
             // Chunks (x, y, z) with x+y even hold zeros; a sparse read leaves their part of the
             // output as it was (marked here), and copies the rest
