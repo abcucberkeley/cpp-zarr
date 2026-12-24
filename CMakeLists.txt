@@ -700,9 +700,9 @@ if(UNIX AND NOT APPLE)
     endif()
     target_link_options(cppZarr_shared PRIVATE -Wl,-Bsymbolic)
     # Once loaded, the library stays loaded until the process ends (dlclose, and with it MATLAB's clear mex, unloads the
-    # modules that use it only), as on Windows (see helperfunctions.cpp): unloading it would unload its OpenMP runtime too,
-    # whose threads outlive a parallel region. (Until 1.9 it stayed loaded by the unique symbols of its inline functions'
-    # statics, which nothing said. tests/atend.cpp and .github/scripts/check_exports.sh look for this.)
+    # modules that use it only), as on macOS and Windows (see helperfunctions.cpp): unloading it would unload its OpenMP
+    # runtime too, whose threads outlive a parallel region. (Until 1.9 it stayed loaded by the unique symbols of its inline
+    # functions' statics, which nothing said. tests/atend.cpp and .github/scripts/check_exports.sh look for this.)
     target_link_options(cppZarr_shared PRIVATE "LINKER:-z,nodelete")
 else()
     target_link_libraries(cppZarr_shared PRIVATE -static-libgcc)

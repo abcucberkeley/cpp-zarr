@@ -5,7 +5,8 @@
 // - a call made after the library's own end (from an exit handler registered before it was loaded), in the process and in a
 //   child forked there, still works: its pools are empty, not gone;
 // - a module linked to it loaded, used and unloaded 100 times leaves no more threads or memory than 10 times, and fork()
-//   works after each; on Linux the library itself stays loaded (CMakeLists.txt says why).
+//   works after each; the library itself stays loaded (CMakeLists.txt says why for Linux, helperfunctions.cpp
+//   for macOS).
 // Reads use the library's file threads (IoPool) only on network storage: only a folder there tries their end.
 // This program is not linked to the library: tests/atenduse.cpp, a module that is, as a MEX file is, makes the calls.
 // usage: atEndTest <folder> <the module atEndUse> [<processes of each kind>]
@@ -23,6 +24,9 @@
 #include <vector>
 #ifdef __GLIBC__
 #include <malloc.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
 #endif
 
 // (what: "read" or "write"; an array at path; threads; clear: the kept buffers freed after it; 0 if all went well)
@@ -126,7 +130,7 @@ static bool endsWell(const std::vector<std::string> &args, std::string &how){
     return false;
 }
 
-// The process's threads, and whether a file named name is mapped (Linux; else 0, true)
+// The process's threads (Linux; else 0), and whether a file whose name (Linux: whose path) holds name is loaded
 static int threadsNow(){
     std::ifstream f("/proc/self/status");
     std::string l;
@@ -134,10 +138,18 @@ static int threadsNow(){
     return 0;
 }
 static bool isMapped(const char* name){
+#ifdef __APPLE__
+    for(uint32_t i = 0; i < _dyld_image_count(); i++){
+        const char* path = _dyld_get_image_name(i);
+        const char* slash = path ? std::strrchr(path, '/') : nullptr;
+        if(path && std::strstr(slash ? slash+1 : path, name)) return true;
+    }
+#else
     std::ifstream f("/proc/self/maps");
     if(!f) return true;
     std::string l;
     while(std::getline(f, l)) if(l.find(name) != std::string::npos) return true;
+#endif
     return false;
 }
 static int64_t heapInUse(){
@@ -181,12 +193,16 @@ int main(int argc, char** argv){
         const Use use = load(h);
         if(!use || use("write", (dir+"/atend.zarr").c_str(), 4, 0) || use("read", (dir+"/atend.zarr").c_str(), 4, 0)) return 1;
         dlclose(h);
+        // (said at once: if it was unloaded and its fork handlers were left, the fork crashes)
+        if(stays && !isMapped("libcppZarr")){
+            stays = false;
+            std::fprintf(stderr, "the library was unloaded\n");
+        }
         // (a fork's handlers run)
         const pid_t child = fork();
         if(!child) _exit(0);
         int st = 0;
         if(waitpid(child, &st, 0) != child || st) ok = false;
-        stays = stays && isMapped("libcppZarr");
         (i == 10 ? first : last) = heapInUse();
         (i == 10 ? threadsFirst : threadsLast) = threadsNow();
     }

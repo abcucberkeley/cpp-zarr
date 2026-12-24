@@ -15,9 +15,9 @@
 // a call crashed the process ("free(): invalid pointer", a segmentation fault) after its work was done. So what a call can
 // touch is never destroyed: it is made in a Room, which has no destructor, and an AtEnd beside it calls its atEnd(), which
 // frees the memory that no call uses and leaves the object empty and good for use: a call that goes on, or a child forked
-// then, finds an empty pool, not one that is gone. Where the library is unloaded before the process ends (not on Linux or
-// Windows, where it stays loaded), no call is in it, as its code goes too: so nothing is given back after atEnd, and it
-// leaves nothing behind. An atEnd waits for no call.
+// then, finds an empty pool, not one that is gone. Were the library unloaded before the process ends (it stays loaded on
+// Linux, macOS and Windows: CMakeLists.txt, helperfunctions.cpp), no call would be in it, as its code goes too: so nothing
+// is given back after atEnd, and it leaves nothing behind. An atEnd waits for no call.
 // (Hidden, as each library has its own.)
 //     Room<T> room;  T &x = *new (room.bytes) T();  const AtEnd<T> xEnd(x);
 #ifndef _WIN32

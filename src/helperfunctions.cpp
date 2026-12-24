@@ -1228,6 +1228,25 @@ struct KeepLoaded {
 }
 #endif
 
+#ifdef __APPLE__
+#include <dlfcn.h>
+
+// The library stays loaded until the process ends here too: macOS keeps the handlers a library gave pthread_atfork (see
+// ForkSafety in parallelwork.h, and others) after the library is unloaded, where glibc drops them, so that the next fork()
+// of a program that had unloaded it called code no longer there (a segmentation fault). dlopen counts one more use of the
+// library, which is never given back (no dlclose here), and so it is never unloaded; RTLD_NOLOAD: the one that is being
+// loaded, never a second copy. (tests/atend.cpp looks for this)
+namespace {
+struct KeepLoaded {
+    KeepLoaded(){
+        // (the file that holds this object: the library, whatever its name)
+        Dl_info self;
+        if(dladdr(this, &self) && self.dli_fname) dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    }
+} keepLoaded;
+}
+#endif
+
 bool renameReplace(const std::string &src, const std::string &dst){
 #ifdef _WIN32
     // rename() on Windows fails when dst exists, which silently kept the old
