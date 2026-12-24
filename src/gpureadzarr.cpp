@@ -244,8 +244,9 @@ void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size
     }
     const uint64_t extra = growBegin(a, cx, g);
     const size_t have[4] = {slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes};
-    const uint64_t least = checkGpuMemory(a, need, have, 4, tight, extra, &cx);
-    growModule(a, cx, g, least, extra);
+    uint64_t spare = 0;
+    const uint64_t least = checkGpuMemory(a, need, have, 4, tight, extra, &cx, &spare);
+    growModule(a, cx, g, least, extra, spare);
     growComp(a, cf, slot, total, keep, cx.copyStream, dev, tight, &cx);
     growDeviceLater(a, slot.dec, slot.decBytes, dec, dev, tight, &cx);
     growDeviceLater(a, slot.work, slot.workBytes, work, dev, tight, &cx);

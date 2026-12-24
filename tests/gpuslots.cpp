@@ -133,6 +133,9 @@
 //   L14 two waits for the lock share one limit
 //   L15 a device with nothing free, the buffers there: a codec's start is short of its reserve, not tried
 //   L16 the words of the error for the kernels' own memory, of a call alone and of one lent memory
+//   L17 1 GiB free beyond the buffers and the start's whole reserve: the module is not loaded, nothing is marked and the
+//      reserve stays whole; a page less: loaded, before the allocations. The same where no buffer grows, and for lz4 where
+//      modules load eagerly. Not loaded with room, the start not made, then little free: loaded
 //   L8 the start's reserve is asked under the lock: another call starts the codec while this one waits for the lock, and
 //      this one, with less free than the start needs, has its buffers; not started meanwhile, it is short; the lock not had
 //      in time: StartBusy with a start needed, and without one the buffers are made
@@ -3100,6 +3103,42 @@ int main(int argc, char** argv){
             check(g.memory && g.extra == 16*mb && g.log == "launch, free", "L15 nothing free on the device, the buffers there and lz4's decompressor to start: "+
                   std::string(g.memory ? "short of " : "NOT short, ")+std::to_string(g.extra >> 20)+" MiB: "+g.log);
             check(words, "L16 the error for the kernels' own memory: "+alone+" | lent: "+lentT);
+        }
+        // L17
+        {
+            std::string got;
+            bool ok = true;
+            const std::string load = "free, load, free";
+            for(const int kind : {0, 1, 2}){     // (buffers that grow; none; lz4, eager loading)
+                const bool grows = kind != 1;
+                const size_t start = (kind == 2 ? 80 : 56)*mb, buffers = grows ? 12*mb : 0;
+                for(const size_t less : {(size_t)0, (size_t)4096}){
+                    Ctx c;
+                    c.sms = 80;
+                    c.eager = kind == 2;
+                    const bool* const dec = kind == 2 ? lz4Only : zstdOnly;
+                    fresh(0, true);
+                    m.freeB = buffers+start+1024*mb-less;
+                    Plan p(dec);
+                    const Got g = reserve(c, p, grows);
+                    const bool loaded = less > 0;
+                    const std::string want = std::string("launch, free")+(loaded ? ", "+load : "")+(grows ? ", alloc 4, alloc 8" : "");
+                    const bool one = !g.memory && g.holds && g.log == want && c.startMod == (loaded ? StartModLoaded : StartModNotYet) &&
+                                     (c.startModule != nullptr) == loaded && nvStartExtra(c, dec, -1) == start-(loaded ? 40*mb : 0);
+                    if(!one) got += " (kind "+std::to_string(kind)+", "+std::to_string(less)+" less: "+g.log+"; startMod "+std::to_string(c.startMod.load())+
+                                    ", reserve "+std::to_string(nvStartExtra(c, dec, -1) >> 20)+")";
+                    ok = ok && one;
+                    if(kind || loaded) continue;
+                    p.g.release();
+                    m.log.clear();
+                    m.freeB = 100*mb;
+                    const Got g2 = reserve(c, p, true);
+                    const bool two = !g2.memory && g2.log == "launch, free, "+load+", alloc 4, alloc 8" && c.startMod == StartModLoaded;
+                    if(!two) got += " (then little free: "+g2.log+")";
+                    ok = ok && two;
+                }
+            }
+            check(ok, "L17 the module not loaded with 1 GiB free beyond the buffers and the start's reserve, loaded with a page less"+got);
         }
         // L8
         {

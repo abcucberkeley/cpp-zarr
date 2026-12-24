@@ -228,7 +228,8 @@ struct Ctx {
     std::atomic<int64_t> nvShortUntil{0};
     // A module of the library's own (start_ptx.h) loaded before zstd's decompressor starts here (before any part of nvCOMP
     // does where eager): it enlarges the kernels' memory by what that start would, so that the start then takes nothing,
-    // and one refused for want of memory can be tried again, as nvCOMP's own start cannot (growForStart). Kept for the
+    // and one refused for want of memory can be tried again, as nvCOMP's own start cannot (growForStart). Loaded only with
+    // less than 1 GiB free beyond all that the call and the start need (startSlack, at growModule). Kept for the
     // context's life: unloaded, that memory shrinks again. startMod: StartModNotYet, or how the load went. Changed under
     // growM.
     CUmodule startModule = nullptr;
@@ -786,10 +787,12 @@ static inline void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, c
 // (NoGpuMemory's extra); with extra the driver is asked also when no buffer must grow. c: the call's context; marked
 // "cannot tell", each buffer counted at the size it grows to there (grownBytesIn: at least twice the one it outgrows,
 // which it keeps until the new one is made), so that the check, the allocation and the error's figure agree. Returns the
-// bytes the buffers need at the least.
+// bytes the buffers need at the least. spare (when given): what is free beyond the buffers and extra (0: nothing asked, or
+// the driver does not say).
 static inline uint64_t checkGpuMemory(const Api* a, const size_t* need, const size_t* have, const size_t n, const bool exact,
-                                  const uint64_t extra = 0, const Ctx* c = nullptr){
+                                  const uint64_t extra = 0, const Ctx* c = nullptr, uint64_t* spare = nullptr){
     uint64_t more = 0, least = 0;
+    if(spare) *spare = 0;
     for(size_t i = 0; i < n; i++){
         if(need[i] <= have[i]) continue;
         more += grownBytesIn(need[i], have[i], exact, c);
@@ -799,6 +802,7 @@ static inline uint64_t checkGpuMemory(const Api* a, const size_t* need, const si
     const uint64_t freeB = freeGpuMemory(a);
     // (with the bytes it needs at the least)
     if(freeB && more+extra > freeB) throw NoGpuMemory(least+extra, freeB, false, false, extra);
+    if(spare && freeB) *spare = freeB-more-extra;
     return least;
 }
 static inline void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, const size_t keep,
@@ -1111,11 +1115,13 @@ static inline bool nvShortNow(const Ctx &c){
 }
 static inline void nvShortFor(Ctx &c, const double seconds){ c.nvShortUntil.store(nvClockNow()+(int64_t)(seconds*1e9)); }
 // For a part whose buffers need no reservation (lent memory, or its slot's buffers hold it), and again where its
-// nvCOMP work is queued: NoGpuMemory(extra, free, ..., extra) when the device has less than extra free
-static inline void nvStartRoom(const Api* a, const uint64_t extra){
-    if(!extra) return;
+// nvCOMP work is queued: NoGpuMemory(extra, free, ..., extra) when the device has less than extra free. Returns what is
+// free beyond it (0: nothing asked, or the driver does not say)
+static inline uint64_t nvStartRoom(const Api* a, const uint64_t extra){
+    if(!extra) return 0;
     const uint64_t freeB = freeGpuMemory(a);
     if(freeB && freeB < extra) throw NoGpuMemory(extra, freeB, false, false, extra);
+    return freeB ? freeB-extra : 0;
 }
 // ---------------------------------------------------------------- growing: one call at a time in a context
 namespace {
@@ -1271,9 +1277,13 @@ static inline uint64_t growBegin(const Api* a, Ctx &c, const GrowPlan &g){
 }
 // Between the check of the free memory (extra, the start's reserve, among it) and the allocations it was made for (need
 // bytes at the least): the library's module loaded (growForStart), where a start is to come that it serves and it was not
-// tried here yet. Refused for want of memory: NoGpuMemory(need+extra, free, ..., extra)
-static inline void growModule(const Api* a, Ctx &c, const GrowPlan &g, const uint64_t need, const uint64_t extra){
-    if(!extra || c.startMod.load() != StartModNotYet) return;
+// tried here yet. Refused for want of memory: NoGpuMemory(need+extra, free, ..., extra). spare: what that check found free
+// beyond both. With startSlack of it nothing is loaded, and startMod stays StartModNotYet (the reserve stays whole, and a
+// later start asks anew): the load waits for the GPU work under way in the context, as each of nvCOMP's own does. The start
+// is then as in 1.9.0, and fails for the process's life if other code takes all of that while nvCOMP waits.
+static const uint64_t startSlack = uint64_t(1) << 30;
+static inline void growModule(const Api* a, Ctx &c, const GrowPlan &g, const uint64_t need, const uint64_t extra, const uint64_t spare){
+    if(!extra || spare >= startSlack || c.startMod.load() != StartModNotYet) return;
     if((c.eager || (g.dec && g.dec[Zstd] && c.nvDec[Zstd].load() == NvNotUsed)) && !growForStart(a, c, g.s))
         throw NoGpuMemory(need+extra, freeGpuMemory(a), false, false, extra);
 }
@@ -1283,8 +1293,8 @@ static inline void growModule(const Api* a, Ctx &c, const GrowPlan &g, const uin
 static inline void startReady(const Api* a, Ctx &c, const GrowPlan &g){
     if(!nvStartExtra(c, g.dec, g.comp)) return;
     const uint64_t extra = growBegin(a, c, g);
-    nvStartRoom(a, extra);
-    growModule(a, c, g, 0, extra);
+    const uint64_t spare = nvStartRoom(a, extra);
+    growModule(a, c, g, 0, extra, spare);
 }
 // After a start that failed for good (NvStartFailed): the kernels' memory, which the driver dropped for it, taken back at once
 // under the lock, before other code takes that room (without room for it, each later launch asks again), and the lock let go
@@ -1330,8 +1340,9 @@ static inline void reserveDevice(const Api* a, Ctx &c, CUdeviceptr* const* p, si
     const uint64_t extra = growBegin(a, c, g);
     size_t has[16] = {};
     for(size_t i = 0; i < n && i < 16; i++) has[i] = *have[i];
-    const uint64_t least = checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra, &c);
-    growModule(a, c, g, least, extra);
+    uint64_t spare = 0;
+    const uint64_t least = checkGpuMemory(a, need, has, std::min<size_t>(n, 16), tight, extra, &c, &spare);
+    growModule(a, c, g, least, extra, spare);
     for(size_t i = 0; i < n; i++) if(need[i]) growDeviceLater(a, *p[i], *have[i], need[i], dev, tight, &c);
 }
 

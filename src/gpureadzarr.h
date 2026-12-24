@@ -36,8 +36,8 @@
 // MiB on an A100, 90 on a B200; more where the driver loads modules eagerly; in a context that is not the GPU's primary
 // one the start can take more than that, and fail: see README.md), one call at a time in a context growing its
 // GPU buffers or starting nvCOMP (the others wait, within the call's limit for its waits; a call whose wait ends with
-// nvCOMP still to start does that codec's work on the host), zstd's decompressor after a small module of the library's own
-// took its share of that memory (a load that can be tried again, as nvCOMP's start cannot); a call whose buffers fit, once it has
+// nvCOMP still to start does that codec's work on the host), zstd's decompressor, with less than 1 GiB free beyond all that,
+// after a small module of the library's own took its share of that memory (a load that can be tried again, as nvCOMP's start cannot); a call whose buffers fit, once it has
 // freed the library's idle buffers, and the start beside them does not (a call given lent memory is asked first to have
 // its caller's allocator give its cache back: GpuZarrScratch's item 9), does those chunks' work on the CPU (said once on
 // stderr, as without nvCOMP; a write: all of it, through host memory), and nvCOMP starts at a later call that finds the

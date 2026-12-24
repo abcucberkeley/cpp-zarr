@@ -590,9 +590,12 @@ start that finds less fails there: that codec's work in that context then stays 
 library takes the memory just found free; the others wait for it, within the one time limit of all a call's waits
 (CPPZARR_GPU_TIMEOUT; its default where that is 0). A call whose wait for that ends with nvCOMP still to start does the
 codec's work on the CPU ("another GPU call's first use of nvCOMP on this GPU was still under way after ..."), and the
-next call tries again. Before zstd's decompressor starts, the library loads a small module of its own that makes the
-driver take the multiprocessors' share then: other code that takes the free memory after that no longer makes the start
-fail, and where the load finds no room it is simply tried again, which nvCOMP's own start does not allow. A call that
+next call tries again. Before zstd's decompressor starts with less than 1 GiB free beyond all that, the library loads a
+small module of its own that makes the driver take the multiprocessors' share then (that load waits for the GPU work
+under way too, so such a first read beside other GPU work takes longer): other code that takes the free memory after
+that no longer makes the start fail, and where the load finds no room it is simply tried again, which nvCOMP's own start
+does not allow. With more free it loads nothing: the start is then as in 1.9.0, and fails for the process's life if other
+code takes all of that memory while nvCOMP waits. A call that
 finds less frees the library's own kept buffers, and if its buffers then fit and the start's room beside them does not,
 reads or writes those chunks on the CPU for that call (a
 write: all of it, through host memory), saying so once on stderr ("cpp-zarr: nvCOMP is not available (GPU memory is

@@ -44,10 +44,11 @@
 //      buffers, which fit while they and the start's 16 MiB do not: the write goes through host memory and is right, the
 //      compressor not started, said once (strict: the strict text); the fill freed, 1.1 s later: compressed by nvCOMP
 // What takes the GPU memory a start or a launch needs between the library's question for it and its use (K cases):
-//   K1 a first zstd read; as its resolve kernel is launched, its buffers made, other code takes all but 1 MiB: right,
-//      and nvCOMP's (the library's module took the start's share before)
-//   K2 that module's load refused for want of memory, once (the device filled just before, freed after): right, nvCOMP's,
-//      two loads
+//   K1 a first zstd read with 512 MiB free; as its resolve kernel is launched, its buffers made, other code takes all but
+//      1 MiB: right, and nvCOMP's (the library's module took the start's share before)
+//   K2 that module's load refused for want of memory, once (the device filled just before, that fill freed after), again
+//      with 512 MiB free: right, nvCOMP's, two loads. Then K12: with the whole device free, in a process of its own: right,
+//      nvCOMP's, no load of the library's
 //   K3 the kernels' memory lost to a refused load of the test's own module, and other code takes that room: a warm lz4
 //      read gets the sized error "for the GPU kernels' own memory", out untouched, its slots hold no GPU buffer; the
 //      room given back: right
@@ -669,9 +670,11 @@ bool refuseFirstLoad = false;
 CUresult hookedLoad(CUmodule* m, const void* ptx, unsigned int n, int* o, void** v){
     if(!std::strstr(static_cast<const char*>(ptx), "vprintf")) return realLoad(m, ptx, n, o, v);
     if(startLoads++ || !refuseFirstLoad) return realLoad(m, ptx, n, o, v);
+    const size_t had = fillBlocks.size();
     fillTo((uint64_t)1 << 20);
     const CUresult r = realLoad(m, ptx, n, o, v);
-    freeFill();
+    // (only what was filled here: the case's own fill stays)
+    for(; fillBlocks.size() > had; fillBlocks.pop_back()) A->cuMemFree(fillBlocks.back());
     return r;
 }
 CUresult slowInfo(size_t* f, size_t* t){
@@ -896,6 +899,7 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
             if(g == resolve && !filled && *static_cast<uint64_t*>(args[6])){ filled = true; f = fillTo(mbB); }
             return (CUresult)0;
         });
+        fillTo(512*mbB);
         r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
         hookLaunch(nullptr);
         const int st = decState(Zstd);
@@ -904,15 +908,29 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         check(filled && right && st == NvStarted, tag+": a first zstd read, all but "+mib(f)+" taken by other code as its resolve kernel is launched, is "
               "right and nvCOMP's (state "+std::to_string(st)+")"+(filled ? "" : " (THE HOOK DID NOT RUN)")+(r ? ": "+err.substr(0, 200) : right ? "" : ": WRONG"));
     }
+    else if(name == "K12"){
+        Api* w = const_cast<Api*>(A);
+        realLoad = w->cuModuleLoadDataEx;
+        Ctx &cx = context(A, SX);
+        w->cuModuleLoadDataEx = &hookedLoad;
+        r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
+        w->cuModuleLoadDataEx = realLoad;
+        const bool right = !r && holdsX(out, vBig);
+        check(right && decState(Zstd) == NvStarted && !startLoads.load() && cx.startMod == StartModNotYet, tag+": the whole device free: the first read is "
+              "right and nvCOMP's (state "+std::to_string(decState(Zstd))+"), "+std::to_string(startLoads.load())+" loads of the library's module"+
+              (r ? ": "+err.substr(0, 200) : right ? "" : ": WRONG"));
+    }
     else if(name == "K2"){
         Api* w = const_cast<Api*>(A);
         realLoad = w->cuModuleLoadDataEx;
         context(A, SX);
         refuseFirstLoad = true;
+        fillTo(512*mbB);
         w->cuModuleLoadDataEx = &hookedLoad;
         r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
         w->cuModuleLoadDataEx = realLoad;
         const bool right = !r && holdsX(out, vBig);
+        freeFill();
         check(right && decState(Zstd) == NvStarted && startLoads.load() == 2, tag+": the module's load before the start refused once: the read is right and "
               "nvCOMP's (state "+std::to_string(decState(Zstd))+"), "+std::to_string(startLoads.load())+" loads"+(r ? ": "+err.substr(0, 200) : right ? "" : ": WRONG"));
     }
@@ -1518,7 +1536,7 @@ void startCases(const std::string &dir){
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
     for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1", "M2", "M3",
-                            "X2a", "X2b", "X2c", "X2d", "X2e", "K1", "K2", "K3", "K3w", "K4", "K5", "K6", "K8", "K9", "K10", "K11"}){
+                            "X2a", "X2b", "X2c", "X2d", "X2e", "K1", "K2", "K3", "K3w", "K4", "K5", "K6", "K8", "K9", "K10", "K11", "K12"}){
         if(!nv && name[0] != 'M') continue;
         for(const bool strict : {false, true}){
             if(!nv && strict) continue;
