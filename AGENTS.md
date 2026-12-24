@@ -138,7 +138,7 @@ Others in `src/` and the tests are for measurements and tests only ("Test" sets 
 
 ```text
 src/    the library; src/gpu/: GPU code (CUDA driver API, kernels)
-python/ setup.py, pyproject.toml (cibuildwheel), the pybind11 module cppzarr.cpp, package, tests
+python/ setup.py, pyproject.toml (cibuildwheel), module cppzarr.cpp, gilrelease.h, package, tests
 mexSrc/ MEX sources, compile_<name>.m (release builds)
 tests/  C++ tests (CTest), test_matlab.m, make_test_arrays.py; parent_project/: cpp-zarr inside a project
 ```

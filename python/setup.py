@@ -109,6 +109,7 @@ ext_modules = [
         library_dirs=['build/install/lib64','build/install/lib'],
         libraries=['cppZarr'],
         sources=["cppzarr.cpp"],
+        depends=["gilrelease.h"],
         # (the static C++ runtime kept private, as in the library: see CMakeLists.txt. On macOS the module exports
         # its entry point alone: the loader merges the exported weak definitions of one name across every image a
         # process loads, so that with cpp-tiff's module loaded first, this module's std::call_once in pybind11 ran

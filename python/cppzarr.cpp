@@ -21,6 +21,11 @@
 #include "helperfunctions.h"
 #include "gpureadzarr.h"
 #include "gpuwritezarr.h"
+// (GilReleased, in place of pybind11::gil_scoped_release everywhere here: with that one, a daemon thread that was in a call
+// when Python ended took the whole process down)
+#define GILRELEASE_NAMESPACE cppzarr_gil
+#include "gilrelease.h"
+using cppzarr_gil::GilReleased;
 
 // (the library's own, not in its installed headers, src/gpu/gpucommon.h: whether any CUDA context of a device still has
 // GPU work of a read or write that may still run: 1, 0, or -1 when it cannot tell; see pybind11_gpu_set_aside_on)
@@ -227,7 +232,7 @@ static pybind11::array readOpened(zarr &Zarr, const std::vector<uint64_t> &start
             }
             dims[d] = end[d]-start[d];
         }
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         Zarr.set_chunkInfo(start, end);
     }
 
@@ -272,7 +277,7 @@ static pybind11::array readOpened(zarr &Zarr, const std::vector<uint64_t> &start
         void* ptr = a.mutable_data();
         uint8_t err = 0;
         {
-            pybind11::gil_scoped_release release;
+            GilReleased release;
             if (measure) t0 = threadClocks();
             if (!crop) Zarr.set_chunkInfo(start, end);
             err = outStrides.empty() ? parallelReadZarr(Zarr, ptr, start, end, dims, Zarr.dtypeBytes()*8, true, false, cOrder, fillElem)
@@ -288,7 +293,7 @@ static pybind11::array readOpened(zarr &Zarr, const std::vector<uint64_t> &start
     void* data = nullptr;
     void* owned = nullptr;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         if (measure) t0 = threadClocks();
         data = parallelReadZarrWriteWrapper(Zarr, crop, start, end, cOrder, &owned);
         measured();
@@ -309,7 +314,7 @@ pybind11::array pybind11_read_zarr(const std::string &fileName, const std::vecto
     const CallThreads threads(numThreads);
     zarr Zarr;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         Zarr = openZarr(fileName);
     }
     return readOpened(Zarr, startCoords, endCoords, order, out);
@@ -333,7 +338,7 @@ pybind11::array pybind11_read_zarr_opened(const OpenedZarr &opened, const std::v
     const CallThreads threads(numThreads);
     zarr Zarr;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         Zarr = opened.z;
     }
     return readOpened(Zarr, startCoords, endCoords, order, out, measure);
@@ -377,12 +382,12 @@ static void startWrite(zarr &Zarr, const std::string &fileName, const std::strin
                        const std::vector<uint64_t> &endCoords, const bool crop) {
     Zarr.set_shape(endCoords);
     if(!crop || !(fileExists(fileName+"/.zarray") || fileExists(fileName+"/zarr.json"))){
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         writeZarray(Zarr);
     }
     else{
         {
-            pybind11::gil_scoped_release release;
+            GilReleased release;
             Zarr = openZarr(fileName);
         }
         if (Zarr.get_ndims() != endCoords.size()) {
@@ -397,7 +402,7 @@ static void startWrite(zarr &Zarr, const std::string &fileName, const std::strin
                                      Zarr.get_dtype() + ")");
         }
     }
-    pybind11::gil_scoped_release release;
+    GilReleased release;
     Zarr.set_chunkInfo(startCoords, endCoords);
 }
 
@@ -463,7 +468,7 @@ void pybind11_write_zarr(const std::string &fileName, const pybind11::array &dat
     // Write out the data
     uint8_t err = 0;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         err = parallelWriteZarr(Zarr, info.ptr, startCoords, endCoords, writeShape, inStrides, dtype, useUuid, crop, sparse);
     }
     if(err) throw std::runtime_error(Zarr.get_errString());
@@ -507,11 +512,10 @@ static pybind11::tuple endGpuCall(const std::string &e, const GpuZarrScratch &s,
 }
 
 // An exception escaping gpuReadZarr or gpuWriteZarr (not its own error handling's result): the outcome is not known, so
-// keep's objects go into kept here, under the GIL, before it goes on (an interrupt pending since the call began would be
-// raised before the wrapper's own handler could keep them)
+// keep's objects go into kept here, before it goes on (an interrupt pending since the call began would be raised before the
+// wrapper's own handler could keep them). Call it with the GIL
 static void keepOnEscape(const pybind11::object &keep, const pybind11::object &kept) {
     // (PyList_Append under the GIL: see endGpuCall)
-    pybind11::gil_scoped_acquire gil;
     if (keep.is_none() || kept.is_none()) return;
     PyObject *it = PyObject_GetIter(keep.ptr());
     if (!it) { PyErr_Clear(); return; }
@@ -569,16 +573,15 @@ pybind11::tuple pybind11_write_zarr_gpu(const std::string &fileName, const uint6
     // converted in C), and what follows is C++ alone, so an interrupt pending since before the marker is not raised in
     // between)
     if (!holder.is_none()) holder.attr("append")(pybind11::none());
-    {
-        pybind11::gil_scoped_release release;
-        try {
-            err = gpuWriteZarr(Zarr, reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr)), startCoords, endCoords, writeShape,
-                               inStrides, t.bytes*8, useUuid, crop, sparse, reinterpret_cast<void*>(static_cast<uintptr_t>(stream)),
-                               lend >= 0 ? &scratch : nullptr);
-        } catch (...) {
-            keepOnEscape(keep, kept);
-            throw;
-        }
+    try {
+        GilReleased release;
+        err = gpuWriteZarr(Zarr, reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr)), startCoords, endCoords, writeShape,
+                           inStrides, t.bytes*8, useUuid, crop, sparse, reinterpret_cast<void*>(static_cast<uintptr_t>(stream)),
+                           lend >= 0 ? &scratch : nullptr);
+    } catch (...) {
+        // (the GIL is back: release's destructor has run)
+        keepOnEscape(keep, kept);
+        throw;
     }
     std::string e;
     if (err) {
@@ -601,7 +604,7 @@ void pybind11_create_zarr(const std::string &fileName, const std::vector<uint64_
     if (!t.kind || t.bigEndian) throw std::runtime_error("Unsupported data type: " + dtype);
     Zarr.set_dtype(dtype);
     Zarr.set_shape(shape);
-    pybind11::gil_scoped_release release;
+    GilReleased release;
     writeZarray(Zarr);
 }
 
@@ -629,7 +632,7 @@ pybind11::array pybind11_convert_values(const pybind11::array &data, const std::
     const uint64_t n = (uint64_t)data.size();
     bool ok = false;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         const CallThreads threads(numThreads);
         ok = convertValues(src, from, dst, dtype, n);
     }
@@ -704,7 +707,7 @@ static void regionOf(zarr &Z, const std::vector<uint64_t> &sc, const std::vector
 std::vector<std::tuple<std::vector<uint64_t>, std::string, std::string>> pybind11_region_info(
         const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<uint64_t>>> &requests) {
     std::vector<std::tuple<std::vector<uint64_t>, std::string, std::string>> info;
-    pybind11::gil_scoped_release release;
+    GilReleased release;
     std::vector<std::string> names;
     for (const auto &q : requests) names.push_back(std::get<0>(q));
     std::vector<size_t> which;
@@ -752,7 +755,7 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
     if (!holder.is_none() && PyList_Append(holder.ptr(), Py_None)) throw pybind11::error_already_set();
     bool entered = false;
     try {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         std::vector<std::string> names;
         for (const auto &q : requests) names.push_back(std::get<0>(q));
         // (the regions of one array share its metadata: the GPU reads only look at it)
@@ -780,17 +783,13 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
             regions.push_back({&Z, start, end, reinterpret_cast<void*>(static_cast<uintptr_t>(std::get<3>(q)))});
         }
         entered = true;
-        try {
-            r = gpuReadZarr(regions, order == "C", reinterpret_cast<void*>(static_cast<uintptr_t>(stream)), (int)numThreads, err, false,
-                            lend >= 0 ? &scratch : nullptr);
-        } catch (...) {
-            keepOnEscape(keep, kept);
-            throw;
-        }
+        r = gpuReadZarr(regions, order == "C", reinterpret_cast<void*>(static_cast<uintptr_t>(stream)), (int)numThreads, err, false,
+                        lend >= 0 ? &scratch : nullptr);
     } catch (...) {
         // (the GIL is back: release's destructor has run. Should the removal fail, the marker stays, the careful side:
         // outcome not known)
-        if (!entered && !holder.is_none()) {
+        if (entered) keepOnEscape(keep, kept);
+        else if (!holder.is_none()) {
             const Py_ssize_t n = PyList_Size(holder.ptr());
             if (n < 1 || PyList_SetSlice(holder.ptr(), n-1, n, nullptr)) PyErr_Clear();
         }
@@ -832,7 +831,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	m.def("pybind11_open_zarrs", [](const std::vector<std::string> &fileNames) {
 	          std::vector<OpenedZarr> opened;
 	          {
-	              pybind11::gil_scoped_release release;
+	              GilReleased release;
 	              std::vector<size_t> which;
 	              std::vector<zarr> arrays = openZarrs(fileNames, which);
 	              opened.reserve(fileNames.size());
@@ -842,7 +841,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	      }, pybind11::arg("fileNames"), "Open arrays' metadata at once, each array once (for read_zarr_batch)");
 
 	m.def("pybind11_on_network", [](const std::string &folder) {
-	          pybind11::gil_scoped_release release;
+	          GilReleased release;
 	          return readsFromNetwork(folder);
 	      }, pybind11::arg("folder"), "Whether an array's folder is on network storage, as the reads find it (Linux; false elsewhere)");
 
@@ -884,12 +883,12 @@ PYBIND11_MODULE(cppzarr, m) {
 	      "Convert a Zarr v2 array to Zarr v3 in place (metadata only)");
 
 	m.def("pybind11_release_buffers", []() {
-	          pybind11::gil_scoped_release nogil;
+	          GilReleased nogil;
 	          releaseBuffers();
 	      }, "Free the buffers reads and writes keep between calls");
 
 	m.def("pybind11_gpu_set_aside_on", [](const int device) {
-	          pybind11::gil_scoped_release nogil;
+	          GilReleased nogil;
 	          return czcuda::setAsideOnDevice(nullptr, device);
 	      }, pybind11::arg("device"),
 	      "Whether a GPU read's or write's work may still run in any CUDA context of the device (a CUDA ordinal as this process "
@@ -917,7 +916,7 @@ PYBIND11_MODULE(cppzarr, m) {
 
 	m.def("pybind11_gpu_available", []() {
 	          // (the first call loads the driver)
-	          pybind11::gil_scoped_release release;
+	          GilReleased release;
 	          std::string why;
 	          const bool ok = gpuReadAvailable(why);
 	          return std::make_pair(ok, why);
@@ -929,7 +928,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	          bool ok;
 	          {
 	              // (the first call loads the driver and nvCOMP)
-	              pybind11::gil_scoped_release release;
+	              GilReleased release;
 	              ok = gpuZarrNvcompVersion(version, why);
 	          }
 	          if(ok) return pybind11::make_tuple(version, std::string());
@@ -937,14 +936,14 @@ PYBIND11_MODULE(cppzarr, m) {
 	      }, "The nvCOMP GPU reads and writes use, and if none, why");
 
 	// (without the GIL: another thread's first call may be loading nvCOMP or cuFile under the lock these wait for)
-	m.def("pybind11_gpu_set_nvcomp", &gpuSetNvcompLibrary, pybind11::arg("path"), pybind11::call_guard<pybind11::gil_scoped_release>(),
+	m.def("pybind11_gpu_set_nvcomp", &gpuSetNvcompLibrary, pybind11::arg("path"), pybind11::call_guard<GilReleased>(),
 	      "Where to load nvCOMP from, before it is first loaded");
 
-	m.def("pybind11_gpu_set_cufile", &gpuSetCufileLibrary, pybind11::arg("path"), pybind11::call_guard<pybind11::gil_scoped_release>(),
+	m.def("pybind11_gpu_set_cufile", &gpuSetCufileLibrary, pybind11::arg("path"), pybind11::call_guard<GilReleased>(),
 	      "Where to load cuFile (GPUDirect Storage) from, before the first GPU read");
 
 	m.def("pybind11_gpu_release_buffers", []() {
-	          pybind11::gil_scoped_release nogil;
+	          GilReleased nogil;
 	          gpuReleaseBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
@@ -952,7 +951,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	          // (a process's first call loads the driver, without the GIL. Later ones wait for no lock and keep it: made around
 	          // every lent call, and getting it back can take 5 ms beside a busy Python thread)
 	          if (!czcuda::apiIfLoaded()) {
-	              pybind11::gil_scoped_release release;
+	              GilReleased release;
 	              return gpuZarrRelaxCaptureMode();
 	          }
 	          return gpuZarrRelaxCaptureMode();

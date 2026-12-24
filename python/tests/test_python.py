@@ -1991,6 +1991,7 @@ print(json.dumps(res))
     ok = ok and test_chunks_of_no_size(tmp)
     ok = ok and test_lend_off_asks_nothing(tmp)
     ok = ok and test_read_marker(tmp)
+    ok = ok and test_exit_beside_calls(tmp)
     ok = ok and test_lend_line(tmp)
     ok = ok and test_region_write_garbage(tmp)
     ok = ok and test_cupy_context()
@@ -3546,6 +3547,90 @@ print(json.dumps(res))
         good, said = False, f'{e!r} {getattr(locals().get("run"), "stderr", "")[-600:]}'
     print(f"the GPU read's marker and the GIL  {'OK' if good else 'FAIL'} ({said})")
     return good
+
+
+def test_exit_beside_calls(tmp):
+    """A program ends while daemon threads read and write (a loader's threads often are daemons): exit code 0 and nothing on
+    stderr. Python up to 3.13.7 ends such a thread when it asks for the GIL back, which in the binding's C++ code ended the
+    process (exit code 134). read_zarr, write_zarr and read_zarr_batch, and the GPU read and write where there is a GPU, each
+    in processes of its own, which end at different times after the first calls. The first two also in processes that end
+    at once, with calls still in the library as its static objects end (src/atend.h; tests/atend.cpp tries that far more often)"""
+    code = """
+import ctypes, os, sys, threading, time
+import numpy as np
+import cppzarr
+from cppzarr import cppzarrwrappers as wr
+what, d, k = sys.argv[1], sys.argv[2], int(sys.argv[3])
+p, N = os.path.join(d, 'exit_beside.zarr'), [64, 64, 64]
+a = np.ones(N, np.uint16)
+if what.startswith('gpu'):
+    c, dev, ctx, at = ctypes.CDLL('libcuda.so.1'), ctypes.c_int(), ctypes.c_void_p(), []
+    if c.cuInit(0) or c.cuDeviceGet(ctypes.byref(dev), 0) or c.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev): sys.exit('no GPU')
+    c.cuCtxSetCurrent(ctx)
+    for _ in range(3):
+        at.append(ctypes.c_uint64())
+        if c.cuMemAlloc_v2(ctypes.byref(at[-1]), ctypes.c_size_t(a.nbytes)): sys.exit('no GPU memory')
+        c.cuMemsetD8Async(at[-1], ctypes.c_ubyte(1), ctypes.c_size_t(a.nbytes), None)
+def call(i):
+    if what == 'read_zarr': cppzarr.read_zarr(p, num_threads=2)
+    elif what == 'read_zarr_batch': cppzarr.read_zarr_batch([(p, [0, 0, 0], [32, 64, 64])] * 4, num_threads=2)
+    elif what == 'write_zarr': cppzarr.write_zarr(os.path.join(d, f'exit_beside_{k}_{i}.zarr'), a, chunks=[32, 32, 32], num_threads=2)
+    else:
+        if what == 'gpu read': r = wr.pybind11_read_zarr_gpu([(p, [0, 0, 0], N, at[i].value, '<u2', N)], 'C', 2, 0)
+        else: r = wr.pybind11_write_zarr_gpu(os.path.join(d, f'exit_beside_gpu_{k}_{i}.zarr'), at[i].value, '<u2', N, [4096, 64, 1], [0, 0, 0], N,
+                                             'zstd', 1, 'C', [32, 32, 32], '.', False, 2, [], 2)
+        if r[0]: os.write(2, r[0].encode())
+ready = threading.Semaphore(0)
+def work(i):
+    first = True
+    while True:
+        try:
+            call(i)
+        except BaseException as e:
+            # (a batch reads in a pool of Python's, which takes no more work once the main thread has ended, before Python
+            # itself does: the batch then raises this, and these threads go on calling. Any other error is a failure)
+            if first or what != 'read_zarr_batch' or 'cannot schedule new futures after' not in str(e):
+                os.write(2, repr(e).encode()); os._exit(3)
+        if first: ready.release()
+        first = False
+for i in range(3): threading.Thread(target=work, args=(i,), daemon=True).start()
+for i in range(3): ready.acquire()
+time.sleep(k * 0.0017)
+# (Python flushes sys.stdout once more after it has begun to end: one that takes a while and lets the GIL go meanwhile, so
+# that every thread asks for it back in that time. It also gives every call 0.2 s to leave the library before the library's
+# static objects end: this looks at the GIL alone. Not in the processes that end at once)
+class Slow:
+    closed = False
+    def write(self, t): return len(t)
+    def flush(self, sleep=time.sleep): sleep(0.2)
+if sys.argv[4] == 'slowly': sys.stdout = Slow()
+"""
+    if sys.platform == 'win32':
+        print("a program ends beside daemon threads' calls  SKIP (not on Windows)")
+        return True
+    cppzarr.write_zarr(os.path.join(tmp, 'exit_beside.zarr'), np.ones((64, 64, 64), np.uint16), chunks=[32, 32, 32])
+    runs, bad, said = 8 if sys.version_info < (3, 13, 8) else 4, [], []
+    host, gpu = ('read_zarr', 'write_zarr', 'read_zarr_batch'), ('gpu read', 'gpu write') if cppzarr.gpu_available()[0] else ()
+    for what, end in [(w, 'slowly') for w in host + gpu] + [(w, 'at once') for w in host[:2]]:
+        wrong = []
+        for first in range(0, runs, 4):
+            # (-W: what a free-threaded Python says of every module that turns the GIL on)
+            children = [subprocess.Popen([sys.executable, '-W', 'ignore:The global interpreter lock:RuntimeWarning', '-c', code, what, tmp, str(k), end],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        for k in range(first, min(runs, first + 4))]
+            for child in children:
+                try:
+                    err = child.communicate(timeout=120)[1]
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    err = 'did not end: ' + child.communicate()[1]
+                if child.returncode or err:
+                    wrong.append((child.returncode, err[-300:]))
+        said.append(f'{what}{", at once" if end == "at once" else ""} {runs - len(wrong)} of {runs}')
+        if wrong:
+            bad.append((what, end, wrong[0]))
+    print(f"a program ends beside daemon threads' calls  {'FAIL' if bad else 'OK'} ({', '.join(said)}{f'; the first of each: {bad}' if bad else ''})")
+    return not bad
 
 
 def test_lend_off_asks_nothing(tmp):
