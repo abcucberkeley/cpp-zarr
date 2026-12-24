@@ -949,9 +949,11 @@ int wholeCalls(const std::string &driver, const std::string &dir){
             const Bytes nothing, none{0x78, 0x9c, 0, 0, 0, 1}, one{0x78, 0x9c, 3, 0, 0, 0, 1}, gz{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0};
             Bytes gz1 = gz;
             gz1.insert(gz1.begin()+10, 3);
+            const Bytes gz0 = gz1;
+            for(int k = 0; k < 4; k++) gz1[gz1.size()-4+k] = (uint8_t)(size >> 8*k);     // (its last 4 bytes tell its size, which is compared first)
             const char *gzip = R"({"id": "gzip", "level": 1})", *deflate = R"({"id": "zlib", "level": 1})", *zstd = R"({"id": "zstd", "level": 1})", *inBlosc = R"({"id": "blosc", "cname": "lz4", "clevel": 1, "shuffle": 0, "blocksize": 0})";
             struct Empty { std::string what, compressor; Bytes b; size_t want; };
-            for(const Empty &e : {Empty{"zlib codec", deflate, none, 0}, Empty{"zlib codec, a byte", deflate, one, 1}, Empty{"gzip codec", gzip, gz, 0}, Empty{"gzip codec, a byte", gzip, gz1, 1},
+            for(const Empty &e : {Empty{"zlib codec", deflate, none, 0}, Empty{"zlib codec, a byte", deflate, one, 1}, Empty{"gzip codec", gzip, gz, 0}, Empty{"gzip codec, a byte", gzip, gz1, 1}, Empty{"gzip codec, a byte, another size told", gzip, gz0, 0},
                                   Empty{"zlib codec, an empty file", deflate, nothing, 0}, Empty{"gzip codec, an empty file", gzip, nothing, 0}, Empty{"zstd codec, an empty file", zstd, nothing, 0},
                                   Empty{"blosc zlib", inBlosc, blosc(3, none), 0}, Empty{"blosc zlib, a byte", inBlosc, blosc(3, one), 1}, Empty{"blosc zlib, 0 bytes", inBlosc, blosc(3, nothing), 0},
                                   Empty{"blosc lz4, 0 bytes", inBlosc, blosc(1, nothing), 0}, Empty{"blosc lz4, a byte", inBlosc, blosc(1, Bytes(1, 0)), 1}, Empty{"blosc zstd, 0 bytes", inBlosc, blosc(4, nothing), 0}}){

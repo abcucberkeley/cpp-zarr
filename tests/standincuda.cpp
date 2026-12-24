@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <set>
@@ -69,7 +70,12 @@ uint64_t zstdLast[4] = {0, 0, 0, 0};            // (the last one's: see standinW
 void zstdWork(const void* const* in, const size_t* bytes, const size_t* cap, size_t n, size_t temp){
     standin_zstdwork::Work w;
     uint64_t total = 0;
-    for(size_t i = 0; i < n; i++){ addFrame(w, static_cast<const uint8_t*>(in[i]), bytes[i], cap[i]); total += cap[i]; }
+    for(size_t i = 0; i < n; i++){
+        const uint8_t* const f = static_cast<const uint8_t*>(in[i]);
+        addFrame(w, f, bytes[i], cap[i]);
+        // (a frame that does not tell its size can have more room than it decodes to: what nvCOMP's size call says of it is not known here)
+        if(bytes[i] > 4 && f[4] >> 5) total += cap[i];
+    }
     const uint64_t today = (uint64_t)(3.21*(double)total), need = workBytes(w, 6100, today);
     zstdLast[0] = temp; zstdLast[1] = today; zstdLast[2] = workBytes(w, 6100, 0); zstdLast[3] = workBytes(w, 0, 0);
     zstdCalls++;
@@ -90,6 +96,27 @@ void spareBehind(const void* const* in, const size_t* cap, size_t n, std::vector
     for(const void* p : others) if(p && (uint64_t)(uintptr_t)p >= last) end = std::min(end, (uint64_t)(uintptr_t)p);
     spareLeast = std::min<size_t>(spareLeast, end-last);
     spareSeen++;
+}
+// What every decompression must hold, or the process ends: its outputs lie apart, and a zstd frame that does not tell its size has room for what
+// its blocks can hold
+void roomFor(const bool zstd, const void* const* in, const size_t* bytes, const size_t* cap, size_t n, void* const* out){
+    std::vector<std::pair<const char*, size_t>> at;
+    for(size_t i = 0; i < n; i++){
+        at.push_back({static_cast<const char*>(out[i]), cap[i]});
+        const uint8_t* const f = static_cast<const uint8_t*>(in[i]);
+        if(!zstd || bytes[i] < 9 || (f[4] >> 5)) continue;             // (its size told)
+        const size_t w = (size_t)1 << (10+(f[5] >> 3)), whole = std::min<size_t>(w+w/8*(f[5] & 7), 1 << 17);
+        size_t q = 6, most = 0;
+        for(bool last = false; !last && q+3 <= bytes[i];){
+            const uint32_t h = f[q] | f[q+1] << 8 | f[q+2] << 16, type = (h >> 1) & 3;
+            last = h & 1;
+            most += type < 2 ? h >> 3 : whole;
+            q += 3+(type == 1 ? 1 : h >> 3);
+        }
+        if(most > cap[i]){ std::fprintf(stderr, "stand-in: a frame's blocks can hold %zu bytes, its room is %zu\n", most, cap[i]); std::fflush(stderr); std::abort(); }
+    }
+    std::sort(at.begin(), at.end());
+    for(size_t i = 1; i < n; i++) if(at[i-1].first+at[i-1].second > at[i].first){ std::fprintf(stderr, "stand-in: two outputs of a decompression overlap\n"); std::fflush(stderr); std::abort(); }
 }
 std::map<void*, std::string> &kernels = *new std::map<void*, std::string>();           // (the functions given out: their names)
 struct Opts { char b[64]; };
@@ -353,7 +380,7 @@ API int nvcompBatched##CODEC##DecompressGetRequiredAlignments(Opts, Alignments* 
 API int nvcompBatched##CODEC##DecompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = (size_t)(DTEMP*(double)total); return 0; } \
 API int nvcompBatched##CODEC##DecompressAsync(const void* const* in, const size_t* bytes, const size_t* cap, size_t* got, size_t n, void* tempAt, size_t temp, void* const* out, Opts, int* status, void* s){ \
     gave(); \
-    return push(s, [=](){ streamsRun += (long)n; streamsEmpty += (long)std::count(bytes, bytes+n, (size_t)0); spareBehind(in, cap, n, {in, bytes, cap, got, out, status, temp ? tempAt : nullptr}, out); if(#CODEC[0] == 'Z') zstdWork(in, bytes, cap, n, temp); if(real && #CODEC[0] == 'Z') decompressReal(in, bytes, cap, got, n, out, status); else std::fill(status, status+n, 0); return true; }); } \
+    return push(s, [=](){ streamsRun += (long)n; streamsEmpty += (long)std::count(bytes, bytes+n, (size_t)0); spareBehind(in, cap, n, {in, bytes, cap, got, out, status, temp ? tempAt : nullptr}, out); roomFor(#CODEC[0] == 'Z', in, bytes, cap, n, out); if(#CODEC[0] == 'Z') zstdWork(in, bytes, cap, n, temp); if(real && #CODEC[0] == 'Z') decompressReal(in, bytes, cap, got, n, out, status); else std::fill(status, status+n, 0); return true; }); } \
 API int nvcompBatched##CODEC##CompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##CompressGetMaxOutputChunkSize(size_t n, Opts, size_t* b){ *b = n+n/255+64; return 0; } \
 API int nvcompBatched##CODEC##CompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = total; return 0; } \

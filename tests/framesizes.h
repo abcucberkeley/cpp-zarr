@@ -33,7 +33,7 @@ inline size_t most(const Bytes &f){
     return n;
 }
 // An array of two chunks is read, or not, in the CPU's words, without the advice to start a new process (but for Blosc's where nvCOMP
-// was given the streams); a frame whose size isn't told goes to nvCOMP only if its blocks can hold its chunk and no more. others: by how
+// was given the streams); a frame whose size isn't told goes to nvCOMP only if its blocks can hold its chunk and no more than 4 (in Blosc's, no more than its block). others: by how
 // many bytes such a frame differs. reads: how many; unsized: those of frames without a size that nvCOMP was given. Returns what is wrong
 inline std::string check(const czcuda::Api* a, const std::string &path, const std::vector<long> &others, int &reads, int &wrong, size_t &unsized){
     std::string bad;
@@ -74,7 +74,7 @@ inline std::string check(const czcuda::Api* a, const std::string &path, const st
         fits = true;
         for(const int c : {0, 1}){
             const Bytes b = inBlosc ? blosc(&data[c*chunk], c || both ? more : 0, sized) : frame(&data[c*chunk], (size_t)((long)chunk+(c || both ? more : 0)), sized);
-            if(!inBlosc && !sized) fits = fits && most(b) == chunk;
+            if(!inBlosc && !sized) fits = fits && most(b) >= chunk && most(b) <= 4*chunk;
             std::ofstream(path+"/0.0."+std::to_string(c), std::ios::binary).write((const char*)b.data(), (std::streamsize)b.size());
         }
         zarr z(path);

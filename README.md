@@ -304,8 +304,8 @@ need more than 16 times its decoded size of GPU memory for it), and where nvCOMP
 for a chunk, or a check of its output fails, the whole read is made again on the CPU: the values are those of a read on the CPU (the first such read
 of a process says so on stderr; with CPPZARR_GPU_STRICT=1 the read fails instead), or the chunk is
 damaged and the read fails with the CPU's reason. A chunk whose frame decodes to another size than the chunk's is an error
-of the file, as on the CPU. (Some writers' frames don't tell their size: one is decoded on the GPU only where its blocks can't hold more than a
-chunk, else on the CPU, as many of chunks over 128 KiB are.) But damage inside a stream's entropy-coded data can
+of the file, as on the CPU. (Some writers' frames don't tell their size: one is decoded on the GPU only where its blocks can't hold more than 4
+chunks, or than one in Blosc's chunks, and where the GPU memory for that is free, else on the CPU.) But damage inside a stream's entropy-coded data can
 also make nvCOMP fail with a GPU error that ends the read, or never finish (the call then returns an error after
 CPPZARR_GPU_TIMEOUT seconds of its own GPU work, timed from when the work queued on its stream before the
 call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). The time limit cannot end a read whose nvCOMP work is
@@ -489,7 +489,8 @@ with the number of compressed blocks in a part); a lower CPPZARR_GPU_PART_MAX_MB
 smaller. To decompress zstd, nvCOMP needs about 3 times a part's decoded bytes for most data, for data of high levels up to 6.4
 times in a writer's ordinary output. An nvCOMP that cpp-zarr was not compared with, such as one newer than 6.1, gets 1.5 times
 what the newest known one needs, up to 9.7 times: of 11 kinds of data, reads took no more GPU memory for it at level 1, at most
-8 % more at level 5, and typically a third more at level 19. All this is for each call running at once: N threads that read or write at once keep about N times as much. (With
+8 % more at level 5, and typically a third more at level 19. A chunk whose frame doesn't tell its size takes, and keeps,
+room for what its blocks can hold, up to 4 times its decoded bytes. All this is for each call running at once: N threads that read or write at once keep about N times as much. (With
 CPPZARR_GPU_LEND=1, Python's calls borrow them from PyTorch's or CuPy's allocator instead: see "Borrow GPU memory from
 PyTorch or CuPy" below.) They are made in whatever GPU memory is free at that moment: a program that gives its cache
 back between its steps (`torch.cuda.empty_cache()`), or asks for more than it caches, while other threads read or write

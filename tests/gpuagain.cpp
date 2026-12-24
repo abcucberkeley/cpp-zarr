@@ -14,6 +14,8 @@
 //      the read is right, or ends with the error for want of memory
 //   A4 with CPPZARR_GPU_STRICT=1 (a process of its own) such a read fails, as a GPU error; a damaged chunk's error is the CPU's
 //   A9 chunks of another size than the array's are the CPU's errors
+//   A10 zstd frames that do not tell their size are read right, by nvCOMP where they get room for what their blocks can hold
+//   A11 such a chunk is read right however little GPU memory is free, down to what a read decoded on the CPU needs
 //   A5 a write whose compressor says nothing about its streams fails
 //   A13 each fill of GPU memory (cuMemsetD8Async) of a read and of a write in turn finds no memory, as where the kernels' memory
 //      is lost: once, right; always, the error "for the GPU kernels' own memory", and no GPU buffer kept
@@ -38,6 +40,7 @@
 #include "parallelwritezarr.h"
 #include "zarr.h"
 #include "framesizes.h"
+#include "looseframes.h"
 
 namespace fs = std::filesystem;
 using namespace czcuda;
@@ -56,6 +59,7 @@ static std::vector<uint16_t> data;
 static const Api* A = nullptr;
 static long (*fail)(int, long) = nullptr;
 static void (*room)(size_t) = nullptr;
+static void (*work)(long*, long*, long*) = nullptr;
 static size_t leave = 0;
 static long (*asked)() = nullptr;
 static long shortFrom = -1;                      // (the decompressions asked for when the room became short; -1: it did not)
@@ -230,8 +234,9 @@ int main(int argc, char** argv){
     auto hook = lib ? reinterpret_cast<void (*)(long, void (*)())>(dlsym(lib, "standinHook")) : nullptr;
     asked = lib ? reinterpret_cast<long (*)()>(dlsym(lib, "standinAsked")) : nullptr;
     if(lib) room = reinterpret_cast<void (*)(size_t)>(dlsym(lib, "standinFree"));
+    if(lib) work = reinterpret_cast<void (*)(long*, long*, long*)>(dlsym(lib, "standinWork"));
     std::string why;
-    if(!real || !fail || !hook || !asked || !room || !(A = api(&why)) || (void*)A->cuInit != dlsym(lib, "cuInit")){ std::printf("FAIL  the stand-in driver was not loaded: %s\n", why.c_str()); return 1; }
+    if(!real || !fail || !hook || !asked || !room || !work || !(A = api(&why)) || (void*)A->cuInit != dlsym(lib, "cuInit")){ std::printf("FAIL  the stand-in driver was not loaded: %s\n", why.c_str()); return 1; }
     real(1);
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
@@ -346,7 +351,75 @@ int main(int argc, char** argv){
         int n = 0, wrong = 0;
         size_t unsized = 0;
         const std::string bad = framesizes::check(A, dir+"/again_sizes.zarr", {0, 2, -2, 65536, -32768}, n, wrong, unsized);
-        check(bad.empty() && n == 36 && unsized == 6, "A9 "+std::to_string(n)+" reads of chunks of the array's size or another as on the CPU, "+std::to_string(unsized)+" of them by nvCOMP's word"+(bad.empty() ? "" : ": NO,"+bad));
+        check(bad.empty() && n == 36 && unsized == 10, "A9 "+std::to_string(n)+" reads of chunks of the array's size or another as on the CPU, "+std::to_string(unsized)+" of them by nvCOMP's word"+(bad.empty() ? "" : ": NO,"+bad));
+    }
+    {
+        int n = 0, wrong = 0;
+        // (with CPPZARR_GPU_STRICT=1: none of them is made again on the CPU. And where nvCOMP fails on one of the 4, that one is named)
+        setenv("CPPZARR_GPU_STRICT", "1", 1);
+        long calls0 = 0, more0 = 0, less0 = 0, calls = 0, more = 0, less = 0;
+        work(&calls0, &more0, &less0);
+        const std::string bad = looseframes::check(A, dir+"/again_loose.zarr", n, wrong, [&](const zarr &z){
+            zarr y(z);
+            CUdeviceptr p = 0;
+            if(A->cuMemAlloc(&p, 2*64*64*256)) return std::string("no memory");
+            std::vector<GpuRegion> g{{&y, {0, 0, 0}, {64, 64, 256}, (void*)(uintptr_t)p}};
+            std::string e;
+            fail(1, 2);
+            const bool failed = gpuReadZarr(g, false, nullptr, 2, e) != 0;
+            fail(0, 0);
+            A->cuMemFree(p);
+            return failed && e.find("could not decompress 1 of 4 zstd streams") != std::string::npos && e.find("/0.0.2") != std::string::npos ? std::string() : "one that fails: "+e;
+        });
+        unsetenv("CPPZARR_GPU_STRICT");
+        work(&calls, &more, &less);
+        check(bad.empty() && n == 6, "A10 "+std::to_string(n-wrong)+" of "+std::to_string(n)+" reads right of zstd frames that do not tell their size"+(bad.empty() ? "" : ": NO,"+bad));
+        // (nvCOMP's size call is asked by what the frames decode to; the count from their headers stays the least)
+        check(calls-calls0 >= 5 && less == less0, "A10 "+std::to_string(calls-calls0)+" decompressions of them, "+std::to_string(less-less0)+" with less work memory than the frames' headers say");
+    }
+    {
+        // One chunk of 4 MiB whose frame gets room for 4 times as much, with 8 to 80 MiB of GPU memory free: always read right, by nvCOMP from
+        // some size on (40 MiB at the most), on the CPU below it
+        const std::string path = dir+"/again_large.zarr";
+        const std::vector<uint64_t> large{128, 128, 128};
+        std::vector<uint16_t> v(128*128*128);
+        uint32_t x = 7;
+        for(size_t i = 0; i < v.size(); i++){ x ^= x << 13; x ^= x >> 17; x ^= x << 5; v[i] = (uint16_t)(100+(i >> 9)%200+(x & 7)); }
+        const size_t bytes = 2*v.size(), plenty = (size_t)4096 << 20;
+        fs::remove_all(path);
+        fs::create_directories(path);
+        std::ofstream(path+"/.zarray") << R"({"zarr_format": 2, "shape": [128, 128, 128], "chunks": [128, 128, 128], "dtype": "<u2", "order": "F", "fill_value": 0, "filters": null, "dimension_separator": ".", "compressor": {"id": "zstd", "level": 1}})";
+        const std::vector<char> z = looseframes::frame(v.data(), bytes, 32768);
+        std::ofstream(path+"/0.0.0", std::ios::binary).write(z.data(), (std::streamsize)z.size());
+        room(plenty);
+        CUdeviceptr p = 0;
+        A->cuMemAlloc(&p, bytes);
+        for(const char* strict : {"0", "1"}){
+            setenv("CPPZARR_GPU_STRICT", strict, 1);
+            std::string bad;
+            size_t from = 0;                     // (the least MiB with which nvCOMP decoded it)
+            int n = 0;
+            for(size_t mib = 8; p && mib <= 80; mib++, n++){
+                gpuReleaseBuffers();
+                room(mib << 20);
+                std::memset((void*)(uintptr_t)p, 0xcd, bytes);
+                zarr y(path);
+                std::vector<GpuRegion> g{{&y, zero, large, (void*)(uintptr_t)p}};
+                std::string e;
+                fail(0, 0);
+                const bool read = !gpuReadZarr(g, false, nullptr, 2, e), right = read && !std::memcmp((void*)(uintptr_t)p, v.data(), bytes);
+                const long given = fail(0, 0);
+                if(given && !from) from = mib;
+                if(bad.empty() && (!right || given != (from != 0))) bad = std::to_string(mib)+" MiB free: "+(!read ? e : right ? std::to_string(given)+" streams for nvCOMP" : "OTHER VALUES");
+            }
+            check(bad.empty() && n == 73 && from > 8 && from <= 40, "A11 CPPZARR_GPU_STRICT="+std::string(strict)+", a chunk of 4 MiB with 4 times the room, 8 to 80 MiB of GPU memory free: "+
+                  std::to_string(n)+" reads right, by nvCOMP from "+std::to_string(from)+" MiB on"+(bad.empty() ? "" : ": NO, "+bad));
+        }
+        unsetenv("CPPZARR_GPU_STRICT");
+        gpuReleaseBuffers();
+        room(plenty);
+        A->cuMemFree(p);
+        fs::remove_all(path);
     }
 
     // A3: bytes inside the compressed data changed (found by decoding alone: the frame's layout stays as it was)
@@ -411,6 +484,33 @@ int main(int argc, char** argv){
             fs::remove_all(head);
         }
         check(mixed, "A6 the advice is there where one chunk is damaged and another one, before or behind it, a sound frame of another size");
+        // (such a chunk alone: none; beside a check of the output that fails, or streams of another codec that do: the advice.
+        // In this stand-in every lz4 stream fails: nothing is said about its size)
+        const std::string less = dir+"/again_short.zarr", lz4 = dir+"/again_lz4.zarr";
+        for(const std::string &p : {less, lz4}) fs::remove_all(p);
+        fs::copy(arrays[2].path, less, fs::copy_options::recursive);
+        {
+            std::vector<uint8_t> z(ZSTD_compressBound(chunkBytes));
+            ZSTD_CCtx* const cc = ZSTD_createCCtx();
+            ZSTD_CCtx_setParameter(cc, ZSTD_c_contentSizeFlag, 0);
+            const size_t n = ZSTD_compress2(cc, z.data(), z.size(), data.data(), chunkBytes-2);
+            ZSTD_freeCCtx(cc);
+            std::ofstream(less+"/c/0/0/0", std::ios::binary | std::ios::trunc).write((const char*)z.data(), (std::streamsize)n);
+        }
+        zarr w(lz4, {side, side, side}, 0, 5, "lz4", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, zero, false, {1, 1, 1});
+        w.write_zarray();
+        w.set_chunkInfo(zero, shape);
+        if(parallelWriteZarr(w, data.data(), zero, shape, shape, 16, false, false, false)){ std::printf("FAIL  %s was not written: %s\n", lz4.c_str(), w.get_errString().c_str()); return 1; }
+        fail(0, 0);
+        const std::string alone = read(less, zero, shape, out);
+        fail(6, 0);
+        const std::string checked = read(less, zero, shape, out);
+        fail(0, 0);
+        const std::string beside = readTwo(less, lz4, false, out);
+        const long given2 = fail(0, 0);
+        const bool names = alone.find("again_short.zarr/c/0/0/0") != std::string::npos && checked.find("again_short.zarr/c/0/0/0") != std::string::npos && beside.find("again_short.zarr/c/0/0/0") != std::string::npos;
+        check(names && !ends(alone) && ends(checked) && ends(beside) && given2 == 18, "A6 a sound frame of another size: the advice is "+std::string(ends(alone) ? "THERE" : "not there")+" where it is all that fails, "+
+              (ends(checked) ? "" : "NOT ")+"there beside a failed check of the output, "+(ends(beside) ? "" : "NOT ")+"there beside another codec's failed streams"+(names ? "" : ": "+alone+" | "+checked+" | "+beside));
         fail(1, 5);
         std::string sound;
         const std::string line = said(err, [&](){ sound = read(arrays[2].path, zero, shape, out); });

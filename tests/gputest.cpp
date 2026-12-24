@@ -35,6 +35,7 @@
 #include "gpu/zstdwork.h"
 #include "bloscblocks.h"
 #include "checkedframes.h"
+#include "looseframes.h"
 #include "framesizes.h"
 #ifdef __linux__
     #include <dlfcn.h>
@@ -1172,6 +1173,13 @@ int main(int argc, char** argv){
     headerChecks(dir);
     blockChecks(dir);
     checksumChecks(dir);
+    {
+        int reads = 0, wrong = 0;
+        const std::string bad = looseframes::check(A, dir+"/gpu_loose.zarr", reads, wrong);
+        total += reads;
+        failures += wrong;
+        printf("%s%d of %d reads right of zstd frames that do not tell their size%s\n", wrong || !reads ? "FAIL  " : "", reads-wrong, reads, bad.c_str());
+    }
     oddChecks(dir);
     {
         int reads = 0, wrong = 0;

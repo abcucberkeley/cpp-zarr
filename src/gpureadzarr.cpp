@@ -315,6 +315,7 @@ struct Chunk {
     const std::string* path;
     uint64_t at, bytes;              // in its file, then (once its part is read) in the staging buffer
     bool host;                       // decoded on the host whatever its codec: nvCOMP failed in the read (see onHostNow in it)
+    bool roomy;                      // its frame got more room than it decodes to (see zstdFrameOk): on the host where that lacks GPU memory
 };
 
 // A block of a chunk's decoded data, and the compressed streams it decodes from
@@ -323,11 +324,14 @@ struct Block {
     uint64_t first, nelem, bytes;
     bool shuffled;
     int64_t storedAt;                // staging offset of a block that is stored as is, or -1
+    uint64_t room;                   // (0 if not given) in the decode buffer, where that is more than its bytes (see zstdFrameOk)
 };
+inline uint64_t roomOf(const Block &b){ return std::max(b.bytes, b.room); }
 struct Stream {
     uint32_t block;
     int codec;                       // a czcuda::Codec, or -1: stored (copied)
     uint64_t at, bytes, outBytes, outOffset;
+    uint64_t room;                   // (its block's)
 };
 
 uint32_t rd32(const uint8_t* p){ uint32_t v; memcpy(&v, p, 4); return v; }
@@ -503,6 +507,9 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
     return s < end && end[-1] != 0;
 }
 
+// The most room a chunk's frame that does not tell its size is given in the decode buffer, in chunks
+constexpr uint64_t MostRoom = 4;
+
 // Whether a zstd stream is one whole frame that decodes to `want` bytes, as far as its structure
 // tells. Checked: the magic number, the header (reserved bits, no dictionary, no checksum of the content, a window of at most 128 MiB, the content
 // size when it is there), every block's type and size and a compressed block's layout
@@ -510,7 +517,8 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
 // work: what the stream holds is added to it, for nvCOMP's work memory; a stream that
 // cannot be counted fails too, also one that would need more than 16 times its decoded bytes and 64 KiB (zstd makes such frames
 // only when it is flushed every couple of hundred bytes or less)
-bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzarr_zstdwork::Work &work, const bool weights = false){
+// (room: for a frame that does not tell its size and whose blocks can hold more than `want`: what they can hold; unchanged else)
+bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzarr_zstdwork::Work &work, const bool weights = false, uint64_t* const room = nullptr){
     if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
     const uint8_t fhd = p[4];
     if(fhd & 0x08) return false;                               // (reserved)
@@ -561,8 +569,12 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzar
         if(made > want) return false;
         if(last) break;
     }
-    // (a frame that does not tell its size: only where its blocks cannot hold more than `want`)
-    if(q != n || upTo < want || (!fcsBytes && upTo > want)) return false;
+    if(q != n || upTo < want) return false;
+    // (a frame that does not tell its size: only where its blocks cannot hold more than `want`, or than the room made for it)
+    if(!fcsBytes && upTo > want){
+        if(!room || upTo > MostRoom*want) return false;
+        *room = upTo;
+    }
     return cppzarr_zstdwork::addFrame(work, p, (size_t)n, want);
 }
 
@@ -928,7 +940,7 @@ struct Pending {
     // streams' decoded sizes and statuses in the work buffer, and their tables in the staging buffer)
     size_t firstChunk = 0;
     std::vector<std::pair<uint64_t, uint64_t>> inFile;
-    struct Results { CUdeviceptr got, status; uint64_t in, bytes, cap; } results[NCodecs] = {};
+    struct Results { CUdeviceptr got, status; uint64_t in, bytes, want; } results[NCodecs] = {};
 };
 
 // The version whose sizes of zstd's work memory hold for the nvCOMP loaded (gpu/zstdwork.h's workBytes): its own where this very
@@ -1304,7 +1316,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         lostWhy = waitForStreams(a, &q.slot->stream, 1, timeout, "read", callerDone, ownWork);
         if(!lostWhy.empty()) throw Fail(lostWhy);
         const uint64_t* got = reinterpret_cast<const uint64_t*>(h+w.in);
-        const uint64_t* want = reinterpret_cast<const uint64_t*>(h+w.cap);
+        const uint64_t* want = reinterpret_cast<const uint64_t*>(h+w.want);
         const int32_t* status = reinterpret_cast<const int32_t*>(h+w.bytes);
         uint64_t bad = 0, first = n;
         for(uint64_t i = 0; i < n; i++) if((status[i] != 0 || got[i] != want[i]) && !bad++) first = i;
@@ -1481,7 +1493,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             typedef std::tuple<std::vector<uint64_t>, uint64_t, uint64_t> Found;
             std::sort(f->found.begin(), f->found.end(), [](const Found &x, const Found &y){ return std::get<1>(x) < std::get<1>(y); });
             for(const auto &e : f->found){
-                P.chunks.push_back({f->region, std::get<0>(e), &f->path, std::get<1>(e), std::get<2>(e), false});
+                P.chunks.push_back({f->region, std::get<0>(e), &f->path, std::get<1>(e), std::get<2>(e), false, false});
                 P.regions[f->region].present++;
                 stats.stored += std::get<2>(e);
             }
@@ -2019,6 +2031,10 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // (the start alone lacked room when first asked, and now its buffers do too, taken by another call between the
                 // two questions: the wait passed over above, still once a part)
                 if(skipped && !startShortOnly && waitTurn()) return;
+                // (chunks with more room than they decode to: decoded on the host instead, and the part tried again)
+                bool roomy = false;
+                for(size_t i = c0; i < c0+nc; i++) if(P.chunks[i].roomy && !P.chunks[i].host) P.chunks[i].host = roomy = true;
+                if(roomy) return;
                 noMemory = true;
                 throw Fail(noMemoryText(a, cx, "read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra, e.area), freedIdle,
                                         !e.setup && !e.area && !startOnly, nr > 1, lending, lent.room(), asked));
@@ -2114,7 +2130,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 Chunk &c = P.chunks[c0+i];
                 const Region &r = P.regions[c.region];
                 const uint8_t* p = slot.host+c.at;
-                uint64_t n = c.bytes;
+                uint64_t n = c.bytes, room = 0;
                 if(r.checksum){
                     uint32_t want = 0;
                     if(n >= 4) memcpy(&want, p+n-4, 4);
@@ -2127,11 +2143,13 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     if(n != r.chunkBytes) throw Fail("Uncompressed chunk is "+std::to_string(n)+" bytes instead of "+std::to_string(r.chunkBytes)+": "+*c.path);
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, (int64_t)c.at});
                 }
-                else if(r.compressor == "zstd" && gpuCodec[Zstd] && zstdFrameOk(p, n, r.chunkBytes, cw[i])){
-                    cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
-                    cs[i].push_back({0, Zstd, c.at, n, r.chunkBytes, 0});
+                else if(r.compressor == "zstd" && gpuCodec[Zstd] && zstdFrameOk(p, n, r.chunkBytes, cw[i], false, &room)){
+                    cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1, room});
+                    cs[i].push_back({0, Zstd, c.at, n, r.chunkBytes, 0, room});
+                    c.roomy = room > 0;
                 }
-                else if(r.compressor == "gzip" && n > 18 && p[0] == 0x1f && p[1] == 0x8b && gpuCodec[Gzip]){
+                else if(r.compressor == "gzip" && n > 18 && p[0] == 0x1f && p[1] == 0x8b && gpuCodec[Gzip] && rd32(p+n-4) == (uint32_t)r.chunkBytes){
+                    // (its last 4 bytes: the size it decodes to)
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
                     cs[i].push_back({0, Gzip, c.at, n, r.chunkBytes, 0});
                 }
@@ -2264,7 +2282,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 }
                 regionWas = region;
                 decAt[i] = decTotal;
-                decEnd = decTotal+blocks[i].bytes;
+                decEnd = decTotal+roomOf(blocks[i]);
                 decTotal = al16(decEnd);
             }
             const size_t decB = decTotal ? decTotal+DecodedSpare : 16;
@@ -2307,8 +2325,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 for(uint64_t d = 0; d < ndim; d++) corg[i*ndim+d] = (int64_t)(c.grid[d]*r.inner[d])-(int64_t)r.start[d];
             }
             // per codec: the streams' input offsets (in the copy of the staging buffer), sizes,
-            // decoded sizes and output offsets (in the decode buffer)
-            std::vector<std::vector<uint64_t>> sin(NCodecs), sbytes(NCodecs), sout(NCodecs), scap(NCodecs);
+            // room and output offsets (in the decode buffer), and decoded sizes, for where a stream's room is more (roomy)
+            std::vector<std::vector<uint64_t>> sin(NCodecs), sbytes(NCodecs), sout(NCodecs), scap(NCodecs), swant(NCodecs);
+            bool roomy[NCodecs] = {};
             // (a stream that does not start where nvCOMP needs it to, deflate's at a multiple of 4
             // bytes, is copied to a place that does, after the chunks decoded on the host)
             struct Copy { uint64_t from, to, bytes; };
@@ -2328,7 +2347,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 }
                 sin[st.codec].push_back(at);
                 sbytes[st.codec].push_back(st.bytes);
-                scap[st.codec].push_back(st.outBytes);
+                scap[st.codec].push_back(std::max(st.outBytes, st.room));
+                swant[st.codec].push_back(st.outBytes);
+                roomy[st.codec] = roomy[st.codec] || st.room > st.outBytes;
                 sout[st.codec].push_back(to);
                 q.streamChunk[st.codec].push_back((uint32_t)(c0+blocks[st.block].chunk));
             }
@@ -2348,6 +2369,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 const std::string n = std::to_string(k);
                 put("in"+n, sin[k].data(), 8*sin[k].size()); put("bytes"+n, sbytes[k].data(), 8*sbytes[k].size());
                 put("cap"+n, scap[k].data(), 8*scap[k].size()); put("out"+n, sout[k].data(), 8*sout[k].size());
+                if(roomy[k]) put("want"+n, swant[k].data(), 8*swant[k].size());
             }
             q.guarded = false;
             for(int k = 0; k < NCodecs; k++) q.guarded = q.guarded || !sin[k].empty();
@@ -2373,8 +2395,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             for(int k = 0; k < NCodecs; k++){
                 const uint64_t n = sin[k].size();
                 if(!n) continue;
-                uint64_t maxOut = *std::max_element(scap[k].begin(), scap[k].end()), totOut = 0;
-                for(auto v : scap[k]) totOut += v;
+                // (by what the streams decode to, not by their room)
+                uint64_t maxOut = *std::max_element(swant[k].begin(), swant[k].end()), totOut = 0;
+                for(auto v : swant[k]) totOut += v;
                 NvcompOpts o{};
                 size_t tb = 0;
                 auto size = [&](){ return a->nv.tempSize6[k] ? a->nv.tempSize6[k](n, maxOut, o, &tb, totOut, s) : a->nv.tempSize5[k](n, maxOut, o, &tb, totOut); };
@@ -2521,6 +2544,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     const std::string kn = std::to_string(k);
                     const CUdeviceptr inp = work+perCodec*k, outp = inp+al16(8*nmax), got = outp+al16(8*nmax), st = got+al16(8*nmax);
                     const CUdeviceptr ck_ = checks+16*k;
+                    const std::string wants = (roomy[k] ? "want" : "cap")+kn;
                     // (the first bad stream's index starts as the largest: atomicMin lowers it)
                     fillMemory(a, *cx, grow, ck_+8, 0xff, 8);
                     CUdeviceptr tin = comp+where["in"+kn], tout = comp+where["out"+kn];
@@ -2532,7 +2556,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     // (the decoded sizes and statuses filled with NoStatus first: a stream nvCOMP says nothing about does not pass
                     // for a good one with what an earlier part left there)
                     fillMemory(a, *cx, grow, got, 0xff, (st-got)+4*n);
-                    q.results[k] = {got, st, where["in"+kn], where["bytes"+kn], where["cap"+kn]};
+                    q.results[k] = {got, st, where["in"+kn], where["bytes"+kn], where[wants]};
                     NvcompOpts o{};
                     auto decompress = [&](){
                         return a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
@@ -2550,8 +2574,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     }
                     if(dr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start decompressing (status "+std::to_string(dr)+", "+a->nvcompPath+")"+
                                       nvcompCannotRunHint(dr, "decompress"));
-                    CUdeviceptr pst = st, pgot = got, pcap = comp+where["cap"+kn], pck = ck_;
-                    void* cargs[] = {&pst, &pgot, &pcap, &nn, &pck, (void*)&dec, &gat, &gn, &ghit, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
+                    CUdeviceptr pst = st, pgot = got, pwant = comp+where[wants], pck = ck_;
+                    void* cargs[] = {&pst, &pgot, &pwant, &nn, &pck, (void*)&dec, &gat, &gn, &ghit, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
                     launchKernel(a, *cx, grow, cx->check, groupsFor(std::max(n, gn)), cargs, "cuLaunchKernel (check)");
                 }
             }
