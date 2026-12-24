@@ -125,16 +125,29 @@ extern "C" __global__ void NAME(                                                
 CZ_SCATTER(cz_scatter32, unsigned int)
 CZ_SCATTER(cz_scatter64, unsigned long long)
 
-// The pointer arrays nvCOMP takes, from offsets: in[i] = host + inoff[i], out[i] = dec + outoff[i]
+// The guards behind the decoded bytes of a part of a read: 16 bytes at each of the m offsets of guard in dec, the last of them the end
+// of the part's memory (see DecodedSpare in gpureadzarr.cpp). g: the bytes, the last guard's of their own
+__device__ __forceinline__ unsigned char cz_guard_byte(const unsigned long long* g, bool last, int j)
+{
+    return (unsigned char)((g[(last ? 2 : 0) + j / 8] >> (8 * (j % 8))) & 0xff);
+}
+
+// The pointer arrays nvCOMP takes, from offsets: in[i] = host + inoff[i], out[i] = dec + outoff[i]; and the m guards set
 extern "C" __global__ void cz_resolve(const unsigned long long* __restrict__ inoff, const unsigned long long* __restrict__ outoff,
                                       unsigned long long* __restrict__ inp, unsigned long long* __restrict__ outp,
-                                      unsigned long long host, unsigned long long dec, unsigned long long n)
+                                      unsigned long long host, unsigned long long dec, unsigned long long n,
+                                      const unsigned long long* __restrict__ guard, unsigned long long m,
+                                      unsigned long long g0, unsigned long long g1, unsigned long long g2, unsigned long long g3)
 {
     for (unsigned long long i = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; i < n;
          i += (unsigned long long)gridDim.x * blockDim.x) {
         inp[i] = host + inoff[i];
         outp[i] = dec + outoff[i];
     }
+    const unsigned long long g[4] = {g0, g1, g2, g3};
+    for (unsigned long long i = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; i < m;
+         i += (unsigned long long)gridDim.x * blockDim.x)
+        for (int j = 0; j < 16; j++) ((unsigned char*)(dec + guard[i]))[j] = cz_guard_byte(g, i + 1 == m, j);
 }
 
 // n elements of ts (at most 16) bytes set to the pattern lo, hi (little-endian bytes)
@@ -149,10 +162,13 @@ extern "C" __global__ void cz_fill(unsigned char* __restrict__ out, unsigned lon
 }
 
 // Whether every decompressed stream came out whole: counts the streams whose status is not 0 or
-// whose size differs from the expected one into *bad, and keeps the first such stream's index
+// whose size differs from the expected one into *bad, and keeps the first such stream's index; and
+// whether the part's m guards are as they were set: those that are not counted in hit[0], the last in hit[1]
 extern "C" __global__ void cz_check(const int* __restrict__ status, const unsigned long long* __restrict__ got,
                                     const unsigned long long* __restrict__ want, unsigned long long n,
-                                    unsigned long long* __restrict__ bad)
+                                    unsigned long long* __restrict__ bad, unsigned long long dec,
+                                    const unsigned long long* __restrict__ guard, unsigned long long m, unsigned long long* __restrict__ hit,
+                                    unsigned long long g0, unsigned long long g1, unsigned long long g2, unsigned long long g3)
 {
     for (unsigned long long i = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; i < n;
          i += (unsigned long long)gridDim.x * blockDim.x) {
@@ -160,6 +176,13 @@ extern "C" __global__ void cz_check(const int* __restrict__ status, const unsign
             atomicAdd(bad, 1ULL);
             atomicMin(bad + 1, i);
         }
+    }
+    const unsigned long long g[4] = {g0, g1, g2, g3};
+    for (unsigned long long i = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; i < m;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        bool same = true;
+        for (int j = 0; j < 16; j++) same = same && ((const unsigned char*)(dec + guard[i]))[j] == cz_guard_byte(g, i + 1 == m, j);
+        if (!same) atomicAdd(hit + (i + 1 == m ? 1 : 0), 1ULL);
     }
 }
 

@@ -1394,8 +1394,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             if(nst){
                 CUdeviceptr tin = din+inoffAt, tout = din+outoffAt, pin = work, pout = work+al16(8*nst);
                 CUdeviceptr punc = unc, pcomp = cmp;
-                unsigned long long nn = nst;
-                void* rargs[] = {&tin, &tout, &pin, &pout, &punc, &pcomp, &nn};
+                unsigned long long nn = nst, none = 0;
+                void* rargs[] = {&tin, &tout, &pin, &pout, &punc, &pcomp, &nn, &none, &none, &none, &none, &none, &none};
                 launchKernel(a, *cx, grow, cx->resolve, (unsigned)std::min<uint64_t>((nst+255)/256, 1024), rargs, "cuLaunchKernel (resolve)");
                 auto compress = [&](){
                     return a->nv.compressAsync[L.codec]((const void* const*)(uintptr_t)pin, (const size_t*)(uintptr_t)(din+inlenAt),

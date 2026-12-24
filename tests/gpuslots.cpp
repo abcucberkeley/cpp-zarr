@@ -373,6 +373,7 @@ struct Standin {
     long (*scarceEvents)(int);
     void (*reset)();
     void (*work)(long*, long*, long*);
+    long (*spare)(size_t*);
     void (*end)(int);
     long (*empty)(long*);
 };
@@ -426,7 +427,7 @@ int wholeCalls(const std::string &driver, const std::string &dir){
     const Api* a = nullptr;
     // (the library's load of the driver finds the one loaded here, by its name)
     if(!get(sd.room, "standinFree") || !get(sd.stall, "standinStall") || !get(sd.stallAt, "standinStallAt") || !get(sd.beside, "standinBeside") ||
-       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !get(sd.end, "standinEnd") || !get(sd.empty, "standinEmpty") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
+       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !get(sd.spare, "standinSpare") || !get(sd.end, "standinEnd") || !get(sd.empty, "standinEmpty") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
         const char* e = lib ? nullptr : dlerror();
         std::printf("FAIL  the stand-in driver was not loaded: %s\n", e ? e : why.c_str());
         return 1;
@@ -844,6 +845,52 @@ int wholeCalls(const std::string &driver, const std::string &dir){
                     if(refused && got) let += std::string(" ")+cname+", a byte changed that the CPU refuses;";
                 }
             }
+        }
+        // W12: 128 KiB behind each part's decoded bytes that nothing of the read's own is in, before nvCOMP's memory too: in the slots'
+        // buffers, the read's own and lent memory, in one part and in several, two of them side by side in one block
+        {
+            std::string less;
+            long looked = 0;
+            // (data that compress to about half: more stored bytes than one of the small parts holds)
+            for(size_t i = 0; i < v.size(); i++){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; v[i] = (uint16_t)(700+(x >> 24)%200); }
+            for(const char* cname : {"zstd", "lz4"}){
+                const std::string to = dir+"/slots_spare_"+cname+".zarr";
+                zarr z(to, {50, 45, 17}, 0, 1, cname, "blosc", 1, ".", "<u2", "0", {}, "F", end, 2, {0, 0, 0}, false, {1, 1, 1});
+                z.write_zarray();
+                z.set_chunkInfo(zero, end);
+                if(parallelWriteZarr(z, v.data(), zero, end, end, 16, false, false, false)){ less += " "+z.get_errString()+";"; continue; }
+                for(const char* mb : {"64", "0.02"}){
+                    for(const char* p : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) setenv(p, mb, 1);
+                    GpuZarrScratch own, lent;
+                    CUdeviceptr block = 0;
+                    auto read = [&](const char* what, GpuZarrScratch* s, const bool several){
+                        size_t least = 0;
+                        sd.spare(&least);
+                        zarr y(to);
+                        std::vector<GpuRegion> g(1);
+                        g[0].array = &y;
+                        g[0].out = (void*)(uintptr_t)out;
+                        std::string err;
+                        const bool failed = gpuReadZarr(g, false, nullptr, 1, err, false, s);
+                        const long n = sd.spare(&least);
+                        looked += n;
+                        if(failed || n < (several ? 3 : 1) || least < (128 << 10)) less += std::string(" ")+cname+", parts of "+mb+" MB, "+what+": "+(failed ? err : std::to_string(least)+" bytes in "+std::to_string(n)+" decompressions")+";";
+                    };
+                    const bool several = mb[0] == '0';
+                    gpuReleaseBuffers();
+                    read("the read's own buffers", &own, several);
+                    if(a->cuMemAlloc(&block, own.needed)){ less += " no block;"; continue; }
+                    lent.base = (void*)(uintptr_t)block;
+                    lent.bytes = own.needed;
+                    read("lent memory", &lent, several);
+                    if(!lent.used) less += " the lent memory was not used;";
+                    a->cuMemFree(block);
+                    gpuReleaseBuffers();
+                    read("the slots' buffers", nullptr, several);
+                }
+            }
+            for(const char* p : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) setenv(p, "64", 1);
+            check(less.empty(), "W12 at least 128 KiB behind the decoded bytes of "+std::to_string(looked)+" decompressions"+(less.empty() ? "" : ": NO,"+less));
         }
         check(wrong.empty(), "W11 blosc chunks with their blocks in any order, and a shorter last one, go to nvCOMP whole"+(wrong.empty() ? "" : ": NO,"+wrong));
         check(let.empty() && refusals >= 10 && taken >= 10, "W11 blosc chunks with damaged starts of their blocks, and lz4's with a byte changed that the CPU refuses ("+std::to_string(refusals)+", "+std::to_string(taken)+" others for nvCOMP), are left to the CPU"+(let.empty() ? "" : ": NO,"+let));

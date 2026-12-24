@@ -76,6 +76,21 @@ void zstdWork(const void* const* in, const size_t* bytes, const size_t* cap, siz
     zstdMore += need > today;
     zstdShort += !w.known || temp < need;
 }
+// The fewest bytes behind the decoded bytes of a decompression up to the end of their buffer or to anything else given with it, since
+// standinSpare was called (and the decompressions looked at)
+size_t spareLeast = ~size_t(0);
+long spareSeen = 0;
+void spareBehind(const void* const* in, const size_t* cap, size_t n, std::vector<const void*> others, void* const* out){
+    uint64_t last = 0;
+    for(size_t i = 0; i < n; i++){ last = std::max(last, (uint64_t)(uintptr_t)out[i]+cap[i]); others.push_back(in[i]); }
+    auto b = blocks.upper_bound(last-1);
+    if(!n || b == blocks.begin()) return;
+    --b;
+    uint64_t end = std::max(last, b->first+b->second);
+    for(const void* p : others) if(p && (uint64_t)(uintptr_t)p >= last) end = std::min(end, (uint64_t)(uintptr_t)p);
+    spareLeast = std::min<size_t>(spareLeast, end-last);
+    spareSeen++;
+}
 std::map<void*, std::string> &kernels = *new std::map<void*, std::string>();           // (the functions given out: their names)
 struct Opts { char b[64]; };
 struct Alignments { size_t input, output, temp; };
@@ -109,10 +124,14 @@ template <class... A, size_t... I> std::function<bool()> bound(void (*f)(A...), 
 }
 template <class... A> std::function<bool()> bound(void (*f)(A...), unsigned grid, void** args){ return bound(f, grid, args, std::index_sequence_for<A...>()); }
 bool real = false;
+char* lateAt = nullptr;                          // (see standinFail)
+std::function<bool()> placing(const std::function<bool()> &f){
+    return [=](){ if(!f()) return false; if(lateAt) std::memset(lateAt, 0xab, 4); lateAt = nullptr; return true; };
+}
 std::function<bool()> kernel(void* f, unsigned grid, void** args){
     const std::string &n = kernels[f];
-    if(n == "cz_scatter32") return bound(cz_scatter32, grid, args);
-    if(n == "cz_scatter64") return bound(cz_scatter64, grid, args);
+    if(n == "cz_scatter32") return placing(bound(cz_scatter32, grid, args));
+    if(n == "cz_scatter64") return placing(bound(cz_scatter64, grid, args));
     if(n == "cz_resolve") return bound(cz_resolve, grid, args);
     if(n == "cz_fill") return bound(cz_fill, grid, args);
     if(n == "cz_check") return bound(cz_check, grid, args);
@@ -128,6 +147,7 @@ bool spoilNext = false;
 long failAt = 0, asked = 0;
 void decompressReal(const void* const* in, const size_t* bytes, const size_t* cap, size_t* got, size_t n, void* const* out, int* status){
     std::vector<size_t> past;
+    int more = 0;
     const bool spoilNow = spoilNext;
     spoilNext = false;
     for(size_t i = 0; i < n; i++){
@@ -141,6 +161,16 @@ void decompressReal(const void* const* in, const size_t* bytes, const size_t* ca
         if(how == 3){ std::memset(static_cast<char*>(out[i])+d/2, 0xab, d-d/2); got[i] = d/2; }
         if(how == 4){ got[i] = d+512; past.push_back(i+1); }
         if(how == 5){ got[i] = d+512; spoilNext = true; }
+        if(how == 8) std::memset(static_cast<char*>(out[i])+cap[i], 0xab, 4);
+        if(how == 6 || how == 7 || how == 9) more = how;
+    }
+    if(more){
+        size_t last = 0;
+        for(size_t i = 1; i < n; i++) if(out[i] > out[last]) last = i;
+        char* const end = static_cast<char*>(out[last])+cap[last];
+        if(more == 6) std::memset(end, 0xab, 4);
+        if(more == 7) std::memset(end, 0xab, 128 << 10);
+        if(more == 9) lateAt = end;
     }
     for(const size_t i : past) if(i < n) std::memset(out[i], 0xab, std::min<size_t>(cap[i], 512));
     if(spoilNow && n) std::memset(out[0], 0xab, std::min<size_t>(cap[0], 512));
@@ -158,11 +188,12 @@ API void standinStallAt(long n, void (*f)()){ Lock g(m); launches = n; stopped =
 API void standinWork(long* calls, long* more, long* less){ Lock g(m); *calls = zstdCalls; *more = zstdMore; *less = zstdShort; }
 // The last one's bytes: given; by nvCOMP's size call; what its frames need with nvCOMP 6.1; the careful size, for an nvCOMP not known
 API void standinWorkLast(uint64_t* v){ Lock g(m); std::copy(zstdLast, zstdLast+4, v); }
+API long standinSpare(size_t* least){ Lock g(m); const long was = spareSeen; *least = spareLeast; spareLeast = ~size_t(0); spareSeen = 0; return was; }
 // Whether the kernels and the zstd decompressions are real
 API void standinReal(int on){ Lock g(m); real = on != 0; }
-// Real zstd decompressions from now on: the stream number `at` from now (-1: every stream) fails, in one of the ways 1 to 5; 0: none.
+// Real zstd decompressions from now on: the stream number `at` from now (-1: every stream) fails, in one of the ways 1 to 5, or a check of the output does (6 to 9); 0: none.
 // Compressions (not real): 2: nothing is said about them. The streams given to the decompressor since the last call
-API long standinFail(int how, long at){ Lock g(m); const long was = asked; asked = 0; failHow = how; failAt = at; spoilNext = false; return was; }
+API long standinFail(int how, long at){ Lock g(m); const long was = asked; asked = 0; failHow = how; failAt = at; spoilNext = false; lateAt = nullptr; return was; }
 // The streams of the decompressions run so far, and those of them of 0 bytes
 API long standinEmpty(long* all){ Lock g(m); if(all) *all = streamsRun; return streamsEmpty; }
 // The decompressions asked for so far
@@ -253,8 +284,8 @@ API int cuModuleGetLoadingMode(int* mode){ *mode = 2; return 0; }
 API int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* s, void** args, void**){
     Lock g(m);
     if(ended) return ended;
-    // (growBegin's kernel, which has nothing to do: its arguments are 0)
-    barred = scarce && !*(const uint64_t*)args[0];
+    // (growBegin's kernel, cz_resolve with nothing to do: its arguments are 0)
+    barred = scarce && kernels[f] == "cz_resolve" && !*(const uint64_t*)args[0];
     if(launches > 0 && --launches == 0){
         runAll();
         stall = true;
@@ -320,9 +351,9 @@ API int nvcompGetProperties(uint32_t* p){ const char* v = std::getenv("STANDIN_N
 #define NVCOMP(CODEC, DTEMP) \
 API int nvcompBatched##CODEC##DecompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##DecompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = (size_t)(DTEMP*(double)total); return 0; } \
-API int nvcompBatched##CODEC##DecompressAsync(const void* const* in, const size_t* bytes, const size_t* cap, size_t* got, size_t n, void*, size_t temp, void* const* out, Opts, int* status, void* s){ \
+API int nvcompBatched##CODEC##DecompressAsync(const void* const* in, const size_t* bytes, const size_t* cap, size_t* got, size_t n, void* tempAt, size_t temp, void* const* out, Opts, int* status, void* s){ \
     gave(); \
-    return push(s, [=](){ streamsRun += (long)n; streamsEmpty += (long)std::count(bytes, bytes+n, (size_t)0); if(#CODEC[0] == 'Z') zstdWork(in, bytes, cap, n, temp); if(real && #CODEC[0] == 'Z') decompressReal(in, bytes, cap, got, n, out, status); else std::fill(status, status+n, 0); return true; }); } \
+    return push(s, [=](){ streamsRun += (long)n; streamsEmpty += (long)std::count(bytes, bytes+n, (size_t)0); spareBehind(in, cap, n, {in, bytes, cap, got, out, status, temp ? tempAt : nullptr}, out); if(#CODEC[0] == 'Z') zstdWork(in, bytes, cap, n, temp); if(real && #CODEC[0] == 'Z') decompressReal(in, bytes, cap, got, n, out, status); else std::fill(status, status+n, 0); return true; }); } \
 API int nvcompBatched##CODEC##CompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##CompressGetMaxOutputChunkSize(size_t n, Opts, size_t* b){ *b = n+n/255+64; return 0; } \
 API int nvcompBatched##CODEC##CompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = total; return 0; } \

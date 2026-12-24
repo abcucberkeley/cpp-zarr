@@ -1693,6 +1693,21 @@ int main(int argc, char** argv){
               (r || !cx ? ": "+err.substr(0, 120) : std::string()));
         // G6
         const uint64_t xBytes = cx ? slotBytes(*cx) : 0, pBytes = slotBytes(*cp);
+        // (what the driver holds for them: a buffer above 1 MiB has pages of 2 MiB of its own, smaller ones share theirs)
+        const uint64_t page = 2 << 20;
+        uint64_t xHeld = 0, small = 0;
+        if(cx){
+            std::lock_guard<std::mutex> g(cx->m);
+            auto held = [&](const std::vector<uint64_t> &buffers){
+                for(const uint64_t b : buffers){
+                    if(b > page/2) xHeld += (b+page-1)/page*page;
+                    else small += b;
+                }
+            };
+            for(auto &sl : cx->slots) held({sl->compBytes, sl->decBytes, sl->workBytes, sl->tempBytes});
+            for(auto &sl : cx->writeSlots) held({sl->dinBytes, sl->uncBytes, sl->compBytes, sl->workBytes, sl->tempBytes, sl->dopsBytes, sl->packedBytes});
+        }
+        xHeld += (small+page-1)/page*page;
         const uint64_t f0 = freeNow();
         t0 = std::chrono::steady_clock::now();
         deadline("G6", [&](){ gpuReleaseBuffers(); });
@@ -1705,8 +1720,8 @@ int main(int argc, char** argv){
         }
         const int64_t rose = (int64_t)f1-(int64_t)f0;
         check(s < 2 && cx && slotBytes(*cx) == 0 && pKept && slotBytes(*cp) == pBytes && xBytes > 0 &&
-              std::llabs(rose-(int64_t)xBytes) <= (8 << 20),
-              "G6 gpuReleaseBuffers meanwhile ("+secs(s)+"): X's "+std::to_string(xBytes >> 20)+" MiB freed (free memory rose "+
+              std::llabs(rose-(int64_t)xHeld) <= (8 << 20),
+              "G6 gpuReleaseBuffers meanwhile ("+secs(s)+"): X's "+std::to_string(xBytes >> 20)+" MiB freed (in pages of "+std::to_string(xHeld >> 20)+" MiB; free memory rose "+
               std::to_string(rose/(1 << 20))+" MiB), P's set-aside slot keeps its buffers ("+std::to_string(pBytes >> 20)+" MiB in P's slots)");
     }
     // G7

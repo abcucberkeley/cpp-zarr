@@ -8,6 +8,7 @@
 //   A3 a damaged chunk is still an error, the CPU's own, and a damaged array's is found in the first part
 //   A6 what the error advises (to start a new process) is there where nvCOMP failed and the CPU cannot decompress a chunk either, also
 //      another chunk than nvCOMP's, and not where the reader's own check kept a chunk from nvCOMP, nor where the read is right
+//   A7 a check of nvCOMP's output (the guards) fails: the read is made again on the CPU, or, for the last guard of its part, ends with an error
 //   A8 the same where the device has no room for a part's buffers beside the part before it, which nvCOMP fails on, or for a later
 //      part's, or where nvCOMP fails on the part that had no room, for one array and two in a call, with and without lent memory:
 //      the read is right, or ends with the error for want of memory
@@ -123,6 +124,25 @@ static std::string refusals(const char* what, const std::function<std::string()>
     return wrong;
 }
 
+// two arrays read whole in one call, in memory lent to it when lent: "" and their values one after the other, or the error
+static std::string readTwo(const std::string &p0, const std::string &p1, const bool lent, std::vector<uint16_t> &out){
+    zarr z0(p0), z1(p1);
+    const uint64_t n = shape[0]*shape[1]*shape[2], room = 64 << 20;
+    CUdeviceptr p = 0, block = 0;
+    if(A->cuMemAlloc(&p, 4*n) || (lent && A->cuMemAlloc(&block, room))) return "no memory for the output";
+    std::vector<GpuRegion> g{{&z0, zero, shape, (void*)(uintptr_t)p}, {&z1, zero, shape, (void*)(uintptr_t)(p+2*n)}};
+    GpuZarrScratch s;
+    s.base = (void*)(uintptr_t)block;
+    s.bytes = lent ? room : 0;
+    std::string err;
+    const bool bad = gpuReadZarr(g, false, nullptr, 2, err, false, lent ? &s : nullptr) != 0;
+    out.resize(2*n);
+    std::memcpy(out.data(), (void*)(uintptr_t)p, 4*n);
+    A->cuMemFree(p);
+    if(block) A->cuMemFree(block);
+    return bad ? err.empty() ? "?" : err : lent && !s.used ? "the lent memory was not used" : "";
+}
+
 static uint32_t crc32c(const std::vector<uint8_t> &b){
     uint32_t c = ~0u;
     for(const uint8_t v : b){ c ^= v; for(int k = 0; k < 8; k++) c = (c >> 1) ^ (0x82F63B78u & (0u-(c & 1))); }
@@ -130,17 +150,18 @@ static uint32_t crc32c(const std::vector<uint8_t> &b){
 }
 
 // a v3 array of plain zstd chunks (C order: the shape as given is the reverse of data's, whose F order is then the file's C order)
-static void plain(const std::string &path, const int level, const bool checksum){
+static void plain(const std::string &path, const int level, const bool checksum, const std::vector<uint64_t> &cs = {side, side, side}){
+    const uint64_t chunkBytes = 2*cs[0]*cs[1]*cs[2];
     fs::remove_all(path);
     fs::create_directories(path);
     std::ofstream(path+"/zarr.json") << R"({"zarr_format": 3, "node_type": "array", "shape": [70, 64, 90], "data_type": "uint16", "fill_value": 0, )"
-        R"("chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [32, 32, 32]}}, "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, )"
+        R"("chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [)" << cs[0] << ", " << cs[1] << ", " << cs[2] << R"(]}}, "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, )"
         R"("codecs": [{"name": "transpose", "configuration": {"order": [2, 1, 0]}}, {"name": "bytes", "configuration": {"endian": "little"}}, )"
         R"({"name": "zstd", "configuration": {"level": )" << level << R"(, "checksum": false}})" << (checksum ? R"(, {"name": "crc32c"})" : "") << R"(], "attributes": {}})";
-    for(uint64_t i = 0; i*side < shape[0]; i++) for(uint64_t j = 0; j*side < shape[1]; j++) for(uint64_t k = 0; k*side < shape[2]; k++){
+    for(uint64_t i = 0; i*cs[0] < shape[0]; i++) for(uint64_t j = 0; j*cs[1] < shape[1]; j++) for(uint64_t k = 0; k*cs[2] < shape[2]; k++){
         std::vector<uint16_t> c(chunkBytes/2, 0);
-        for(uint64_t z = 0; z < side && k*side+z < shape[2]; z++) for(uint64_t y = 0; y < side && j*side+y < shape[1]; y++) for(uint64_t x = 0; x < side && i*side+x < shape[0]; x++)
-            c[x+side*(y+side*z)] = data[i*side+x+shape[0]*(j*side+y+shape[1]*(k*side+z))];
+        for(uint64_t z = 0; z < cs[2] && k*cs[2]+z < shape[2]; z++) for(uint64_t y = 0; y < cs[1] && j*cs[1]+y < shape[1]; y++) for(uint64_t x = 0; x < cs[0] && i*cs[0]+x < shape[0]; x++)
+            c[x+cs[0]*(y+cs[1]*z)] = data[i*cs[0]+x+shape[0]*(j*cs[1]+y+shape[1]*(k*cs[2]+z))];
         std::vector<uint8_t> b(ZSTD_compressBound(chunkBytes));
         b.resize(ZSTD_compress(b.data(), b.size(), c.data(), chunkBytes, level));
         if(checksum){ const uint32_t s = crc32c(b); b.insert(b.end(), (const uint8_t*)&s, (const uint8_t*)&s+4); }
@@ -166,6 +187,32 @@ static int count(const std::string &s, const std::string &what){
     int n = 0;
     for(size_t at = s.find(what); at != std::string::npos; at = s.find(what, at+1)) n++;
     return n;
+}
+
+// A7: a check of the output fails (standinFail's 6 to 9), in reads of two arrays of `chunks` chunks each. strict: with CPPZARR_GPU_STRICT=1
+static void guards(const std::string &p0, const std::string &p1, const bool strict, const int chunks = 18){
+    std::string wrong;
+    int n = 0;
+    std::vector<uint16_t> out, twice(data);
+    twice.insert(twice.end(), data.begin(), data.end());
+    for(const char* mb : {"32", "0.05"}) for(const bool lent : {false, true}) for(const int how : {0, 6, 7, 8, 9}){
+        const bool several = mb[0] == '0';
+        // (8 asks for the first array's last stream and the second array in one part, 9 for several parts in lent memory)
+        if((how == 8 && several) || (how == 9 && !(several && lent))) continue;
+        setenv("CPPZARR_GPU_PART_MB", mb, 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", several ? mb : "64", 1);
+        fail(how, how == 8 ? chunks-1 : 2);
+        const std::string e = readTwo(p0, p1, lent, out);
+        fail(0, 0);
+        n++;
+        const bool last = e.rfind(CPPZARR_GPU_ERROR_PREFIX "a check of nvCOMP ", 0) == 0 && e.find("'s output failed. ") != std::string::npos && e.find("start a new process") != std::string::npos;
+        const bool said = e.rfind(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and a check of nvCOMP ", 0) == 0 && e.find("'s output failed in a read of "+std::to_string(2*chunks)+" chunks") != std::string::npos;
+        if(how == 7 ? !last : how && strict ? !said : !e.empty() || out != twice)
+            wrong += std::string(" ")+(several ? "several parts" : "one part")+(lent ? " in lent memory" : "")+", "+std::to_string(how)+": "+(e.empty() ? out == twice ? "NOT SEEN" : "OTHER VALUES" : e)+";";
+    }
+    check(wrong.empty(), "A7 "+std::to_string(n)+" reads of two arrays of "+std::to_string(chunks)+" chunks, sound or with a check of the output that fails: "+(strict ? "each said" : "right, or an error for the last guard")+(wrong.empty() ? "" : ": NO,"+wrong));
+    setenv("CPPZARR_GPU_PART_MB", "32", 1);
+    setenv("CPPZARR_GPU_PART_MAX_MB", "64", 1);
 }
 
 int main(int argc, char** argv){
@@ -208,6 +255,8 @@ int main(int argc, char** argv){
         z.set_chunkInfo(zero, shape);
         if(parallelWriteZarr(z, data.data(), zero, shape, shape, 16, false, false, false)){ std::printf("FAIL  %s was not written: %s\n", path.c_str(), z.get_errString().c_str()); return 1; }
     }
+    // (chunks whose bytes are no multiple of 16: see guards)
+    if(!strict) plain(dir+"/again_odd.zarr", 3, false, {33, 31, 29});
     for(const int level : {19, 22, -22}){
         const std::string path = dir+"/again_zstd"+std::to_string(std::abs(level))+(level < 0 ? "c" : "")+".zarr";
         arrays.push_back({"plain zstd "+std::to_string(std::abs(level))+(level < 0 ? " and crc32c" : ""), path});
@@ -242,6 +291,8 @@ int main(int argc, char** argv){
                   "A4 "+a.name+", CPPZARR_GPU_STRICT=1: a good read is right, and one that nvCOMP fails on is a GPU error"+(same ? "" : " (the good one: "+good+")")+(e.empty() ? ": NO ERROR" : ""));
         }
         damaged("A4 CPPZARR_GPU_STRICT=1:");
+        guards(arrays[2].path, arrays[2].path, true);
+        guards(dir+"/again_odd.zarr", dir+"/again_odd.zarr", true, 36);
         return failures ? 1 : 0;
     }
 
@@ -320,6 +371,8 @@ int main(int argc, char** argv){
     for(const auto &e : fs::recursive_directory_iterator(all+"/c")) if(e.is_regular_file()){ spoil(e.path()); files++; }
     check(spoiled == files, "A3 "+std::to_string(spoiled)+" of "+std::to_string(files)+" chunks damaged so that zstd fails");
     damaged("A3");
+    guards(arrays[2].path, arrays[2].path, false);
+    guards(dir+"/again_odd.zarr", dir+"/again_odd.zarr", false, 36);
     {
         const std::string advice = "Don't rely on what this process holds on the GPU any more: start a new process";
         auto ends = [&](const std::string &s){ return s.size() >= advice.size() && s.compare(s.size()-advice.size(), advice.size(), advice) == 0; };

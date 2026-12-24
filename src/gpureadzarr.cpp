@@ -1,5 +1,6 @@
 #include "gpureadzarr.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <tuple>
 #include "gpu/cudaapi.h"
@@ -888,6 +890,28 @@ bool zstdSound(const uint8_t* p, const size_t n){
 // The end of a read's error where nvCOMP failed on data that the host cannot decode either (see refused in the read)
 const char* const AfterDamage = ". Don't rely on what this process holds on the GPU any more: start a new process";
 
+// How a part's GPU buffers lie: the decoded bytes have DecodedSpare bytes behind them that nothing of the read's own is in (in the
+// slot's buffer, the read's own or lent memory alike: it counts as theirs), and in lent memory they come after the stored bytes
+// with the tables and the streams' pointers and results, before nvCOMP's work memory (the numbers: comp, dec, work, temp)
+const size_t DecodedSpare = 128 << 10;
+const int LentOrder[4] = {0, 2, 1, 3};
+
+// Guards: known bytes behind the last chunk of each array of the call (of those in the part), and at the end of the room, set
+// before nvCOMP's call and compared after it: one more check of its output, beside its statuses and sizes (GuardBytes each, none
+// between an array's chunks; cz_resolve, cz_check: no launch and no wait of their own). Where one of the first fails the read is made again on the host, as
+// where nvCOMP reports an error (see hostAgain); where the last does the read ends with an error. Random bytes, made once a
+// process, from the system's source
+const uint64_t GuardBytes = 16;
+const uint64_t* guardPattern(){
+    static const std::array<uint64_t, 4> g = [](){
+        std::random_device r;
+        std::array<uint64_t, 4> v;
+        for(uint64_t &x : v) x = (uint64_t)r() << 32 | r();
+        return v;
+    }();
+    return g.data();
+}
+
 // A part of a read whose GPU work is under way: its slot, the event its work ends with, and what
 // the check of its decompression needs (the chunk of each codec's streams)
 struct Pending {
@@ -898,6 +922,7 @@ struct Pending {
     CUevent done = nullptr;
     CUevent ev[4] = {nullptr, nullptr, nullptr, nullptr};   // (for CPPZARR_GPU_PROFILE)
     uint64_t decBytes = 0;
+    bool guarded = false;            // (guards were set in it: see GuardBytes)
     std::vector<uint32_t> streamChunk[NCodecs];
     // (for the streams nvCOMP fails on: the part's first chunk, its chunks' places in their files, and per codec its
     // streams' decoded sizes and statuses in the work buffer, and their tables in the staging buffer)
@@ -1306,6 +1331,15 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and "+what);
         noteNvcompFailed(what);
     };
+    // The check of part q's guards failed (see GuardBytes): the read is made again on the host, or, for the last guard, ends
+    auto guardChanged = [&](const Pending &q, const bool last){
+        const std::string what = "a check of nvCOMP "+std::string(a->nv.version)+"'s output failed";
+        nvFailed = true;
+        if(last) throw Fail(CPPZARR_GPU_ERROR_PREFIX+what+AfterDamage);
+        const std::string where = " in a read of "+std::to_string(P.chunks.size())+" chunks (the first "+*P.chunks[q.firstChunk].path+")";
+        if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and "+what+where);
+        noteNvcompFailed(what+where);
+    };
     auto finishPart = [&](Pending &q){
         try{ waitFor(a, q.done, timeout, "read", callerDone); }
         catch(const std::exception &e){
@@ -1325,12 +1359,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // (its GPU work done: its place in lent memory free for the parts after it)
         lent.give(q.id);
         if(!q.slot) return;
-        uint64_t bad[NCodecs] = {}, all = 0;
+        uint64_t hit[2] = {0, 0}, bad[NCodecs] = {}, all = 0;
+        if(q.slot->small && q.guarded) memcpy(hit, q.slot->small+16*NCodecs, 16);
         for(int k = 0; k < NCodecs && q.slot->small; k++) if(!q.streamChunk[k].empty()){
             memcpy(&bad[k], q.slot->small+16*k, 8);
             all += bad[k];
         }
-        for(int k = 0; k < NCodecs && !nvFailed; k++) if(bad[k]) hostAgain(q, k, all == bad[k]);
+        for(int k = 0; k < NCodecs && !nvFailed && !hit[1]; k++) if(bad[k]) hostAgain(q, k, all == bad[k] && !hit[0]);
+        if(hit[1] || (hit[0] && !nvFailed)) guardChanged(q, hit[1] != 0);
         // (its chunks' places in their files again, for a read made again on the host)
         for(size_t i = 0; i < q.inFile.size(); i++){
             P.chunks[q.firstChunk+i].at = q.inFile[i].first;
@@ -2215,11 +2251,26 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             stats.streams += streams.size();
             // decoded blocks' places in the decode buffer
             std::vector<uint64_t> decAt(blocks.size(), 0);
-            uint64_t decTotal = 0;
+            uint64_t decTotal = 0, decEnd = 0;
+            // (and the guards' offsets there: behind the last chunk of each array, and at the end of the room)
+            std::vector<uint64_t> guard;
+            uint32_t regionWas = 0;
             for(size_t i = 0; i < blocks.size(); i++){
                 if(blocks[i].storedAt >= 0) continue;
+                const uint32_t region = P.chunks[c0+blocks[i].chunk].region;
+                if(decTotal && region != regionWas){
+                    guard.push_back(decEnd);
+                    decTotal = al16(decEnd+GuardBytes);
+                }
+                regionWas = region;
                 decAt[i] = decTotal;
-                decTotal += al16(blocks[i].bytes);
+                decEnd = decTotal+blocks[i].bytes;
+                decTotal = al16(decEnd);
+            }
+            const size_t decB = decTotal ? decTotal+DecodedSpare : 16;
+            if(decTotal){
+                guard.push_back(decEnd);
+                guard.push_back(decB-GuardBytes);
             }
 
             // ---- the tables the GPU reads, after the data in the staging buffer
@@ -2298,6 +2349,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 put("in"+n, sin[k].data(), 8*sin[k].size()); put("bytes"+n, sbytes[k].data(), 8*sbytes[k].size());
                 put("cap"+n, scap[k].data(), 8*scap[k].size()); put("out"+n, sout[k].data(), 8*sout[k].size());
             }
+            q.guarded = false;
+            for(int k = 0; k < NCodecs; k++) q.guarded = q.guarded || !sin[k].empty();
+            if(q.guarded) put("guard", guard.data(), 8*guard.size());
             const uint64_t total = tab;
             growHost(a, slot, total, dataEnd, laterHost);
             {
@@ -2328,7 +2382,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // (a 1000 right after a start failed in the process may be that start's error, handed on: once more)
                 if(nvStaleRetry(a, tr)) tr = size();
                 if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
-                if(k == Zstd) tb = std::max(tb, (size_t)cppzarr_zstdwork::workBytes(zstdWork, workVersion(a), tb));
+                // (64 bytes more, then rounded up to whole pages)
+                if(k == Zstd) tb = std::max(tb, ((size_t)cppzarr_zstdwork::workBytes(zstdWork, workVersion(a), tb)+64+4095)/4096*4096);
                 tempBytes = std::max<size_t>({tempBytes, tb, 16});
             }
             // (where the part's buffers are: lent memory when they fit it, else the slot's own (kept), or the read's own;
@@ -2373,7 +2428,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     ckSetupHost(a, a->cuMemHostAlloc(&p, 4096, 0), "cuMemHostAlloc");
                     slot.small = static_cast<uint8_t*>(p);
                 }
-                const size_t decB = std::max<uint64_t>(decTotal, 16), workB = perCodec*NCodecs+16*NCodecs+64;
+                const size_t workB = perCodec*NCodecs+16*NCodecs+64;
                 // (with GPUDirect Storage the stored bytes and tables stay in the slot's buffer, registered with cuFile)
                 const size_t lendNeed[4] = {cf ? 0 : (size_t)total, decB, workB, tempBytes};
                 q.lentNeed = lentBytes(lendNeed, 4);
@@ -2389,7 +2444,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(scratch && cf) growComp(a, cf, slot, total, stored, cx->copyStream, laterDev, tight, cx);
                 if(scratch) at = lent.take(q.id, q.lentNeed);
                 if(at){
-                    layOut(v, at, lendNeed, 4);
+                    layOut(v, at, lendNeed, 4, LentOrder);
                     if(cf){ v.p[0] = slot.comp; v.b[0] = slot.compBytes; }
                     startReady(a, *cx, grow);
                 }
@@ -2453,7 +2508,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             if(total > onGpu) ck(a, a->cuMemcpyHtoDAsync(comp+onGpu, slot.host+onGpu, total-onGpu, s), "cuMemcpyHtoDAsync");
             for(const auto &cpy : copies) ck(a, a->cuMemcpyDtoDAsync(dec+cpy.to, comp+cpy.from, cpy.bytes, s), "cuMemcpyDtoDAsync");
             if(prof) a->cuEventRecord(q.ev[1], s);
-            fillMemory(a, *cx, grow, checks, 0, 16*NCodecs);
+            fillMemory(a, *cx, grow, checks, 0, 16*NCodecs+16);
+            // (the guards: set with the first codec's pointers, compared after each codec's streams)
+            CUdeviceptr gat = q.guarded ? comp+where["guard"] : 0, ghit = checks+16*NCodecs;
+            uint64_t gn = q.guarded ? guard.size() : 0, gset = gn;
+            const uint64_t* const gp = guardPattern();
+            auto groupsFor = [](const uint64_t n){ return (unsigned)std::min<uint64_t>((n+255)/256, 1024); };
             try{
                 for(int k = 0; k < NCodecs; k++){
                     const uint64_t n = sin[k].size();
@@ -2466,8 +2526,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     CUdeviceptr tin = comp+where["in"+kn], tout = comp+where["out"+kn];
                     CUdeviceptr pin = inp, pout = outp;
                     uint64_t nn = n;
-                    void* rargs[] = {&tin, &tout, &pin, &pout, (void*)&comp, (void*)&dec, &nn};
-                    launchKernel(a, *cx, grow, cx->resolve, (unsigned)std::min<uint64_t>((n+255)/256, 1024), rargs, "cuLaunchKernel (resolve)");
+                    void* rargs[] = {&tin, &tout, &pin, &pout, (void*)&comp, (void*)&dec, &nn, &gat, &gset, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
+                    launchKernel(a, *cx, grow, cx->resolve, groupsFor(std::max(n, gset)), rargs, "cuLaunchKernel (resolve)");
+                    gset = 0;
                     // (the decoded sizes and statuses filled with NoStatus first: a stream nvCOMP says nothing about does not pass
                     // for a good one with what an earlier part left there)
                     fillMemory(a, *cx, grow, got, 0xff, (st-got)+4*n);
@@ -2490,8 +2551,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     if(dr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start decompressing (status "+std::to_string(dr)+", "+a->nvcompPath+")"+
                                       nvcompCannotRunHint(dr, "decompress"));
                     CUdeviceptr pst = st, pgot = got, pcap = comp+where["cap"+kn], pck = ck_;
-                    void* cargs[] = {&pst, &pgot, &pcap, &nn, &pck};
-                    launchKernel(a, *cx, grow, cx->check, (unsigned)std::min<uint64_t>((n+255)/256, 1024), cargs, "cuLaunchKernel (check)");
+                    void* cargs[] = {&pst, &pgot, &pcap, &nn, &pck, (void*)&dec, &gat, &gn, &ghit, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
+                    launchKernel(a, *cx, grow, cx->check, groupsFor(std::max(n, gn)), cargs, "cuLaunchKernel (check)");
                 }
             }
             // (a decompressor that could not start here after all, and does not again: nothing of the part has written into
@@ -2510,7 +2571,6 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // (the part's decompressors have started)
             startGuard.release();
             if(prof) a->cuEventRecord(q.ev[2], s);
-            ck(a, a->cuMemcpyDtoHAsync(slot.small, checks, 16*NCodecs, s), "cuMemcpyDtoHAsync");
             // place every block, group by group
             for(const auto &kv : groups){
                 const uint64_t gi = kv.second, b0 = rowStart[gi], b1 = rowStart[gi+1];
@@ -2531,6 +2591,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(nblk > 0x7fffffffULL) throw Fail(CPPZARR_GPU_ERROR_PREFIX "Too many chunk blocks for one GPU read: read fewer regions at a time");
                 launchKernel(a, *cx, grow, ce < 0xffffffffULL ? cx->scatter32 : cx->scatter64, (unsigned)nblk, args, "cuLaunchKernel (scatter)");
             }
+            // (in a read of several parts in lent memory the check is made twice: once more when the part's blocks are placed)
+            if(q.guarded && q.bufs.from == 1 && parts.size() > 1){
+                CUdeviceptr none = 0;
+                uint64_t n0 = 0;
+                void* cargs[] = {&none, &none, &none, &n0, &none, (void*)&dec, &gat, &gn, &ghit, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
+                launchKernel(a, *cx, grow, cx->check, groupsFor(gn), cargs, "cuLaunchKernel (check)");
+            }
+            ck(a, a->cuMemcpyDtoHAsync(slot.small, checks, 16*NCodecs+16, s), "cuMemcpyDtoHAsync");
             if(prof) a->cuEventRecord(q.ev[3], s);
             ck(a, a->cuEventCreate(&q.done, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
             ck(a, a->cuEventRecord(q.done, s), "cuEventRecord");

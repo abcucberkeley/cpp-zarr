@@ -1157,8 +1157,9 @@ struct StartBusy : std::runtime_error {
 // there): whether it is there now; other errors are thrown. Such a launch queues nothing when it fails, and harms nothing
 // queued before it.
 static inline bool kernelArea(const Api* a, const Ctx &c, CUstream s){
-    uint64_t z[7] = {0, 0, 0, 0, 0, 0, 0};
-    void* args[7] = {&z[0], &z[1], &z[2], &z[3], &z[4], &z[5], &z[6]};
+    uint64_t z = 0;
+    void* args[13];
+    for(void* &p : args) p = &z;
     const CUresult r = a->cuLaunchKernel(c.resolve, 1, 1, 1, 256, 1, 1, 0, s, args, nullptr);
     if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) return false;
     ck(a, r, "cuLaunchKernel (a kernel with nothing to do)");
@@ -1313,10 +1314,12 @@ static inline uint64_t lentBytes(const size_t* need, const size_t n){
     for(size_t i = 0; i < n; i++) if(need[i]) t += al4k(need[i]);
     return t;
 }
-// The buffers of n sizes laid out from at (each 4 KiB aligned; 0: a buffer not needed, left 0)
-static inline void layOut(PartBufs &v, const CUdeviceptr at, const size_t* need, const size_t n){
+// The buffers of n sizes laid out from at (each 4 KiB aligned; 0: a buffer not needed, left 0), one after another as they are
+// numbered, or in the given order
+static inline void layOut(PartBufs &v, const CUdeviceptr at, const size_t* need, const size_t n, const int* order = nullptr){
     CUdeviceptr q = at;
-    for(size_t i = 0; i < n; i++){
+    for(size_t k = 0; k < n; k++){
+        const size_t i = order ? (size_t)order[k] : k;
         v.p[i] = need[i] ? q : 0;
         v.b[i] = need[i];
         q += need[i] ? al4k(need[i]) : 0;

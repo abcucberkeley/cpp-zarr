@@ -301,7 +301,7 @@ The values are the same as `read_zarr`'s, missing chunks the fill value. nvCOMP 
 the CPU's decoders do: the reader checks each zstd stream's structure first (one that fails is
 decoded on the CPU, which reports damage; so is a sound one of so many tiny blocks that nvCOMP would
 need more than 16 times its decoded size of GPU memory for it), and where nvCOMP reports an error
-for a chunk the whole read is made again on the CPU: the values are those of a read on the CPU (the first such read
+for a chunk, or a check of its output fails, the whole read is made again on the CPU: the values are those of a read on the CPU (the first such read
 of a process says so on stderr; with CPPZARR_GPU_STRICT=1 the read fails instead), or the chunk is
 damaged and the read fails with the CPU's reason. A chunk whose frame decodes to another size than the chunk's is an error
 of the file, as on the CPU. (Some writers' frames don't tell their size: one is decoded on the GPU only where its blocks can't hold more than a

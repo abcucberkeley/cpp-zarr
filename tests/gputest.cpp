@@ -682,6 +682,47 @@ static void checksumChecks(const std::string &dir){
     printf("%d of %d reads of zstd frames with and without a checksum of their content as on the CPU\n", (total-before)-(failures-failedBefore), total-before);
 }
 
+// Chunks of an odd number of bytes, for each of nvCOMP's codecs, two arrays in a call: every stream goes to nvCOMP, and the values are right
+static void oddChecks(const std::string &dir){
+    const int before = total, failedBefore = failures;
+    const std::vector<uint64_t> zero{0, 0, 0}, shape{66, 62, 58}, chunks{33, 31, 29};
+    std::vector<uint8_t> v(shape[0]*shape[1]*shape[2]), gpu(2*v.size());
+    std::mt19937 rng(9);
+    for(size_t i = 0; i < v.size(); i++) v[i] = (uint8_t)((i/50)%90+(rng()%40 ? 0 : rng()%9));
+    CUdeviceptr d = 0;
+    ck(A->cuMemAlloc(&d, gpu.size()), "cuMemAlloc");
+    bloscblocks::Counter counter(A);
+    struct Odd { const char *cname, *id; int codec; };
+    for(const Odd &k : {Odd{"zstd", "blosc", Zstd}, Odd{"lz4", "blosc", LZ4}, Odd{"zlib", "blosc", Deflate}, Odd{"gzip", "gzip", Gzip}}){
+        const std::string path = dir+"/gpu_odd_"+k.cname+".zarr";
+        zarr w(path, chunks, 0, 5, k.cname, k.id, 0, ".", "<u1", "0", {}, "F", shape, 2, zero, false, {1, 1, 1});
+        w.write_zarray();
+        w.set_chunkInfo(zero, shape);
+        if(parallelWriteZarr(w, v.data(), zero, shape, shape, 8, false, false, false)){ total++; failures++; printf("FAIL  %s was not written: %s\n", path.c_str(), w.get_errString().c_str()); continue; }
+        for(const int arrays : {1, 2}){
+            total++;
+            zarr z0(path), z1(path);
+            std::vector<GpuRegion> g{{&z0, zero, shape, (void*)(uintptr_t)d}};
+            if(arrays == 2) g.push_back({&z1, zero, shape, (void*)(uintptr_t)(d+v.size())});
+            const size_t n0 = counter.n(), want = counter.there(k.codec) ? (size_t)8*arrays : 0;
+            std::string err;
+            const bool failed = gpuReadZarr(g, false, nullptr, 2, err) != 0;
+            const size_t given = counter.n()-n0;
+            ck(A->cuMemcpyDtoHAsync(gpu.data(), d, arrays*v.size(), nullptr), "cuMemcpyDtoHAsync");
+            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+            bool same = !failed;
+            for(int a = 0; a < arrays && same; a++) same = !memcmp(&gpu[a*v.size()], v.data(), v.size());
+            if(same && given == want) continue;
+            failures++;
+            printf("FAIL  %s, chunks of an odd number of bytes, %d arrays: %zu of %zu streams to nvCOMP, %s\n", k.cname, arrays, given, want, failed ? err.c_str() : same ? "read right" : "OTHER VALUES");
+        }
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+    A->cuMemFree(d);
+    printf("%d of %d reads of chunks of an odd number of bytes right\n", (total-before)-(failures-failedBefore), total-before);
+}
+
 // The memory nvCOMP's zstd decompressor works in. It asks for about 3.2 times the decoded bytes whatever the data, and for data
 // of high levels it can need more (many short matches: about 4 times; many small blocks: 6.4 times, the most seen in a writer's ordinary output): given less its kernel stops
 // with an error that ends the process's CUDA context (719), so without src/gpu/zstdwork.h's size these reads fail and all after
@@ -886,7 +927,7 @@ static void workMemoryChecks(const std::string &dir){
 // The size src/gpu/zstdwork.h gives for that memory against nvCOMP's own answer for the compressed bytes (its ...GetTempSizeSync,
 // which no read calls: it waits for the GPU): the same for the builds in its table, never less for others, for which it says too
 // which line of the table fits, if any, and the build to add there. Frames of every
-// kind of block, sizes from 100 bytes to 1.5 MB, levels 1 to 22, each alone and all in one call
+// kind of block, sizes from 100 bytes to 1.5 MB, levels 1 to 22, and of data of 4 to 8 letters, each alone and all in one call
 static void workSizeChecks(){
 #ifdef __linux__
     std::string version, why;
@@ -911,6 +952,17 @@ static void workSizeChecks(){
             b.resize(ZSTD_compress(b.data(), b.size(), d.data(), n, level));
             frames.push_back(b);
             sizes.push_back(n);
+        }
+    }
+    // (and data of few letters, 512 KiB)
+    for(const int letters : {4, 5, 6, 8}) for(int kind = 0; kind < 3; kind++){
+        Bytes d(524288);
+        for(uint64_t i = 0; i < d.size(); i++) d[i] = (uint8_t)(65+(kind == 0 ? rng()%letters : kind == 1 ? std::min(rng()%letters, rng()%letters) : i < 5000 || rng()%50 == 0 ? rng()%letters : d[i-1-rng()%4]-65));
+        for(const int level : {9, 12, 19, 22}){
+            Bytes b(ZSTD_compressBound(d.size()));
+            b.resize(ZSTD_compress(b.data(), b.size(), d.data(), d.size(), level));
+            frames.push_back(b);
+            sizes.push_back(d.size());
         }
     }
     const size_t n = frames.size();
@@ -948,8 +1000,8 @@ static void workSizeChecks(){
         const uint64_t mine = workBytes(one ? w : all, known, 0);
         for(size_t k = 0; k < lines; k++) fits[k] = fits[k] && r == 0 && workBytes(one ? w : all, table[k].version, 0) == asked;
         if(r == 0 && (known ? mine == asked : mine >= asked)) continue;
-        if(!wrong++) printf("  the first: frame %zu of %zu (%llu bytes, level index %zu): nvCOMP says %zu (status %d), the headers %llu\n", i, n,
-                            (unsigned long long)(one ? sizes[i] : 0), i%6, asked, r, (unsigned long long)mine);
+        if(!wrong++) printf("  the first: frame %zu of %zu (%llu bytes): nvCOMP says %zu (status %d), the headers %llu\n", i, n,
+                            (unsigned long long)(one ? sizes[i] : 0), asked, r, (unsigned long long)mine);
     }
     total++;
     if(wrong || all.blocks <= n || !all.copied || !all.filled || !all.literalBlocks || !all.sequences){
@@ -1120,6 +1172,7 @@ int main(int argc, char** argv){
     headerChecks(dir);
     blockChecks(dir);
     checksumChecks(dir);
+    oddChecks(dir);
     {
         int reads = 0, wrong = 0;
         size_t unsized = 0;
