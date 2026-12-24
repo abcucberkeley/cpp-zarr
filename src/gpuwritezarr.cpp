@@ -54,13 +54,15 @@ uint64_t maxStream(const int codec){
 bool bloscHeader(const std::string &cname, const int clevel, const int shuffle, const uint64_t ts, const uint64_t sB,
                  const uint64_t blocksize, uint8_t header[16]){
     typedef std::tuple<std::string, int, int, uint64_t, uint64_t, uint64_t> Key;
-    static std::mutex m;
-    static std::map<Key, std::array<uint8_t, 16>> known;
+    typedef Known<std::map<Key, std::array<uint8_t, 16>>> Headers;
+    static Room<Headers> room;
+    static Headers &headers = *new (room.bytes) Headers();
+    static const AtEnd<Headers> headersEnd(headers);
     const Key key(cname, clevel, shuffle, ts, sB, blocksize);
     {
-        std::lock_guard<std::mutex> g(m);
-        auto it = known.find(key);
-        if(it != known.end()){
+        std::lock_guard<std::mutex> g(headers.m);
+        auto it = headers.known.find(key);
+        if(it != headers.known.end()){
             memcpy(header, it->second.data(), 16);
             return true;
         }
@@ -75,8 +77,8 @@ bool bloscHeader(const std::string &cname, const int clevel, const int shuffle, 
     wr32(header+4, sB);
     std::array<uint8_t, 16> h;
     memcpy(h.data(), header, 16);
-    std::lock_guard<std::mutex> g(m);
-    known[key] = h;
+    std::lock_guard<std::mutex> g(headers.m);
+    headers.known[key] = h;
     return true;
 }
 

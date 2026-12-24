@@ -199,7 +199,9 @@ struct WriteScratch {
         used = false;
     }
 };
-ScratchPool<WriteScratch> writeScratchPool;
+Room<ScratchPool<WriteScratch>> writeScratchRoom;
+ScratchPool<WriteScratch> &writeScratchPool = *new (writeScratchRoom.bytes) ScratchPool<WriteScratch>();
+const AtEnd<ScratchPool<WriteScratch>> writeScratchEnd(writeScratchPool);
 
 // blosc's threads store a chunk's compressed blocks one after another in the order they
 // finish, so writing the same data twice gave different bytes (that decode the same). The

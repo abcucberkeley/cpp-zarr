@@ -1,4 +1,5 @@
 #include "cudaapi.h"
+#include "../atend.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -108,18 +109,27 @@ uint64_t buildOf(const void* function){
 #endif
 }
 
+// (the driver's table and the texts, which calls read without a lock, are never destroyed: see atend.h. No AtEnd: they hold a
+// few hundred bytes at most, once a process, and the driver, nvCOMP and cuFile, once loaded, stay loaded too)
+struct Lasting {
+    Api loaded;
+    std::string nvcompPathSet, failure, nvFailure, nvNotedWhy, cufilePathSet, cufileFailure;
+    Cufile cufileLoaded;
+};
+Room<Lasting> lastingRoom;
+Lasting &lasting = *new (lastingRoom.bytes) Lasting();
 std::mutex loadMutex;
-std::string nvcompPathSet;
+std::string &nvcompPathSet = lasting.nvcompPathSet;
 std::atomic<bool> tried{false};
 std::atomic<bool> loading{false};    // (api() is loading the driver, under loadMutex)
-Api loaded;
+Api &loaded = lasting.loaded;
 // (set once, under loadMutex, after loadedBy: read without it, since a load of nvCOMP holds it for as long as the file takes)
 std::atomic<const Api*> result{nullptr};
-std::string failure;
+std::string &failure = lasting.failure;
 // nvCOMP: 0 not tried yet, 1 loaded into `loaded`, 2 not found or not usable (nvFailure says why,
 // and is not changed once the state is 2)
 std::atomic<int> nvState{0};
-std::string nvFailure;
+std::string &nvFailure = lasting.nvFailure;
 #ifndef _WIN32
 // The process that loaded the driver: in a child made by fork() after that, CUDA cannot be used
 pid_t loadedBy = 0;
@@ -378,7 +388,7 @@ bool nvcompOnce(std::string* why){
 // Whether a GPU read or write of the process has gone to the CPU for want of nvCOMP, and its reason (written
 // once, before the flag)
 std::atomic<bool> nvNoted{false};
-std::string nvNotedWhy;
+std::string &nvNotedWhy = lasting.nvNotedWhy;
 
 // Api::noteNoNvcomp
 void noteOnce(const std::string &why){
@@ -460,11 +470,11 @@ CaptureRelaxed::~CaptureRelaxed(){
 }
 
 namespace {
-std::string cufilePathSet;
+std::string &cufilePathSet = lasting.cufilePathSet;
 bool cufileTried = false;
-Cufile cufileLoaded;
+Cufile &cufileLoaded = lasting.cufileLoaded;
 const Cufile* cufileResult = nullptr;
-std::string cufileFailure;
+std::string &cufileFailure = lasting.cufileFailure;
 }  // namespace
 
 bool nvidiaFsLoaded(){

@@ -14,9 +14,9 @@
 #include "../src/parallelwritezarr.h"
 
 // At clear mex (or when MATLAB exits), the buffers reads and writes keep between calls are
-// freed (releaseBuffers): the library itself stays loaded (on Linux the statics of its inline
-// functions are unique symbols, which keep it; on Windows it keeps itself loaded, see
-// helperfunctions.cpp), so that writes' kept buffers (up to CPPZARR_KEEP_MB) were never freed.
+// freed (releaseBuffers): the library itself stays loaded (on Linux it is linked so, see
+// CMakeLists.txt; on Windows it keeps itself loaded, see helperfunctions.cpp), so that
+// writes' kept buffers (up to CPPZARR_KEEP_MB) were never freed.
 // (Not on macOS, where the mex files stay loaded until MATLAB exits.) also names what else to
 // free then: the GPU mex files free the GPU memory that GPU reads and writes keep
 // (gpuReleaseBuffers; after reset(gpuDevice), which freed it all, the next call makes new buffers).

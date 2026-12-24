@@ -22,12 +22,13 @@
 namespace {
 std::recursive_mutex m;
 const size_t page = (size_t)2 << 20;
-std::map<uint64_t, size_t> blocks, pinned;     // (GPU buffers and pinned host memory: their bytes, by address)
+// (its tables are never destroyed: a process may end while calls of other threads use them)
+std::map<uint64_t, size_t> &blocks = *new std::map<uint64_t, size_t>(), &pinned = *new std::map<uint64_t, size_t>();  // (GPU buffers and pinned host memory: their bytes, by address)
 size_t device = (size_t)8 << 30, big = 0, small = 0;
 uint64_t epoch = 0, handles = 0x1000;
 struct Op { std::function<bool()> run; bool work; };        // (run: false while it waits for an event)
-std::map<void*, std::deque<Op>> queues;
-std::map<void*, std::pair<long, long>> events;              // (recorded, reached)
+std::map<void*, std::deque<Op>> &queues = *new std::map<void*, std::deque<Op>>();
+std::map<void*, std::pair<long, long>> &events = *new std::map<void*, std::pair<long, long>>();              // (recorded, reached)
 bool stall = false;
 long launches = 0;                              // (> 0: the launch from now that nothing is run from)
 long beside = 0;
@@ -62,7 +63,7 @@ void zstdWork(const void* const* in, const size_t* bytes, const size_t* cap, siz
     zstdMore += need > today;
     zstdShort += !w.known || temp < need;
 }
-std::map<void*, std::string> kernels;           // (the functions given out: their names)
+std::map<void*, std::string> &kernels = *new std::map<void*, std::string>();           // (the functions given out: their names)
 struct Opts { char b[64]; };
 struct Alignments { size_t input, output, temp; };
 }  // namespace

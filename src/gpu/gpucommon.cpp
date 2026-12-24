@@ -1,4 +1,5 @@
 #include "gpucommon.h"
+#include "../atend.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -189,8 +190,6 @@ Pool& pool(){
 
 // ---------------------------------------------------------------- GPU state
 namespace {
-// (under Api's ctxMutex)
-std::vector<std::unique_ptr<Ctx>> ctxs;
 // (the driver table, once a context was set up: setAsideOnDevice's first look, a table with a context or none; null again in a
 // child made by fork(), where the parent's table, contexts and counts are not the child's: a child forked after its
 // parent used CUDA cannot use it, and one forked before sets up its own contexts)
@@ -200,6 +199,10 @@ struct QueryApiForkReset {
     QueryApiForkReset(){ pthread_atfork(nullptr, nullptr, [](){ queryApi.store(nullptr, std::memory_order_relaxed); }); }
 } queryApiForkReset;
 #endif
+// (under Api's ctxMutex; never destroyed: see atend.h. No AtEnd: it holds little of the process's own memory, and the GPU's
+// goes with the process)
+Room<std::vector<std::unique_ptr<Ctx>>> ctxsRoom;
+std::vector<std::unique_ptr<Ctx>> &ctxs = *new (ctxsRoom.bytes) std::vector<std::unique_ptr<Ctx>>();
 }  // namespace
 
 void ck(const Api* a, CUresult r, const char* what){
@@ -497,15 +500,17 @@ CUcontext memoryContext(const Api* a, const void* p){
     ck(a, a->cuPointerGetAttribute(&ordinal, 9 /* CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL */, (CUdeviceptr)(uintptr_t)p),
        "cuPointerGetAttribute (device)");
     // (each device's primary context retained once: the runtime keeps it anyway)
-    static std::mutex m;
-    static std::map<int, CUcontext> primary;
-    std::lock_guard<std::mutex> g(m);
-    auto it = primary.find(ordinal);
-    if(it != primary.end()) return it->second;
+    typedef Known<std::map<int, CUcontext>> Primary;
+    static Room<Primary> room;
+    static Primary &primary = *new (room.bytes) Primary();
+    static const AtEnd<Primary> primaryEnd(primary);
+    std::lock_guard<std::mutex> g(primary.m);
+    auto it = primary.known.find(ordinal);
+    if(it != primary.known.end()) return it->second;
     CUdevice dev = 0;
     ck(a, a->cuDeviceGet(&dev, ordinal), "cuDeviceGet");
     ck(a, a->cuDevicePrimaryCtxRetain(&c, dev), "cuDevicePrimaryCtxRetain");
-    primary[ordinal] = c;
+    primary.known[ordinal] = c;
     return c;
 }
 

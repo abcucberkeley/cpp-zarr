@@ -152,11 +152,13 @@ struct BlockDevice {
     uint64_t readAheadMax = 0;
 };
 BlockDevice blockDevice(const dev_t dev){
-    static std::mutex m;
-    static std::vector<std::pair<dev_t, BlockDevice>> known;
+    typedef Known<std::vector<std::pair<dev_t, BlockDevice>>> Devices;
+    static Room<Devices> room;
+    static Devices &devices = *new (room.bytes) Devices();
+    static const AtEnd<Devices> devicesEnd(devices);
     {
-        std::lock_guard<std::mutex> g(m);
-        for(const auto &k : known) if(k.first == dev) return k.second;
+        std::lock_guard<std::mutex> g(devices.m);
+        for(const auto &k : devices.known) if(k.first == dev) return k.second;
     }
     std::function<bool(const std::string&, int)> nvme = [&](const std::string &path, const int depth) -> bool {
         char* real = realpath(path.c_str(), nullptr);
@@ -195,8 +197,8 @@ BlockDevice blockDevice(const dev_t dev){
             }
         }
     }
-    std::lock_guard<std::mutex> g(m);
-    known.push_back({dev, v});
+    std::lock_guard<std::mutex> g(devices.m);
+    devices.known.push_back({dev, v});
     return v;
 }
 #endif
@@ -208,11 +210,13 @@ BlockDevice blockDevice(const dev_t dev){
 // major number either. (statfs would ask an NFS server, which made small reads up to 65%
 // slower.)
 bool networkFs(const dev_t dev){
-    static std::mutex m;
-    static std::vector<std::pair<dev_t, bool>> known;
+    typedef Known<std::vector<std::pair<dev_t, bool>>> Systems;
+    static Room<Systems> room;
+    static Systems &systems = *new (room.bytes) Systems();
+    static const AtEnd<Systems> systemsEnd(systems);
     {
-        std::lock_guard<std::mutex> g(m);
-        for(const auto &k : known) if(k.first == dev) return k.second;
+        std::lock_guard<std::mutex> g(systems.m);
+        for(const auto &k : systems.known) if(k.first == dev) return k.second;
     }
     bool net = true;
     std::ifstream f("/proc/self/mountinfo");
@@ -232,13 +236,30 @@ bool networkFs(const dev_t dev){
         }
         break;
     }
-    std::lock_guard<std::mutex> g(m);
-    known.push_back({dev, net});
+    std::lock_guard<std::mutex> g(systems.m);
+    systems.known.push_back({dev, net});
     return net;
 }
 
 // The threads in the process's reads now, all calls' (see the main reads' reading ahead)
 std::atomic<int64_t> activeReadThreads{0};
+
+// The threads that read files for the process's reads (see IoPool), made on first use. At the end they go with the library
+// unless a read is under way, whose files they may be reading
+struct ReadPool {
+    IoPool io;
+    void atEnd(){ io.end([]{ return activeReadThreads.load() > 0; }); }
+};
+IoPool& ioPool(){
+    // (a child made by fork() has none of the parent's threads: it gets a pool of its own in the place of the parent's,
+    // whose lock a thread may have held at the fork)
+    static Room<ReadPool> room;
+    static ReadPool &pool = *new (room.bytes) ReadPool();
+    static const int atFork = pthread_atfork(nullptr, nullptr, []{ new (room.bytes) ReadPool(); });
+    static const AtEnd<ReadPool> poolEnd(pool);
+    (void)atFork;
+    return pool.io;
+}
 
 // The most threads the process's reads may have at once for them to read ahead
 // (CPPZARR_READ_AHEAD_THREADS, 64: see the main reads)
@@ -258,17 +279,19 @@ bool fewReadThreads(){
 // Whether the array in folder is on network storage (found once per folder: a stat of it can
 // ask an NFS server)
 bool arrayOnNetwork(const std::string &folder){
-    static std::mutex m;
-    static std::map<std::string, bool> known;
+    typedef Known<std::map<std::string, bool>> Folders;
+    static Room<Folders> room;
+    static Folders &folders = *new (room.bytes) Folders();
+    static const AtEnd<Folders> foldersEnd(folders);
     {
-        std::lock_guard<std::mutex> g(m);
-        const auto f = known.find(folder);
-        if(f != known.end()) return f->second;
+        std::lock_guard<std::mutex> g(folders.m);
+        const auto f = folders.known.find(folder);
+        if(f != folders.known.end()) return f->second;
     }
     struct stat st;
     const bool net = stat(folder.c_str(), &st) == 0 && major(st.st_dev) == 0 && networkFs(st.st_dev);
-    std::lock_guard<std::mutex> g(m);
-    known[folder] = net;
+    std::lock_guard<std::mutex> g(folders.m);
+    folders.known[folder] = net;
     return net;
 }
 
@@ -700,9 +723,11 @@ struct ReadScratch {
         }
     }
 };
-ScratchPool<ReadScratch> readScratchPool;
+Room<ScratchPool<ReadScratch>> readScratchRoom;
+ScratchPool<ReadScratch> &readScratchPool = *new (readScratchRoom.bytes) ScratchPool<ReadScratch>();
+const AtEnd<ScratchPool<ReadScratch>> readScratchEnd(readScratchPool);
 // (ends a child's thread for parallel regions with the library: see ForkSafety)
-ForkSafetyOwner forkSafetyOwner;
+const AtEnd<ForkSafety> forkSafetyEnd(ForkSafety::get());
 
 #ifdef __linux__
 // Outputs of 4 MiB up to 32 MiB that the library makes for a caller that gives them back to it (Python's

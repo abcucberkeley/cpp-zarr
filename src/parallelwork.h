@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 #include <omp.h>
+#include "atend.h"
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -35,6 +36,11 @@
 #endif
 #endif
 
+// (Hidden: each library has classes, pools and fork handlers of its own. Exported, two builds of cpp-zarr in one process
+// shared one ForkSafety and one IoPool, whatever their layout in each)
+#ifndef _WIN32
+#pragma GCC visibility push(hidden)
+#endif
 // A buffer kept for later calls given back to the system lazily while it is idle (Linux's
 // MADV_FREE, on the whole pages of its first n bytes): it stays the process's, and is reused
 // without page faults, unless the system or the job's memory limit needs the memory, which
@@ -197,13 +203,15 @@ class ForkSafety {
         const std::function<void()>* job = nullptr;
         const Caller* caller = nullptr;
         std::exception_ptr error;
-        bool busy = false, stop = false;
+        bool busy = false;
+        // (which thread it is: one started before the last end takes no more calls)
+        int turn = 0;
         std::thread t;
-        void work(){
+        void work(const int mine){
             std::unique_lock<std::mutex> lk(m);
             while(true){
-                cv.wait(lk, [&]{ return busy || stop; });
-                if(!busy) return;
+                cv.wait(lk, [&]{ return busy || turn != mine; });
+                if(turn != mine) return;
                 lk.unlock();
                 std::exception_ptr e;
                 try{
@@ -220,19 +228,24 @@ class ForkSafety {
             }
         }
     public:
-        RegionThread() : t(&RegionThread::work, this) {}
+        RegionThread(){}
         RegionThread(const RegionThread&) = delete;
         RegionThread& operator=(const RegionThread&) = delete;
-        ~RegionThread(){
+        // At the end (see atend.h): the thread is ended, unless it is in a call. A later call starts another
+        void atEnd(){
+            std::thread last;
             {
                 std::lock_guard<std::mutex> g(m);
-                stop = true;
+                if(busy || !t.joinable()) return;
+                turn++;
+                last.swap(t);
             }
             cv.notify_all();
-            if(t.joinable()) t.join();
+            last.join();
         }
         void run(const std::function<void()> &f, const Caller &who){
             std::unique_lock<std::mutex> lk(m);
+            if(!t.joinable()) t = std::thread(&RegionThread::work, this, turn);
             job = &f;
             caller = &who;
             busy = true;
@@ -252,6 +265,7 @@ class ForkSafety {
     std::atomic<int> forked{0};
     pthread_t forker;
     std::mutex regionMutex;
+    Room<RegionThread> regionRoom;
     std::atomic<RegionThread*> regions{nullptr};
     static void prepare(){
         ForkSafety &f = get();
@@ -280,7 +294,8 @@ public:
     // The process's (made at the library's start, by the pools of buffers; never destroyed, as a
     // child of a fork may run its handlers until it ends)
     static ForkSafety& get(){
-        static ForkSafety* f = new ForkSafety();
+        static Room<ForkSafety> room;
+        static ForkSafety* f = new (room.bytes) ForkSafety();
         return *f;
     }
     // Hold m around fork() (m must never be held while taking another lock)
@@ -327,7 +342,7 @@ public:
             std::lock_guard<std::mutex> g(regionMutex);
             r = regions.load(std::memory_order_acquire);
             if(!r){
-                r = new RegionThread();
+                r = new (regionRoom.bytes) RegionThread();
                 regions.store(r, std::memory_order_release);
             }
         }
@@ -336,17 +351,12 @@ public:
         f();
 #endif
     }
-    // (at the library's end: the region thread of a child, if any, is ended)
-    void end(){
+    // At the end (see atend.h): the region thread of a child, if any, is ended, as its code goes with the library
+    void atEnd(){
 #ifndef _WIN32
-        delete regions.exchange(nullptr);
+        if(RegionThread* r = regions.load(std::memory_order_acquire)) r->atEnd();
 #endif
     }
-};
-// Ends the region thread with the library (its code goes with it)
-struct ForkSafetyOwner {
-    ForkSafetyOwner(){ ForkSafety::get(); }
-    ~ForkSafetyOwner(){ ForkSafety::get().end(); }
 };
 
 // Contiguous blocks of work items with work stealing. Each thread starts with its
@@ -478,14 +488,18 @@ public:
     }
     // Every scratch the pool holds freed (those calls are using are not in it, and come back)
     void clear(){
-        std::vector<std::unique_ptr<T>> gone;
-        {
-            std::lock_guard<std::mutex> g(m);
-            for(auto &b : byPlace) if(b) gone.push_back(std::move(b));
-            for(auto &s : idle) gone.push_back(std::move(s));
-            byPlace.clear();
-            idle.clear();
-        }
+        std::vector<std::unique_ptr<T>> placed, others;
+        std::lock_guard<std::mutex> g(m);
+        placed.swap(byPlace);
+        others.swap(idle);
+    }
+    // At the end (see atend.h): the same, unless another thread has the lock (on Windows one that is gone may)
+    void atEnd(){
+        std::vector<std::unique_ptr<T>> placed, others;
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        if(!g.owns_lock()) return;
+        placed.swap(byPlace);
+        others.swap(idle);
     }
 };
 
@@ -535,55 +549,76 @@ public:
 // server). Jobs run in the order they were given, as many at once as the pool has threads;
 // threads are started as calls ask for more (up to the most any asked for) and then kept,
 // blocked while there is nothing to read (not spinning, which would take the CPU from
-// other threads and processes). They end, once the jobs given are done, when the pool does:
-// when the process ends, or when the library is unloaded, as their code goes with it. (On
-// Linux glibc does not unload the library MATLAB's mex files load: the statics of its inline
-// functions, such as ioPool's, are unique symbols, which keep it loaded, so clear mex unloads
-// the mex files only. Windows keeps it loaded too: see helperfunctions.cpp.)
+// other threads and processes). They end when the pool does (end): when the process ends, or
+// when the library is unloaded, as their code goes with it. The pool itself stays good for use:
+// a read that starts after that starts threads anew.
 class IoPool {
     std::mutex m;
     std::condition_variable cv;
     std::deque<std::function<void()>> jobs;
     std::vector<std::thread> threads;
     int started = 0, idle = 0;
-    bool stop = false;
-    void work(){
+    // (which threads are the pool's: those started before its last end take no more jobs; and how many of those are left)
+    int turn = 0;
+    std::atomic<int> leaving{0};
+    void work(const int mine){
         const LocalMemoryPolicy policy;
         std::unique_lock<std::mutex> lk(m);
-        while(true){
+        while(turn == mine){
             idle++;
-            cv.wait(lk, [&]{ return stop || !jobs.empty(); });
+            cv.wait(lk, [&]{ return turn != mine || !jobs.empty(); });
+            if(turn != mine) break;
             idle--;
-            if(jobs.empty()) return;
             std::function<void()> j = std::move(jobs.front());
             jobs.pop_front();
             lk.unlock();
             j();
+            j = nullptr;
             lk.lock();
         }
+        // (a job's wake-up may have come to this thread: passed on)
+        cv.notify_one();
+        leaving.fetch_sub(1);
     }
 public:
     IoPool(){}
     IoPool(const IoPool&) = delete;
     IoPool& operator=(const IoPool&) = delete;
-    ~IoPool(){
+    // Ends the pool's threads, unless a read is under way (reading), whose files they may be reading: with none, no job is
+    // left, and they end at once. A read that starts meanwhile gets threads of its own, and is not waited for either
+    template <typename Reading>
+    void end(const Reading &reading){
+        if(reading()) return;
+        std::vector<std::thread> last;
         {
             std::lock_guard<std::mutex> g(m);
-            stop = true;
+            if(reading()) return;
+            last.swap(threads);
+            turn++;
+            // (a place without a thread: one that could not be started)
+            for(const std::thread &t : last) if(t.joinable()) leaving.fetch_add(1);
+            started = idle = 0;
         }
         cv.notify_all();
-        for(std::thread &t : threads) if(t.joinable()) t.join();
+        const bool left = waitFor([&]{ return leaving.load() == 0; }, reading);
+        for(std::thread &t : last){
+            if(!t.joinable()) continue;
+            if(left) t.join();
+            else t.detach();
+        }
     }
     // Runs job on a thread of the pool, one more started (up to most) when none is idle: as
     // many as the reads a process keeps in flight need, so that a call of a few reads does not
     // start them all (64 thread starts took about 3 ms). A job must not throw. Throws (and does
     // not run job) only when job cannot be queued.
     void run(const int most, std::function<void()> job){
-        size_t slot = 0;
         bool start = false;
+        size_t slot = 0;
+        int mine = 0;
         {
             std::lock_guard<std::mutex> g(m);
             jobs.push_back(std::move(job));
+            mine = turn;
             if((int64_t)jobs.size() > idle && started < most){
                 // (the thread's place, taken first: once started, it must be kept to be joined)
                 try{
@@ -599,16 +634,21 @@ public:
         if(!start) return;
         // (started outside the lock, which the pool's threads need to take their jobs)
         try{
-            std::thread t(&IoPool::work, this);
+            std::thread t(&IoPool::work, this, mine);
             std::lock_guard<std::mutex> g(m);
-            threads[slot] = std::move(t);
+            if(turn == mine) threads[slot] = std::move(t);
+            else{
+                // (the pool was ended meanwhile, and the place is gone)
+                leaving.fetch_add(1);
+                t.detach();
+            }
         }
         catch(const std::exception&){
             // (no thread could be started: the caller runs the jobs waiting instead, so that
             // every job runs)
             {
                 std::lock_guard<std::mutex> g(m);
-                started--;
+                if(turn == mine) started--;
             }
             while(true){
                 std::function<void()> j;
@@ -623,28 +663,6 @@ public:
         }
     }
 };
-// The process's pool, made on first use and ended with the library. A child process made by
-// fork() has none of the parent's threads: it gets a pool of its own (the parent's, whose lock
-// a thread may have held at the fork, is left alone).
-inline std::atomic<IoPool*>& ioPoolSlot(){
-    static std::atomic<IoPool*> p{nullptr};
-    return p;
-}
-struct IoPoolOwner {
-    IoPoolOwner(){
-        ioPoolSlot().store(new IoPool(), std::memory_order_release);
-#ifdef __linux__
-        pthread_atfork(nullptr, nullptr, []{ ioPoolSlot().store(new IoPool(), std::memory_order_release); });
-#endif
-    }
-    IoPoolOwner(const IoPoolOwner&) = delete;
-    IoPoolOwner& operator=(const IoPoolOwner&) = delete;
-    ~IoPoolOwner(){ delete ioPoolSlot().exchange(nullptr); }
-};
-inline IoPool& ioPool(){
-    static IoPoolOwner owner;
-    return *ioPoolSlot().load(std::memory_order_acquire);
-}
 
 // Reads in flight that a thread waits for: each calls done() as it ends (false: it failed)
 struct Pending {
@@ -657,5 +675,8 @@ struct Pending {
     }
     bool idle() const { return left.load(std::memory_order_acquire) == 0; }
 };
+#ifndef _WIN32
+#pragma GCC visibility pop
+#endif
 
 #endif
