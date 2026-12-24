@@ -45,6 +45,9 @@ uint64_t maxStream(const int codec){
     return codec == Zstd || codec == LZ4 ? (uint64_t(1) << 24) : 0;
 }
 
+typedef std::tuple<std::string, int, int, uint64_t, uint64_t, uint64_t> HeaderKey;
+struct Headers : Known<std::map<HeaderKey, std::array<uint8_t, 16>>> {};
+Headers &headers = lasting<Headers>();
 // blosc's header for a write's chunks: what blosc_compress_ctx writes for them (the block size,
 // shuffle, whether blocks are split into their bytes' streams, the codec), found by compressing
 // zeros as long as a chunk, with the chunk's size in it. Bigger chunks take 4 MiB, whose blocks
@@ -53,12 +56,7 @@ uint64_t maxStream(const int codec){
 // later writes.
 bool bloscHeader(const std::string &cname, const int clevel, const int shuffle, const uint64_t ts, const uint64_t sB,
                  const uint64_t blocksize, uint8_t header[16]){
-    typedef std::tuple<std::string, int, int, uint64_t, uint64_t, uint64_t> Key;
-    typedef Known<std::map<Key, std::array<uint8_t, 16>>> Headers;
-    static Room<Headers> room;
-    static Headers &headers = *new (room.bytes) Headers();
-    static const AtEnd<Headers> headersEnd(headers);
-    const Key key(cname, clevel, shuffle, ts, sB, blocksize);
+    const HeaderKey key(cname, clevel, shuffle, ts, sB, blocksize);
     {
         std::lock_guard<std::mutex> g(headers.m);
         auto it = headers.known.find(key);

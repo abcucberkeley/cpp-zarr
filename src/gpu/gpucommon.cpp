@@ -492,6 +492,11 @@ void growPinned(const Api* a, uint8_t* &p, size_t &have, const size_t need, cons
     have = n;
 }
 
+namespace {
+struct Primary : Known<std::map<int, CUcontext>> {};
+Primary &primary = lasting<Primary>();
+}
+
 CUcontext memoryContext(const Api* a, const void* p){
     CUcontext c = nullptr;
     ck(a, a->cuPointerGetAttribute(&c, 1 /* CU_POINTER_ATTRIBUTE_CONTEXT */, (CUdeviceptr)(uintptr_t)p), "cuPointerGetAttribute");
@@ -500,10 +505,6 @@ CUcontext memoryContext(const Api* a, const void* p){
     ck(a, a->cuPointerGetAttribute(&ordinal, 9 /* CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL */, (CUdeviceptr)(uintptr_t)p),
        "cuPointerGetAttribute (device)");
     // (each device's primary context retained once: the runtime keeps it anyway)
-    typedef Known<std::map<int, CUcontext>> Primary;
-    static Room<Primary> room;
-    static Primary &primary = *new (room.bytes) Primary();
-    static const AtEnd<Primary> primaryEnd(primary);
     std::lock_guard<std::mutex> g(primary.m);
     auto it = primary.known.find(ordinal);
     if(it != primary.known.end()) return it->second;

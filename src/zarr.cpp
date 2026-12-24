@@ -66,7 +66,8 @@ static json floatFillJson(const std::string &f, const uint64_t bytes, const bool
 static json complexFillJson(const std::string &f, const uint64_t bytes, const bool bitsAllowed){
     json parts = json::array();
     try{
-        const json v = json::parse(f);
+        // (no exception for one that is no JSON, as NaN)
+        const json v = json::parse(f, nullptr, false);
         if(v.is_array() && v.size() == 2){
             for(const json &p : v) parts.push_back(p.is_string() ? p.get<std::string>() : fillValueString(p));
         }
@@ -413,7 +414,9 @@ zarr_format(2), subfolders({0,0,0}), shard(false), chunk_shape({1,1,1})
     try{
         // Check for Sharding
         // Sharding should be false by default
-        try{
+        // (what most arrays lack is asked for first: an exception takes the C library's lock for its loaded libraries, before
+        // glibc 2.35, and a child forked while another thread opened an array could wait for that lock for good)
+        if(zarray.contains("codecs")) try{
             // Assuming the shard info is at the beginning for now
             if(zarray.at("codecs").at(0).at("name") == "sharding_indexed"){
                 chunk_shape = zarray.at("codecs").at(0).at("configuration").at("chunk_shape").get<std::vector<uint64_t>>();
@@ -433,25 +436,32 @@ zarr_format(2), subfolders({0,0,0}), shard(false), chunk_shape({1,1,1})
             id = "";
             shuffle = 0;
         }
-        else try{
-            // Try blosc compression types
-            cname = zarray.at("compressor").at("cname");
-            clevel = zarray.at("compressor").at("clevel");
-            blocksize = zarray.at("compressor").at("blocksize");
-            id = zarray.at("compressor").at("id");
-            shuffle = zarray.at("compressor").at("shuffle");
-        }
-        catch(...){
-            // Other compressors with a level: gzip, and the numcodecs zlib and zstd
-            // codecs (read only)
-            clevel = zarray.at("compressor").at("level");
-            cname = zarray.at("compressor").at("id");
-            blocksize = 0;
-            id = cname;
-            shuffle = 0;
+        else{
+            const json &compressor = zarray.at("compressor");
+            bool blosc = false;
+            if(compressor.contains("cname")) try{
+                // Try blosc compression types
+                cname = compressor.at("cname");
+                clevel = compressor.at("clevel");
+                blocksize = compressor.at("blocksize");
+                id = compressor.at("id");
+                shuffle = compressor.at("shuffle");
+                blosc = true;
+            }
+            catch(...){}
+            if(!blosc){
+                // Other compressors with a level: gzip, and the numcodecs zlib and zstd
+                // codecs (read only)
+                clevel = compressor.at("level");
+                cname = compressor.at("id");
+                blocksize = 0;
+                id = cname;
+                shuffle = 0;
+            }
         }
         // If dimension_separator does not exist then assume it is "."
-        try{
+        dimension_separator = ".";
+        if(zarray.contains("dimension_separator")) try{
             dimension_separator = zarray.at("dimension_separator");
             if(dimension_separator != "/" && dimension_separator != "."){
                 throw std::string("metadataIncomplete:dimension_separatorIncorrect");
@@ -491,7 +501,7 @@ zarr_format(2), subfolders({0,0,0}), shard(false), chunk_shape({1,1,1})
         throw std::string("metadataIncomplete");
         //mexErrMsgIdAndTxt("zarr:zarrayError","Metadata is incomplete. Check the .zarray file");
     }
-    try{
+    if(zarray.contains("subfolders")) try{
         subfolders = zarray.at("subfolders").get<std::vector<uint64_t>>();
     }
     catch(...){
@@ -546,7 +556,8 @@ static bool isJsonObjectFile(const std::string &path){
     try{
         std::ifstream f;
         openPath(f, path);
-        return json::parse(f).is_object();
+        // (most arrays have none: no exception for that)
+        return f && json::parse(f).is_object();
     }
     catch(...){
         return false;

@@ -355,6 +355,9 @@ it: the buffers are then kept for later; calls on that GPU that start meanwhile 
 GPUs do not). Each of a call's waits for its GPU work has a limit
 of its own, the host's work between them is not timed, and after an error the call waits for its GPU work
 once more, up to the limit.
+A C or C++ program should end or join its threads that read or write GPU memory before `main` returns: nvCOMP can't be used
+any more once the program is exiting, and a call still in it can crash. The same holds for daemon threads in Python: join them
+before the program ends.
 A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
 than compute capability 7.0, a CUDA error, too little GPU memory, a timeout, the work of an earlier call
 that timed out still running on that GPU, CPPZARR_GPU_STRICT=1 without a usable nvCOMP (or its start on that GPU), a child made by fork() after the parent used CUDA,

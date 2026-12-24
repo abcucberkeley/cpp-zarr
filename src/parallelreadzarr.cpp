@@ -151,11 +151,9 @@ struct BlockDevice {
     bool nvme = false;
     uint64_t readAheadMax = 0;
 };
+struct Devices : Known<std::vector<std::pair<dev_t, BlockDevice>>> {};
+Devices &devices = lasting<Devices>();
 BlockDevice blockDevice(const dev_t dev){
-    typedef Known<std::vector<std::pair<dev_t, BlockDevice>>> Devices;
-    static Room<Devices> room;
-    static Devices &devices = *new (room.bytes) Devices();
-    static const AtEnd<Devices> devicesEnd(devices);
     {
         std::lock_guard<std::mutex> g(devices.m);
         for(const auto &k : devices.known) if(k.first == dev) return k.second;
@@ -204,16 +202,14 @@ BlockDevice blockDevice(const dev_t dev){
 #endif
 
 #ifdef __linux__
+struct Systems : Known<std::vector<std::pair<dev_t, bool>>> {};
+Systems &systems = lasting<Systems>();
 // Whether a file system without a block device (a major number of 0) is reached over the
 // network, from its type in /proc/self/mountinfo (looked up once per file system): not tmpfs,
 // ramfs and the like, whose files are in memory, nor btrfs and ZFS, whose devices have no
 // major number either. (statfs would ask an NFS server, which made small reads up to 65%
 // slower.)
 bool networkFs(const dev_t dev){
-    typedef Known<std::vector<std::pair<dev_t, bool>>> Systems;
-    static Room<Systems> room;
-    static Systems &systems = *new (room.bytes) Systems();
-    static const AtEnd<Systems> systemsEnd(systems);
     {
         std::lock_guard<std::mutex> g(systems.m);
         for(const auto &k : systems.known) if(k.first == dev) return k.second;
@@ -244,30 +240,26 @@ bool networkFs(const dev_t dev){
 // The threads in the process's reads now, all calls' (see the main reads' reading ahead)
 std::atomic<int64_t> activeReadThreads{0};
 
-// The threads that read files for the process's reads (see IoPool), made on first use. At the end they go with the library
+// The threads that read files for the process's reads (see IoPool), started when needed. At the end they go with the library
 // unless a read is under way, whose files they may be reading
 struct ReadPool {
     IoPool io;
     void atEnd(){ io.end([]{ return activeReadThreads.load() > 0; }); }
 };
+ReadPool &readPool = lasting<ReadPool>();
 IoPool& ioPool(){
     // (a child made by fork() has none of the parent's threads: it gets a pool of its own in the place of the parent's,
     // whose lock a thread may have held at the fork)
-    static Room<ReadPool> room;
-    static ReadPool &pool = *new (room.bytes) ReadPool();
-    static const int atFork = pthread_atfork(nullptr, nullptr, []{ new (room.bytes) ReadPool(); });
-    static const AtEnd<ReadPool> poolEnd(pool);
-    (void)atFork;
-    return pool.io;
+    return readPool.io;
 }
 
 // The most threads the process's reads may have at once for them to read ahead
 // (CPPZARR_READ_AHEAD_THREADS, 64: see the main reads)
 int64_t readAheadThreads(){
-    static const int64_t most = [](){
+    const int64_t most = foundOnce([](){
         const char* e = std::getenv("CPPZARR_READ_AHEAD_THREADS");
         return (int64_t)(e && *e ? std::max(0, std::atoi(e)) : 64);
-    }();
+    });
     return most;
 }
 
@@ -276,13 +268,11 @@ bool fewReadThreads(){
     return activeReadThreads.load(std::memory_order_relaxed) <= readAheadThreads();
 }
 
+struct Folders : Known<std::map<std::string, bool>> {};
+Folders &folders = lasting<Folders>();
 // Whether the array in folder is on network storage (found once per folder: a stat of it can
 // ask an NFS server)
 bool arrayOnNetwork(const std::string &folder){
-    typedef Known<std::map<std::string, bool>> Folders;
-    static Room<Folders> room;
-    static Folders &folders = *new (room.bytes) Folders();
-    static const AtEnd<Folders> foldersEnd(folders);
     {
         std::lock_guard<std::mutex> g(folders.m);
         const auto f = folders.known.find(folder);
@@ -832,52 +822,52 @@ const AtEnd<ForkSafety> forkSafetyEnd(ForkSafety::get());
 // (CPPZARR_OUTPUTS, read once: "auto", unset or any other value; "drop"; "keep", or "lazy"; "malloc", or "0")
 enum { outputsMalloc = 0, outputsDrop = 1, outputsKeep = 2, outputsAuto = 3 };
 int outputsMode(){
-    static const int mode = [](){
+    const int mode = foundOnce([](){
         const char* e = std::getenv("CPPZARR_OUTPUTS");
         if(!e || !*e) return (int)outputsAuto;
         if(!std::strcmp(e, "malloc") || !std::strcmp(e, "0")) return (int)outputsMalloc;
         if(!std::strcmp(e, "drop")) return (int)outputsDrop;
         if(!std::strcmp(e, "keep") || !std::strcmp(e, "lazy")) return (int)outputsKeep;
         return (int)outputsAuto;
-    }();
+    });
     return mode;
 }
 // (whether CPPZARR_OUTPUTS itself asks for mappings: said, not left unset)
 bool outputsAsked(){
-    static const bool asked = [](){
+    const bool asked = foundOnce([](){
         const char* e = std::getenv("CPPZARR_OUTPUTS");
         return e && (!std::strcmp(e, "auto") || !std::strcmp(e, "drop") || !std::strcmp(e, "keep") || !std::strcmp(e, "lazy"));
-    }();
+    });
     return asked;
 }
 // Whether address space the process maps but does not use counts against it (see above): strict
 // overcommit accounting, read once, or an address-space limit, asked every time (a process may set one
 // late; one call)
 bool outputsSpaceCounted(){
-    static const bool strict = [](){
+    const bool strict = foundOnce([](){
         int mode = 0;
         if(FILE* f = std::fopen("/proc/sys/vm/overcommit_memory", "r")){
             if(std::fscanf(f, "%d", &mode) != 1) mode = 0;
             std::fclose(f);
         }
         return mode == 2;
-    }();
+    });
     if(strict) return true;
     struct rlimit r;
     return getrlimit(RLIMIT_AS, &r) == 0 && r.rlim_cur != RLIM_INFINITY;
 }
 // (CPPZARR_OUTPUT_KEEP=hard: pages kept are not given back lazily)
 bool outputsKeepHard(){
-    static const bool hard = [](){
+    const bool hard = foundOnce([](){
         const char* e = std::getenv("CPPZARR_OUTPUT_KEEP");
         return e && !std::strcmp(e, "hard");
-    }();
+    });
     return hard;
 }
 // (CPPZARR_OUTPUT_MIN_MB: the least size of an output that gets a mapping, 4 MiB unless set to a number; at
 // least 2, and at most 64, which is none: outputs of 32 MiB or more get no mapping)
 uint64_t outputsLeast(){
-    static const uint64_t least = [](){
+    const uint64_t least = foundOnce([](){
         double mb = 4.0;
         const char* e = std::getenv("CPPZARR_OUTPUT_MIN_MB");
         if(e && *e){
@@ -888,7 +878,7 @@ uint64_t outputsLeast(){
         }
         mb = std::min(std::max(mb, 2.0), 64.0);
         return (uint64_t)(mb*(1 << 20));
-    }();
+    });
     return least;
 }
 const uint64_t outputBig = uint64_t(32) << 20;
@@ -896,10 +886,10 @@ const uint64_t outputBig = uint64_t(32) << 20;
 // the size of the largest such output freed so far
 bool outputsMallocFirst(){
 #ifdef __GLIBC__
-    static const bool first = [](){
+    const bool first = foundOnce([](){
         const char* e = std::getenv("CPPZARR_OUTPUT_MALLOC_FIRST");
         return !(e && *e) || std::atoi(e) != 0;
-    }();
+    });
     return first;
 #else
     return false;
@@ -910,17 +900,17 @@ std::atomic<uint64_t> mallocShown{0};
 // says (the page faults then tell, see judge), 0 as not, and has the mappings made without them
 // (MADV_NOHUGEPAGE): for tests, and to try outputs in 4 KB pages where the system has huge ones
 int outputsHugeSetting(){
-    static const int setting = [](){
+    const int setting = foundOnce([](){
         const char* e = std::getenv("CPPZARR_OUTPUT_HUGE");
         return e && *e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
-    }();
+    });
     return setting;
 }
 // Whether the system gives transparent huge pages to memory that does not ask for them, and to this
 // process (enabled "always", and not turned off for the process: PR_GET_THP_DISABLE, 42): the library's
 // mappings do not ask (adviseHugePages asks for outputs of 32 MiB or more, which are malloc's)
 bool outputsHugePossible(){
-    static const bool possible = [](){
+    const bool possible = foundOnce([](){
         if(outputsHugeSetting() >= 0) return outputsHugeSetting() == 1;
         char mode[128] = {0};
         FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
@@ -929,16 +919,16 @@ bool outputsHugePossible(){
         std::fclose(f);
         if(!got || !std::strstr(mode, "[always]")) return false;
         return prctl(42 /* PR_GET_THP_DISABLE */, 0, 0, 0, 0) == 0;
-    }();
+    });
     return possible;
 }
 // Whether a mapping's page size is also told from its reads' page faults and the time giving its pages
 // back takes (see judge and give; CPPZARR_OUTPUT_JUDGE=0: only from what the system says it gives)
 bool outputsJudged(){
-    static const bool judged = [](){
+    const bool judged = foundOnce([](){
         const char* e = std::getenv("CPPZARR_OUTPUT_JUDGE");
         return !(e && *e) || std::atoi(e) != 0;
-    }();
+    });
     return judged;
 }
 // The minor page faults so far of the calling thread (-1: not known)
@@ -1982,10 +1972,10 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
                 const double indexTook = std::chrono::duration<double>(std::chrono::steady_clock::now()-indexStart).count();
                 // (from the page cache an index read takes under 25 us, from the server over 300; tests
                 // take every shard as cold with CPPZARR_READ_COLD=1)
-                static const bool allCold = [](){
+                const bool allCold = foundOnce([](){
                     const char* e = std::getenv("CPPZARR_READ_COLD");
                     return e && *e == '1';
-                }();
+                });
                 // (while the process's reads have many threads, as without reading a thread's chunks
                 // ahead: see the main reads)
                 #ifdef __linux__
@@ -2463,15 +2453,15 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         explicit ActiveReads(const int64_t k) : n(k) { noteReadThreads(activeReadThreads.fetch_add(n)+n); }
         ~ActiveReads(){ activeReadThreads.fetch_sub(n); }
     } activeReads(numWorkers);
-    static const uint64_t readAheadBytes = [](){
+    const uint64_t readAheadBytes = foundOnce([](){
         const char* e = std::getenv("CPPZARR_READ_AHEAD_MB");
         return envBytes(e && *e ? std::atof(e) : 4.0, 1 << 20);
-    }();
+    });
     if(!Zarr.get_shard() && numWorkers <= 8 && nItems >= 8*(int64_t)numWorkers && readAheadBytes > 0 && fewReadThreads() && !fdsShort()){
-        static const int asked = [](){
+        const int asked = foundOnce([](){
             const char* e = std::getenv("CPPZARR_READS");
             return e && *e ? std::max(0, std::atoi(e)) : -1;
-        }();
+        });
         const int wanted = asked >= 0 ? asked : std::min(64, std::max(2*(int)numWorkers, (int)std::lround(64.0*processCpuShare())));
         if(wanted > 0 && arrayOnNetwork(Zarr.get_fileName())) readThreads = wanted;
     }
@@ -2481,10 +2471,10 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
     auto readFilesAhead = [&](const int32_t team, WorkRanges &work){
     #ifdef __linux__
         const uint64_t aheadBytes = std::max<uint64_t>(4096, readAheadBytes);
-        static const uint64_t piece = [](){
+        const uint64_t piece = foundOnce([](){
             const char* e = std::getenv("CPPZARR_READ_PIECE_MB");
             return std::max<uint64_t>(4096, envBytes(e && *e ? std::atof(e) : 1.0, 1 << 20));
-        }();
+        });
         // The buffer of each file of a run the pool reads is made on the reading thread (see start), as
         // big as a chunk file of the array can be (as storedRoom), so that the pool's threads only
         // read into it: glibc gives each thread its own malloc
@@ -2514,7 +2504,7 @@ static uint8_t readZarrInto(zarr &Zarr, void* zarrArr,
         // times opened by it in runs half as long.
         // (The count of threads of the moment missed most busy CPUs: see recentReads.) A read that waits
         // for its data has the thread read ahead again.
-        static const int64_t allowedCpus = std::max<int64_t>(1, std::llround(processCpuShare()*std::max(1u, std::thread::hardware_concurrency())));
+        const int64_t allowedCpus = foundOnce([]() -> int64_t { return std::max<int64_t>(1, std::llround(processCpuShare()*std::max(1u, std::thread::hardware_concurrency()))); });
         const double threadFiles = (double)nItems/(double)std::max<int32_t>(1, team);
         const bool much = team <= 1 || sB < (256 << 10) || threadFiles >= 64 || threadFiles*(double)std::max<uint64_t>(sB, 4096) >= (16 << 20);
         auto poolReads = [&](const ReadScratch &sc) -> bool {

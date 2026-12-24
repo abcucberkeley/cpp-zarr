@@ -50,7 +50,7 @@
 // killed in one of 2050 MB.
 inline void freeLazily(void* p, const uint64_t n){
 #ifdef __linux__
-    static const uintptr_t page = (uintptr_t)std::max(4096L, sysconf(_SC_PAGESIZE));
+    const uintptr_t page = foundOnce([]() -> uintptr_t { return (uintptr_t)std::max(4096L, sysconf(_SC_PAGESIZE)); });
     const uintptr_t a = ((uintptr_t)p+page-1) & ~(page-1), b = ((uintptr_t)p+n) & ~(page-1);
     if(p && b > a) madvise(reinterpret_cast<void*>(a), b-a, MADV_FREE);
 #else
@@ -77,7 +77,7 @@ inline void freeLazily(void* p, const uint64_t n){
 // 10-35 ms longer to free.)
 inline uint64_t hugePageAdvice(){
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    static const uint64_t size = []() -> uint64_t {
+    const uint64_t size = foundOnce([]() -> uint64_t {
         const char* v = std::getenv("CPPZARR_MADVISE_HUGEPAGE");
         if(v && *v){
             if(!std::atoi(v)) return 0;
@@ -102,7 +102,7 @@ inline uint64_t hugePageAdvice(){
         }
         // (a power of two of at least a page)
         return huge >= 4096 && !(huge & (huge-1)) ? (uint64_t)huge : uint64_t(2) << 20;
-    }();
+    });
     return size;
 #else
     return 0;
@@ -315,10 +315,10 @@ public:
     // 24 forked workers reading 400 single chunks of 512 KB each with one thread took 1.05 times as long
     // as 1.7.3's there, with 12% more CPU time, and 1.00 times on the thread that forked.
     static bool direct(){
-        static const bool d = [](){
+        const bool d = foundOnce([](){
             const char* e = std::getenv("CPPZARR_FORK_DIRECT");
             return !(e && !std::strcmp(e, "0"));
-        }();
+        });
         return d;
     }
     // Whether this thread's parallel regions must run on another (see above; not those of a call of one

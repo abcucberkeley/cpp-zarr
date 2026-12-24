@@ -10,6 +10,10 @@
 #include <algorithm>
 #else
 #include <uuid/uuid.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/random.h>
+#endif
 #endif
 #include <sys/stat.h>
 #include <omp.h>
@@ -133,8 +137,19 @@ std::string generateUUID(){
     }
     uuidC[5] = '\0';
     #else
+    // A random UUID (version 4) of the system's random bytes. libuuid's own takes them only where the system has no
+    // getentropy: it calls srandom() each time, which starts the program's own random() anew, and whose lock a child
+    // forked while another thread made a name found taken, and waited for it for ever
     uuid_t binuuid;
-    uuid_generate_random(binuuid);
+    bool made = false;
+    #if defined(__APPLE__) || (defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 25))
+    made = getentropy(binuuid, sizeof(binuuid)) == 0;
+    if(made){
+        binuuid[6] = (binuuid[6] & 0x0f) | 0x40;
+        binuuid[8] = (binuuid[8] & 0x3f) | 0x80;
+    }
+    #endif
+    if(!made) uuid_generate_random(binuuid);
     char uuidC[37];
     uuid_unparse(binuuid, uuidC);
     #endif
@@ -1314,7 +1329,7 @@ const int cpusAtLoad = [](){
 
 double processCpuShare(){
 #ifdef __linux__
-    static const double share = [](){
+    const double share = foundOnce([](){
         const long online = sysconf(_SC_NPROCESSORS_ONLN);
         if(online <= 0) return 1.0;
         double cpus = cpusAtLoad > 0 ? cpusAtLoad : (double)online;
@@ -1342,7 +1357,7 @@ double processCpuShare(){
                 cpus = std::min(cpus, quota/period);
         }
         return std::min(1.0, std::max(cpus, 1.0)/(double)online);
-    }();
+    });
     return share;
 #else
     return 1.0;
@@ -1350,7 +1365,7 @@ double processCpuShare(){
 }
 
 uint64_t processMemoryBudget(){
-    static const uint64_t budget = [](){
+    const uint64_t budget = foundOnce([](){
         uint64_t b = std::numeric_limits<uint64_t>::max();
 #ifdef __linux__
         const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
@@ -1373,7 +1388,7 @@ uint64_t processMemoryBudget(){
         if(GlobalMemoryStatusEx(&st)) b = (uint64_t)st.ullTotalPhys;
 #endif
         return b;
-    }();
+    });
     return budget;
 }
 
@@ -1385,11 +1400,11 @@ uint64_t keptBufferBytes(){ return keptAll.load(); }
 uint64_t keptReadBufferBytes(){ return keptReads.load(); }
 
 uint64_t keptBufferCap(){
-    static const uint64_t cap = [](){
+    const uint64_t cap = foundOnce([](){
         const char* e = std::getenv("CPPZARR_KEEP_MB");
         if(e && *e) return envBytes(std::atof(e), 1 << 20);
         return std::min<uint64_t>(uint64_t(1024) << 20, processMemoryBudget()/8);
-    }();
+    });
     return cap;
 }
 

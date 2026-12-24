@@ -113,6 +113,7 @@ Others in `src/` and the tests are for measurements and tests only ("Test" sets 
 - The device is the memory's (`out=`, the data), or CuPy's current one for `gpu=True`. After a `GpuError` ("GPU: ...") with
   `work_may_still_run` true, never reuse `out` or the data. A child forked after its parent used CUDA (`gpu_available()`
   too) cannot use the GPU: spawn or forkserver workers.
+- End or join threads (Python: daemon ones too) that read or write GPU memory before the program ends: nvCOMP can crash then.
 - GPU calls run beside CUDA graph captures (`torch.cuda.graph`) and leave them valid; on the captured stream (the default
   one there) they raise `GpuError`: `README.md`.
 - Calls keep their GPU buffers for the next (1.1 GiB after a 1 GiB read). Short of memory, they wait their turn, use
@@ -183,7 +184,7 @@ PYTHONPATH=python python python/tests/test_python.py # ~2 min on 24 cores; ends 
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `gpuslots`, on Linux `gpuslots_*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
+- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `gpuslots`, on Linux `nothrow`, `firstfork`, `gpuslots_*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
   `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
 - No linter or formatter. Before a commit: C++ and Python tests pass, and MATLAB's for changes under `mexSrc/`.
 

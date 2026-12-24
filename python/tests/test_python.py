@@ -3591,6 +3591,9 @@ def work(i):
             # itself does: the batch then raises this, and these threads go on calling. Any other error is a failure)
             if first or what != 'read_zarr_batch' or 'cannot schedule new futures after' not in str(e):
                 os.write(2, repr(e).encode()); os._exit(3)
+            # (not at once again: a waiting thread asks for the GIL only when it hasn't changed hands for 5 ms, and three
+            # threads that let it go and take it all the time kept the main thread waiting for over 2 minutes under tracemalloc)
+            time.sleep(0.01)
         if first: ready.release()
         first = False
 for i in range(3): threading.Thread(target=work, args=(i,), daemon=True).start()
