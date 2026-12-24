@@ -15,10 +15,9 @@ C order, NumPy's data types and bfloat16; GPU memory reads and writes on Linux. 
 - Ships: the PyPI package `cpp-zarr` (import `cppzarr`); the C++ library `libcppZarr` with its headers; the MATLAB MEX
   functions `parallelReadZarr`, `parallelWriteZarr`, `createZarrFile`, `convertZarrToV3` (release archives), and
   `parallelReadZarrGPU`, `parallelWriteZarrGPU` (built from source only).
-- Runs on: Python 3.9-3.15; Linux x86-64 (glibc 2.26+), macOS 13+ on Apple silicon, Windows 10+. Needs: nothing;
-  MATLAB for the MEX files; a GPU is optional.
-- Status: maintained. License: BSD-3-Clause (`LICENSE`; bundled: `THIRD_PARTY_NOTICES.md`, `licenses/`). Docs: `README.md`.
-  TIFF sibling: `cpp-tiff`.
+- Runs on: Python 3.9-3.15; Linux x86-64 (glibc 2.26+), macOS 13+ on Apple silicon, Windows 10+. MATLAB for
+  the MEX files; a GPU is optional.
+- License: BSD-3-Clause (`LICENSE`; bundled: `THIRD_PARTY_NOTICES.md`, `licenses/`). Docs: `README.md`. TIFF sibling: `cpp-tiff`.
 
 ## Use it
 
@@ -48,7 +47,7 @@ c = cppzarr.read_zarr("a.zarr", order="C")  # default: the file's own storage or
 ```
 
 - `out=`: the region's shape and dtype, any positive strides (NumPy, `order=None`) or contiguous in `order` (GPU: C or F).
-  `write_zarr` takes `order`; `cname`: blosc's `lz4`, `lz4hc`, `blosclz`, `zlib`, `zstd`, or `gzip`, `none`. More: `create_zarr`, `read_zarr_batch`, `convert_to_v3`, `release_buffers` (`README.md`, `python/cppzarr/cppzarrwrappers.py`).
+  `write_zarr` takes `order`; `cname`: blosc's `lz4`, `lz4hc`, `blosclz`, `zlib`, `zstd`, or `gzip`, `none`. More: `create_zarr`, `read_zarr_batch`, `convert_to_v3`, `release_buffers` (`README.md`).
 
 #### MATLAB
 
@@ -67,7 +66,8 @@ convertZarrToV3('a.zarr'); % rewrites the metadata, keeps the chunks
 Headers (`src/`; installed with nlohmann/json in `include`): `zarr.h`, `parallelreadzarr.h`,
 `parallelwritezarr.h`, `helperfunctions.h`, `gpureadzarr.h` (`gpuReadZarr`, `GpuZarrScratch`), `gpuwritezarr.h` (`gpuWriteZarr`). Reads and
 writes return 0, or set `get_errString()` (`gpuReadZarr`: `errString`); `zarr(path)`, `write_zarray`, `set_chunkInfo`,
-`set_chunk_shape` throw `std::string`. Build against "Build"'s `install`:
+`set_chunk_shape` throw `std::string`. Several threads calling
+`parallelReadZarr` at once: `useCtx=true` (after `bits`), else it can hang. Build against "Build"'s `install`:
 `g++ -std=c++17 <file>.cpp -Iinstall/include -Linstall/lib -lcppZarr -Wl,-rpath,$PWD/install/lib` (no `-fopenmp`).
 
 ```cpp
@@ -101,8 +101,7 @@ int main(){
 | `CPPZARR_GPU_LEND` | `1`: GPU calls borrow from PyTorch or CuPy (see GPU; read at the first GPU call) |
 | `CPPZARR_GPU_PROFILE` | `1`: each GPU call's times and buffer sizes (stderr) |
 
-Measurements (`src/parallelreadzarr.cpp`): `CPPZARR_OUTPUT_HUGE`, `CPPZARR_OUTPUT_JUDGE`, `CPPZARR_OUTPUT_MALLOC_FIRST`,
-`CPPZARR_READ_PIECE_MB`, `CPPZARR_READ_COLD`. Tests only: `CPPZARR_REQUIRE_TEST_ARRAYS`, `CPPZARR_TEST_NVCOMP_VERSION`, `CPPZARR_TEST_KEEP_FILES`, `CPPZARR_GPU_WRITE_HOST`, `CPPZARR_OUTPUT_DONTNEED`.
+Others in `src/` and the tests are for measurements and tests only ("Test" sets the ones it needs).
 
 ### GPU
 
@@ -114,8 +113,8 @@ Measurements (`src/parallelreadzarr.cpp`): `CPPZARR_OUTPUT_HUGE`, `CPPZARR_OUTPU
 - The device is the memory's (`out=`, the data), or CuPy's current one for `gpu=True`. After a `GpuError` ("GPU: ...") with
   `work_may_still_run` true, never reuse `out` or the data. A child forked after its parent used CUDA (`gpu_available()`
   too) cannot use the GPU: spawn or forkserver workers.
-- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread, leaving them valid; on a captured stream
-  (their default one inside `torch.cuda.graph` on its thread) they raise `GpuError`: `README.md`.
+- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) and leave them valid; on the captured stream (the default
+  one there) they raise `GpuError`: `README.md`.
 - Calls keep their GPU buffers for the next (1.1 GiB after a 1 GiB read). Short of memory, they wait their turn, use
   smaller parts, then raise `GpuError`. `CPPZARR_GPU_LEND=1`: they borrow from PyTorch's or CuPy's allocator; set it
   only where the program allocates no GPU memory while they run: its own requests can fail (`README.md`).
@@ -123,15 +122,15 @@ Measurements (`src/parallelreadzarr.cpp`): `CPPZARR_OUTPUT_HUGE`, `CPPZARR_OUTPU
 ### Threads and memory
 
 - A call uses `num_threads` (Python), else `OMP_NUM_THREADS`, else every CPU the process may use; MATLAB on Linux
-  `maxNumCompThreads`, not `OMP_NUM_THREADS`. `read_zarr_batch` shares one thread budget.
-- Python calls release the GIL; forked children (multiprocessing, DataLoader) read and write too. Give each thread
-  or process a share of the CPUs (all on every CPU is far slower). Free-threaded Pythons: the GIL comes on.
+  `maxNumCompThreads`. `read_zarr_batch` shares one thread budget.
+- Python calls release the GIL; forked children (DataLoader) read and write too. Give each thread or process a share
+  of the CPUs (all on every CPU is far slower). Free-threaded Pythons: the GIL comes on.
 
 ### Limits and pitfalls
 
 - Python raises `RuntimeError` from the library (damaged data, coordinates out of range, unsupported codecs), plain
   `Exception` for a missing array and arguments the wrapper checks (`order`, `chunks`' length, `shards`, `zarr_format`): catch `Exception`.
-- `uuid=False` writes chunks in place (one writer per chunk). No wheels for Intel Macs, Linux on ARM, free-threaded Windows.
+- `uuid=False` writes chunks in place (one writer per chunk). No wheels for free-threaded Pythons on Windows.
 
 ## Work on it
 
@@ -144,8 +143,8 @@ mexSrc/ MEX sources, compile_<name>.m (release builds)
 tests/  C++ tests (CTest), test_matlab.m, make_test_arrays.py; parent_project/: cpp-zarr inside a project
 ```
 
-`src/gpu/kernels_ptx.h` comes from `kernels.cu` by `python3 src/gpu/gen_kernels_ptx.py` (no GPU;
-`pip install "nvidia-cuda-nvrtc-cu12==12.8.*"` reproduces the tracked file), only with a change to `kernels.cu`.
+After a change to `src/gpu/kernels.cu`: `python3 src/gpu/gen_kernels_ptx.py` remakes `kernels_ptx.h` (no GPU; with
+`pip install "nvidia-cuda-nvrtc-cu12==12.8.*"`).
 `python/LICENSE`, `python/THIRD_PARTY_NOTICES.md`, `python/licenses/` copy the root's (CI checks).
 
 ### Build
@@ -155,13 +154,12 @@ MSYS2 UCRT64 in CI). CMake 3.16.3+. The first configure fetches c-blosc, c-blosc
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCPPZARR_BUILD_TESTS=ON -DCMAKE_INSTALL_LIBDIR=lib # 10-30 s, downloads
-cmake --build build --parallel 8 # ~45 s on 8 cores, 0.6 GB memory, 100 MB disk
-cmake --install build --prefix install # install/lib: library; install/include: headers
+cmake --build build --parallel 8 # ~45 s
+cmake --install build --prefix install
 ```
 
-`pip install python/` fails in a Linux clone (setup.py runs CMake in `python/`, lacking CMakeLists.txt).
-Build the module as CI does, against `install` (Linux; macOS, Windows: tests.yml), in a fresh venv (these pip lines and
-"Test"'s change it), not under `/tmp` or `$TMPDIR` (the RPATH fails the check):
+`pip install python/` fails in a Linux clone. Build the module as CI does, against `install` (Linux; macOS, Windows:
+tests.yml), in a fresh venv, not under `/tmp` or `$TMPDIR` (the RPATH fails the check):
 
 ```sh
 python -m pip install numpy pybind11 ml_dtypes
@@ -169,20 +167,18 @@ EXT=$(python -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))
 mapfile -t MAPS < <(python .github/scripts/module_prefix_maps.py python/setup.py)
 g++ -O2 -std=c++17 -shared -fPIC $(python -m pybind11 --includes) python/cppzarr.cpp -o python/cppzarr/cppzarr$EXT \
     -Iinstall/include -Linstall/lib -lcppZarr -Wl,-rpath,$PWD/install/lib -static-libstdc++ -Wl,--exclude-libs,ALL "${MAPS[@]}"
-bash .github/scripts/check_module_paths.sh python/setup.py python/cppzarr/cppzarr$EXT # no build paths
+bash .github/scripts/check_module_paths.sh python/setup.py python/cppzarr/cppzarr$EXT
 ```
 
-MEX files: `.github/scripts/build_mex.m` (MATLAB line under "Test") builds all six against `install` (GPU ones: Linux,
-Parallel Computing Toolbox). Release builds: `mexSrc/compile_<name>.m`, run from `mexSrc/`, need an install with `lib64`
-at the path their first lines name (and patchelf on Linux), and write to ../linux.
+MEX files: `.github/scripts/build_mex.m` (MATLAB line under "Test") builds all six against `install`. `mexSrc/compile_<name>.m` are the release's (their first lines say what they need).
 
 ### Test
 
 ```sh
-# other writers' arrays for the tests, CI's pins (Python 3.11+, network, seconds)
+# other writers' arrays, CI's pins (Python 3.11+, network)
 python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"') && python tests/make_test_arrays.py
 export CPPZARR_REQUIRE_TEST_ARRAYS=1 # as CI: fail, not skip, without them
-ctest --test-dir build --output-on-failure # ~2 min on 4 cores, 1 GB; writes in build/ (~6 min, network storage)
+ctest --test-dir build --output-on-failure # ~2 min on 4 cores; writes in build/
 PYTHONPATH=python python python/tests/test_python.py # ~2 min on 24 cores; ends "cppzarr Python round-trip tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
@@ -193,7 +189,7 @@ matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'ins
 
 ### Tests that CI does not run
 
-CI has no GPU. They need Linux, an NVIDIA GPU (7.0+), its driver, and in a clone:
+They need Linux, an NVIDIA GPU (7.0+), its driver, and in a clone:
 
 ```sh
 python -m pip install "nvidia-libnvcomp-cu12>=5,<7" "cupy-cuda12x[ctk]" "torch>=2.3" # unpinned: torch 2.0 (CUDA 11.7)
@@ -204,39 +200,34 @@ export CPPZARR_TEST_NVCOMP_VERSION=6.1 CPPZARR_GPU_STRICT=1 # 6.1: the major.min
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~15 min; build/ on network storage) |
-| Python GPU part of the suite | CuPy; PyTorch (CUDA) for its PyTorch, memory, lending checks, else skipped | the Python test line above; again with `CPPZARR_GPU_LEND=1` |
+| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~15 min) |
+| Python GPU part of the suite | CuPy; PyTorch (CUDA), else its checks are skipped | the Python test line above; again with `CPPZARR_GPU_LEND=1` |
 | GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>`; likewise |
-| MATLAB GPU sections of test_matlab.m | Parallel Computing Toolbox | the MATLAB line under "Test" |
-| release archives: build paths, symbol versions, shared names | the archives | `.github/scripts/check_release_paths.py <archive>`; `.github/scripts/check_release_abi.py --max GLIBCXX_3.4.28 --max CXXABI_1.3.12 <archive>`; `.github/scripts/check_shared_exports.sh <libcppZarr> <cpp-tiff's library/wheel>` |
+| test_matlab.m's GPU sections | Parallel Computing Toolbox | the MATLAB line under "Test" |
+| release archives: build paths, symbol versions, shared names | the archives | `check_release_paths.py`, `check_release_abi.py`, `check_shared_exports.sh` in `.github/scripts/` (usage: their first lines) |
 
-Run them after a change to `src/gpu/`, `src/gpu*zarr.cpp`, `mexSrc/*gpumex.cpp` or the GPU parts of `python/cppzarr/cppzarrwrappers.py`, and before a release.
+Run them after a change to GPU code (`src/gpu*`, `mexSrc/*gpumex.cpp`, `cppzarrwrappers.py`), and before a release.
 
 ### CI
 
-- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; 5-15 min. Jobs: this file's check;
-  C++ and Python on ubuntu-24.04, macos-15, windows-2025 (build, CTest, Python tests, build-path, zstd, zlib checks;
-  exports but on Windows; on Linux license copies, names shared with cpp-tiff's wheel, Python 3.14t, 3.15, 3.15t);
-  `tests/parent_project`; MATLAB R2024b on the three, `check_mex_openmp.sh`, the Windows MEX files as artifact
+- `.github/workflows/tests.yml`: every push, pull requests, by hand; 5-15 min. Jobs: this file's check; C++ and Python on
+  ubuntu-24.04, macos-15, windows-2025 (build, tests, the checks below; Linux: also license copies, Python 3.14t, 3.15,
+  3.15t); `tests/parent_project`; MATLAB R2024b on the three, the Windows MEX files as artifact
   `mex-windows` (14 days). Every job gates; none builds a release or publishes.
 
 ### Conventions
 
 - The library exports its API only (no C++ runtime, zlib, zstd, or name cpp-tiff's library exports), and the MEX
-  files run no OpenMP of their own: `.github/scripts/check_exports.sh`, `check_shared_exports.sh`, `check_zlib.py`,
-  `check_zstd.py`, `check_build_paths.sh`, `check_module_paths.sh`, `check_mex_openmp.sh` fail otherwise. Run them
-  as tests.yml does (Linux: `check_exports.sh install/lib/libcppZarr.so` alone; cpp-tiff's wheel: that step's
-  `pip download`). MEX files and library change together.
+  files run no OpenMP of their own: the `check_*` scripts in `.github/scripts/` fail otherwise. Run them as tests.yml
+  does. MEX files and library change together.
 - The Linux wheel image pinned in `python/pyproject.toml` changes only with cpp-tiff's (one shared libgomp).
-- Commit messages: what changed, why, and how it was checked, with numbers. Branches: `main` (latest release), `dev`.
+- Commit messages: what, why, how it was checked, with numbers. Branches: `main` (latest release), `dev`.
 
 ### Releases
 
 - The version is in `CMakeLists.txt` (`project(... VERSION ...)`), `python/setup.py` (`version=`), the pybind11 line
-  of both `THIRD_PARTY_NOTICES.md` copies (naming every release) and the "Checked against release" line above;
-  `tests.yml`'s `cpp-tiff==` pin follows cpp-tiff's releases.
-- A release: a tag `vX.Y.Z`, a GitHub release with notes and the MATLAB archives, wheels on PyPI (`python/pyproject.toml`).
-  Agents prepare it (tag, upload, publish: "Never").
+  of both `THIRD_PARTY_NOTICES.md` copies (add the release) and "Checked against release" above; `tests.yml`'s `cpp-tiff==` pin follows its releases.
+- A release: a tag `vX.Y.Z`, a GitHub release (notes, MATLAB archives), wheels on PyPI. Agents prepare it ("Never").
 
 ## Never
 

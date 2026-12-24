@@ -20,16 +20,16 @@ A Python version of cpp-zarr is available through pip
 1. Python version 3.9-3.15
 
 #### CPU
-1. A CPU with AVX/SSE support is required for the reader (Almost all modern CPUs should be compatible)
+1. Linux and Windows: an x86-64 CPU with SSE2 or AVX2 (Almost all modern CPUs should be compatible). Mac: Apple silicon
 
 #### OS
-Linux: All Linux distros made within the past 10 years should work
+Linux: x86-64, with glibc 2.26 or newer (2018 and later: Ubuntu 18.04, RHEL 8, Debian 10). There are no wheels for ARM or for Alpine (musl)
 
 Mac Apple Silicon (M1, M2, etc.): macOS 13 or newer is required
 
-Mac Intel: Support has been discontinued as of v1.5.0 (macOS 12 or newer is required)
+Mac Intel: Support has been discontinued as of v1.5.0
 
-Windows: Windows 10 or newer is required
+Windows: Windows 10 or newer is required (x86-64; no wheels for free-threaded Pythons)
 
 ### Installation
 
@@ -44,7 +44,8 @@ Reading straight into GPU memory and writing from it need Linux, an NVIDIA GPU (
 pip install "cpp-zarr[gpu]"
 
 # gpu=True returns CuPy arrays, so it also needs CuPy (reading into PyTorch tensors does not)
-pip install cupy-cuda12x
+# (without [ctk] where the CUDA 12 toolkit is installed)
+pip install "cupy-cuda12x[ctk]"
 ````
 
 ### Usage
@@ -249,7 +250,7 @@ import cppzarr
 # gpu=True returns a CuPy array instead of a NumPy array: the chunks' compressed bytes are
 # read, copied to the GPU and decompressed there with nvCOMP. For data needed on the GPU anyway,
 # that is much less CPU work than decompressing on the CPU and copying the result. Needs an
-# NVIDIA GPU (Volta or newer), CuPy (pip install cupy-cuda12x), and nvCOMP (pip install "cpp-zarr[gpu]")
+# NVIDIA GPU (Volta or newer), CuPy (pip install "cupy-cuda12x[ctk]"), and nvCOMP (pip install "cpp-zarr[gpu]")
 im = cppzarr.read_zarr('filename.zarr', [0, 0, 0], [128, 128, 128], gpu=True)
 
 # Or read into GPU memory you have (a CuPy array, a PyTorch CUDA tensor, or anything with
@@ -758,9 +759,37 @@ import cppzarr
 cppzarr.convert_to_v3('filename.zarr')
 ````
 
+#### Environment variables
+Set them before the program starts, since most are read once. [AGENTS.md](AGENTS.md) lists the others.
+
+| Name | What it does |
+|---|---|
+| `CPPZARR_KEEP_MB` | host memory kept between calls, in MB (1024, or an eighth of the memory the process may use; `0`: none) |
+| `CPPZARR_GPU_LEND` | `1`: GPU calls from Python borrow idle GPU memory of PyTorch or CuPy (see "Borrow GPU memory from PyTorch or CuPy") |
+| `CPPZARR_NVCOMP`, `CPPZARR_NVCOMP_LIBRARY` | `0`: do not use nvCOMP, so the CPU decompresses and compresses; the nvCOMP library file to load |
+| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail where they would use the CPU for want of nvCOMP |
+| `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its own GPU work (30 plus 1 per 50 MB; `0`: no limit) |
+| `CPPZARR_GPU_READS` | threads that read files for a GPU read (128, and 7 for files already in memory) |
+| `CPPZARR_CUFILE_LIBRARY` | the libcufile file to load for GPUDirect Storage, used where its nvidia-fs driver is loaded (`CPPZARR_GDS=0`: never) |
+| `CPPZARR_FORK_DIRECT` | `0`: in a child made by `fork()`, calls of one thread run on a helper thread too, as those of several do |
+| `CPPZARR_GPU_PROFILE` | `1`: each GPU call prints its times and buffer sizes on stderr |
+
+#### Errors
+````
+# A missing array and an argument that cannot be right raise a plain Exception; damaged data, a region out of
+# range and unsupported codecs a RuntimeError; what went wrong with the GPU cppzarr.GpuError, a RuntimeError
+try:
+    im = cppzarr.read_zarr('filename.zarr')
+except Exception as e:
+    print(e)
+````
+
 ## CMake
 
 The C++ library can be compiled using the CMakeLists.txt file
+
+In a program that calls `parallelReadZarr` from several threads at once, pass `useCtx=true`. With `false`, its default, all
+calls share one blosc2 context, and overlapping calls can hang or crash.
 
 ### Prerequisites
 1. c-blosc, c-blosc2, zstd and nlohmann/json are fetched automatically at configure time via CMake FetchContent (each from GitHub, with two mirrors), so an internet connection is required for the first configure. zlib is the zlib-ng that c-blosc2 bundles, built as a static library of cpp-zarr's own (`zlibngstaticCPPZARR`). On Linux/Mac, libuuid is built in the build folder from the tarball in the dependencies folder.
@@ -775,7 +804,7 @@ mkdir build
 cd build
 cmake ..
 make -j
-make install
+make install # into /usr/local, or the folder given to cmake as -DCMAKE_INSTALL_PREFIX=<folder>
 ````
 
 ### Reading into GPU memory
@@ -811,7 +840,7 @@ if(gpuWriteZarr(z, data, {0, 0, 0}, {128, 128, 128}, {128, 128, 128}, {1, 128, 1
 ## MATLAB
 
 ### Prerequisites
-1. All necessary libraries are included for the Linux, Mac, and Windows versions.
+1. All necessary libraries are included for the Linux, Mac, and Windows versions. The releases hold `parallelReadZarr`, `parallelWriteZarr`, `createZarrFile` and `convertZarrToV3`; the two GPU functions (Linux) are not in them and are built from source: see "Build" in [AGENTS.md](AGENTS.md).
 2. For Linux and Windows, a CPU with AVX/SSE support is required for the reader (Almost all modern CPUs should be compatible)
 
 ### Download and Install
@@ -879,6 +908,16 @@ parallelWriteZarr('path/to/file.zarr',im,'dimension_separator','.');
 % after), as long as no two writers write the same chunk.
 parallelWriteZarr('path/to/file.zarr',im,'uuid',false);
 
+% Zarr v3 with shards: 'chunks' is then the size of a shard, 'chunk_shape' that of the chunks in it
+parallelWriteZarr('path/to/file.zarr',im,'zarr_format',3,'chunks',[64 64 64],'chunk_shape',[32 32 32]);
+
+% Chunks whose values are all zero are not written (they read back as zeros); 'sparse',false writes them.
+parallelWriteZarr('path/to/file.zarr',im,'sparse',false);
+
+% Sparse matrices are refused: pass full(im). Errors have the identifiers zarr:inputError (an option or the
+% data), zarr:zarrayError (a missing array, a bad compressor), zarr:dataTypeError, zarr:readError,
+% zarr:writeError and zarr:gpuError.
+
 % Writes keep the buffers of chunks over 1 MB for later calls, and so do reads for the chunk files over
 % 1 MB they read ahead from network storage (up to CPPZARR_KEEP_MB MB in all: by default 1024, or an
 % eighth of the memory the job may use if that is less). clear mex frees them.
@@ -887,6 +926,7 @@ clear mex
 
 #### parallelReadZarrGPU - Read a Zarr image into a gpuArray
 ````
+% (Not in the releases: built from source, see "Prerequisites".)
 % As parallelReadZarr, decompressing on the GPU (Linux; needs the Parallel Computing Toolbox and an
 % NVIDIA GPU, and to decompress on the GPU nvCOMP 5 or 6: setenv('CPPZARR_NVCOMP_LIBRARY',
 % 'path/to/libnvcomp.so.6') before the first read, or put it next to libcppZarr.so. Without nvCOMP the

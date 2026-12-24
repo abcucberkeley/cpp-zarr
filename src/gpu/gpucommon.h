@@ -1707,5 +1707,14 @@ static inline bool envOn(const char* name){
     return e && *e && std::atoi(e) != 0;
 }
 
+// Whether GPU reads and writes print their times (CPPZARR_GPU_PROFILE, read once): not where it is unset, empty or 0
+static inline bool profileOn(){
+    static const bool on = [](){
+        const char* e = std::getenv("CPPZARR_GPU_PROFILE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
 }  // namespace czcuda
 #endif

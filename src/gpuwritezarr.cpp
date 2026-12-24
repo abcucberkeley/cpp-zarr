@@ -501,7 +501,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             return 1;
         }
     }
-    static const bool prof = std::getenv("CPPZARR_GPU_PROFILE") != nullptr;
+    const bool prof = profileOn();
     const auto t0 = std::chrono::steady_clock::now();
     auto now = [&](){ return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-t0).count(); };
     WriteStats stats;

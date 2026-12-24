@@ -1033,6 +1033,68 @@ int builds(const char* known, const char* other, const char* none, const std::st
     std::printf("%d of 4 checks of nvCOMP's versions and builds passed\n", 4-failed);
     return failed ? 1 : 0;
 }
+
+// P1 (gpuSlotTest --profile): a read and a write print their lines on stderr with CPPZARR_GPU_PROFILE=1, and nothing where it is
+// unset, empty or 0. Each in a process of its own, as it is read once in one
+int profiles(const std::string &driver, const std::string &dir){
+    const std::vector<uint64_t> shape{32, 32, 32}, zero{0, 0, 0};
+    const std::string file = dir+"/slots_profile.zarr", said = dir+"/slots_profile.txt";
+    {
+        std::vector<uint16_t> v(32*32*32, 7);
+        zarr z;
+        z.set_fileName(file);
+        z.set_shape(shape);
+        z.set_chunks({16, 16, 16});
+        z.set_cname("none");
+        z.write_zarray();
+        z.set_chunkInfo(zero, shape);
+        if(parallelWriteZarr(z, v.data(), zero, shape, shape, 16, true, false)){ std::printf("FAIL  %s\n", z.get_errString().c_str()); return 1; }
+    }
+    int failed = 0;
+    for(const char* value : {(const char*)nullptr, "", "0", "1"}){
+        const std::string what = value ? "CPPZARR_GPU_PROFILE=\""+std::string(value)+"\"" : "CPPZARR_GPU_PROFILE unset";
+        std::fflush(stdout);
+        const pid_t child = fork();
+        if(!child){
+            if(value) setenv("CPPZARR_GPU_PROFILE", value, 1);
+            else unsetenv("CPPZARR_GPU_PROFILE");
+            setenv("CPPZARR_NVCOMP_LIBRARY", driver.c_str(), 1);
+            void* lib = dlopen(driver.c_str(), RTLD_NOW | RTLD_LOCAL);
+            const Api* a = lib ? api(nullptr) : nullptr;
+            if(!a || (void*)a->cuInit != dlsym(lib, "cuInit")){ std::printf("FAIL  P1 %s: the stand-in was not loaded\n", what.c_str()); std::fflush(stdout); _exit(1); }
+            if(!freopen(said.c_str(), "w", stderr)) _exit(1);
+            CUdeviceptr mem = 0;
+            void* ctx = nullptr;
+            a->cuDevicePrimaryCtxRetain((CUcontext*)&ctx, 0);
+            a->cuMemAlloc(&mem, 32*32*32*2);
+            zarr z(file);
+            std::string err;
+            std::vector<GpuRegion> g(1);
+            g[0].array = &z;
+            g[0].out = (void*)(uintptr_t)mem;
+            const bool read = !gpuReadZarr(g, false, nullptr, 1, err);
+            z.set_chunkInfo(zero, shape);
+            const bool wrote = !gpuWriteZarr(z, (const void*)(uintptr_t)mem, zero, shape, shape, {1, 32, 32*32}, 16, true, false, false);
+            std::fflush(stderr);
+            std::ifstream in(said);
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const bool on = value && std::string(value) == "1";
+            const bool ok = read && wrote && (text.find("cppzarr GPU read: ") != std::string::npos) == on &&
+                            (text.find("cppzarr GPU write: ") != std::string::npos) == on && (on || text.empty());
+            std::printf("%s  P1 %s: a read and a write %s%s%s\n", ok ? "ok  " : "FAIL", what.c_str(), text.empty() ? "print nothing" : "print their times",
+                        read ? "" : (", the read failed: "+err).c_str(), wrote ? "" : (", the write failed: "+z.get_errString()).c_str());
+            std::fflush(stdout);
+            _exit(!ok);
+        }
+        int st = 1;
+        if(child < 0 || waitpid(child, &st, 0) != child || st){
+            failed++;
+            if(!WIFEXITED(st)) std::printf("FAIL  P1 %s: its process ended with signal %d\n", what.c_str(), WTERMSIG(st));
+        }
+    }
+    std::printf("%d of 4 checks of CPPZARR_GPU_PROFILE passed\n", 4-failed);
+    return failed ? 1 : 0;
+}
 #endif
 
 // zstd's own reader of a Huffman tree's description (its huf.h; not in zstd.h)
@@ -1082,6 +1144,7 @@ int main(int argc, char** argv){
 #ifdef __linux__
     if(argc == 6 && std::string(argv[1]) == "--builds") return builds(argv[2], argv[3], argv[4], argv[5]);
     if(argc == 4 && std::string(argv[1]) == "--calls") return wholeCalls(argv[2], argv[3]);
+    if(argc == 4 && std::string(argv[1]) == "--profile") return profiles(argv[2], argv[3]);
 #else
     (void)argc;
     (void)argv;

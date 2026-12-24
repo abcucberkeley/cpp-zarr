@@ -1136,8 +1136,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     CUevent after = nullptr, fillsDone = nullptr;
     // (the buffers the read's slots outgrew, GPU and pinned host memory: freed as the read ends, see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
-    // (with CPPZARR_GPU_PROFILE set, each read prints where its time went to stderr)
-    static const bool prof = std::getenv("CPPZARR_GPU_PROFILE") != nullptr;
+    // (with CPPZARR_GPU_PROFILE=1, each read prints where its time went to stderr)
+    const bool prof = profileOn();
     // (CPPZARR_GPU_STRICT=1: a read whose chunks would be decompressed on the host for want of nvCOMP fails
     // instead)
     const bool strict = envOn("CPPZARR_GPU_STRICT");

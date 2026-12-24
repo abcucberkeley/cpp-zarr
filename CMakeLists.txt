@@ -783,6 +783,8 @@ if(CPPZARR_BUILD_TESTS)
         # (nvCOMP's work memory by its version and build)
         add_test(NAME gpuslots_builds COMMAND gpuSlotTest --builds $<TARGET_FILE:standinCuda> $<TARGET_FILE:standinOther> $<TARGET_FILE:standinNoBuild>
                  ${CMAKE_CURRENT_BINARY_DIR})
+        # (what turns CPPZARR_GPU_PROFILE on)
+        add_test(NAME gpuslots_profile COMMAND gpuSlotTest --profile $<TARGET_FILE:standinCuda> ${CMAKE_CURRENT_BINARY_DIR})
     endif()
     # GPU reads and writes beside CUDA graph captures, in a process of their own (tests/gputest.cpp's captureChecks;
     # skipped without an NVIDIA GPU and driver)

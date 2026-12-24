@@ -2532,7 +2532,7 @@ class _Lend:
         if self.queued and t.first() is not self:
             # (out of time: on without its turn)
             self.unqueue()
-        if self.waited and os.environ.get('CPPZARR_GPU_PROFILE'):
+        if self.waited and os.environ.get('CPPZARR_GPU_PROFILE', '') not in ('', '0'):
             sys.stderr.write(f"cppzarr GPU {'read' if not self.key or self.key[0] == 'r' else 'write'}: waited "
                              f"{time.monotonic() - start:.3f} s in line for GPU memory (other calls lent GPU memory under way"
                              f"{', its limit reached' if late else ''}), then lent {self.bytes >> 20} MiB\n")
@@ -3315,8 +3315,8 @@ def _new_gpu_arrays(requests, order, check=False, stream=None):
     try:
         import cupy
     except ImportError:
-        raise Exception('gpu=True makes CuPy arrays, and CuPy is not installed (pip install cupy-cuda12x); or pass GPU '
-                        'memory to read into as out= (a PyTorch tensor on a CUDA device, for one)')
+        raise Exception('gpu=True makes CuPy arrays, and CuPy is not installed (pip install "cupy-cuda12x[ctk]"); or pass '
+                        'GPU memory to read into as out= (a PyTorch tensor on a CUDA device, for one)')
     if check:
         refused = _check_library_stream('cupy', _gpu_library_call("CuPy's current device could not be found", cupy.cuda.Device),
                                         'read')
