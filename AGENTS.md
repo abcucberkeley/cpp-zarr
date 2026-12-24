@@ -214,8 +214,8 @@ Run them after a change to GPU code (`src/gpu*`, `mexSrc/*gpumex.cpp`, `cppzarrw
 ### CI
 
 - `.github/workflows/tests.yml`: every push, pull requests, by hand; 15-30 min. Jobs: this file's check; C++ and Python on
-  ubuntu-24.04, macos-15, windows-2025 (build, tests, the checks below; Linux: also license copies); Python 3.15,
-  3.14t, 3.15t on Linux; `tests/parent_project`; MATLAB R2024b on the three, the Windows MEX files as artifact
+  ubuntu-24.04, macos-15, windows-2025 (build, tests, the checks below; Linux: also license copies, its Python tests one
+  job each for 3.12, 3.15, 3.14t, 3.15t); `tests/parent_project`; MATLAB R2024b on the three, the Windows MEX files as artifact
   `mex-windows` (14 days). Every job gates; none builds a release or publishes.
 
 ### Conventions

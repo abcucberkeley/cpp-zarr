@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the Python tests on more Pythons (Linux), as CI's Python tests step does for its own: for each Python given,
+# Runs the Python tests on the Pythons given (Linux; CI's jobs give one each): for each of them,
 # installs numpy, pybind11 and ml_dtypes for it, compiles the module against the library in install/ (built once,
 # beforehand) with python/setup.py's -ffile-prefix-map flags and the Linux step's link flags, checks that the module
 # names none of those folders, checks that this Python imports that module from python/, then runs

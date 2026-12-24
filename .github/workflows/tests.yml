@@ -25,16 +25,17 @@ jobs:
         run: python3 .github/scripts/check_agents_md.py
 
   cpp-python:
-    name: C++ and Python (${{ matrix.name }})
+    name: ${{ matrix.tests }} (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        # (on Linux the Python tests have jobs of their own: python-linux, below)
         include:
-          - { name: Linux,   os: ubuntu-24.04, shell: bash,        generator: Unix Makefiles }
-          - { name: macOS,   os: macos-15,     shell: bash,        generator: Unix Makefiles }
-          - { name: Windows, os: windows-2025, shell: 'msys2 {0}', generator: Ninja }
+          - { name: Linux,   tests: C++,            os: ubuntu-24.04, shell: bash,        generator: Unix Makefiles }
+          - { name: macOS,   tests: C++ and Python, os: macos-15,     shell: bash,        generator: Unix Makefiles }
+          - { name: Windows, tests: C++ and Python, os: windows-2025, shell: 'msys2 {0}', generator: Ninja }
     defaults:
       run:
         shell: ${{ matrix.shell }}
@@ -122,11 +123,10 @@ jobs:
 
       # Compiles the extension straight against the library built above, with
       # python/setup.py's -ffile-prefix-map flags, checks that it names none of
-      # the folders those are for, then runs the same test file cibuildwheel runs
-      # against the release wheels. On Linux and macOS it links like
+      # the folders those are for. On Linux and macOS it links like
       # python/setup.py does (static libstdc++ after the library, kept private to
       # the module).
-      - name: Python tests
+      - name: Build the Python module
         run: |
           EXT=$(python -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
           case "$RUNNER_OS" in
@@ -153,7 +153,11 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then
             bash .github/scripts/check_exports.sh install/lib/libcppZarr.dylib "python/cppzarr/cppzarr$EXT"
           fi
-          PYTHONPATH=python python python/tests/test_python.py
+
+      # The same test file that cibuildwheel runs against the release wheels
+      - name: Python tests
+        if: runner.os != 'Linux'
+        run: PYTHONPATH=python python python/tests/test_python.py
 
       # The library holds one zstd, of version 1.6.0, with no legacy decoders, and the module none. On Linux
       # the library exports none of it and refers to none; on macOS and Windows it exports zstd's symbols as
@@ -194,15 +198,18 @@ jobs:
           bash .github/scripts/check_shared_exports.sh install/lib/libcppZarr.so cpptiff-wheel/*.whl
           bash .github/scripts/test_check_shared_exports.sh install/lib/libcppZarr.so cppzarr184-wheel/*.whl cpptiff-wheel/*.whl
 
-  # The release wheels run the Python tests on every CPython from 3.9 to 3.15t, and some failures show on the
-  # free-threaded ones alone (garbage that only their collector finds), so on Linux they also run on the newest
-  # Python and on the free-threaded ones, each with its own build of the module against the library built here
-  # (see the script; update-environment: false leaves `python` the 3.12 that made the test arrays). A job of its
-  # own, beside the Linux one above, which would take twice as long with them
-  python-more:
-    name: Python 3.15, 3.14t, 3.15t (Linux)
+  # The Python tests on Linux, one job for each Python. The release wheels run them on every CPython from 3.9 to
+  # 3.15t, and some failures show on the free-threaded ones alone (garbage that only their collector finds), so
+  # they run here on 3.12, on the newest Python and on the free-threaded ones, each with its own build of the module
+  # against the library built here (see the script)
+  python-linux:
+    name: Python ${{ matrix.python }} (Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.15', '3.14t', '3.15t']
     # (the test arrays as above)
     env:
       CPPZARR_REQUIRE_TEST_ARRAYS: '1'
@@ -226,31 +233,18 @@ jobs:
           cmake --build build --parallel 4
           cmake --install build --prefix install
 
-      - name: Set up Python 3.15
-        id: py315
+      # update-environment: false leaves `python` the 3.12 that made the test arrays
+      - name: Set up the Python to test
+        id: tested
         uses: actions/setup-python@v7
         with:
-          python-version: '3.15'
-          update-environment: false
-      - name: Set up Python 3.14t
-        id: py314t
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.14t'
-          update-environment: false
-      - name: Set up Python 3.15t
-        id: py315t
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15t'
+          python-version: ${{ matrix.python }}
           update-environment: false
 
-      - name: Python tests (3.15, 3.14t, 3.15t)
+      - name: Python tests
         env:
-          PY315: ${{ steps.py315.outputs.python-path }}
-          PY314T: ${{ steps.py314t.outputs.python-path }}
-          PY315T: ${{ steps.py315t.outputs.python-path }}
-        run: bash .github/scripts/python_tests_more.sh "$PY315" "$PY314T" "$PY315T"
+          TESTED: ${{ steps.tested.outputs.python-path }}
+        run: bash .github/scripts/python_tests_more.sh "$TESTED"
 
   # cpp-zarr built inside a project that has a zlib and a zstd of its own (stock zlib 1.4 and zstd 1.5.7,
   # with their targets, cache entries and find_package answers) and options of its own named BUILD_SHARED,
