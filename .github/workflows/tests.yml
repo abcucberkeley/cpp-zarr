@@ -155,40 +155,6 @@ jobs:
           fi
           PYTHONPATH=python python python/tests/test_python.py
 
-      # The release wheels run the Python tests on every CPython from 3.9 to 3.15t, and some failures show on the
-      # free-threaded ones alone (garbage that only their collector finds), so on Linux they also run on the newest
-      # Python and on the free-threaded ones, each with its own build of the module against the library built above
-      # (see the script). update-environment: false leaves `python` the 3.12 above for the other steps.
-      - name: Set up Python 3.15
-        id: py315
-        if: runner.os == 'Linux'
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-          update-environment: false
-      - name: Set up Python 3.14t
-        id: py314t
-        if: runner.os == 'Linux'
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.14t'
-          update-environment: false
-      - name: Set up Python 3.15t
-        id: py315t
-        if: runner.os == 'Linux'
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15t'
-          update-environment: false
-
-      - name: Python tests (3.15, 3.14t, 3.15t)
-        if: runner.os == 'Linux'
-        env:
-          PY315: ${{ steps.py315.outputs.python-path }}
-          PY314T: ${{ steps.py314t.outputs.python-path }}
-          PY315T: ${{ steps.py315t.outputs.python-path }}
-        run: bash .github/scripts/python_tests_more.sh "$PY315" "$PY314T" "$PY315T"
-
       # The library holds one zstd, of version 1.6.0, with no legacy decoders, and the module none. On Linux
       # the library exports none of it and refers to none; on macOS and Windows it exports zstd's symbols as
       # 1.8.0 did (see the script)
@@ -227,6 +193,64 @@ jobs:
           ls cpptiff-wheel cppzarr184-wheel
           bash .github/scripts/check_shared_exports.sh install/lib/libcppZarr.so cpptiff-wheel/*.whl
           bash .github/scripts/test_check_shared_exports.sh install/lib/libcppZarr.so cppzarr184-wheel/*.whl cpptiff-wheel/*.whl
+
+  # The release wheels run the Python tests on every CPython from 3.9 to 3.15t, and some failures show on the
+  # free-threaded ones alone (garbage that only their collector finds), so on Linux they also run on the newest
+  # Python and on the free-threaded ones, each with its own build of the module against the library built here
+  # (see the script; update-environment: false leaves `python` the 3.12 that made the test arrays). A job of its
+  # own, beside the Linux one above, which would take twice as long with them
+  python-more:
+    name: Python 3.15, 3.14t, 3.15t (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # (the test arrays as above)
+    env:
+      CPPZARR_REQUIRE_TEST_ARRAYS: '1'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Make the test arrays
+        run: |
+          # (the versions named above, from this file)
+          python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"')
+          python tests/make_test_arrays.py
+
+      - name: Build library
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build --parallel 4
+          cmake --install build --prefix install
+
+      - name: Set up Python 3.15
+        id: py315
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+          update-environment: false
+      - name: Set up Python 3.14t
+        id: py314t
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14t'
+          update-environment: false
+      - name: Set up Python 3.15t
+        id: py315t
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15t'
+          update-environment: false
+
+      - name: Python tests (3.15, 3.14t, 3.15t)
+        env:
+          PY315: ${{ steps.py315.outputs.python-path }}
+          PY314T: ${{ steps.py314t.outputs.python-path }}
+          PY315T: ${{ steps.py315t.outputs.python-path }}
+        run: bash .github/scripts/python_tests_more.sh "$PY315" "$PY314T" "$PY315T"
 
   # cpp-zarr built inside a project that has a zlib and a zstd of its own (stock zlib 1.4 and zstd 1.5.7,
   # with their targets, cache entries and find_package answers) and options of its own named BUILD_SHARED,
