@@ -65,10 +65,10 @@ done
 for gone in 'callThreads(' 'setCallThreads(' 'expandTilde(' 'folderExists(' 'mkdirRecursive('; do
     if printf '%s\n' "$names" | cut -c1-${#gone} | grep -qxF -- "$gone"; then echo "$lib exports $gone"; bad=1; fi
 done
-# The namespaces of such headers all start with cppzarr_ (looked up in the sources), so that one pattern finds them
+# The namespaces of such headers all start with cppzarr_ (looked up in the sources; one defined as another of them is that one), so that one pattern finds them
 inner='(^|[^A-Za-z0-9_])cppzarr_[A-Za-z0-9_]+::'
 src=$(dirname "$0")/../../src
-other=$(grep -rhoE '^[[:space:]]*#[[:space:]]*define[[:space:]]+[A-Z0-9_]+_NAMESPACE[[:space:]]+[A-Za-z0-9_]+' "$src" | awk '{print $NF}' | grep -v '^cppzarr_.' || true)
+other=$(grep -rhoE '^[[:space:]]*#[[:space:]]*define[[:space:]]+[A-Z0-9_]+_NAMESPACE[[:space:]]+[A-Za-z0-9_]+' "$src" | awk '{print $NF}' | grep -v '^cppzarr_.' | grep -vE '^[A-Z0-9_]+_NAMESPACE$' || true)
 if [ -n "$other" ]; then echo "a shared header's namespace does not start with cppzarr_:" $other; bad=1; fi
 probe=_ZN12cppzarr_test1fEv
 [ "$(uname -s)" = Darwin ] && probe=_$probe

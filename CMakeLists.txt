@@ -796,6 +796,15 @@ if(CPPZARR_BUILD_TESTS)
     # (zstd before the library: see bloscZctxTest)
     target_link_libraries(gpuSlotTest PRIVATE zstdstaticCPPZARR cppZarr_shared OpenMP::OpenMP_CXX)
     add_test(NAME gpuslots COMMAND gpuSlotTest)
+    # What a GPU read short of GPU memory knows before it asks to be lent some: what decoding its chunks costs, and the sizes of block it could
+    # run in (src/gpu/gpuask.h, tests/gpuask.cpp; no GPU, every system. zstd before the library: see bloscZctxTest)
+    add_executable(gpuAskTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuask.cpp)
+    set_target_properties(gpuAskTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(gpuAskTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
+    target_link_libraries(gpuAskTest PRIVATE zstdstaticCPPZARR cppZarr_shared OpenMP::OpenMP_CXX)
+    add_test(NAME gpuask COMMAND gpuAskTest)
+    # (it times some of it)
+    set_tests_properties(gpuask PROPERTIES RUN_SERIAL ON)
     # And whole GPU reads and writes short of GPU memory on a GPU that never runs their work, against a stand-in driver and
     # nvCOMP (tests/standincuda.cpp, built with the driver's name; Linux, no GPU): none frees memory beside its queued work
     if(UNIX AND NOT APPLE)

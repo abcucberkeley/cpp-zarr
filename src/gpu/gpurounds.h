@@ -217,7 +217,7 @@ public:
         return true;
     }
     // The buffers of a round of chunks i to k, not the part whole: dec, its decoded blocks (zstd: some are of zstd streams); given, nvCOMP's memory.
-    // The one place that sizes them
+    // The one place that sizes them: gpuask.h's offers too, which add up dec and given in their own way
     Four buffers(const size_t i, const size_t k, const uint64_t dec, const bool zstd, const uint64_t given) const {
         return {dataAt()+up16(slice(i, k)), withRoom(dec, zstd, t.spare, front), 0, given};
     }
