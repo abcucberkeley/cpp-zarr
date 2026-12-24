@@ -16,6 +16,16 @@
 #include <tuple>
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
+// (hidden: its functions are inline, and the library would export some of them and their tables, on Linux as symbols of which a
+// process has only one. On Windows there is no such setting, and the names, in a namespace of this library, are harmless)
+#define ZSTDWORK_NAMESPACE cppzarr_zstdwork
+#ifndef _WIN32
+#pragma GCC visibility push(hidden)
+#endif
+#include "gpu/zstdwork.h"
+#ifndef _WIN32
+#pragma GCC visibility pop
+#endif
 #include "helperfunctions.h"
 #include "parallelreadzarr.h"
 #include "pathutil.h"
@@ -492,8 +502,10 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
 // size when it is there), every block's type and size and a compressed block's layout
 // (zstdBlockOk), and that the blocks end where the stream does. (Damage inside entropy-coded data
 // can still get through: what only decoding finds.) A stream that fails is decoded on the host,
-// which reports the damage.
-bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want){
+// which reports the damage. work: what the stream holds is added to it, for nvCOMP's work memory; a stream that
+// cannot be counted fails too, also one that would need more than 16 times its decoded bytes and 64 KiB (zstd makes such frames
+// only when it is flushed every couple of hundred bytes or less)
+bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzarr_zstdwork::Work &work){
     if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
     const uint8_t fhd = p[4];
     if(fhd & 0x08) return false;                               // (reserved)
@@ -544,14 +556,15 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want){
         if(last) break;
     }
     if(checksum) q += 4;
-    return q == n && upTo >= want;
+    if(q != n || upTo < want) return false;
+    return cppzarr_zstdwork::addFrame(work, p, (size_t)n, want);
 }
 
 // Splits a blosc chunk into its blocks and streams for the GPU; false if the GPU cannot decode
 // it (it is then decoded on the host): bitshuffle and other filters, blosclz, run-length and
 // special-value streams, dictionaries, zstd frames that do not check out
 bool bloscPlan(const uint8_t* c, const uint64_t at, const uint64_t size, const uint32_t chunk, const uint64_t chunkBytes,
-               const uint64_t elemBytes, std::vector<Block> &blocks, std::vector<Stream> &streams, const std::vector<bool> &gpuCodec){
+               const uint64_t elemBytes, std::vector<Block> &blocks, std::vector<Stream> &streams, const std::vector<bool> &gpuCodec, cppzarr_zstdwork::Work &work){
     if(size < 16) return false;
     const uint8_t ver = c[0], flags = c[2], ts = c[3];
     const uint64_t nbytes = rd32(c+4), blocksize = rd32(c+8), cbytes = rd32(c+12);
@@ -625,7 +638,7 @@ bool bloscPlan(const uint8_t* c, const uint64_t at, const uint64_t size, const u
                     streams.push_back({blk, Deflate, at+p+2, (uint64_t)csize-6, sub, off});
                 }
                 else{
-                    if(codec == Zstd && !zstdFrameOk(c+p, (uint64_t)csize, sub)) return false;
+                    if(codec == Zstd && !zstdFrameOk(c+p, (uint64_t)csize, sub, work)) return false;
                     streams.push_back({blk, codec, at+p, (uint64_t)csize, sub, off});
                 }
             }
@@ -1916,6 +1929,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // the GPU cannot decode are decoded here
             std::vector<std::vector<Block>> cb(nc);
             std::vector<std::vector<Stream>> cs(nc);
+            std::vector<cppzarr_zstdwork::Work> cw(nc);   // (what each chunk's zstd streams hold; for one decoded on the host it means nothing)
             std::vector<uint8_t> onHost(nc, 0);
             err = pool().run((int64_t)nc, threads, [&](int64_t i){
                 Chunk &c = P.chunks[c0+i];
@@ -1933,7 +1947,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     if(n != r.chunkBytes) throw Fail("Uncompressed chunk is "+std::to_string(n)+" bytes instead of "+std::to_string(r.chunkBytes)+": "+*c.path);
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, (int64_t)c.at});
                 }
-                else if(r.compressor == "zstd" && gpuCodec[Zstd] && zstdFrameOk(p, n, r.chunkBytes)){
+                else if(r.compressor == "zstd" && gpuCodec[Zstd] && zstdFrameOk(p, n, r.chunkBytes, cw[i])){
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
                     cs[i].push_back({0, Zstd, c.at, n, r.chunkBytes, 0});
                 }
@@ -1946,7 +1960,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
                     cs[i].push_back({0, Deflate, c.at+2, n-6, r.chunkBytes, 0});
                 }
-                else if(r.compressor == "blosc" && bloscPlan(p, c.at, n, (uint32_t)i, r.chunkBytes, r.ts, cb[i], cs[i], gpuCodec)){
+                else if(r.compressor == "blosc" && bloscPlan(p, c.at, n, (uint32_t)i, r.chunkBytes, r.ts, cb[i], cs[i], gpuCodec, cw[i])){
                 }
                 else{
                     cb[i].clear();
@@ -1993,6 +2007,22 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         cs[i].clear();
                         onHost[i] = 1;
                     }
+                }
+            }
+            // What nvCOMP's work memory must hold: all the part's zstd streams, which go to it in one call. (0: a frame is among them
+            // that could not be counted. zstdFrameOk lets none through; if one is there all the same, the size of the memory is
+            // not known, and the part's zstd streams never go to nvCOMP: their chunks are decoded on the host)
+            cppzarr_zstdwork::Work zstdWork;
+            for(size_t i = 0; i < nc; i++) if(!cs[i].empty()) addWork(zstdWork, cw[i]);   // (empty: decoded on the host, or stored as it is)
+            if(!zstdWork.known || (zstdWork.frames && !cppzarr_zstdwork::workBytes(zstdWork, a->nv.versionNumber, 1))){
+                zstdWork = {};
+                for(size_t i = 0; i < nc; i++){
+                    bool zstd = false;
+                    for(const Stream &st : cs[i]) zstd = zstd || st.codec == Zstd;
+                    if(!zstd) continue;
+                    cb[i].clear();
+                    cs[i].clear();
+                    onHost[i] = 1;
                 }
             }
             // chunks decoded on the host go after the stored bytes
@@ -2137,7 +2167,10 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             for(int k = 0; k < NCodecs; k++) nmax = std::max<uint64_t>(nmax, sin[k].size());
             // per codec: input and output pointer arrays, decoded sizes, statuses; then the checks
             const uint64_t perCodec = al16(8*nmax)*3+al16(4*nmax);
-            // (nvCOMP's own memory: the most any of the part's codecs asks for, one after the other on the stream)
+            // (nvCOMP's own memory: the most any of the part's codecs asks for, one after the other on the stream. For zstd what
+            // nvCOMP asks for is a guess from the decoded sizes (3.2 times them for most), and data of high levels can need more,
+            // up to 6.4 times in a writer's ordinary output: its kernel then stops with an error that ends the process's CUDA context. So never
+            // less than the frames' headers say)
             size_t tempBytes = 0;
             for(int k = 0; k < NCodecs; k++){
                 const uint64_t n = sin[k].size();
@@ -2151,6 +2184,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // (a 1000 right after a start failed in the process may be that start's error, handed on: once more)
                 if(nvStaleRetry(a, tr)) tr = size();
                 if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
+                if(k == Zstd) tb = std::max(tb, (size_t)cppzarr_zstdwork::workBytes(zstdWork, a->nv.versionNumber, tb));
                 tempBytes = std::max<size_t>({tempBytes, tb, 16});
             }
             // (where the part's buffers are: lent memory when they fit it, else the slot's own (kept), or the read's own;

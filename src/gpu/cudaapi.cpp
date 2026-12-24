@@ -206,6 +206,7 @@ bool useNvcomp(NvcompApi &t, void* lib, const std::string &path, int &major, std
     major = (int)(props.version/1000);
     const std::string version = std::to_string(major)+"."+std::to_string((int)(props.version/100 % 10))+"."+std::to_string((int)(props.version % 100));
     std::strncpy(t.version, version.c_str(), sizeof(t.version)-1);
+    t.versionNumber = props.version;
     t.cudaVersion = props.cudartVersion;
     if(major != 5 && major != 6){
         why = "the nvCOMP found ("+path+") is version "+version+", and cpp-zarr needs nvCOMP 5 or 6";

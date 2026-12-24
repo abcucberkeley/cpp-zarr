@@ -2043,6 +2043,7 @@ print(json.dumps(res))
         ok = ok and test_gpu_given_streams(tmp, libs)
         ok = ok and test_gpu_current_stream(tmp, libs)
         ok = ok and test_gpu_own_context(tmp, libs)
+        ok = ok and test_gpu_work_memory(tmp, libs)
         ok = ok and test_gpu_torch_marks(tmp, libs)
         ok = ok and test_gpu_copy_after_stream(tmp, libs)
         ok = ok and test_gpu_copy_in_other_block(tmp, libs)
@@ -13787,6 +13788,43 @@ print(json.dumps(got))
     print(f"GPU calls of a program with a CUDA context and device of its own ({ran} cases{note})  "
           f"{'OK' if ran and not bad else f'FAIL ({len(bad)}: {bad})'}")
     return bool(ran) and not bad
+
+
+def test_gpu_work_memory(tmp, libs):
+    """Reads of an array this library wrote with clevel=9 whose zstd streams need more of nvCOMP's work memory than nvCOMP asks for (8-bit
+    RGB of 1,024 colors, about 4 times the decoded bytes): into PyTorch and CuPy arrays, whole and a first part and then the whole (kept
+    or borrowed memory, as CPPZARR_GPU_LEND says), right, and the library whose array it is still works after (through 1.9.0 such a read
+    ended the process's CUDA context: so each in a process of its own)."""
+    code = r"""
+import os, sys
+import numpy as np, cppzarr
+d, lib = sys.argv[1:3]
+rng = np.random.default_rng(3)
+rgb = rng.integers(0, 256, (1024, 3), dtype=np.uint8)[rng.integers(0, 1024, (16, 256, 683))].reshape(16, 256, 2049)
+f = os.path.join(d, f'work_{lib}.zarr')
+cppzarr.write_zarr(f, rgb, chunks=[1, 256, 2049], clevel=9, order='C')
+if lib == 'torch':
+    import torch
+    empty, host, works = (lambda s: torch.empty(s, dtype=torch.uint8, device='cuda')), (lambda a: a.cpu().numpy()), (lambda: int(torch.ones(9, device='cuda').sum()) == 9)
+else:
+    import cupy
+    empty, host, works = (lambda s: cupy.empty(s, cupy.uint8)), cupy.asnumpy, (lambda: int(cupy.ones(9).sum()) == 9)
+for n in (16, 13, 16):
+    if n == 13:
+        cppzarr.gpu_release_buffers()
+    out = empty((n, 256, 2049))
+    cppzarr.read_zarr(f, [0, 0, 0], [n, 256, 2049], out=out)
+    assert np.array_equal(host(out), rgb[:n]), f'{n}: other values'
+assert works()
+print('right')
+"""
+    bad = {}
+    for lib in [l for l in ('cupy', 'torch') if l in libs]:
+        r = subprocess.run([sys.executable, '-c', code, tmp, lib], capture_output=True, text=True, timeout=300)
+        if r.stdout.strip().splitlines()[-1:] != ['right']:
+            bad[lib] = (r.stdout + r.stderr)[-300:]
+    print(f"GPU reads of zstd data that needs much work memory  {'OK' if not bad else f'FAIL {bad}'}")
+    return not bad
 
 
 def test_gpu_torch_marks(tmp, libs):

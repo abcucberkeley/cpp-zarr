@@ -750,7 +750,8 @@ if(CPPZARR_BUILD_TESTS)
     set_target_properties(gpuTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(gpuTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
     target_compile_definitions(gpuTest PRIVATE CPPZARR_TEST_ARRAYS="${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arrays")
-    target_link_libraries(gpuTest PRIVATE cppZarr_shared OpenMP::OpenMP_CXX)
+    # (zstd before the library: see bloscZctxTest)
+    target_link_libraries(gpuTest PRIVATE zstdstaticCPPZARR cppZarr_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
     add_test(NAME gpu COMMAND gpuTest ${CMAKE_CURRENT_BINARY_DIR})
     # Work set aside after a timeout holds up its own CUDA context only, and nvCOMP's start in a context (its reserve,
     # the retry of a failed start, the guard), against a stand-in driver table (tests/gpuslots.cpp; no GPU, every system;
@@ -766,6 +767,7 @@ if(CPPZARR_BUILD_TESTS)
         add_library(standinCuda SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/standincuda.cpp)
         set_target_properties(standinCuda PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON OUTPUT_NAME cuda SOVERSION 1
                               LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/standin)
+        target_include_directories(standinCuda PRIVATE ${SRC_DIR})
         target_link_libraries(gpuSlotTest PRIVATE ${CMAKE_DL_LIBS})
         add_dependencies(gpuSlotTest standinCuda)
         add_test(NAME gpuslots_calls COMMAND gpuSlotTest --calls $<TARGET_FILE:standinCuda> ${CMAKE_CURRENT_BINARY_DIR})

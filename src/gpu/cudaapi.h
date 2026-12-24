@@ -54,6 +54,7 @@ struct NvcompApi {
     // (its version as nvcompGetProperties gives it, "major.minor.patch", and the version of the CUDA it was
     // built with, as major * 1000 + minor * 10: 12090 for CUDA 12.9)
     char version[16];
+    uint32_t versionNumber;          // (the same as nvcompGetProperties' number: 6100 for 6.1.0)
     uint32_t cudaVersion;
 };
 

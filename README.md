@@ -295,7 +295,8 @@ The GPU decompresses blosc's zstd, lz4 and zlib streams (byte shuffle or none) a
 gzip codecs; other chunks (blosclz, bitshuffle, ...) are decompressed on the CPU in the same call.
 The values are the same as `read_zarr`'s, missing chunks the fill value. nvCOMP checks less than
 the CPU's decoders do: the reader checks each zstd stream's structure first (one that fails is
-decoded on the CPU, which reports damage), but damage inside a stream's entropy-coded data can
+decoded on the CPU, which reports damage; so is a sound one of so many tiny blocks that nvCOMP would
+need more than 16 times its decoded size of GPU memory for it), but damage inside a stream's entropy-coded data can
 make nvCOMP fail with a GPU error or never finish (the call then returns an error after
 CPPZARR_GPU_TIMEOUT seconds of its own GPU work, timed from when the work queued on its stream before the
 call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). An error that says "its work may

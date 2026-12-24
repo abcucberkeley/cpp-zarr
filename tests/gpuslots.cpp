@@ -165,6 +165,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <new>
 #include <thread>
@@ -174,6 +175,8 @@
 #include <vector>
 #ifdef __linux__
 #include <dlfcn.h>
+#include <fstream>
+#include <sys/stat.h>
 #endif
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -181,6 +184,8 @@
 #endif
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
+#define ZSTDWORK_NAMESPACE gpuslots_zstdwork
+#include "gpu/zstdwork.h"
 #include "gpureadzarr.h"
 #include "gpuwritezarr.h"
 #include "parallelwritezarr.h"
@@ -334,6 +339,11 @@ std::string thrown(const Api* a, const CUcontext c, Ctx** got = nullptr){
 //   W7 on a GPU that works, whose driver refuses to make an event for want of memory from growBegin's kernel to the next buffer
 //      made or freed: each call ends right or with the error for want of memory, as no event is needed to learn that the
 //      kernel has ended
+//   W8 nvCOMP is given the work memory a read's zstd chunks need by their headers, where that is more than its size call says
+//      (8-bit RGB of 1,024 colors with clevel 9): in one part and in several, with new buffers, kept ones, the call's own and
+//      a lent block of the bytes needed; and a chunk that would need more than 16 times its bytes and 64 KiB never reaches it
+//      (Should such a chunk's stream get past zstdFrameOk all the same, its part's zstd chunks all go to the host. No file does that:
+//      shown once with zstdFrameOk's return for it taken out, when these checks still pass, and fail with workBytes' 0 ignored as well)
 struct Standin {
     void (*room)(size_t);
     void (*stall)(int);
@@ -342,6 +352,7 @@ struct Standin {
     void (*hook)(long, void (*)());
     long (*scarceEvents)(int);
     void (*reset)();
+    void (*work)(long*, long*, long*);
 };
 Standin sd;
 Ctx* failing = nullptr;      // (the calls' context; W2: whose codecs another call finds cannot start)
@@ -363,7 +374,7 @@ int wholeCalls(const std::string &driver, const std::string &dir){
     const Api* a = nullptr;
     // (the library's load of the driver finds the one loaded here, by its name)
     if(!get(sd.room, "standinFree") || !get(sd.stall, "standinStall") || !get(sd.stallAt, "standinStallAt") || !get(sd.beside, "standinBeside") ||
-       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
+       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
         const char* e = lib ? nullptr : dlerror();
         std::printf("FAIL  the stand-in driver was not loaded: %s\n", e ? e : why.c_str());
         return 1;
@@ -501,6 +512,189 @@ int wholeCalls(const std::string &driver, const std::string &dir){
               " calls ended right, "+std::to_string(shorts)+" with the error for want of memory"+(unsure.empty() ? "" : ", BUT at "+unsure));
     }
     check(both, "W4 a write whose second part was refused beside its first set both of its slots aside");
+    {
+        sd.reset();
+        sd.room((size_t)4096*MB);
+        setenv("CPPZARR_GPU_TIMEOUT", "30", 1);
+        // (chunks of whole pixels: 96 x 64 x 128 values, the first axis contiguous)
+        const std::vector<uint64_t> end{384, 128, 128};
+        std::vector<uint8_t> colors(3*1024), rgb(end[0]*end[1]*end[2]);
+        for(auto &v : colors){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; v = (uint8_t)(x >> 24); }
+        zarr z;
+        z.set_fileName(dir+"/slots_rgb.zarr");
+        z.set_dtype("|u1");
+        z.set_shape(end);
+        z.set_chunks({96, 64, 128});
+        z.set_cname("zstd");
+        z.set_clevel(9);
+        z.write_zarray();
+        z.set_chunkInfo(zero, end);
+        for(size_t i = 0; i+3 <= rgb.size(); i += 3){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; std::memcpy(&rgb[i], &colors[3*((x >> 24)%1024)], 3); }
+        std::string bad = parallelWriteZarr(z, rgb.data(), zero, end, end, 8, true, false) ? z.get_errString() : "";
+        CUdeviceptr out = 0;
+        a->cuMemAlloc(&out, rgb.size());
+        long c0 = 0, m0 = 0, l0 = 0, c1 = 0, m1 = 0, l1 = 0;
+        sd.work(&c0, &m0, &l0);
+        const long short0 = l0;
+        auto read = [&](const std::string &name, const uint64_t rows, GpuZarrScratch* s, const char* what){
+            zarr y(name);
+            std::vector<GpuRegion> g(1);
+            g[0].array = &y;
+            g[0].out = (void*)(uintptr_t)out;
+            if(rows){ g[0].start = zero; g[0].end = {rows, 128, 128}; }
+            std::string err;
+            if(gpuReadZarr(g, false, nullptr, 1, err, false, s) && bad.empty()) bad = std::string(what)+": "+err;
+            sd.work(&c1, &m1, &l1);
+            const bool given = c1 != c0;
+            if(l1 > l0 && bad.empty()) bad = std::string(what)+": less than its frames need";
+            c0 = c1; l0 = l1;
+            return given;
+        };
+        const std::string name = dir+"/slots_rgb.zarr";
+        for(const char* part : {"0.5", "2", "64"}){
+            setenv("CPPZARR_GPU_PART_MB", part, 1); setenv("CPPZARR_GPU_PART_MAX_MB", part, 1);
+            gpuReleaseBuffers();
+            read(name, 0, nullptr, "new buffers");
+            gpuReleaseBuffers();
+            read(name, 288, nullptr, "three quarters of it");
+            read(name, 0, nullptr, "kept buffers");
+            gpuReleaseBuffers();
+            GpuZarrScratch own, lent;
+            read(name, 0, &own, "the call's own buffers");
+            CUdeviceptr block = 0;
+            a->cuMemAlloc(&block, own.needed);
+            lent.base = (void*)(uintptr_t)block;
+            lent.bytes = own.needed;
+            read(name, 0, &lent, "a lent block");
+            // (needed: the buffers of the parts in flight, each rounded up to 4 KiB, and 4 KiB at each end to align the block in. With one
+            // part they are all in it at once; of two, one can have ended before the other's place is taken)
+            const uint64_t buffers = own.needed-2*4096;
+            if((!lent.used || lent.used > buffers || (!std::strcmp(part, "64") && lent.used != buffers)) && bad.empty()) bad = "the lent block's use: "+std::to_string(lent.used)+" of "+std::to_string(own.needed);
+            a->cuMemFree(block);
+        }
+        {
+            // (two arrays in one call: their streams go to nvCOMP together, in one memory that must hold both)
+            zarr y(name), y2(name);
+            CUdeviceptr out2 = 0;
+            a->cuMemAlloc(&out2, rgb.size());
+            std::vector<GpuRegion> g(2);
+            g[0].array = &y; g[1].array = &y2;
+            g[0].out = (void*)(uintptr_t)out; g[1].out = (void*)(uintptr_t)out2;
+            gpuReleaseBuffers();
+            std::string err;
+            const long c = c0;
+            if(gpuReadZarr(g, false, nullptr, 1, err) && bad.empty()) bad = "two arrays in one call: "+err;
+            sd.work(&c1, &m1, &l1);
+            if(c1 != c+1 && bad.empty()) bad = "two arrays in one call: "+std::to_string(c1-c)+" calls of nvCOMP";
+            if(l1 > l0 && bad.empty()) bad = "two arrays in one call: less than their frames need";
+            c0 = c1; l0 = l1;
+            a->cuMemFree(out2);
+        }
+        const long more = m1-m0, less = l1-short0;
+        // (plain zstd chunks of 128 KiB in many stored blocks, above the limit of 16 times and 64 KiB and below it; and one of 100
+        // bytes with a compressed block)
+        // (second: another chunk of the array, beside the first)
+        auto chunk = [&](const char* label, const std::string &size, const std::string &frame, const std::string &second = "", const std::string &shape = ""){
+            const std::string to = dir+"/"+label;
+            mkdir(to.c_str(), 0777);
+            std::ofstream(to+"/.zarray") << "{\"zarr_format\": 2, \"shape\": "+(shape.empty() ? size : shape)+", \"chunks\": "+size+R"(, "dtype": "|u1", "compressor": {"id": "zstd", "level": 1}, )"
+                                            R"("fill_value": 0, "order": "F", "filters": null, "dimension_separator": "."})";
+            std::ofstream(to+"/0.0.0", std::ios::binary) << frame;
+            if(!second.empty()) std::ofstream(to+"/0.0.1", std::ios::binary) << second;
+            return read(to, 0, nullptr, label);
+        };
+        auto blocks = [&](const uint32_t n, const uint32_t size = 131072){
+            std::string b("\x28\xB5\x2F\xFD\xA0", 5);
+            b.append((const char*)&size, 4);
+            for(uint64_t k = 0; k < n; k++){
+                const uint64_t from = size*k/n, to = size*(k+1)/n;
+                const uint32_t h = (uint32_t)((to-from) << 3) | (k+1 == n);
+                b.append((const char*)&h, 3);
+                b.append((const char*)&rgb[from], to-from);
+            }
+            return b;
+        };
+        const bool above = chunk("slots_above.zarr", "[32, 64, 64]", blocks(16384)), below = chunk("slots_below.zarr", "[32, 64, 64]", blocks(1000));
+        const char hundred[] = "\050\265\057\375\040\144\045\001\000\322\101\005\011\340\351\377\057\033\123\014\030\007\143\307\102\050\053\227\053\007\131\131"
+                               "\071\004\000\062\153\000\072\043\147\367\351\225\043";
+        const bool tiny = chunk("slots_tiny.zarr", "[10, 10, 1]", std::string(hundred, sizeof(hundred)-1));
+        // (and what zstd allows and the reader leaves to the host, also with CPPZARR_GPU_STRICT=1: two frames, a skippable frame in front or
+        // behind, a dictionary of number 0)
+        const std::string badBefore = bad;
+        const std::string skip("\x50\x2A\x4D\x18\4\0\0\0skip", 12), one = blocks(4), half = blocks(4, 65536);
+        std::string dictionary = one, others;
+        dictionary[4] |= 1;
+        dictionary.insert(5, 1, '\0');
+        for(const char* strict : {"0", "1"}){
+            setenv("CPPZARR_GPU_STRICT", strict, 1);
+            if(!chunk("slots_one.zarr", "[32, 64, 64]", one)) others += " one frame did not go to nvCOMP;";
+            for(const auto &v : std::vector<std::pair<const char*, std::string>>{{"slots_many.zarr", blocks(16384)}, {"slots_two.zarr", half+half}, {"slots_front.zarr", skip+one},
+                                                                                {"slots_behind.zarr", one+skip}, {"slots_dictionary.zarr", dictionary}})
+                if(chunk(v.first, "[32, 64, 64]", v.second)) others += std::string(" ")+v.first+" went to nvCOMP;";
+            // (beside such a chunk, before or after it, another one of the same part still goes to nvCOMP)
+            if(!chunk("slots_beside.zarr", "[32, 64, 64]", one, half+half, "[32, 64, 128]") || !chunk("slots_beside2.zarr", "[32, 64, 64]", blocks(16384), one, "[32, 64, 128]"))
+                others += " one frame beside a chunk decoded on the CPU did not go to nvCOMP;";
+        }
+        unsetenv("CPPZARR_GPU_STRICT");
+        check(others.empty() && bad == badBefore, "W8 chunks of several frames, with a skippable frame, a dictionary's number or too many blocks are decoded on the CPU, and only they, with CPPZARR_GPU_STRICT=1 too"+(others.empty() ? "" : ": NO,"+others)+(bad == badBefore ? "" : ": NO, "+bad));
+        check(bad.empty() && more >= 15 && !less, "W8 nvCOMP's work memory is what the frames need in each of "+std::to_string(more)+" decompressions that need more than it asks for"+(bad.empty() ? "" : ": NO, "+bad));
+        check(!above && below && tiny, std::string("W8 a chunk that would need more than 16 times its bytes and 64 KiB is decoded on the CPU")+(above ? ": NO" : "")+", one below that by nvCOMP"+(below ? "" : ": NO")+
+              ", and a tiny one"+(tiny ? "" : ": NO"));
+        // (what the reader sums up: for each chunk what its frames hold, then the chunks of a part. The same as all the frames in one
+        // sum, however they are shared out: frames of many levels, of colors and of noise, some damaged)
+        {
+            typedef gpuslots_zstdwork::Work Work;
+            std::vector<std::string> frames;
+            for(const int level : {1, 3, 5, 7, 9}){
+                zarr s(dir+"/slots_sums.zarr", {96, 64, 128}, 0, (uint64_t)level, "zstd", "blosc", 0, ".", "|u1", "0", {}, "F", {96, 64, 128}, 2, {0, 0, 0}, false, {1, 1, 1});
+                s.write_zarray();
+                s.set_chunkInfo(zero, {96, 64, 128});
+                std::vector<uint8_t> v(rgb.begin(), rgb.begin()+96*64*128);
+                for(size_t i = v.size()/8*(size_t)level/2; i < v.size(); i++){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; v[i] = (uint8_t)(x%(2+(i >> 12)%60)); }
+                if(parallelWriteZarr(s, v.data(), zero, {96, 64, 128}, {96, 64, 128}, 8, false, false, false)) break;
+                std::ifstream f(dir+"/slots_sums.zarr/0.0.0", std::ios::binary);
+                const std::string c((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                uint32_t n[2] = {0, 1};
+                if(c.size() > 32) std::memcpy(n, &c[4], 8);
+                const size_t header = c.size() > 32 && c[0] >= 4 && (c[2] & 5) == 5 ? 32 : 16;   // (blosc2's own, or blosc 1's)
+                for(uint32_t b = 0; b*(uint64_t)n[1] < n[0]; b++){
+                    uint32_t from = 0, bytes = 0;
+                    std::memcpy(&from, &c[header+4*b], 4);
+                    std::memcpy(&bytes, &c[from], 4);
+                    const uint32_t decoded = std::min(n[1], n[0]-b*n[1]);
+                    if(bytes < decoded) frames.push_back(std::string((const char*)&decoded, 4)+c.substr(from+4, bytes));
+                }
+            }
+            int wrong = 0, sums = 0, known = 0, unknown = 0;
+            for(int round = 0; round < 200 && frames.size() > 8; round++){
+                Work all, parts;
+                const size_t n = 1+(size_t)(x%60);
+                Work chunk;
+                for(size_t k = 0; k < n; k++){
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                    std::string f = frames[x%frames.size()];
+                    if(round % 4 == 0 && (x >> 20)%n == 0) f[4] ^= 1;   // (no frame)
+                    uint32_t decoded = 0;
+                    std::memcpy(&decoded, f.data(), 4);
+                    gpuslots_zstdwork::addFrame(all, (const uint8_t*)f.data()+4, f.size()-4, decoded);
+                    gpuslots_zstdwork::addFrame(chunk, (const uint8_t*)f.data()+4, f.size()-4, decoded);
+                    if((x >> 40)%4 == 0 || k+1 == n){ addWork(parts, chunk); chunk = Work(); }
+                }
+                auto of = [](const Work &w){
+                    return std::vector<uint64_t>{w.known, w.frames, w.stored, w.decoded, w.blocks, w.sequenceBlocks, w.literalBlocks, w.copied, w.filled, w.literals, w.sequences,
+                                                 w.mostLiterals, w.mostSequences, w.mostCopied, w.mostDecoded, w.mostBlocks};
+                };
+                sums++;
+                wrong += of(all) != of(parts);
+                (all.known ? known : unknown)++;
+            }
+            check(!wrong && known > 50 && unknown > 10, "W8 "+std::to_string(frames.size())+" frames, summed up by chunk and then over the chunks, "+std::to_string(sums)+" times ("+std::to_string(unknown)+" with one that is none): "+std::to_string(wrong)+" differ from one sum over all");
+        }
+        a->cuMemFree(out);
+        // (the settings of the checks after these, as at the start)
+        setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
+        for(const char* v : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) setenv(v, "2", 1);
+    }
     check(twice.empty(), "W6 an error of a timeout says so once"+(twice.empty() ? std::string() : ": NO, "+twice));
     sd.reset();
     std::printf("%d of %d checks of whole calls passed\n", total-failures, total);

@@ -2,7 +2,7 @@
 // without a GPU (gpuSlotTest --calls; Linux). Built with the driver's own name (libcuda.so.1), so that the library's load of
 // the driver finds it once the test has loaded it. GPU memory is host memory of a set size, given out in pages of 2 MiB as the
 // driver does (buffers of up to 1 MiB share them). Work is queued by stream, in order, with its events and waits: copies and
-// fills are made, kernels do nothing, a decompression says that it worked, a compression that each stream came to 64
+// fills are made, kernels do nothing (but the one that makes nvCOMP's pointer arrays), a decompression says that it worked, a compression that each stream came to 64
 // bytes. What a call asks of the driver, and when, is so seen exactly; the values are not (the GPU tests check them).
 // While standinStall is on no work starts, as on a GPU that never runs it: a free then waits for ever in the driver, and here
 // is counted (standinBeside) and made
@@ -14,6 +14,9 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <string>
+#define ZSTDWORK_NAMESPACE standin_zstdwork
+#include "gpu/zstdwork.h"
 #define API extern "C" __attribute__((visibility("default")))
 
 namespace {
@@ -45,6 +48,18 @@ void runAll(){
 }
 bool queued(){ for(auto &q : queues) if(!q.second.empty()) return true; return false; }
 int push(void* s, std::function<bool()> f, bool work = true){ Lock g(m); queues[s].push_back({std::move(f), work}); return 0; }
+// (what the zstd decompressions made so far were given and what their frames need: see standinWork)
+long zstdCalls = 0, zstdMore = 0, zstdShort = 0;
+void zstdWork(const void* const* in, const size_t* bytes, const size_t* cap, size_t n, size_t temp){
+    standin_zstdwork::Work w;
+    uint64_t total = 0;
+    for(size_t i = 0; i < n; i++){ addFrame(w, static_cast<const uint8_t*>(in[i]), bytes[i], cap[i]); total += cap[i]; }
+    const uint64_t today = (uint64_t)(3.21*(double)total), need = workBytes(w, 6100, today);
+    zstdCalls++;
+    zstdMore += need > today;
+    zstdShort += !w.known || temp < need;
+}
+std::map<void*, std::string> kernels;           // (the functions given out: their names)
 struct Opts { char b[64]; };
 struct Alignments { size_t input, output, temp; };
 }  // namespace
@@ -55,6 +70,9 @@ API void standinFree(size_t n){ Lock g(m); device = held()+n; }
 API void standinStall(int on){ Lock g(m); stall = on != 0; launches = 0; runAll(); }
 // (from the n-th launch of a kernel from now on; f, if any, called then)
 API void standinStallAt(long n, void (*f)()){ Lock g(m); launches = n; stopped = f; }
+// The zstd decompressions so far, those whose frames need more work memory than nvCOMP's size call says, and those given less
+// than their frames need (or frames that cannot be counted)
+API void standinWork(long* calls, long* more, long* less){ Lock g(m); *calls = zstdCalls; *more = zstdMore; *less = zstdShort; }
 // (frees of GPU or pinned memory, and copies to host memory that is not pinned, made beside queued work that had not ended)
 API long standinBeside(){ Lock g(m); return beside; }
 // f called once, at the end of the n-th allocation of GPU memory from now
@@ -131,9 +149,9 @@ API int cuDeviceGet(int* d, int n){ *d = 0; return n ? 101 : 0; }
 API int cuDevicePrimaryCtxRetain(void** c, int){ *c = theCtx; return 0; }
 API int cuDeviceGetAttribute(int* v, int what, int){ *v = what == 75 ? 8 : what == 16 ? 80 : 0; return 0; }
 API int cuModuleLoadDataEx(void** o, const void*, unsigned, int*, void**){ *o = handle(); return 0; }
-API int cuModuleGetFunction(void** o, void*, const char*){ *o = handle(); return 0; }
+API int cuModuleGetFunction(void** o, void*, const char* name){ *o = handle(); Lock g(m); kernels[*o] = name; return 0; }
 API int cuModuleGetLoadingMode(int* mode){ *mode = 2; return 0; }
-API int cuLaunchKernel(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* s, void** args, void**){
+API int cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* s, void** args, void**){
     Lock g(m);
     // (growBegin's kernel, which has nothing to do: its arguments are 0)
     barred = scarce && !*(const uint64_t*)args[0];
@@ -141,6 +159,16 @@ API int cuLaunchKernel(void*, unsigned, unsigned, unsigned, unsigned, unsigned, 
         runAll();
         stall = true;
         if(stopped) stopped();
+    }
+    if(kernels[f] == "cz_resolve"){
+        uint64_t v[7];
+        for(int k = 0; k < 7; k++) v[k] = *static_cast<const uint64_t*>(args[k]);
+        return push(s, [=](){
+            const uint64_t* const from[2] = {(const uint64_t*)(uintptr_t)v[0], (const uint64_t*)(uintptr_t)v[1]};
+            uint64_t* const to[2] = {(uint64_t*)(uintptr_t)v[2], (uint64_t*)(uintptr_t)v[3]};
+            for(uint64_t i = 0; i < v[6]; i++){ to[0][i] = v[4]+from[0][i]; to[1][i] = v[5]+from[1][i]; }
+            return true;
+        });
     }
     return push(s, [](){ return true; });
 }
@@ -197,8 +225,8 @@ API int nvcompGetProperties(uint32_t* p){ p[0] = 6100; p[1] = 12090; return 0; }
 #define NVCOMP(CODEC, DTEMP) \
 API int nvcompBatched##CODEC##DecompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##DecompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = (size_t)(DTEMP*(double)total); return 0; } \
-API int nvcompBatched##CODEC##DecompressAsync(const void* const*, const size_t*, const size_t*, size_t*, size_t n, void*, size_t, void* const*, Opts, int* status, void* s){ \
-    return push(s, [=](){ std::fill(status, status+n, 0); return true; }); } \
+API int nvcompBatched##CODEC##DecompressAsync(const void* const* in, const size_t* bytes, const size_t* cap, size_t*, size_t n, void*, size_t temp, void* const*, Opts, int* status, void* s){ \
+    return push(s, [=](){ if(#CODEC[0] == 'Z') zstdWork(in, bytes, cap, n, temp); std::fill(status, status+n, 0); return true; }); } \
 API int nvcompBatched##CODEC##CompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##CompressGetMaxOutputChunkSize(size_t n, Opts, size_t* b){ *b = n+n/255+64; return 0; } \
 API int nvcompBatched##CODEC##CompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = total; return 0; } \

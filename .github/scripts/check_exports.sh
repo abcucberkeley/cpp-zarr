@@ -6,6 +6,13 @@
 # where python/setup.py links it with its entry point alone exported). Linux and macOS. (cpp-tiff has the same check.)
 # On macOS the names are given to c++filt as nm prints them, with the one more leading _ of Mach-O names, which
 # Apple's c++filt drops itself: given without it (_ZN4zarrC1Ev), it left every C++ name mangled.
+# Nor does it export a name of a header kept out of the installation whose code is inline and in a namespace of its own
+# (the ones shared with cpp-tiff, such as src/gpu/zstdwork.h: "#define <X>_NAMESPACE cppzarr_<x>"), nor, on Linux, a
+# unique symbol (nm's type u: of a static in an inline function or a template, one for the whole process whichever
+# libraries hold it) that is not listed below with its reason. Such a header is included with its names hidden. Not
+# checked, until it is known what links to them: the names of the GPU code's own (namespace czcuda) and those of
+# src/parallelwork.h (ForkSafety, IoPool and the like), of which some are exported as well. Nor is Windows, whose
+# library exports every global name.
 # usage: check_exports.sh <installed library> [<Python module>]
 set -u
 lib=$1; mod=${2:-}
@@ -58,6 +65,37 @@ done
 for gone in 'callThreads(' 'setCallThreads(' 'expandTilde(' 'folderExists(' 'mkdirRecursive('; do
     if printf '%s\n' "$names" | cut -c1-${#gone} | grep -qxF -- "$gone"; then echo "$lib exports $gone"; bad=1; fi
 done
+# The namespaces of such headers all start with cppzarr_ (looked up in the sources), so that one pattern finds them
+inner='(^|[^A-Za-z0-9_])cppzarr_[A-Za-z0-9_]+::'
+src=$(dirname "$0")/../../src
+other=$(grep -rhoE '^[[:space:]]*#[[:space:]]*define[[:space:]]+[A-Z0-9_]+_NAMESPACE[[:space:]]+[A-Za-z0-9_]+' "$src" | awk '{print $NF}' | grep -v '^cppzarr_.' || true)
+if [ -n "$other" ]; then echo "a shared header's namespace does not start with cppzarr_:" $other; bad=1; fi
+probe=_ZN12cppzarr_test1fEv
+[ "$(uname -s)" = Darwin ] && probe=_$probe
+echo "$probe" | demangle | grep -qE "$inner" || { echo "the check does not find a name in such a namespace"; bad=1; }
+found=$(printf '%s\n' "$names" | grep -E "$inner" || true)
+if [ -n "$found" ]; then
+    echo "$lib exports $(printf '%s\n' "$found" | grep -c .) names of headers that are not installed:"
+    printf '%s\n' "$found" | head -10
+    bad=1
+fi
+if [ "$(uname -s)" != Darwin ]; then
+    # What the process has one of, all in src/parallelwork.h, whose inline functions are in several of the library's files:
+    # the pool of file threads and who ends it, the state for forks and whether forked children call directly; and two
+    # constants of the system, the page size and the huge page's. Two builds of cpp-zarr in one process share these
+    # objects, which works as the header is the same from 1.8.0 on: whoever changes the layout of one of its classes
+    # hides the header first (as src/gpu/zstdwork.h is)
+    known='ioPoolSlot()::p
+ioPool()::owner
+ForkSafety::get()::f
+ForkSafety::direct()::d
+freeLazily(void*, unsigned long)::page
+hugePageAdvice()::size'
+    unique=$(nm -D --defined-only "$lib" | awk '$2 == "u" {print $3}' | sed 's/@.*//' | demangle | sed 's/^guard variable for //' | sort -u)
+    found=$(printf '%s\n' "$unique" | grep -vxF -- "$known" | grep . || true)
+    echo "$lib: $(printf '%s\n' "$unique" | grep -c .) unique symbols (guards aside), $(printf '%s' "$found" | grep -c . || true) of them not known"
+    if [ -n "$found" ]; then printf '%s\n' "$found" | head -10; bad=1; fi
+fi
 if [ -n "$mod" ]; then
     [ -f "$mod" ] || { echo "no module at $mod"; exit 1; }
     n=$(exports "$mod" | grep -c "$cxx" || true)

@@ -1688,6 +1688,19 @@ static inline double gpuTimeout(const Api* a, const double dflt){
     return v;
 }
 
+// Adds what b's frames hold to a (two of gpu/zstdwork.h's Work): what adding a's and b's frames to one of them gives
+template<class Work> inline void addWork(Work &a, const Work &b){
+    a.known = a.known && b.known;
+    a.frames += b.frames; a.stored += b.stored; a.decoded += b.decoded;
+    a.blocks += b.blocks; a.sequenceBlocks += b.sequenceBlocks; a.literalBlocks += b.literalBlocks;
+    a.copied += b.copied; a.filled += b.filled; a.literals += b.literals; a.sequences += b.sequences;
+    a.mostLiterals = a.mostLiterals > b.mostLiterals ? a.mostLiterals : b.mostLiterals;
+    a.mostSequences = a.mostSequences > b.mostSequences ? a.mostSequences : b.mostSequences;
+    a.mostCopied = a.mostCopied > b.mostCopied ? a.mostCopied : b.mostCopied;
+    a.mostDecoded = a.mostDecoded > b.mostDecoded ? a.mostDecoded : b.mostDecoded;
+    a.mostBlocks = a.mostBlocks > b.mostBlocks ? a.mostBlocks : b.mostBlocks;
+}
+
 // Whether an environment variable is set to a number other than 0 (CPPZARR_GPU_STRICT=1)
 static inline bool envOn(const char* name){
     const char* e = std::getenv(name);
