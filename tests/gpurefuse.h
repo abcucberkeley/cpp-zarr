@@ -21,6 +21,11 @@
 // free memory is the device's, and when it moves by more than 2 MiB in 0.3 s before a case, with nothing of the case's
 // running, that case's free-memory checks are skipped and said so ("note"); A3, A4 and W3 need 2.25 GiB free, and are
 // skipped and said so with less.
+// A read that finds no GPU memory is decompressed on the CPU (the limit). A1, A7, A8, B1, B2, C1, C4, C5 and C8 run twice for it: with
+// CPPZARR_GPU_LIMIT=0, which keeps reads off that way, with the errors told below; and with it on, where the same read, as often refused and
+// waiting as long, is right in place of its error: every part that the kernels place lies in the host's memory by the driver's word, and no
+// allocation was granted (C4, C5: the 2 parts before the last wait from GPU memory, the 4 after it from the host's; C8: told so little that it is short of
+// its buffers and the start together, right there, nvCOMP not started, and then its ten runs)
 //   A1 a read of 512^3 uint16, 64 uncompressed 128^3 chunks, every reservation's first allocation refused: the sized
 //      error "for its smallest part" (6 refusals: 16, 16, 8, 4, 2, 1 chunks)
 //   A2 the same lent no room (a GpuZarrScratch, keep false, no block): the sized error with the lending words
@@ -355,7 +360,7 @@ int refuseCase(const std::string &name, const std::string &dir){
     unsetenv("CPPZARR_GPU_WRITE_PART_MB");
     unsetenv("CPPZARR_GPU_WRITE_HOST");
     setenv("CPPZARR_GDS", "0", 1);
-    const std::string tag = name;
+    const std::string tag = name+(limitOn() ? "" : " (limit off)");
     if(!fs::exists(startPath(dir, "none")+"/.zarray") && !makeStartArrays(dir)){ std::printf("FAIL  %s: the arrays could not be written\n", tag.c_str()); return 1; }
     CUdevice dev = 0;
     ckd(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
@@ -442,6 +447,32 @@ int refuseCase(const std::string &name, const std::string &dir){
         check(ok && !kept, tag+": the same write without CPPZARR_GPU_STRICT, refused at every reservation, goes through host memory: "+
               (ok ? "right" : q.r ? "FAILED: "+q.err.substr(0, 160) : "WRONG")+", "+mib(kept)+" kept in its slots");
     };
+    // (a read that finds no GPU memory: the sized error with the limit off; with it on it is decompressed on the CPU, and right. Whether the hooked
+    // read, made with watch, did that alone: right, every part placed from host memory, no allocation granted)
+    const bool cpu = limitOn();
+    Places from;
+    auto watch = [&](){
+        from = Places();
+        if(cpu) hookLaunch([&](CUfunction g, void** args){
+            if(R.on.load() && std::this_thread::get_id() == R.thread) from.see(context(A, SX), g, args);
+            return (CUresult)0;
+        });
+    };
+    auto onCpu = [&](const Run &o, const CUdeviceptr at, const std::vector<uint16_t> &v){
+        hookLaunch(nullptr);
+        A->cuCtxSetCurrent(SX);
+        return cpu && !o.r && from.cpuOnly() && o.allocs == o.refused && holdsX(at, v);
+    };
+    // (a read that has room on the GPU, once what was refused is given or its parts are smaller: no part of it placed from host memory. Not
+    // told with the limit off)
+    auto onGpu = [&](std::string &text){
+        hookLaunch(nullptr);
+        A->cuCtxSetCurrent(SX);
+        const bool ok = !cpu || (from.gpu > 0 && !from.host);
+        text = cpu ? std::string(ok ? ", on the GPU (" : ", NOT on the GPU alone (")+from.text()+")" : std::string();
+        return ok;
+    };
+    auto cpuText = [&](const bool ok){ return std::string(ok ? "right, on the CPU (" : "NOT right on the CPU (")+from.text()+")"; };
     GpuZarrScratch lend0;
     lend0.keep = false;
     // (plan false: the refused sizes tell no plan, see D2; the time, refusal and query limits still hold)
@@ -456,13 +487,16 @@ int refuseCase(const std::string &name, const std::string &dir){
     };
     if(name == "A1" || name == "A2"){
         const bool lentNone = name == "A2";
+        const bool way = cpu && !lentNone;
+        if(way){ clearOut(outN, bNone); watch(); }
         const Run o = hooked(tag, always, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, lentNone ? &lend0 : nullptr, e); });
+        const bool cpuOk = way && onCpu(o, outN, vNone);
         const bool words = lentNone ? o.err.find(lendWords) != std::string::npos : o.err.find("for its smallest part") != std::string::npos;
         std::string e2;
         const bool right = readRight(pNone, sNone, outN, vNone, lentNone ? &lend0 : nullptr, e2);
         const bool back = freeBack();
-        report(sizedError(o, "read") && words && right && back, std::string("a read ")+(lentNone ? "lent no room " : "")+"refused at every reservation: "
-               "the sized error"+(words ? "" : " (NOT the expected words)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+
+        report((way ? cpuOk : sizedError(o, "read") && words) && right && back, std::string("a read ")+(lentNone ? "lent no room " : "")+"refused at every reservation: "+
+               (way ? cpuText(cpuOk) : std::string("the sized error")+(words ? "" : " (NOT the expected words)"))+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+
                (back ? "" : "; free memory NOT back"), o);
     }
     else if(name == "W1" || name == "W2"){
@@ -564,25 +598,30 @@ int refuseCase(const std::string &name, const std::string &dir){
         HookSpec h;
         h.left = name == "A5" ? 1 : 3;
         clearOut(outN, bNone);
+        watch();
         const Run o = hooked(tag, h, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, nullptr, e); });
-        A->cuCtxSetCurrent(SX);
-        const bool ok = !o.r && holdsX(outN, vNone) && o.refused == h.left;
+        std::string where;
+        const bool gpu = onGpu(where), ok = gpu && !o.r && holdsX(outN, vNone) && o.refused == h.left;
         const bool back = freeBack();
-        report(ok && back, "a read, its first "+std::to_string(h.left)+" reservations refused: right"+(back ? "" : "; free memory NOT back"), o);
+        report(ok && back, "a read, its first "+std::to_string(h.left)+" reservations refused: right"+where+(back ? "" : "; free memory NOT back"), o);
     }
     else if(name == "A7"){
+        if(cpu){ clearOut(out, bBig); watch(); }
         const Run o = hooked(tag, always, [&](std::string &e){ return rdx(pZstd, sBig, out, nullptr, nullptr, e); });
+        const bool cpuOk = cpu && onCpu(o, out, vBig);
         std::string e2;
         const bool right = readRight(pZstd, sBig, out, vBig, nullptr, e2);
         const bool back = freeBack();
-        report(sizedError(o, "read") && o.refused <= 12 && right && back, std::string("a zstd read")+(nv ? "" : " (no nvCOMP)")+" refused at every "
-               "reservation: the sized error, at most 12 refusals; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
+        report((cpu ? cpuOk : sizedError(o, "read")) && o.refused <= 12 && right && back, std::string("a zstd read")+(nv ? "" : " (no nvCOMP)")+" refused at every "
+               "reservation: "+(cpu ? cpuText(cpuOk) : "the sized error")+", at most 12 refusals; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
     }
     else if(name == "A8" || name == "A8k" || name == "W5" || name == "W5k" || name == "W6m"){
         const bool write = name[0] == 'W', lentNone = name.back() == 'k';
         if(name == "W6m") setenv("CPPZARR_GPU_WRITE_HOST", "1", 1);
         markCannotTell(A, context(A, SX));
         GpuZarrScratch* sc = lentNone ? &lend0 : nullptr;
+        const bool way = cpu && !write && !lentNone;
+        if(way){ clearOut(outN, bNone); watch(); }
         auto call = [&](std::string &e){
             return write ? wrx(wp, sBig, {128, 128, 128}, src, sc, e) : rdx(pNone, sNone, outN, nullptr, sc, e);
         };
@@ -593,12 +632,13 @@ int refuseCase(const std::string &name, const std::string &dir){
             onHost(call, [&](){ return cpuReadsAs(wp, sBig, vBig); });
         }
         A->cuCtxSetCurrent(SX);
+        const bool cpuOk = way && onCpu(o, outN, vNone);
         const bool words = o.err.find(keptWordsMarked()) != std::string::npos && noFreeAdvised(o.err);
         std::string e2;
         const bool right = write ? writeRight(sBig, {128, 128, 128}, src, vBig, sc, e2) : readRight(pNone, sNone, outN, vNone, sc, e2);
-        report(sizedError(o, write ? "write" : "read") && words && right, std::string("X marked, a ")+(write ? "write" : "read")+
-               (name == "W6m" ? " through host memory (slabs)" : "")+(lentNone ? " lent no room" : "")+" refused at every reservation: the sized error with "
-               "the marked words, no free advised"+(words ? "" : " (NOT so)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120)), o);
+        report((way ? cpuOk : sizedError(o, write ? "write" : "read") && words) && right, std::string("X marked, a ")+(write ? "write" : "read")+
+               (name == "W6m" ? " through host memory (slabs)" : "")+(lentNone ? " lent no room" : "")+" refused at every reservation: "+
+               (way ? cpuText(cpuOk) : std::string("the sized error with the marked words, no free advised")+(words ? "" : " (NOT so)"))+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120)), o);
     }
     else if(name == "A9"){
         // (the slots warm for the first 4 chunks, 256 x 256 x 128, before the mark)
@@ -609,11 +649,13 @@ int refuseCase(const std::string &name, const std::string &dir){
         markCannotTell(A, context(A, SX));
         const uint64_t s0 = slotBytes(context(A, SX));
         clearOut(outN, bNone);
+        watch();
         const Run o = hooked(tag, always, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, nullptr, e); });
-        A->cuCtxSetCurrent(SX);
+        std::string where;
+        const bool gpu = onGpu(where);
         const uint64_t s1 = slotBytes(context(A, SX));
-        const bool right = !o.r && holdsX(outN, vNone);
-        report(right && s1 == s0, "X marked, its slots warm for 4 chunks: a read refused at every reservation is right, in parts cut to what the slots "
+        const bool right = gpu && !o.r && holdsX(outN, vNone);
+        report(right && s1 == s0, "X marked, its slots warm for 4 chunks: a read refused at every reservation is right"+where+", in parts cut to what the slots "
                "kept, the slots not grown ("+mib(s0)+", "+mib(s1)+")", o);
     }
     else if(name == "W4"){
@@ -695,7 +737,9 @@ int refuseCase(const std::string &name, const std::string &dir){
         const std::vector<uint64_t> c128{128, 128, 128};
         HookSpec h3;
         h3.left = 3;
-        if(one) clearOut(outN, bNone);
+        const bool way = cpu && name == "C1";
+        if(one || way) clearOut(outN, bNone);
+        if(one || way) watch();
         auto call = [&](std::string &e){
             return write ? wrx(wp, sBig, {128, 128, 128}, src, nullptr, e) : rdx(pNone, one ? c128 : sNone, outN, nullptr, nullptr, e);
         };
@@ -707,6 +751,9 @@ int refuseCase(const std::string &name, const std::string &dir){
         if(write) onHost(call, [&](){ return cpuReadsAs(wp, sBig, vBig); });
         unsetenv("CPPZARR_GPU_TIMEOUT");
         A->cuCtxSetCurrent(SX);
+        const bool cpuOk = way && onCpu(o, outN, vNone);
+        std::string where;
+        const bool gpu = !one || onGpu(where);
         long firstSeen = 0, rises = 0;
         planCounts(o, planAt(write), firstSeen, rises);
         if(one){
@@ -718,10 +765,10 @@ int refuseCase(const std::string &name, const std::string &dir){
             std::vector<uint16_t> h(v1.size());
             const CUstream st = copyStream(SX);
             const bool got = !A->cuMemcpyDtoHAsync(h.data(), outN, h.size()*2, st) && !A->cuStreamSynchronize(st);
-            const bool right1 = !o.r && got && h == v1;
+            const bool right1 = gpu && !o.r && got && h == v1;
             const bool back = freeBack();
             report(right1 && o.refused == 3 && other.flips == 2 && back, "a read of one 128^3 chunk (a part that cannot be cut), its first 3 reservations "
-                   "refused while another call comes and goes twice: "+std::string(right1 ? "right" : o.r ? "FAILED" : "WRONG")+
+                   "refused while another call comes and goes twice: "+std::string(right1 ? "right" : o.r ? "FAILED" : "WRONG")+where+
                    " (its third try's part fits once the other has ended, its retry spent: it waits for its turn, alone, and is tried there)"+
                    (back ? "" : "; free memory NOT back"), o);
             std::error_code ec;
@@ -739,11 +786,11 @@ int refuseCase(const std::string &name, const std::string &dir){
         // plan once, see planAt)
         // (without nvCOMP the write goes through host memory, its slabs' table refused at each try: no plan to count)
         const bool planOk = write ? (!nv || firstSeen == 1) : firstSeen == 3;
-        report(sizedError(o, write ? "write" : "read") && other.flips >= 3 && planOk && (write || words) && right && back,
+        report((way ? cpuOk : sizedError(o, write ? "write" : "read") && (write || words)) && other.flips >= 3 && planOk && right && back,
                std::string("a ")+(write ? "write" : "read")+" refused at every reservation while another call comes and goes ("+std::to_string(other.flips)+
                " times, at least 3): "+(write && !nv ? std::string("through host memory (no nvCOMP), its plan not counted") :
-               "its first "+std::string(write ? "tight " : "")+"plan tried "+std::to_string(firstSeen)+" times ("+(write ? "1" : "3")+")")+", then the sized error"+
-               (write ? std::string() : words ? " with the words on other calls" : " (NOT with the words on other calls)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
+               "its first "+std::string(write ? "tight " : "")+"plan tried "+std::to_string(firstSeen)+" times ("+(write ? "1" : "3")+")")+", then "+(way ? cpuText(cpuOk) : "the sized error")+
+               (write || way ? std::string() : words ? " with the words on other calls" : " (NOT with the words on other calls)")+"; unhooked "+(right ? "right" : "WRONG: "+e2.substr(0, 120))+(back ? "" : "; free memory NOT back"), o);
     }
     else if(name == "C4" || name == "C5" || name == "C6" || name == "C6b" || name == "C7"){
         if(!nv){ std::printf("note  %s skipped: no nvCOMP\n", tag.c_str()); return 0; }
@@ -834,7 +881,8 @@ int refuseCase(const std::string &name, const std::string &dir){
         std::vector<int> waitedAt;
         {
             Comer other(cx, name == "C4" || name == "C6b" ? -1 : name == "C6" ? 0.05 : 2.0, name == "C6" ? 1000 : 1);
-            hookLaunch([&](CUfunction g, void**){
+            hookLaunch([&](CUfunction g, void** args){
+                if(!write && R.on.load() && std::this_thread::get_id() == R.thread) from.see(cx, g, args);
                 if(R.on.load() && std::this_thread::get_id() == R.thread && (g == f1 || g == f2)) other.part();
                 return (CUresult)0;
             });
@@ -877,15 +925,18 @@ int refuseCase(const std::string &name, const std::string &dir){
         const bool sized = sizedError(o, write ? "write" : "read"), inTime = o.secs >= 2.9 && o.secs <= 4.5;
         bool ok = false, ran = true;
         std::string bars;
+        // (with the limit on: the parts that had their buffers from GPU memory, those after the wait that gave up from the host's)
+        const bool rest = right && from.gpu == 2 && from.host == n-2 && !from.back;
+        const std::string restBars = "right, the parts after the last wait on the CPU ("+from.text()+"), 3 to 4.5 s";
         if(name == "C4"){
-            ran = o.refused > 0 && queued == 2;
-            ok = sized && waits == 1 && inTime;
-            bars = "1 wait, the sized error, 3 to 4.5 s";
+            ran = o.refused > 0 && queued == (cpu ? n : 2);
+            ok = (cpu ? rest : sized) && waits == 1 && inTime;
+            bars = "1 wait, "+(cpu ? restBars : "the sized error, 3 to 4.5 s");
         }
         else if(name == "C5" || name == "C7"){
             ran = given == 1 && refusedAfterGrant > 0;
-            ok = sized && words && waits == 2 && inTime;
-            bars = "2 waits, the sized error with the words on other calls, 3 to 4.5 s";
+            ok = (cpu && !write ? rest : sized && words) && waits == 2 && inTime;
+            bars = "2 waits, "+(cpu && !write ? restBars : "the sized error with the words on other calls, 3 to 4.5 s");
         }
         else if(name == "C6"){
             ran = given >= 1 && (refusedAfterGrant > 0 || queued == n);
@@ -939,6 +990,10 @@ int refuseCase(const std::string &name, const std::string &dir){
             long at = 0;
             uint64_t need = 0, start = 0;
             std::string said;
+            // (told with the limit off, by the error)
+            const char* const limitSet = std::getenv("CPPZARR_GPU_LIMIT");
+            const std::string limitWas = limitSet ? limitSet : "";
+            if(cpu) setenv("CPPZARR_GPU_LIMIT", "0", 1);
             for(long i = 1; i <= 10 && !at; i++){
                 gpuReleaseBuffers();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1100));   // (past the second a short start is not asked again)
@@ -953,7 +1008,22 @@ int refuseCase(const std::string &name, const std::string &dir){
                 if(o.r && p != std::string::npos && std::sscanf(o.err.c_str()+p, "(%llu MiB more needed (%llu MiB of it for nvCOMP's start", &a, &b) == 2){ at = i; need = a; start = b; }
                 said += " | "+std::to_string(i)+": "+(o.r ? o.err.substr(0, 90) : std::string("right"));
             }
+            if(cpu && !limitWas.empty()) setenv("CPPZARR_GPU_LIMIT", limitWas.c_str(), 1);
+            else if(cpu) unsetenv("CPPZARR_GPU_LIMIT");
             if(!at){ check(false, tag+": THE SCENE DID NOT RUN: "+what+" was never short of its buffers and nvCOMP's start together"+said); continue; }
+            // (and the same with the limit on: right, on the CPU, nvCOMP not started)
+            if(cpu && !write){
+                gpuReleaseBuffers();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                clearOut(to, bytes);
+                watch();
+                R.answer = [&](const long n, const size_t real){ return n >= at ? (size_t)mb : real; };
+                const Run o = hooked(tag, none, call);
+                R.answer = nullptr;
+                const bool cpuOk = onCpu(o, to, v);
+                check(cpuOk && !cx.nvDec[Zstd].load(), tag+": "+what+" told 1 MiB free from its question "+std::to_string(at)+" on: "+cpuText(cpuOk)+
+                      ", nvCOMP's state "+std::to_string(cx.nvDec[Zstd].load())+(o.r ? "; "+o.err.substr(0, 200) : std::string()));
+            }
             const uint64_t told = (need-start/2)*mb;
             // (a write that finds no room even for its smallest part would be right too, through host memory: it says so on
             // stderr, once in this process, and must not here. With CPPZARR_GPU_STRICT the start's want would be the error)
@@ -1165,6 +1235,7 @@ int refuseCase(const std::string &name, const std::string &dir){
         while(cx.inFlight.load() < 1 && since(ts) < 20) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const bool heldIn = cx.inFlight.load() >= 1;
         Run o;
+        if(cpu){ clearOut(outN, bNone); watch(); }
         std::thread starved([&](){ o = hooked(tag, always, [&](std::string &e){ return rdx(pNone, sNone, outN, nullptr, nullptr, e); }); aEnd = since(ts); });
         const double t1 = since(ts);
         while(cx.roomWanted.load() <= 0 && since(ts) < t1+20) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1178,6 +1249,7 @@ int refuseCase(const std::string &name, const std::string &dir){
         A->cuCtxSetCurrent(SX);
         A->cuStreamSynchronize(sB);
         A->cuStreamSynchronize(s3);
+        const bool cpuOk = cpu && onCpu(o, outN, vNone);
         const bool rightB = !rB && holdsX(outS, vSmall), rightC = up && !rC && holdsX(outS2, vSmall);
         const bool afterB = aEnd >= heldEnd && aEnd-heldEnd <= 20;
         const bool cOk = up && cEnd-cStart < 10 && cEnd+0.2 >= aEnd;
@@ -1185,8 +1257,8 @@ int refuseCase(const std::string &name, const std::string &dir){
         std::snprintf(t, sizeof t, "held read in at %s, ended %.2f s; gate up at %.2f s; hooked read ended %.2f s; the third %.2f to %.2f s",
                       heldIn ? "yes" : "NO", heldEnd, upAt, aEnd, cStart, cEnd);
         unsetenv("CPPZARR_GPU_TIMEOUT");
-        report(heldIn && up && sizedError(o, "read") && afterB && rightB && rightC && cOk,
-               std::string(name == "B2" ? "with CPPZARR_GPU_TIMEOUT=0, " : "")+"a read refused at every reservation beside a read held 5 s: the sized error after "
+        report(heldIn && up && (cpu ? cpuOk : sizedError(o, "read")) && afterB && rightB && rightC && cOk,
+               std::string(name == "B2" ? "with CPPZARR_GPU_TIMEOUT=0, " : "")+"a read refused at every reservation beside a read held 5 s: "+(cpu ? cpuText(cpuOk) : "the sized error")+" after "
                "the held read's end"+(afterB ? "" : " (NOT so)")+", the held read "+(rightB ? "right" : "WRONG: "+eB.substr(0, 80))+", the third read at the gate "+
                (rightC ? "right" : "WRONG: "+eC.substr(0, 80))+(cOk ? ", back within 10 s of its start, after the hooked read's end" : " (NOT within 10 s or before the hooked read's end)")+
                " ("+t+")", o);
@@ -1251,8 +1323,11 @@ void refuseCases(const std::string &dir, const std::vector<std::string> &names){
     char self[4096] = {0};
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the refusal cases: no /proc/self/exe"); return; }
-    for(const std::string &name : names){
-        const std::string cmd = "timeout 300 '"+std::string(self)+"' --refuse "+name+" '"+dir+"' 2>/dev/null";
+    // (the cases whose read finds no GPU memory: also with reads kept off the CPU, where it gets the error)
+    const std::set<std::string> both{"A1", "A7", "A8", "B1", "B2", "C1", "C4", "C5", "C8"};
+    for(const std::string &name : names) for(const bool off : {false, true}){
+        if(off && (!both.count(name) || !limitOn())) continue;
+        const std::string cmd = std::string(off ? "CPPZARR_GPU_LIMIT=0 " : "")+"timeout 300 '"+std::string(self)+"' --refuse "+name+" '"+dir+"' 2>/dev/null";
         FILE* p = popen(cmd.c_str(), "r");
         if(!p){ check(false, "could not start refusal case "+name); continue; }
         char line[8192];
@@ -1262,7 +1337,7 @@ void refuseCases(const std::string &dir, const std::vector<std::string> &names){
             if(!std::strncmp(line, "ok  ", 4)){ total++; seen++; }
             else if(!std::strncmp(line, "FAIL", 4)){ total++; failures++; seen++; }
             // (a case that says it is skipped whole)
-            else if(std::string(line).rfind("note  "+name+" skipped", 0) == 0) seen++;
+            else if(std::string(line).rfind("note  "+name+" skipped", 0) == 0 || std::string(line).rfind("note  "+name+" (limit off) skipped", 0) == 0) seen++;
         }
         const int rc = pclose(p);
         std::fflush(stdout);

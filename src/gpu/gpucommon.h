@@ -1542,6 +1542,11 @@ struct RoomTurn {
     void lowerGate(){
         if(wanted){ wanted = false; c->roomWanted--; }
     }
+    // The call needs no more GPU memory: its turn (if it has it) and the gate let go
+    void done(){
+        if(held){ held = false; c->roomTurn.unlock(); }
+        lowerGate();
+    }
     RoomTurn(const RoomTurn&) = delete;
     RoomTurn& operator=(const RoomTurn&) = delete;
     // Whether the call may wait (again) at the part whose first chunk is first (waited: whether it waited before): the

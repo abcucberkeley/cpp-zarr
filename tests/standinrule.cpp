@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 #include <zstd.h>
 #define ZSTDWORK_NAMESPACE standin_zstdwork
 #include "gpu/zstdwork.h"
@@ -42,6 +43,7 @@ size_t low = ~size_t(0);
 long refuseAt = 0, failKernel = 0, failCopy = 0;
 bool lastPage = true;                                   // (whether a buffer may take the last page that counts as free)
 // (made, refused, freed, questions for the free memory, parts, pinned buffers made, streams, events alive)
+size_t lie = 0;                                         // (what the driver says is free beyond what it gives)
 long counts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 long early = 0, launches = 0;                           // (see StandinState)
 long bad = 0;
@@ -60,12 +62,18 @@ int cost = 1;
 size_t pinStep = 1024*M, taken = 0;                     // (taken: in all; pinTaken, streamTaken: for which)
 size_t pinTaken = 0, streamTaken = 0;
 size_t pinCost(){ return taken; }
-size_t held(){ return bigBytes+(smallBytes+page-1)/page*page+pinCost(); }
+// (the memory the driver keeps for a context's kernels, 0: not looked at. A launch takes it where it is not there, or finds no memory; a request that has
+// no room else gets it, see kernelArea in gpucommon.h. atLaunch: the bytes of the library's buffers as a kernel was launched last)
+size_t areaNeed = 0, atLaunch = 0;
+bool areaThere = false;
+long areaLost = 0, areaRefused = 0;
+size_t held(){ return bigBytes+(smallBytes+page-1)/page*page+pinCost()+(areaThere ? areaNeed : 0); }
 size_t freeNow(){ return deviceBytes > held() ? deviceBytes-held() : 0; }
 void take(size_t &has, const size_t want){ while(has < want && freeNow() >= page){ has += page; taken += page; } low = std::min(low, freeNow()); }
 void takeForPins(){ take(pinTaken, cost == 2 ? pins.size()*page : pinnedBytes > 880*M ? (pinnedBytes-880*M+pinStep-1)/pinStep*page : 0); }
 void takeForStreams(){ take(streamTaken, cost == 2 ? (size_t)counts[6]*page : counts[6] > 2 ? (size_t)(counts[6]-2)*page : 0); }
 void* handle(){ static uint64_t n = 0x1000; Lock g; return (void*)(uintptr_t)(n += 16); }
+long ordered = 0, beside = 0;                          // (the calls whose work memory lay in lent memory; what other parts had queued behind them there)
 void isBad(const char* what, const uint64_t p){
     if(!bad++) std::snprintf(badWhat, sizeof(badWhat), "%s (%llx)", what, (Ptr)p);
     if(trace) std::fprintf(stderr, "STANDIN BAD: %s %llx\n", what, (Ptr)p);
@@ -95,6 +103,8 @@ struct Event { long want = 0, done = 0, polls = 0; };
 std::map<void*, std::deque<Op>> queues;
 std::map<void*, Event> events;
 int lag = 0;
+useconds_t makes = 0, freeTakes = 0;
+void making(){ if(makes && !program) usleep(makes); }
 long stallAfter = -1;                                   // (-1: no stall; n: n more pieces of work run, then none)
 // (the program's own stream, the default one, is never stalled: the library's time limit begins once its work has ended)
 bool runStream(void* s, std::deque<Op> &q){
@@ -147,6 +157,17 @@ long unlz4(const uint8_t* s, const size_t n, uint8_t* d, const size_t cap){
         for(size_t i = 0; i < l; i++, o++) d[o] = d[o-off];
     }
     return -1;
+}
+// deflate data (raw) or gzip's: the decoded bytes, or -1
+long inflated(const bool raw, const uint8_t* s, const size_t n, uint8_t* d, const size_t cap){
+    z_stream z{};
+    if(inflateInit2(&z, raw ? -15 : 31) != Z_OK) return -1;
+    z.next_in = const_cast<uint8_t*>(s); z.avail_in = (unsigned)n;
+    z.next_out = d; z.avail_out = (unsigned)cap;
+    const int r = inflate(&z, Z_FINISH);
+    const long got = r == Z_STREAM_END ? (long)z.total_out : -1;
+    inflateEnd(&z);
+    return got;
 }
 struct Opts { char b[64]; };
 struct Alignments { size_t input, output, temp; };
@@ -221,15 +242,40 @@ struct StandinState {
 void standinProgram(const int on){ program = on != 0; }
 void standinFree(const size_t freeB){ Lock g; deviceBytes = held()+freeB; low = freeB; }
 void standinReserve(const size_t b){ Lock g; reserveBytes = b; }
+void standinArea(const size_t n){ Lock g; areaNeed = n; areaThere = false; areaLost = areaRefused = 0; }
+void standinAreaState(long* lost, long* refused){ Lock g; *lost = areaLost; *refused = areaRefused; }
+size_t standinAtLaunch(){ Lock g; return atLaunch; }
+// (f runs once, as the next kernel is about to be launched: what the program does at that moment)
+static std::atomic<void (*)()> before{nullptr};
+void standinBefore(void (*f)()){ before = f; }
 void standinRefuseAt(const long k){ Lock g; refuseAt = k; }
 // (from now on every launch of the kernel of that number, from 1 in names' order, fails, or every launch with 6; every copy to the GPU with
 // copies. Not the k-th launch: a read that borrows launches others than one that does not, so that would be another failure)
 void standinFail(const long which, const long copies){ Lock g; failKernel = which; failCopy = copies; }
+void standinLie(const size_t bytes){ Lock g; lie = bytes; }   // the driver says so much more is free than it gives
 void standinLastPage(const int given){ Lock g; lastPage = given != 0; }
 void standinCost(const int how, const size_t step){ Lock g; cost = how; pinStep = step; }
 void standinPlace(const int on){ place = on != 0; }
 void standinLag(const int n){ lag = n; }
+// (each buffer of the library's, of the GPU's memory or pinned, takes so many ms to make and to free)
+void standinMaking(const double ms){ makes = (useconds_t)(1e3*ms); }
+void standinLooking(const double ms){ freeTakes = (useconds_t)(1e3*ms); }   // the library's calls for the free memory take that long
 void standinStall(const long after){ Lock g; stallAfter = after; if(after < 0) runAll(); }
+// (work of the program's on its stream, the default one, that takes so many ms from now: standinBusy, with the clock below)
+void standinBusy(double ms);
+long standinOrdered(){ Lock g; return ordered; }
+long standinBeside(){ Lock g; return beside; }
+// (that stream is being captured into a graph; the next k-th wait of a stream for an event fails)
+static int captured = 0;
+static long failWait = 0;
+void standinCapture(const int on){ Lock g; captured = on; }
+void standinFailWait(const long k){ Lock g; failWait = k; }
+static long looks = 0;
+long standinLooks(){ Lock g; return looks; }   // (how often a call asked whether a stream is captured, which each does as it starts)
+int cuStreamIsCapturing(void* s, int* status){ Lock g; looks++; *status = !s && captured ? 1 : 0; return 0; }
+// (how often the current context was asked for)
+std::atomic<long> currentAsked{0};
+long standinCurrentAsked(){ return currentAsked; }
 long standinQueued(){ Lock g; long n = 0; for(auto &q : queues) n += (long)q.second.size(); return n; }
 // (memory of the program's that the calls from now on may use, and no more)
 void standinLend(const Ptr p, const size_t n){ Lock g; lent.push_back({p, n, 0}); }
@@ -280,13 +326,20 @@ int clock_gettime(clockid_t c, timespec* t) noexcept{
     return 0;
 }
 
+static int64_t busyUntil = 0;
+void standinBusy(const double ms){ const int64_t until = realNow()+(int64_t)(1e6*ms); { Lock g; busyUntil = std::max(busyUntil, until); } push(nullptr, "wait", {}, [until]{ return realNow() >= until; }); }
+// (what waits for all GPU work waits for that too)
+static void drain(){ for(int64_t n = busyUntil-realNow(); n > 0; n = busyUntil-realNow()) usleep((useconds_t)(n/1000+1)); runAll(); }
+
 // ---- the driver
 int cuInit(unsigned){ return 0; }
 int cuDriverGetVersion(int* v){ *v = 12080; return 0; }
 int cuGetErrorString(int r, const char** s){ *s = r == 2 ? "out of memory" : "a stand-in error"; return 0; }
 int cuMemAlloc_v2(Ptr* p, size_t n){
+    making();
     Lock g;
     const bool big = n > page/2;
+    if(areaThere && freeNow() < (big ? (n+page-1)/page*page : n)){ areaThere = false; areaLost++; }
     const size_t was = held(), b = big ? (n+page-1)/page*page : n;
     const bool refused = big && !program && refuseAt && !--refuseAt;
     (big ? bigBytes : smallBytes) += b;
@@ -305,10 +358,15 @@ int cuMemAlloc_v2(Ptr* p, size_t n){
     if(trace) std::fprintf(stderr, "STANDIN %s made %.4f, free %.2f\n", program ? "program" : "library", (double)n/M, (double)freeNow()/M);
     return 0;
 }
+// (nvCOMP's decompressors cannot start: each call for one says so, and queues nothing. From the first on another program takes the device's free memory, but
+// for left bytes, and what the library frees)
+static long noStart = -1, noStarts = 0;
+static void takenByOthers(){ if(noStarts) deviceBytes = std::min(deviceBytes, held()+(size_t)noStart); }
 int cuMemFree_v2(Ptr p){
+    making();
     Lock g;
     // (a free waits for the context's work: beside work that never ends it would not return. The program's own may: it gives back what it likes)
-    if(stuck()){ if(!program) isBad("cuMemFree beside work that does not end", p); } else runAll();
+    if(stuck()){ if(!program) isBad("cuMemFree beside work that does not end", p); } else drain();
     auto it = blocks.find(p);
     if(it == blocks.end()){ isBad("cuMemFree of what is not there", p); return 1; }
     if(it->second.program != program) isBad("cuMemFree of the other side's memory", p);
@@ -319,9 +377,10 @@ int cuMemFree_v2(Ptr p){
     if(trace) std::fprintf(stderr, "STANDIN %s freed %.4f, free %.2f\n", program ? "program" : "library", (double)n/M, (double)freeNow()/M);
     munmap((void*)(uintptr_t)p, n);
     blocks.erase(it);
+    if(!program) takenByOthers();
     return 0;
 }
-int cuMemGetInfo_v2(size_t* f, size_t* t){ Lock g; *f = freeNow(); *t = deviceBytes; counts[3]++; early += !launches; return 0; }
+int cuMemGetInfo_v2(size_t* f, size_t* t){ if(freeTakes && !program) usleep(freeTakes); Lock g; *f = freeNow()+lie; *t = deviceBytes; counts[3]++; early += !launches; return 0; }
 int cuPointerGetAttribute(void* out, int what, Ptr p){
     Lock g;
     auto it = blocks.upper_bound(p);
@@ -333,17 +392,20 @@ int cuPointerGetAttribute(void* out, int what, Ptr p){
     else return 1;
     return 0;
 }
-int cuCtxGetCurrent(void** c){ *c = current; return 0; }
+int cuCtxGetCurrent(void** c){ currentAsked++; *c = current; return 0; }
 int cuCtxSetCurrent(void* c){ current = c; return 0; }
 int cuCtxPushCurrent_v2(void* c){ current = c; return 0; }
 int cuCtxPopCurrent_v2(void** c){ *c = current; current = nullptr; return 0; }
 int cuCtxGetDevice(int* d){ *d = 0; return 0; }
 int cuDeviceGet(int* d, int){ *d = 0; return 0; }
 int cuDevicePrimaryCtxRetain(void** c, int){ *c = theCtx; return 0; }
+static std::atomic<long> attributes{0};
+long standinAttributes(){ return attributes; }   // (how often the driver was asked about the device)
 // (STANDIN_CC: the compute capability's major number, else 8)
 int cuDeviceGetAttribute(int* v, int what, int){
+    attributes++;
     const char* cc = std::getenv("STANDIN_CC");
-    *v = what == 75 ? cc ? std::atoi(cc) : 8 : what == 16 ? 108 : 0;
+    *v = what == 75 ? cc ? std::atoi(cc) : 8 : what == 16 ? 108 : what == 13 ? 1410000 : 0;
     return 0;
 }
 int cuModuleLoadDataEx(void** o, const void*, unsigned, int*, void**){ *o = handle(); return 0; }
@@ -353,15 +415,30 @@ int cuModuleGetFunction(void** o, void*, const char* name){
     for(int k = 0; k < NKernels; k++) if(!std::strcmp(name, names[k])) kernel[k] = *o;
     return 0;
 }
+static uint64_t placedFrom = 0;
+uint64_t standinPlaced(){ Lock g; return placedFrom; }   // (the bytes that kernels were asked to place from the host's memory, whether they have run or not)
 int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads, unsigned, unsigned, unsigned, void* st, void** v, void**){
     int k = 0;
     while(k < NKernels && f != kernel[k]) k++;
+    if(void (*const now)() = before.exchange(nullptr)) now();
+    {
+        Lock g;
+        atLaunch = 0;
+        for(const auto &b : blocks) if(!b.second.program) atLaunch += b.second.bytes;
+        if(areaNeed && !areaThere){ if(freeNow() < areaNeed){ areaRefused++; return 2; } areaThere = true; }
+    }
     { Lock g; launches++; if(failKernel && (failKernel > NKernels || failKernel == k+1)) return 999; }
     if(k == NKernels) return push(st, "another kernel", {}, []{ return true; });
     static const int n[NKernels] = {18, 18, 13, 13, 5};
     static const size_t scatter[18] = {8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4}, fill[5] = {8, 8, 4, 8, 8};
     std::vector<uint64_t> a(18, 0);
     for(int i = 0; i < n[k]; i++) std::memcpy(&a[i], v[i], k < 2 ? scatter[i] : k == Fill ? fill[i] : 8);
+    if(k < 2){
+        // (the tables of what the CPU decompressed are in pinned memory as well: the elements of each piece, and their size)
+        Lock g;
+        auto p = pins.upper_bound(a[1]);
+        if(p != pins.begin() && a[1] < (--p)->first+p->second.bytes) for(unsigned b = 0; b < grid; b++) placedFrom += ((const unsigned*)(uintptr_t)a[1])[b]*a[15];
+    }
     std::vector<Use> uses;
     // (the bytes on the host, and the decoded ones: a part may have none of either)
     if(k < 2) for(int i = 0; i < 14; i++){ if(i < 12 || a[i]) uses.push_back({a[i], 1}); }
@@ -374,6 +451,19 @@ int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads,
         if(!place) return true;
         blockDim.x = threads; gridDim.x = grid;
         const std::vector<uint64_t> &b = a;
+        // (the marks behind the decoded blocks, each 16 bytes: in memory that the call may use)
+        if(k == Resolve) for(uint64_t i = 0; i < b[8]; i++){
+            const long was = bad;
+            good({b[5]+((const uint64_t*)(uintptr_t)b[7])[i], 16}, "a mark behind the decoded blocks");
+            if(bad != was) return true;
+        }
+        // (what each piece is placed from: from the host's bytes, or from the decoded ones)
+        if(k < 2) for(unsigned i = 0; i < grid; i++){
+            const uint64_t from = ((const uint64_t*)(uintptr_t)b[0])[i];
+            const long was = bad;
+            good({(from >> 63) ? b[12]+(from & ~(uint64_t(1) << 63)) : b[13]+from, (size_t)(((const unsigned*)(uintptr_t)b[1])[i]*b[15])}, "a piece's bytes");
+            if(bad != was) return true;
+        }
         #define A(i, T) (T)b[i]
         #define RUN(NAME) NAME(A(0, const Ptr*), A(1, const unsigned*), A(2, const Ptr*), A(3, const unsigned*), A(4, const unsigned char*), \
                                A(5, const unsigned*), A(6, const long long*), A(7, const Ptr*), A(8, const long long*), A(9, const long long*), \
@@ -397,6 +487,7 @@ int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads,
 }
 static std::multimap<size_t, void*> spare;              // (freed pinned memory, handed out again: making it takes time)
 int cuMemHostAlloc(void** p, size_t n, unsigned){
+    making();
     Lock g;
     if(!program) counts[5]++;
     auto it = spare.lower_bound(n);
@@ -415,8 +506,9 @@ int cuMemHostAlloc(void** p, size_t n, unsigned){
     return 0;
 }
 int cuMemFreeHost(void* p){
+    making();
     Lock g;
-    if(stuck()) isBad("cuMemFreeHost beside work that does not end", (uint64_t)(uintptr_t)p); else runAll();
+    if(stuck()) isBad("cuMemFreeHost beside work that does not end", (uint64_t)(uintptr_t)p); else drain();
     auto it = pins.find((uint64_t)(uintptr_t)p);
     if(it == pins.end()){ isBad("cuMemFreeHost of what is not there", (uint64_t)(uintptr_t)p); return 1; }
     pinnedBytes -= it->second.bytes;
@@ -443,12 +535,14 @@ int cuStreamSynchronize(void* s){ Lock g; runAll(); if(stuck() && !queues[s].emp
 int cuStreamQuery(void* s){ Lock g; runAll(); return queues[s].empty() ? 0 : 600; }
 int cuStreamWaitEvent(void* s, void* e, unsigned){
     Lock g;
+    if(failWait && !--failWait) return 999;
     const long w = events[e].want;
     return push(s, "wait", {}, [=]{ auto it = events.find(e); return it == events.end() || it->second.done >= w; });
 }
 int cuEventCreate(void** o, unsigned){ Lock g; *o = handle(); events[*o] = Event(); counts[7]++; return 0; }
 int cuEventRecord(void* e, void* s){
     Lock g;
+    if(!s && captured) isBad("an event recorded into a capture", 0);
     Event &v = events[e];
     const long w = ++v.want;
     v.polls = 0;
@@ -466,10 +560,14 @@ int cuEventQuery(void* e){
 int cuEventDestroy_v2(void* e){ Lock g; if(events.erase(e)) counts[7]--; return 0; }
 int cuEventElapsedTime(float* t, void*, void*){ *t = 0; return 0; }
 
-// ---- nvCOMP 6.1: zstd's temporary memory is 3.21 times the decoded bytes, lz4 needs none
+// ---- nvCOMP 6.1: zstd's temporary memory is 3.21 times the decoded bytes, gzip's 256 bytes a stream, lz4 and deflate need none
 // (standinTemp: so many times them, for a size call that says less than the frames need: what is given is held against their headers)
 static double tempTimes = 3.21;
 void standinTemp(double times){ Lock g; tempTimes = times; }
+// The k-th zstd decompression from now says that its first stream failed (0: none)
+static long errorAt = 0;
+void standinError(const long k){ Lock g; errorAt = k; }
+void standinNoStart(const long left){ Lock g; noStart = left; }
 int nvcompGetProperties(uint32_t* p){ p[0] = 6100; p[1] = 12090; return 0; }
 int nvcompBatchedZstdDecompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; }
 int nvcompBatchedLZ4DecompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; }
@@ -480,26 +578,55 @@ int nvcompBatchedZstdDecompressGetTempSize(size_t n, size_t, Opts, size_t* temp,
     return 0;
 }
 int nvcompBatchedLZ4DecompressGetTempSize(size_t, size_t, Opts, size_t* temp, size_t, void*){ *temp = 0; return 0; }
-static int decompress(const bool lz4, const void* const* from, const size_t* bytes, const size_t* room, size_t* got, const size_t n, void* temp,
+int nvcompBatchedDeflateDecompressGetRequiredAlignments(Opts, Alignments* a){ *a = {4, 1, 1}; return 0; }
+int nvcompBatchedGzipDecompressGetRequiredAlignments(Opts, Alignments* a){ *a = {4, 1, 1}; return 0; }
+int nvcompBatchedDeflateDecompressGetTempSize(size_t, size_t, Opts, size_t* temp, size_t, void*){ *temp = 0; return 0; }
+int nvcompBatchedGzipDecompressGetTempSize(size_t n, size_t, Opts, size_t* temp, size_t, void*){ *temp = 256*n; return 0; }
+enum How { ZstdFrames, Lz4Blocks, DeflateData, GzipFiles };
+static int decompress(const How how, const void* const* from, const size_t* bytes, const size_t* room, size_t* got, const size_t n, void* temp,
                       const size_t tempBytes, void* const* to, int* status, void* st){
-    { Lock g; counts[4]++; }
+    { Lock g; if(noStart >= 0){ noStarts++; takenByOthers(); return 1000; } counts[4]++; }
+    const bool plain = how != ZstdFrames;
+    static const char* const names[] = {"zstd", "lz4", "deflate", "gzip"};
     std::vector<Use> uses{{(uint64_t)(uintptr_t)from, 8*n}, {(uint64_t)(uintptr_t)bytes, 8*n}, {(uint64_t)(uintptr_t)to, 8*n}, {(uint64_t)(uintptr_t)status, 4*n}};
     if(temp && tempBytes) uses.push_back({(uint64_t)(uintptr_t)temp, tempBytes});
-    return push(st, lz4 ? "lz4" : "zstd", uses, [=]{
+    return push(st, names[how], uses, [=]{
         if(!place) return true;
         standin_zstdwork::Work w;
-        for(size_t i = 0; i < n && !lz4; i++) addFrame(w, static_cast<const uint8_t*>(from[i]), bytes[i], room[i]);
+        for(size_t i = 0; i < n && !plain; i++) addFrame(w, static_cast<const uint8_t*>(from[i]), bytes[i], room[i]);
         // (64 bytes more than they need where it is less than the size call says: each frame counted)
         size_t asks = 0, all = 0;
         for(size_t i = 0; i < n; i++) all += room[i];
-        if(!lz4) nvcompBatchedZstdDecompressGetTempSize(n, 0, Opts{}, &asks, all, nullptr);
-        const size_t needs = lz4 || !w.known ? 0 : workBytes(w, 6100, 0);
+        if(!plain) nvcompBatchedZstdDecompressGetTempSize(n, 0, Opts{}, &asks, all, nullptr);
+        const size_t needs = plain || !w.known ? 0 : workBytes(w, 6100, 0);
         if(tempBytes < needs || (needs && tempBytes < asks && tempBytes < needs+64)) {
             std::fprintf(stderr, "given %zu, needs %zu, asks %zu, %zu frames\n", tempBytes, needs, asks, n);
             isBad("less temporary memory than the frames need", tempBytes);
         }
+        // (in lent memory the work memory comes last, behind the decoded blocks: no pointers, sizes or results behind those)
+        auto of = [](const void* p) -> const Lent* { for(const Lent &l : lent) if((uint64_t)(uintptr_t)p >= l.p && (uint64_t)(uintptr_t)p < l.p+l.n) return &l; return nullptr; };
+        if(const Lent* const l = temp && tempBytes ? of(temp) : nullptr){
+            const void* dec = nullptr;
+            for(size_t i = 0; i < n; i++) if(of(to[i]) == l && (!dec || to[i] < dec)) dec = to[i];
+            if(dec && dec > temp) isBad("the decoded blocks behind the work memory", (uint64_t)(uintptr_t)dec);
+            for(const void* p : {(const void*)from, (const void*)bytes, (const void*)room, (const void*)to, (const void*)got, (const void*)status})
+                if(dec && p && p > dec && of(p) == l) isBad("a table or results behind the decoded blocks", (uint64_t)(uintptr_t)p);
+            ordered += dec != nullptr;
+            // (another part in the same memory, whose copies and calls are queued already: 1 MiB behind these blocks at least)
+            uint64_t end = 0;
+            for(size_t i = 0; i < n; i++) if(of(to[i]) == l) end = std::max(end, (uint64_t)(uintptr_t)to[i]+room[i]);
+            for(auto &q : queues) for(const Op &o : q.second){
+                const bool copy = !std::strcmp(o.what, "copy to the GPU"), call = std::any_of(std::begin(names), std::end(names), [&](const char* const w){ return !std::strcmp(o.what, w); });
+                for(size_t k = 0; dec && k < std::min<size_t>(o.uses.size(), copy ? 1 : call ? 4 : 0); k++){
+                    const uint64_t p = o.uses[k].p;
+                    if(p < l->p || p >= l->p+l->n || p <= (uint64_t)(uintptr_t)dec) continue;
+                    beside++;
+                    if(p < end+M) isBad("another part close behind the decoded blocks", p);
+                }
+            }
+        }
         // (with zstd 1 MiB behind the decoded blocks that nothing else of the call is in, up to the end of their buffer)
-        if(!lz4 && n){
+        if(!plain && n){
             uint64_t last = 0;
             for(size_t i = 0; i < n; i++) last = std::max(last, (uint64_t)(uintptr_t)to[i]+room[i]);
             uint64_t end = 0;
@@ -507,11 +634,13 @@ static int decompress(const bool lz4, const void* const* from, const size_t* byt
             for(const void* p : {(const void*)from, (const void*)bytes, (const void*)room, (const void*)to, (const void*)got, (const void*)status, (const void*)temp})
                 if(p && (uint64_t)(uintptr_t)p >= last) end = std::min(end, (uint64_t)(uintptr_t)p);
             for(size_t i = 0; i < n; i++) if((uint64_t)(uintptr_t)from[i] >= last) end = std::min(end, (uint64_t)(uintptr_t)from[i]);
+            if(const Lent* const l = of((const void*)(uintptr_t)(last-1))) end = std::min<uint64_t>(end, l->p+l->n);
             if(end < last+M) isBad("less than 1 MiB behind the decoded blocks", last);
-            // (and in front of them, from the start of their buffer on)
+            // (and in front of them, from the start of their buffer on: of the lent memory, where they are in it)
             uint64_t first = last, start = 0;
             for(size_t i = 0; i < n; i++) first = std::min(first, (uint64_t)(uintptr_t)to[i]);
             { Lock g; auto b = blocks.upper_bound(first); if(b != blocks.begin()){ --b; start = b->first; } }
+            if(const Lent* const l = of((const void*)(uintptr_t)first)) start = std::max<uint64_t>(start, l->p);
             if(first < start+M) isBad("less than 1 MiB in front of the decoded blocks", first);
         }
         // (all of the temporary memory is written, so that nothing else may lie in it)
@@ -521,20 +650,27 @@ static int decompress(const bool lz4, const void* const* from, const size_t* byt
             const long was = bad;
             good({(uint64_t)(uintptr_t)from[i], bytes[i]}, "a stream"); good({(uint64_t)(uintptr_t)to[i], room[i]}, "a decoded block");
             fine[i] = bad == was;
+            if(fine[i] && plain && how != Lz4Blocks && (uintptr_t)from[i] % 4) isBad("a stream that does not start at a multiple of 4", (uint64_t)(uintptr_t)from[i]);
         }
         spread(n, [&](const size_t i){
             if(!fine[i]) return;
             long r;
-            if(lz4) r = unlz4((const uint8_t*)from[i], bytes[i], (uint8_t*)to[i], room[i]);
+            if(how == Lz4Blocks) r = unlz4((const uint8_t*)from[i], bytes[i], (uint8_t*)to[i], room[i]);
+            else if(plain) r = inflated(how == DeflateData, (const uint8_t*)from[i], bytes[i], (uint8_t*)to[i], room[i]);
             else{ const size_t z = ZSTD_decompress(to[i], room[i], from[i], bytes[i]); r = ZSTD_isError(z) ? -1 : (long)z; }
             if(got) got[i] = r < 0 ? 0 : (size_t)r;
             if(status) status[i] = r < 0 ? 12 : 0;
         });
+        if(n && fine[0] && !plain && status && errorAt && !--errorAt) status[0] = 12;
         return true;
     });
 }
 int nvcompBatchedLZ4DecompressAsync(const void* const* f, const size_t* b, const size_t* r, size_t* g, size_t n, void* t, size_t tb, void* const* to, Opts, int* s, void* st){
-    return decompress(true, f, b, r, g, n, t, tb, to, s, st); }
+    return decompress(Lz4Blocks, f, b, r, g, n, t, tb, to, s, st); }
 int nvcompBatchedZstdDecompressAsync(const void* const* f, const size_t* b, const size_t* r, size_t* g, size_t n, void* t, size_t tb, void* const* to, Opts, int* s, void* st){
-    return decompress(false, f, b, r, g, n, t, tb, to, s, st); }
+    return decompress(ZstdFrames, f, b, r, g, n, t, tb, to, s, st); }
+int nvcompBatchedDeflateDecompressAsync(const void* const* f, const size_t* b, const size_t* r, size_t* g, size_t n, void* t, size_t tb, void* const* to, Opts, int* s, void* st){
+    return decompress(DeflateData, f, b, r, g, n, t, tb, to, s, st); }
+int nvcompBatchedGzipDecompressAsync(const void* const* f, const size_t* b, const size_t* r, size_t* g, size_t n, void* t, size_t tb, void* const* to, Opts, int* s, void* st){
+    return decompress(GzipFiles, f, b, r, g, n, t, tb, to, s, st); }
 }

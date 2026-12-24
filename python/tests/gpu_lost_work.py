@@ -377,7 +377,8 @@ else:
 # (v) pinned buffers of reads decoded on the host, from threads that overlap, stay one per slot: a child process
 # with CPPZARR_NVCOMP=0 and CPPZARR_KEEP_MB=64 (so that the slots' pinned buffers are above the half of the cap
 # that a read keeps) reads a 32 MiB array 20 times from each of 1 and 2 threads; its resident memory may grow by
-# less than 256 MiB from thread 0's 5th read to its 20th (a new buffer a slot each read grew it about 128 MiB a read).
+# less than 512 MiB from thread 0's 5th read to its 20th (a new buffer a slot each read grew it about 128 MiB a read). Not 256: with
+# two threads the slots hold about 256 MiB until a read ends alone, which frees them (so what is left at the end would hide growth).
 # The child drops CPPZARR_GPU_STRICT, which would fail its reads without nvCOMP
 LEAK = r"""
 import os, sys, threading
@@ -412,7 +413,7 @@ for nth in (1, 2):
         check(False, f"(v) {nth} thread(s): the child failed: {r.stderr[-300:]}")
         continue
     r5, r20, right = (int(v) for v in line[0].split()[1:])
-    check(r20 - r5 < 256 and right == 1, f"(v) reads decoded on the host from {nth} thread(s), CPPZARR_KEEP_MB=64: resident memory "
+    check(r20 - r5 < 512 and right == 1, f"(v) reads decoded on the host from {nth} thread(s), CPPZARR_KEEP_MB=64: resident memory "
                                          f"{r5} MiB after the 5th read, {r20} MiB after the 20th, the data {'right' if right else 'wrong'}")
 
 # (viii) work lost in a CUDA context of its own: the pause ends only once the library says the whole GPU is clear

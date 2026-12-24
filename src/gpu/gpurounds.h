@@ -519,6 +519,8 @@ struct Plan {
     bool grown = false;                                // (in the buffers that are there, those that are too small made anew)
     bool larger = false;                               // (whole, in new buffers larger than it needs)
     bool counted = false;                              // (nvCOMP's memory by the count: need holds for the part whole too)
+    bool roomy = false;                                // (the part has room whole: the read is not short of memory)
+    size_t cuts = 0;                                   // (the smaller parts it would come to, where that can be told; else 0)
     bool untold = false;                               // (what smaller parts would hold cannot be told: as ever)
     bool close = false;                                // (the driver may refuse it whole: planPart again then)
     std::vector<size_t> ends;                          // (the chunk each round ends before)
@@ -585,6 +587,7 @@ inline Plan planPart(Needs &n, const Holds &h, const uint64_t least, std::unique
     inPages = inPages && noMore(inPlace, whole);
     const bool roomy = first && (grows || inPages || held(whole) <= room);
     // (within a page of the free memory the driver may refuse what seems to fit)
+    p.roomy = roomy;
     p.close = roomy && (grows ? held(more)+Page > h.freeB : held(whole)+Page > room);
     const uint64_t morePages = std::min(smalls, (small+Page-1)/Page+1);
     if(!later) l.reset(new Ladder(room, morePages, least, tried == 2));
@@ -638,6 +641,7 @@ inline Plan planPart(Needs &n, const Holds &h, const uint64_t least, std::unique
         // (smaller parts whose smallest one had no room: no number of theirs to go by)
         if(l->beyond()) cuts = n.size();
         if(h.last) p.asIf = l->ends();
+        p.cuts = cuts;
         const size_t extra = n.dear() ? 0 : MoreRounds, atMost = cuts+extra;
         const std::vector<size_t> fresh = roundsWithin(n, *l, most, atMost);
         // Where the part fits whole once the buffers there that are too small are made anew, it takes no round more: the reads after it have them

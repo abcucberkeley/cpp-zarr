@@ -117,7 +117,7 @@ Others in `src/` and the tests are for measurements and tests only ("Test" sets 
 - GPU calls run beside CUDA graph captures (`torch.cuda.graph`) and leave them valid; on the captured stream (the default
   one there) they raise `GpuError`: `README.md`.
 - Calls keep their GPU buffers for the next (1.1 GiB after a 1 GiB read). Short of memory they wait their turn, use
-  smaller parts, then reads raise `GpuError`, writes use the CPU. `CPPZARR_GPU_LEND=1`: they borrow from PyTorch or CuPy; set it
+  smaller parts, then the CPU. `CPPZARR_GPU_LEND=1`: they borrow from PyTorch or CuPy; set it
   only where the program allocates no GPU memory while they run: its own requests can fail (`README.md`).
 
 ### Threads and memory
@@ -180,12 +180,12 @@ MEX files: `.github/scripts/build_mex.m` (MATLAB line under "Test") builds all s
 # other writers' arrays, CI's pins (Python 3.11+, network)
 python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"') && python tests/make_test_arrays.py
 export CPPZARR_REQUIRE_TEST_ARRAYS=1 # as CI: fail, not skip, without them
-ctest --test-dir build --output-on-failure # ~3.5 min on 4 cores; writes in build/
+ctest --test-dir build --output-on-failure # ~9 min on 4 cores; writes in build/
 PYTHONPATH=python python python/tests/test_python.py # ~2 min on 24 cores; ends "cppzarr Python round-trip tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `gpuask`, `gpuslots`, on Linux `nothrow`, `firstfork`, `gpuslots_*`, `gpuagain`, `gpurounds` (no GPU; every case
+- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `gpuask`, `gpuslots`, on Linux `nothrow`, `firstfork`, `gpuslots_*`, `gpuagain`, `gpurounds`, `gpulimit` (no GPU; every case
   with `CPPZARR_TEST_LONG=1`); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
   `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
 - No linter or formatter. Before a commit: C++ and Python tests pass, and MATLAB's for changes under `mexSrc/`.

@@ -102,7 +102,8 @@
 //      made buffers of its own, which went to the context's list and stayed there: the free memory fell by about a
 //      call's need each time), and the slots' bytes the same from the third call on
 //   M2 X marked: a zstd read warms a slot, the device is filled to 4 MiB free, a read of one 320^3 chunk (which cannot
-//      be cut) fails with the sized error, whose words say that X keeps its buffers (not other calls, not
+//      be cut) fails with the sized error (without CPPZARR_GPU_STRICT it runs twice: with CPPZARR_GPU_LIMIT=0 so, else right,
+//      decompressed on the CPU), whose words say that X keeps its buffers (not other calls, not
 //      gpu_release_buffers()) and that what PyTorch or CuPy cache cannot be given back until that work ends, with no
 //      free advised (no empty_cache(), free_all_blocks() or clearing gpuArrays), and the warm read is right again, the
 //      slots' bytes and the free memory as they were; the same for writes (before marked contexts kept them, the failed
@@ -688,6 +689,26 @@ void hookLaunch(const std::function<CUresult(CUfunction, void**)> &f){
     onLaunch = f;
     w->cuLaunchKernel = f ? &hookedLaunch : realLaunch;
 }
+// Whether reads short of GPU memory may go on without it, decompressed on the CPU (CPPZARR_GPU_LIMIT=0: they fail, as before that way was there)
+bool limitOn(){
+    const char* e = std::getenv("CPPZARR_GPU_LIMIT");
+    return !e || !*e || std::atoi(e);
+}
+// Where the parts of a read are placed from, told by the driver at each launch of the kernels that do it: a buffer in GPU memory, or pinned host
+// memory, which only a read (or the rest of one) decompressed on the CPU for want of GPU memory places from
+struct Places {
+    int gpu = 0, host = 0;
+    bool back = false;   // (a part from GPU memory after one from the host's)
+    void see(const Ctx &cx, const CUfunction g, void** args){
+        if(g != cx.scatter32 && g != cx.scatter64) return;
+        unsigned type = 0;
+        ckd(A->cuPointerGetAttribute(&type, 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */, *static_cast<const CUdeviceptr*>(args[12])), "cuPointerGetAttribute");
+        if(type == 1 /* CU_MEMORYTYPE_HOST */) host++;
+        else{ back = back || host; gpu++; }
+    }
+    bool cpuOnly() const { return host > 0 && !gpu; }
+    std::string text() const { return std::to_string(gpu)+" launches from GPU memory, "+std::to_string(host)+" from the host's"; }
+};
 // f on a thread of its own, limit seconds to return: false (the thread left behind) if it did not
 bool backWithin(const double limit, const std::function<void()> &f, double &secs){
     auto done = std::make_shared<std::atomic<bool>>(false);
@@ -704,7 +725,7 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
     if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
     else unsetenv("CPPZARR_GPU_STRICT");
     unsetenv("CPPZARR_GPU_TIMEOUT");
-    const std::string tag = name+(strict ? " strict" : "");
+    const std::string tag = name+(strict ? " strict" : "")+(limitOn() ? "" : " (limit off)");
     // (run alone, a case writes the arrays itself)
     if(!fs::exists(startPath(dir, "none")+"/.zarray") && !makeStartArrays(dir)){ std::printf("FAIL  %s: the arrays could not be written\n", tag.c_str()); return 1; }
     CUdevice dev = 0;
@@ -1295,16 +1316,26 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         const uint64_t s0 = slotBytes(context(A, SX));
         const uint64_t f0 = fillTo(4*mbB);
         std::string eb;
+        // (with the limit on it is decompressed on the CPU, and right; not with CPPZARR_GPU_STRICT)
+        const bool cpuR = limitOn() && !strict;
+        Places from;
+        if(cpuR){
+            clearX(outOne, bOne);
+            hookLaunch([&](CUfunction g, void** args){ from.see(context(A, SX), g, args); return (CUresult)0; });
+        }
         const uint8_t rb = startRead(startPath(dir, "one"), sOne, outOne, 0, 0, eb);
+        hookLaunch(nullptr);
         const uint64_t s1 = slotBytes(context(A, SX)), f1 = freeNow();
+        const bool cpuRight = cpuR && !rb && from.cpuOnly() && holdsX(outOne, vOne);
         clearX(out, bBig);
         r = startRead(startPath(dir, "zstd"), sBig, out, 0, 0, err);
         const bool againR = !r && holdsX(out, vBig);
         const uint64_t s2 = slotBytes(context(A, SX)), f2 = freeNow();
         const bool nvR = haveNvcomp();
-        const bool bigR = (nvR ? rb != 0 : true) && (!rb || (sized(rb, eb, "read") && marked(eb)));
+        const bool bigR = cpuR ? cpuRight : (nvR ? rb != 0 : true) && (!rb || (sized(rb, eb, "read") && marked(eb)));
         check(warmR && bigR && againR && s1 == s0 && s2 == s0 && f2+2*mbB >= f0,
-              tag+": X marked"+(nvR ? "" : " (no nvCOMP)")+", filled to "+mib(f0)+" free: a one-chunk read "+(rb ? "failed" : "worked")+(bigR ? "" : " (not the marked sized error)")+
+              tag+": X marked"+(nvR ? "" : " (no nvCOMP)")+", filled to "+mib(f0)+" free: a one-chunk read "+(rb ? "failed" : "worked")+
+              (cpuR ? std::string(bigR ? ", right, on the CPU" : " (NOT right on the CPU)")+" ("+from.text()+")" : std::string(bigR ? "" : " (not the marked sized error)"))+
               ", then the warm read "+(againR ? "right" : "FAILED: "+err.substr(0, 160))+"; slots' MiB "+mib(s0)+" / "+mib(s1)+" / "+mib(s2)+
               ", free "+mib(f0)+" / "+mib(f1)+" / "+mib(f2)+(rb ? "; "+eb.substr(0, 700) : std::string()));
         freeFill();
@@ -1541,7 +1572,10 @@ void startCases(const std::string &dir){
         for(const bool strict : {false, true}){
             if(!nv && strict) continue;
             if(strict && !std::strcmp(name, "K9")) continue;   // (its reads go to the CPU, which strict refuses)
-            const std::string cmd = "timeout 300 '"+std::string(self)+"' --start "+name+" "+(strict ? "1" : "0")+" '"+dir+"' 2>/dev/null";
+            // (M2 with reads kept off the CPU as well: the error)
+            for(const bool off : {false, true}){
+            if(off && (std::strcmp(name, "M2") || strict || !limitOn())) continue;
+            const std::string cmd = std::string(off ? "CPPZARR_GPU_LIMIT=0 " : "")+"timeout 300 '"+std::string(self)+"' --start "+name+" "+(strict ? "1" : "0")+" '"+dir+"' 2>/dev/null";
             FILE* p = popen(cmd.c_str(), "r");
             if(!p){ check(false, std::string("could not start case ")+name); continue; }
             char line[4096];
@@ -1554,6 +1588,7 @@ void startCases(const std::string &dir){
             const int rc = pclose(p);
             std::fflush(stdout);
             if(!seen || (rc && WEXITSTATUS(rc) != 1)) check(false, std::string("start case ")+name+(strict ? " strict" : "")+" ended with "+std::to_string(WEXITSTATUS(rc)));
+            }
         }
     }
     std::error_code ec;

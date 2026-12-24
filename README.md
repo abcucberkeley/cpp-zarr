@@ -285,7 +285,7 @@ the arrays are the same, often much more slowly. The first read or write of a pr
 says it once on stderr ("cpp-zarr: nvCOMP is not available (why), ..."), CPPZARR_GPU_PROFILE=1 shows it
 for each read, and CPPZARR_GPU_STRICT=1 makes such reads and writes fail instead, with the reason (so it does for
 chunks that go to the CPU because nvCOMP's start has no room on that GPU, or could not start there: see "nvCOMP's
-start" below).
+start" below; and for reads that would go there for want of GPU memory).
 CPPZARR_NVCOMP=0 keeps nvCOMP from being loaded. Such a read decodes the chunks into pinned host memory
 before it copies them to the GPU: it works in parts of about CPPZARR_GPU_PART_MAX_MB (64) MB of stored
 and decoded bytes (a part ends once it holds that much, so it holds up to one chunk more), and after the
@@ -368,8 +368,8 @@ A C or C++ program should end or join its threads that read or write GPU memory 
 any more once the program is exiting, and a call still in it can crash. The same holds for daemon threads in Python: join them
 before the program ends.
 A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
-than compute capability 7.0, a CUDA error, too little GPU memory (a write then mostly works through host memory),
-a timeout, the work of an earlier call
+than compute capability 7.0, a CUDA error, too little GPU memory (a read then mostly works on the CPU, a write
+through host memory), a timeout, the work of an earlier call
 that timed out still running on that GPU, CPPZARR_GPU_STRICT=1 without a usable nvCOMP (or its start on that GPU), a child made by fork() after the parent used CUDA,
 a stream that cannot be followed beside a CUDA graph capture (below), a region beyond the GPU path's own size
 limits) raises `cppzarr.GpuError`, a RuntimeError whose message
@@ -537,12 +537,15 @@ stream checked again for a capture begun meanwhile, so the wait never fails a ca
 waited for nor held: a free waits for the GPU work of its own CUDA context alone, measured on a V100 and a TITAN V.
 On one GPU, two calls short of memory go one after the other, and new calls wait at its gate through both turns;
 CPPZARR_GPU_PROFILE=1 says how long a call waited there).
-
-Then a write goes through host memory (below), and a read fails with a `cppzarr.GpuError`, "GPU: Not enough GPU
-memory for this read (57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
+Then a read goes on without GPU buffers: its chunks are decompressed on the CPU into pinned host memory, about 64 MB at a
+time, and the GPU places the values from there. So does at once a read that has the GPU to itself where even the smallest
+part has no room and rounds would have it for one chunk at a time only. (The first such read of a process pins that memory,
+about 0.5 ms a MiB, and it is kept for the next. Not with CPPZARR_GPU_STRICT=1, unless its chunks are uncompressed, nor in a
+call that borrows from PyTorch's or CuPy's allocator, which asks that first.) A write goes through host memory (below).
+Such a read, and a write that cannot, fails with a `cppzarr.GpuError`, "GPU: Not enough GPU memory for this read
+(57 MiB more needed, 17 MiB free, for its smallest part): ...", with no GPU work left running
 (`work_may_still_run` False) and none of its GPU buffers kept (while other GPU reads or writes are under way,
-they are freed later). With 64 MiB free a 256 MiB read of blosc zstd
-chunks still fails, as nvCOMP needs work memory for its smallest part too. The library cannot free what other code
+they are freed later). The library cannot free what other code
 holds. Memory that PyTorch's or CuPy's allocator caches counts as used until
 `torch.cuda.empty_cache()` or `cupy.get_default_memory_pool().free_all_blocks()` gives it back (in MATLAB, clearing
 gpuArrays that are no longer needed), which the error says (while the work of a call that timed out may still run it
@@ -803,7 +806,7 @@ Set them before the program starts, since most are read once. [AGENTS.md](AGENTS
 | `CPPZARR_KEEP_MB` | host memory kept between calls, in MB (1024, or an eighth of the memory the process may use; `0`: none) |
 | `CPPZARR_GPU_LEND` | `1`: GPU calls from Python borrow idle GPU memory of PyTorch or CuPy (see "Borrow GPU memory from PyTorch or CuPy") |
 | `CPPZARR_NVCOMP`, `CPPZARR_NVCOMP_LIBRARY` | `0`: do not use nvCOMP, so the CPU decompresses and compresses; the nvCOMP library file to load |
-| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail where they would use the CPU for want of nvCOMP or, a write, of GPU memory, or because nvCOMP failed |
+| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail where they would use the CPU for want of nvCOMP or of GPU memory, or because nvCOMP failed |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its own GPU work (30 plus 1 per 50 MB; `0`: no limit) |
 | `CPPZARR_GPU_READS` | threads that read files for a GPU read (128, and 7 for files already in memory) |
 | `CPPZARR_CUFILE_LIBRARY` | the libcufile file to load for GPUDirect Storage, used where its nvidia-fs driver is loaded (`CPPZARR_GDS=0`: never) |

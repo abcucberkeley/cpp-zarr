@@ -11927,8 +11927,10 @@ os._exit(0)
 def test_gpu_memory(tmp, libs):
     """GPU reads and writes with too little free GPU memory (a child process fills the GPU with PyTorch tensors, on a
     256 MiB array): a read with half of what it takes at ease, or less, works and gives the same values, in smaller
-    parts; with next to none it raises cppzarr.GpuError (work_may_still_run False) that says how much it needs and how
-    much is free, and what gives memory back, and keeps no GPU memory; a read frees the library's own kept buffers (a
+    parts, and so does one with next to none, decompressed on the CPU where the GPU has no room; with
+    CPPZARR_GPU_STRICT=1, which keeps it from the CPU, one of 16 MiB chunks with next to none raises cppzarr.GpuError (work_may_still_run False) that
+    says how much it needs and how much is free, and what gives memory back, and keeps no GPU memory. The other checks
+    of reads are made strict (with nvCOMP), so that the CPU does not hide what the GPU could not: a read frees the library's own kept buffers (a
     write's) rather than fail; two reads at once with room for little more than one both work, and four with room
     for little more than one read's smallest parts take turns and all work; memory that PyTorch
     caches is named in the error, and the read works once it is emptied; a write with 0.6 of what it takes works and
@@ -11997,6 +11999,8 @@ x = np.arange(SHAPE[0], dtype=np.uint32)[:, None, None] * 3 + np.arange(SHAPE[1]
 ref = (x % 3000).astype(np.uint16) + np.random.default_rng(1).integers(0, 16, SHAPE, dtype=np.uint8)
 src = os.path.join(tmp, 'gpu_mem_src.zarr')
 cppzarr.write_zarr(src, ref, **KW)
+big = os.path.join(tmp, 'gpu_mem_big.zarr')
+cppzarr.write_zarr(big, ref, **dict(KW, chunks=[128, 256, 256]))
 out = torch.empty(SHAPE, dtype=torch.int16, device='cuda').view(torch.uint16)
 data = torch.from_numpy(ref.view(np.int16)).cuda().view(torch.uint16)
 # (the context, the kernels, nvCOMP and PyTorch's own kernels loaded before memory is counted)
@@ -12008,7 +12012,7 @@ host(small)
 reset()
 f_start = free()
 
-def read_ok():
+def read_ok(src=src):
     out.view(torch.int16).fill_(-1)
     cppzarr.read_zarr(src, out=out)
     return bool(np.array_equal(host(out), ref))
@@ -12035,27 +12039,42 @@ res['at ease'] = [good and need_r > 16 * MiB and need_w > 16 * MiB, f'read {need
 
 # (without nvCOMP, whose own memory a part cannot do without, a call's smallest part can fit in next to nothing)
 nvcomp = cppzarr.gpu_nvcomp_version()[0] is not None
-# reads at levels of free memory: right values, or the sized error and no memory kept; works from half of its need
+# reads at levels of free memory: right values at every one, and strict (without nvCOMP a strict zstd read fails for want of
+# that) right values, or the sized error and no memory kept; works from half of its need
+strict = os.environ.get('CPPZARR_GPU_STRICT')
 bad = []
-for frac in (0.99, 0.75, 0.5, 0.3, 0.15, 0.05, 0):
+for on, frac in [(on, frac) for on in ((False, True) if nvcomp else (False,)) for frac in (0.99, 0.75, 0.5, 0.3, 0.15, 0.05, 0)]:
+    os.environ['CPPZARR_GPU_STRICT'] = '1' if on else '0'
     blocks = fill_to(int(need_r * frac) if frac else 4 * MiB)
     f = free()
     try:
         if not read_ok():
-            bad.append(f'{frac}: wrong values')
+            bad.append(f'{frac}, strict {on}: wrong values')
     except cppzarr.GpuError as e:
-        if frac >= 0.5 or not sized(e, 'read'):
-            bad.append(f'{frac}: {str(e)[:200]}')
+        if not on or frac >= 0.5 or not sized(e, 'read'):
+            bad.append(f'{frac}, strict {on}: {str(e)[:200]}')
         if f - free() > 2 * MiB:
-            bad.append(f'{frac}: {(f - free()) >> 20} MiB kept after the failure')
-    else:
-        if not frac and nvcomp:
-            bad.append('a read with 4 MiB free worked')
+            bad.append(f'{frac}, strict {on}: {(f - free()) >> 20} MiB kept after the failure')
+    if not frac:
+        # (chunks of 16 MiB, which 4 MiB cannot take one at a time: the read above, of 0.5 MiB ones, may find room for a few)
+        cppzarr.gpu_release_buffers()
+        f = free()
+        try:
+            if not read_ok(big):
+                bad.append(f'16 MiB chunks, strict {on}: wrong values')
+            if on:
+                bad.append(f'a read of 16 MiB chunks with {f >> 20} MiB free worked with CPPZARR_GPU_STRICT=1')
+        except cppzarr.GpuError as e:
+            if not on or not sized(e, 'read'):
+                bad.append(f'16 MiB chunks, strict {on}: {str(e)[:200]}')
+            if f - free() > 2 * MiB:
+                bad.append(f'16 MiB chunks, strict {on}: {(f - free()) >> 20} MiB kept after the failure')
     unfill(blocks)
     if not read_ok():
-        bad.append(f'{frac}: the next read is wrong')
+        bad.append(f'{frac}, strict {on}: the next read is wrong')
     reset()
 res['reads short of memory'] = [not bad, str(bad)]
+# (from here to the writes: still strict with nvCOMP)
 
 # a read with a write's buffers kept and next to nothing free: the library frees them
 f = free()
@@ -12130,13 +12149,22 @@ except cppzarr.GpuError as e:
 torch.cuda.empty_cache()
 good = read_ok() and good
 reset()
+# (and not strict it is right with the memory in the cache)
+os.environ['CPPZARR_GPU_STRICT'] = '0'
+big = torch.empty(int((free() - lo) // (2 * MiB) * 2 * MiB), dtype=torch.uint8, device='cuda')
+del big
+try:
+    good = read_ok() and good
+except cppzarr.GpuError as e:
+    good, why = False, 'not strict: ' + str(e)[:300]
+torch.cuda.empty_cache()
+reset()
 res['the caller\'s cache'] = [good, why]
 
 # writes: with 0.6 of what one takes at ease it works on the GPU (strict, so that host memory does not hide that it did not);
 # with next to nothing through host memory, and strict the sized error (nvCOMP has started: the shortage is of the write's
 # own buffers); nothing kept. (Without nvCOMP a strict zstd write fails for want of that)
 bad = []
-strict = os.environ.get('CPPZARR_GPU_STRICT')
 for frac, on, fails in ((0.6, nvcomp, False), (0, False, False)) + (((0, True, True),) if nvcomp else ()):
     os.environ['CPPZARR_GPU_STRICT'] = '1' if on else '0'
     blocks = fill_to(int(need_w * frac) if frac else 4 * MiB)
@@ -12617,7 +12645,7 @@ print(json.dumps(res))
 def test_gpu_lend_off(tmp, libs):
     """GPU calls with lending off, the default, on the GPU (a child process, CPPZARR_GPU_LEND unset): (enough) reads of 2,
     32 and 128 MiB, batches and writes, PyTorch and CuPy, one at a time and from 4 threads: right, and the wrapper asks no
-    allocator for anything; (error) a 128 MiB read and a 32 MiB write with 4 MiB free, where PyTorch or CuPy's pool holds
+    allocator for anything; (error) a 128 MiB read of 16 MiB chunks and a 32 MiB write with 4 MiB free, where PyTorch or CuPy's pool holds
     1.5 GiB idle: the library's sized error, ending with CPPZARR_GPU_LEND=1 in the fixed words, no allocator asked;
     (steps) 3 threads read as the main thread runs training steps of varying batch sizes on the
     same GPU: no step fails, nothing asked, the values right; (2 GiB cached and 220 MiB free) steps that take PyTorch's cached
@@ -12678,8 +12706,11 @@ p = os.path.join(tmp, 'r.zarr')
 cppzarr.write_zarr(p, x, chunks=[64, 64, 64], order='C', cname='zstd', clevel=1)
 E = cupy.empty; T = lambda s, dtype=None: torch.empty(s, dtype=torch.uint16, device='cuda')
 BOX = {2: (16, 256, 256), 32: (64, 512, 512), 128: SHAPE}
+# (chunks of 16 MiB each, which 4 MiB of GPU memory cannot take one at a time)
+big = os.path.join(tmp, 'big.zarr')
+cppzarr.write_zarr(big, x, chunks=[128, 256, 256], order='C', cname='zstd', clevel=1)
 def host(o): return o.get() if isinstance(o, cupy.ndarray) else o.cpu().numpy()
-def rd(o, z=0):
+def rd(o, z=0, p=p):
     s = tuple(o.shape); cppzarr.read_zarr(p, [z, 0, 0], [z + s[0], s[1], s[2]], out=o, num_threads=4)
 def right(o, z=0): s = tuple(o.shape); return np.array_equal(host(o), x[z:z + s[0], :s[1], :s[2]])
 res = {}
@@ -12721,14 +12752,14 @@ def error():
               "lets the library borrow it. Set it only if the program allocates no GPU memory while reads or writes run and leaves some "
               "free: see README.md")
     bad, seen = [], []
-    # (strict: a write would go through host memory instead)
+    # (strict: the read would be decompressed on the CPU, and the write go through host memory, instead)
     was = os.environ.get('CPPZARR_GPU_STRICT')
     if nv: os.environ['CPPZARR_GPU_STRICT'] = '1'
     for lib, mk in (('PyTorch', T), ("CuPy's pool", E)):
-        o = mk(BOX[128], dtype=np.uint16); rd(o); g = mk(BOX[32], dtype=np.uint16); g[...] = 3
+        o = mk(BOX[128], dtype=np.uint16); rd(o, p=big); g = mk(BOX[32], dtype=np.uint16); g[...] = 3
         def wr_(): cppzarr.write_zarr(os.path.join(tmp, 'x.zarr'), g, chunks=[64, 64, 64], cname='zstd', num_threads=4)
         wr_()
-        for op, call in (('read', lambda: rd(o)), ('write', wr_)):
+        for op, call in (('read', lambda: rd(o, p=big)), ('write', wr_)):
             drop()
             if lib == 'PyTorch': cached(1536)
             else: t = cupy.empty(1536 * MiB, dtype=np.uint8); del t
@@ -13114,7 +13145,7 @@ os._exit(0)
 def test_gpu_lending_pressure(tmp, libs):
     """GPU reads lent GPU memory when the GPU is short of it (child processes; CuPy fills the device with raw allocations):
     8 threads, 6 reads of 32 MiB each into PyTorch tensors at once with 200 MiB free, lent and with CPPZARR_GPU_LEND=0:
-    the lent reads do as well as the kept ones (all right); small reads (under 64 MiB, kept on the library's buffers)
+    the lent reads do as well as the kept ones (all right); small reads (one chunk of 8 MiB, kept on the library's buffers)
     with PyTorch's cache holding all but 2 MiB of the device: all 4 right (each run once more, lent memory from that
     cache); a first 64 MiB read with the device full and PyTorch's cache holding less than it needs, in 16 MiB pieces:
     it works (run once more, the allocator having refused what it needed); with
@@ -13151,6 +13182,10 @@ x = ((np.arange(np.prod(SHAPE), dtype=np.uint64) // 7) % 3000).astype(np.uint16)
 x += np.random.default_rng(7).integers(0, 8, SHAPE, dtype=np.uint16)
 p = os.path.join(tmp, f'press_{mode}.zarr')
 cppzarr.write_zarr(p, x, chunks=[64, 64, 64], cname='zstd', clevel=1)
+# (chunks of 8 MiB, which 2 MiB of GPU memory cannot take one at a time)
+big = os.path.join(tmp, f'press_big_{mode}.zarr')
+if mode == 'small':
+    cppzarr.write_zarr(big, x[:128, :256, :128], chunks=[128, 256, 128], cname='zstd', clevel=1)
 def tout(shape):
     return torch.empty(shape[::-1], dtype=torch.uint16, device='cuda').permute(*range(len(shape) - 1, -1, -1))
 class Cai:
@@ -13262,22 +13297,25 @@ elif mode == 'writes':
                 pass
     res = {'ok': right, 'total': NT * N, 'room': room, 'free': level >> 20, 'need': need >> 10, 'secs': round(secs, 1), 'errors': errs[:2]}
 elif mode == 'small':
-    # small reads (2 MiB out), their kind seen, with PyTorch's cache holding the room
-    o = tout((128, 128, 64))
-    cppzarr.read_zarr(p, [0, 0, 0], [128, 128, 64], out=o)
-    cppzarr.read_zarr(p, [0, 0, 0], [128, 128, 64], out=o)
+    # small reads (8 MiB out, one chunk), their kind seen, with PyTorch's cache holding the room
+    o = tout((128, 256, 128))
+    cppzarr.read_zarr(big, out=o)
+    cppzarr.read_zarr(big, out=o)
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
     cppzarr.gpu_release_buffers()
+    # (its kernel loaded while there is room)
+    o.zero_()
     held = [torch.empty(32 * MiB, dtype=torch.uint8, device='cuda') for _ in range(64)]
     blocks = raw_fill(2 * MiB)
     del held
     good = 0
     for i in range(4):
+        o.zero_()
         try:
-            cppzarr.read_zarr(p, [0, 0, 0], [128, 128, 64], out=o)
+            cppzarr.read_zarr(big, out=o)
             torch.cuda.synchronize()
-            good += np.array_equal(o.cpu().numpy(), x[:128, :128, :64])
+            good += np.array_equal(o.cpu().numpy(), x[:128, :256, :128])
         except cppzarr.GpuError as e:
             res['error'], res['end'] = str(e)[:200], str(e)[-450:]
     raw_free(blocks)
@@ -13352,10 +13390,12 @@ print(json.dumps(res))
         bars[name] = (child2('press', groups, free), child2('press', groups, free, CPPZARR_GPU_LEND='0'))
     wl = child2('writes', 'torch', '0')
     wk = child2('writes', 'torch', str(wl.get('room', 0)), CPPZARR_GPU_LEND='0') if 'room' in wl else {'failed': 'no room measured'}
-    small, refused = child('small'), child('refused')
+    # (with nvCOMP the small reads are strict: else the CPU would decompress what the GPU has no room for)
     nvcomp = cppzarr.gpu_nvcomp_version()[0] is not None
+    by = {'CPPZARR_GPU_STRICT': '1' if nvcomp else '0'}
+    small, refused = child('small', **by), child('refused')
     # (the same small reads with lending off, the default: they fail, and their error names the variable)
-    off = child('small', CPPZARR_GPU_LEND='')
+    off = child('small', CPPZARR_GPU_LEND='', **by)
     expandable = child('expandable', PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')
     rows = {'8 threads at 200 MiB free': ('total' in lent and 'total' in kept and lent['ok'] >= kept['ok'] and lent['ok'] == lent['total'],
                                          f'lent {lent.get("ok")} of {lent.get("total")} right, with CPPZARR_GPU_LEND=0 '

@@ -832,7 +832,7 @@ if(CPPZARR_BUILD_TESTS)
         target_compile_definitions(standinRule PRIVATE KERNELS="${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/kernels.cu")
         # (the build id of an nvCOMP whose work memory src/gpu/zstdwork.h knows)
         target_link_options(standinRule PRIVATE -Wl,--build-id=0x40581269dad28d470000000000000000000000ff)
-        target_link_libraries(standinRule PRIVATE zstdstaticCPPZARR)
+        target_link_libraries(standinRule PRIVATE zstdstaticCPPZARR zlibngstaticCPPZARR)
         # (every program linked to it finds it by its run path before LD_LIBRARY_PATH, which may name a folder with the driver's own library)
         target_link_options(standinRule INTERFACE -Wl,--disable-new-dtags)
         find_package(Threads REQUIRED)
@@ -840,10 +840,13 @@ if(CPPZARR_BUILD_TESTS)
         set_target_properties(gpuRoundsTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
         target_include_directories(gpuRoundsTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
         target_link_libraries(gpuRoundsTest PRIVATE zstdstaticCPPZARR standinRule cppZarr_shared OpenMP::OpenMP_CXX Threads::Threads ${CMAKE_DL_LIBS})
-        set(ROUNDS_ENV ${CMAKE_COMMAND} -E env --unset=CPPZARR_NVCOMP --unset=CPPZARR_GPU_STRICT --unset=CPPZARR_GPU_LEND --unset=CPPZARR_GPU_TIMEOUT --unset=CPPZARR_GPU_ROUNDS
+        set(ROUNDS_ENV ${CMAKE_COMMAND} -E env --unset=CPPZARR_NVCOMP --unset=CPPZARR_GPU_STRICT --unset=CPPZARR_GPU_LEND --unset=CPPZARR_GPU_TIMEOUT --unset=CPPZARR_GPU_ROUNDS --unset=CPPZARR_GPU_LIMIT
             --unset=CPPZARR_GPU_PART_MB --unset=CPPZARR_GPU_PART_MAX_MB CPPZARR_NVCOMP_LIBRARY=$<TARGET_FILE:standinRule>)
         add_test(NAME gpurounds COMMAND ${ROUNDS_ENV} $<TARGET_FILE:gpuRoundsTest> ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(gpurounds PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+        # and those that the GPU has no room for, which go to the CPU
+        add_test(NAME gpulimit COMMAND ${ROUNDS_ENV} $<TARGET_FILE:gpuRoundsTest> --limit ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(gpulimit PROPERTIES RUN_SERIAL ON TIMEOUT 600)
         # (nvCOMP's work memory by its version and build)
         add_test(NAME gpuslots_builds COMMAND gpuSlotTest --builds $<TARGET_FILE:standinCuda> $<TARGET_FILE:standinOther> $<TARGET_FILE:standinNoBuild>
                  ${CMAKE_CURRENT_BINARY_DIR})

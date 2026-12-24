@@ -1372,7 +1372,8 @@ int main(int argc, char** argv){
     // read in parts of 16 MB, which a read short of memory cuts down to 1 MB): with 0.6 and 0.3 of what a read takes at
     // ease, and with 1.5 times the least free memory a read was found to work with (by halving: a fixed share of what
     // it takes at ease left too little margin over its smallest part's need, which differs between GPUs and nvCOMP
-    // versions), it works, one part at a time and in smaller parts, and gives the data; with next to none it fails
+    // versions), it works, one part at a time and in smaller parts, and gives the data; with next to none it works
+    // where a chunk has room (64 KiB); where none has (4 MiB) it is decompressed on the CPU, or, with that switched off, fails
     // as a GPU error that says what it needs and what is free, with no GPU work left running, and keeps no GPU buffer;
     // the next read is right; a read with a write's buffers kept and next to nothing free frees them and works; a
     // write with 0.6 of what it takes at ease works and reads back, and with next to none fails as the read does.
@@ -1380,7 +1381,8 @@ int main(int argc, char** argv){
     {
         before = total;
         failedBefore = failures;
-        const std::string path = dir+"/gpu_memory.zarr", wpath = dir+"/gpu_memory_w.zarr";
+        // (path2: the same in chunks of 4 MiB, one of which has no room in the 2 MiB and less left free; path's of 64 KiB have)
+        const std::string path = dir+"/gpu_memory.zarr", path2 = dir+"/gpu_memory_big.zarr", wpath = dir+"/gpu_memory_w.zarr";
         const std::vector<uint64_t> shape = {512, 256, 256}, zero = {0, 0, 0};
         const uint64_t elems = 512*256*256, bytes = elems*2;
         std::vector<uint16_t> data(elems), back(elems);
@@ -1392,6 +1394,11 @@ int main(int argc, char** argv){
             Zw.write_zarray();
             Zw.set_chunkInfo(zero, shape);
             if(parallelWriteZarr(Zw, data.data(), zero, shape, shape, 16, false, false, false)) throw std::string("write: ")+Zw.get_errString();
+            fs::remove_all(path2, ec);
+            zarr Zb(path2, {128, 128, 128}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "C", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+            Zb.write_zarray();
+            Zb.set_chunkInfo(zero, shape);
+            if(parallelWriteZarr(Zb, data.data(), zero, shape, shape, 16, false, false, false)) throw std::string("write: ")+Zb.get_errString();
         }
         catch(const std::string &e){ printf("FAIL  %s: %s\n", path.c_str(), e.c_str()); failures++; }
         const char* oldPart = std::getenv("CPPZARR_GPU_PART_MB");
@@ -1411,23 +1418,52 @@ int main(int argc, char** argv){
             ck(A->cuMemGetInfo(&f, &t), "cuMemGetInfo");
             return (uint64_t)f;
         };
+        // (one block more: false when the card has no more to give, code 2; any other error ends the test)
+        auto takes = [&](std::vector<CUdeviceptr> &blocks, const uint64_t step){
+            CUdeviceptr p = 0;
+            const CUresult e = A->cuMemAlloc(&p, step);
+            if(e && e != 2) ck(e, "cuMemAlloc");
+            if(!e) blocks.push_back(p);
+            return !e;
+        };
         // (allocations that leave about target bytes of the device free: blocks from 1 GiB down to 1 MiB)
         auto fillTo = [&](const uint64_t target){
             std::vector<CUdeviceptr> blocks;
             for(uint64_t step = uint64_t(1) << 30; step >= (uint64_t(1) << 20); ){
-                CUdeviceptr p = 0;
-                if(freeNow() < target+step || A->cuMemAlloc(&p, step)){ step /= 2; continue; }
-                blocks.push_back(p);
+                if(freeNow() < target+step || !takes(blocks, step)) step /= 2;
             }
             return blocks;
+        };
+        // (and then to less than most, by pages of 2 MiB and at last by small blocks: how much stays free after a fill is not the same on every card. A row that
+        // finds more is not judged, and counted and named at the end)
+        auto below = [&](std::vector<CUdeviceptr> &blocks, const uint64_t most){
+            for(const uint64_t step : {uint64_t(2) << 20, uint64_t(64) << 10}){
+                while(freeNow() >= most && takes(blocks, step)){}
+            }
+            return freeNow();
+        };
+        // (exactly this many pages of 2 MiB: taken first, then all else until the driver gives nothing more, then given back. The free memory that the driver tells is
+        // no measure for so little: some of it may be memory that it does not give)
+        auto onlyPages = [&](const int pages){
+            std::vector<CUdeviceptr> own, blocks;
+            while((int)own.size() < pages && takes(own, uint64_t(2) << 20)){}
+            for(uint64_t step = uint64_t(1) << 30; step >= (uint64_t(64) << 10); ) if(!takes(blocks, step)) step /= 2;
+            for(CUdeviceptr p : own) ck(A->cuMemFree(p), "cuMemFree");
+            return blocks;
+        };
+        std::vector<std::string> notJudged;
+        auto leaveOut = [&](const std::string &row, const uint64_t stays){
+            total--;
+            notJudged.push_back(row+": "+std::to_string(stays >> 20)+" MiB stay free on this card");
+            printf("note  not judged: %s\n", notJudged.back().c_str());
         };
         auto unfill = [&](std::vector<CUdeviceptr> &blocks){
             for(CUdeviceptr p : blocks) A->cuMemFree(p);
             blocks.clear();
         };
-        auto read = [&](std::string &err){
+        auto read = [&](std::string &err, const bool big = false){
             ck(A->cuMemsetD8Async(d, 0xab, bytes, nullptr), "cuMemsetD8Async");
-            zarr Z(path);
+            zarr Z(big ? path2 : path);
             Z.set_chunkInfo(zero, shape);
             std::vector<GpuRegion> regions{{&Z, zero, shape, (void*)(uintptr_t)d}};
             return gpuReadZarr(regions, false, nullptr, 4, err);
@@ -1490,62 +1526,133 @@ int main(int argc, char** argv){
         // (whether the calls used nvCOMP: its own memory is what a part cannot do without)
         std::string nvVersion, nvNote;
         const bool withNvcomp = gpuZarrNvcompVersion(nvVersion, nvNote, false);
-        // (the least free memory a read works with: lo too little, hi enough, halved down to 2 MiB apart)
-        uint64_t lo = 0, hi = (uint64_t)((double)needRead*0.3);
-        while(hi-lo > (uint64_t(2) << 20)){
-            const uint64_t mid = lo+(hi-lo)/2;
-            std::vector<CUdeviceptr> blocks = fillTo(mid);
-            const bool worked = !read(err);
-            const bool fits = worked && right();
-            unfill(blocks);
+        // (reads short of GPU memory go on without it, decompressed on the CPU: all of it with them kept off that way too, CPPZARR_GPU_LIMIT=0)
+        // (read as the library reads it: empty is on. What it was is set again after the loop)
+        const char* const limitSet = std::getenv("CPPZARR_GPU_LIMIT");
+        const bool hadLimit = limitSet != nullptr;
+        const std::string limitWas = hadLimit ? limitSet : "";
+        const bool limitOn = limitWas.empty() || std::atoi(limitWas.c_str());
+        // (the streams that the reader gives nvCOMP: those of a whole read at ease, of the small chunks and of the big)
+        bloscblocks::Counter counter(A);
+        size_t atEase[2] = {0, 0};
+        for(const bool big : {false, true}){
+            const size_t n0 = counter.n();
+            total++;
+            r = read(err, big);
+            atEase[big] = counter.n()-n0;
+            if(r || !right() || (withNvcomp && !atEase[big])){ printf("FAIL  the memory checks' read at ease, %zu streams by nvCOMP: %s\n", atEase[big], r ? err.c_str() : "different data, or none"); failures++; }
             gpuReleaseBuffers();
-            // (a read that worked but gave other data is a failure, not too little memory)
-            if(worked && !fits){
+        }
+        for(const bool off : {true, false}){
+            if(!off && !limitOn) break;
+            setEnv("CPPZARR_GPU_LIMIT", off ? "0" : hadLimit ? "1" : "");
+            const char* const where = off ? " (limit off)" : "";
+            // (the least free memory a read works with: lo too little, hi enough, halved down to 2 MiB apart)
+            uint64_t lo = 0, hi = (uint64_t)((double)needRead*0.3);
+            while(hi-lo > (uint64_t(2) << 20)){
+                const uint64_t mid = lo+(hi-lo)/2;
+                std::vector<CUdeviceptr> blocks = fillTo(mid);
+                const bool worked = !read(err);
+                const bool fits = worked && right();
+                unfill(blocks);
+                gpuReleaseBuffers();
+                // (a read that worked but gave other data is a failure, not too little memory)
+                if(worked && !fits){
+                    total++;
+                    printf("FAIL  a read with %llu MiB free (it takes %llu MiB at ease) gave different data\n", (unsigned long long)(mid >> 20), (unsigned long long)(needRead >> 20));
+                    failures++;
+                }
+                (fits ? hi : lo) = mid;
+            }
+            for(const double frac : {0.6, 0.3, 0.0}){
                 total++;
-                printf("FAIL  a read with %llu MiB free (it takes %llu MiB at ease) gave different data\n", (unsigned long long)(mid >> 20), (unsigned long long)(needRead >> 20));
-                failures++;
+                // (0: 1.5 times the least it was found to work with)
+                const uint64_t level = frac > 0 ? (uint64_t)((double)needRead*frac) : hi+hi/2;
+                std::vector<CUdeviceptr> blocks = fillTo(level);
+                const uint64_t fb = freeNow();
+                const size_t n0 = counter.n();
+                r = read(err);
+                // (0.6 and 0.3 of it are room for the read on the GPU: every stream by nvCOMP, whether the CPU's way is on or off)
+                const size_t given = counter.n()-n0;
+                const bool same = !r && right(), ok = same && (given == atEase[0] || (frac <= 0 && !off));
+                unfill(blocks);
+                const double share = (double)level/(double)needRead;
+                if(!ok){ printf("FAIL  a read with %.2f of the %llu MiB it takes at ease free (%llu MiB; it worked with %llu)%s, %zu of %zu streams by nvCOMP: %s\n", share, (unsigned long long)(needRead >> 20), (unsigned long long)(fb >> 20), (unsigned long long)(hi >> 20), where, given, atEase[0], r ? err.c_str() : same ? "right, but not by nvCOMP alone" : "different data"); failures++; }
+                else printf("ok    a read with %.2f of the %llu MiB it takes at ease free (%llu MiB; it worked with %llu)%s gives the data, %zu of %zu streams by nvCOMP\n", share, (unsigned long long)(needRead >> 20), (unsigned long long)(fb >> 20), (unsigned long long)(hi >> 20), where, given, atEase[0]);
+                gpuReleaseBuffers();
             }
-            (fits ? hi : lo) = mid;
-        }
-        for(const double frac : {0.6, 0.3, 0.0}){
-            total++;
-            // (0: 1.5 times the least it was found to work with)
-            const uint64_t level = frac > 0 ? (uint64_t)((double)needRead*frac) : hi+hi/2;
-            std::vector<CUdeviceptr> blocks = fillTo(level);
-            const uint64_t fb = freeNow();
-            r = read(err);
-            const bool ok = !r && right();
-            unfill(blocks);
-            const double share = (double)level/(double)needRead;
-            if(!ok){ printf("FAIL  a read with %.2f of the %llu MiB it takes at ease free (%llu MiB; it worked with %llu): %s\n", share, (unsigned long long)(needRead >> 20), (unsigned long long)(fb >> 20), (unsigned long long)(hi >> 20), r ? err.c_str() : "different data"); failures++; }
-            else printf("ok    a read with %.2f of the %llu MiB it takes at ease free (%llu MiB; it worked with %llu) gives the data\n", share, (unsigned long long)(needRead >> 20), (unsigned long long)(fb >> 20), (unsigned long long)(hi >> 20));
-            gpuReleaseBuffers();
-        }
-        {
-            total++;
-            // (with no buffers kept, so that the read must make its own)
-            std::vector<CUdeviceptr> blocks = fillTo(0);
-            ck(A->cuMemFree(blocks.back()), "cuMemFree");
-            blocks.pop_back();
-            const uint64_t fb = freeNow();
-            r = read(err);
-            const size_t h = held();
-            const uint64_t fa = freeNow();
-            unfill(blocks);
-            if(!r && !withNvcomp && right()) printf("ok    a read with %llu MiB free gives the data (without nvCOMP)\n", (unsigned long long)(fb >> 20));
-            else if(!r || !sized(err, "read") || !isGpuText(err) || h || fa+(1 << 20) < fb){
-                printf("FAIL  a read with %llu MiB free: %s; %zu bytes of GPU buffers held, %llu MiB free after\n", (unsigned long long)(fb >> 20),
-                       r ? err.c_str() : "it worked", h, (unsigned long long)(fa >> 20));
-                failures++;
+            for(const bool big : {false, true}){
+                total++;
+                const char* const what = big ? "a read of 4 MiB chunks" : "a read of 64 KiB chunks";
+                // (what a read without nvCOMP may keep there: what it kept before reads went on without the GPU's memory)
+                const size_t mayKeep = 1607520;
+                // (with no buffers kept, so that the read must make its own)
+                std::vector<CUdeviceptr> blocks = fillTo(0);
+                ck(A->cuMemFree(blocks.back()), "cuMemFree");
+                blocks.pop_back();
+                const uint64_t fb = below(blocks, (uint64_t)4 << 20);
+                const size_t n0 = counter.n();
+                r = read(err, big);
+                const size_t h = held(), given = counter.n()-n0;
+                const uint64_t fa = freeNow();
+                const bool kept = h || fa+(1 << 20) < fb;
+                // (what it kept is given back whole, with the rest of the memory still taken)
+                bool gaveBack = true;
+                if(kept){
+                    gpuReleaseBuffers();
+                    gaveBack = !held() && freeNow()+(1 << 20) >= fb;
+                }
+                unfill(blocks);
+                const bool fits = fb >= ((uint64_t)4 << 20);
+                const bool strict = envOn("CPPZARR_GPU_STRICT");
+                // (whatever is free: no other data, and no error where the read may go to the CPU)
+                if(fits && (r ? !off && !strict : !right())){ printf("FAIL  %s with %llu MiB free%s: %s\n", what, (unsigned long long)(fb >> 20), where, r ? err.c_str() : "other data"); failures++; }
+                else if((big || withNvcomp) && fits) leaveOut(std::string(what)+" with next to nothing free"+where, fb);
+                else if((!off && !strict) || (!withNvcomp && (!big || !r))){
+                    // (no chunk has room, with the 2 MiB beside the decoded blocks that zstd's have: on the CPU, no stream given to nvCOMP. Without
+                    // nvCOMP parts as small as fit take the GPU's own way, and such a read keeps its buffers as any other does: no more of them
+                    // than before, and gpuReleaseBuffers gives them back)
+                    const bool ok = !r && right() && (!kept || (!withNvcomp && h && h <= mayKeep && gaveBack)) && !given;
+                    printf("%s  %s with %llu MiB free%s: %s, %zu of %zu streams by nvCOMP; %zu bytes of GPU buffers held%s, %llu MiB free after\n", ok ? "ok  " : "FAIL", what, (unsigned long long)(fb >> 20), where,
+                           r ? err.c_str() : right() ? "the data" : "other data", given, atEase[big], h, !kept ? "" : gaveBack ? " and given back" : " and NOT given back", (unsigned long long)(fa >> 20));
+                    failures += !ok;
+                }
+                else{
+                    // (the error says what is missing: for small chunks little more than those 2 MiB)
+                    const size_t at = err.find('(');
+                    const long more = at == std::string::npos ? 0 : std::atol(err.c_str()+at+1);
+                    const bool ok = r && sized(err, "read") && isGpuText(err) && !kept && (big ? more > 4 : more > 2 && more <= 4);
+                    printf("%s  %s with %llu MiB free%s: %s; %zu bytes of GPU buffers held, %llu MiB free after\n", ok ? "ok  " : "FAIL", what, (unsigned long long)(fb >> 20), where,
+                           r ? ok ? err.substr(0, 110).c_str() : err.c_str() : "it worked", h, (unsigned long long)(fa >> 20));
+                    failures += !ok;
+                }
+                total++;
+                r = read(err, big);
+                if(r || !right()){ printf("FAIL  the read after it: %s\n", r ? err.c_str() : "different data"); failures++; }
+                gpuReleaseBuffers();
+                if(big || !withNvcomp) continue;
+                // (the other side: two pages for the decoded blocks, one for the small buffers. All on the GPU, where nothing may go to the CPU)
+                total++;
+                const char* const sw = getenv("CPPZARR_GPU_STRICT");
+                const std::string strictWas = sw ? sw : "";
+                setEnv("CPPZARR_GPU_STRICT", "1");
+                blocks = onlyPages(3);
+                const uint64_t there = freeNow();
+                const size_t n1 = counter.n();
+                r = read(err);
+                const size_t took = counter.n()-n1;
+                const bool ok = !r && right() && took == atEase[0];
+                unfill(blocks);
+                setEnv("CPPZARR_GPU_STRICT", strictWas.c_str());
+                printf("%s  %s with 3 pages of 2 MiB free%s, strict: %s, %zu of %zu streams by nvCOMP (%.1f MiB free, says the driver)\n", ok ? "ok  " : "FAIL", what, where,
+                       r ? err.c_str() : right() ? "the data" : "other data", took, atEase[0], (double)there/(1 << 20));
+                failures += !ok;
+                gpuReleaseBuffers();
             }
-            else printf("ok    a read with %llu MiB free fails with its sizes and keeps no GPU buffer: %s\n", (unsigned long long)(fb >> 20), err.substr(0, 110).c_str());
-            total++;
-            r = read(err);
-            if(r || !right()){ printf("FAIL  the read after it: %s\n", r ? err.c_str() : "different data"); failures++; }
-            gpuReleaseBuffers();
         }
+        setEnv("CPPZARR_GPU_LIMIT", limitWas.c_str());
         {
-            // (a write's buffers kept, and next to nothing else free: the read frees them)
+            // (a write's buffers kept, and next to nothing else free: the read frees them, and so has room on the GPU: every stream by nvCOMP)
             total++;
             w = write(err);
             const size_t kept = held();
@@ -1553,12 +1660,14 @@ int main(int argc, char** argv){
             ck(A->cuMemFree(blocks.back()), "cuMemFree");
             blocks.pop_back();
             const uint64_t fb = freeNow();
+            const size_t n0 = counter.n();
             r = read(err);
-            const bool ok = !w && !r && right();
+            const size_t given = counter.n()-n0;
+            const bool ok = !w && !r && right() && given == atEase[0];
             unfill(blocks);
             if(kept < needRead) printf("(the write kept %zu MiB, less than the read takes: its check is left out)\n", kept >> 20);
-            else if(!ok){ printf("FAIL  a read with %llu MiB free and %zu MiB of a write's buffers kept: %s\n", (unsigned long long)(fb >> 20), kept >> 20, r ? err.c_str() : "different data"); failures++; }
-            else printf("ok    a read with %llu MiB free and %zu MiB of a write's buffers kept frees them and gives the data\n", (unsigned long long)(fb >> 20), kept >> 20);
+            else if(!ok){ printf("FAIL  a read with %llu MiB free and %zu MiB of a write's buffers kept, %zu of %zu streams by nvCOMP: %s\n", (unsigned long long)(fb >> 20), kept >> 20, given, atEase[0], r ? err.c_str() : right() ? "the data" : "different data"); failures++; }
+            else printf("ok    a read with %llu MiB free and %zu MiB of a write's buffers kept frees them and gives the data, %zu of %zu streams by nvCOMP\n", (unsigned long long)(fb >> 20), kept >> 20, given, atEase[0]);
             gpuReleaseBuffers();
         }
         {
@@ -1606,8 +1715,11 @@ int main(int argc, char** argv){
         A->cuMemFree(d);
         A->cuMemFree(src);
         fs::remove_all(path, ec);
+        fs::remove_all(path2, ec);
         fs::remove_all(wpath, ec);
         printf("%d of %d checks with too little GPU memory passed\n", (total-before)-(failures-failedBefore), total-before);
+        if(!notJudged.empty()) printf("%zu not judged, since the card could not be filled so far:\n", notJudged.size());
+        for(const std::string &row : notJudged) printf("  %s\n", row.c_str());
     }
     // damaged chunks: the GPU read fails where the CPU read does (a compressed stream that
     // cannot be decoded), and reads what the CPU does where neither can tell (a chunk blosc

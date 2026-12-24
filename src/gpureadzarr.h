@@ -79,7 +79,11 @@
 // writes that start meanwhile on its GPU (its CUDA context) wait at their start until it has made the buffers of a part
 // after its turn: a read up to CPPZARR_GPU_TIMEOUT if set, else 30 s, a write up to its own time limit, 30 s and 1 s per
 // 50 MB of its data by default, and those also where CPPZARR_GPU_TIMEOUT is 0: the gate always has a limit; then they go
-// on, after the caller's stream is checked again for a capture begun meanwhile); then it fails with "GPU: Not enough GPU
+// on, after the caller's stream is checked again for a capture begun meanwhile); then it goes on without GPU buffers: its
+// chunks are decompressed on the CPU into its slot's pinned host memory, at most CPPZARR_GPU_PART_MAX_MB of stored and decoded
+// bytes a part (or a chunk), and the kernels place the values straight from there. So does a read alone in its context that
+// smaller parts cannot serve and that rounds could give to nvCOMP one chunk at a time only. With CPPZARR_GPU_STRICT=1 (unless
+// its chunks are uncompressed), or a GpuZarrScratch (its caller can lend it memory), it fails with "GPU: Not enough GPU
 // memory for this read (N MiB more needed, M MiB free, for its smallest part): ..." and what gives memory back, its GPU
 // work finished and none of its GPU buffers kept (freed later while other calls are under way). (The frees a read short
 // of memory makes wait for its CUDA context's other GPU work, as the frees at a call's end do: see gpuReadZarr.)
@@ -293,7 +297,7 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    memory (a read's chunks decoded on the host, a write compressed through host memory), within the short second
 //    too (the sibling library cpp-tiff's field and meaning). A caller that said nothingCached can then look at its
 //    allocators again: one whose cache has filled since should be asked for the give-back by its next call.
-// 12. tight (out, keep or not): the call ran its parts one at a time, smaller where needed, for want of GPU memory (what
+// 12. tight (out, keep or not): the call ran its parts one at a time, smaller where needed, or without GPU buffers, for want of GPU memory (what
 //    the profile line calls "short of GPU memory"), also when it then failed; false when it had the room (the sibling
 //    library cpp-tiff's field and meaning). A caller that lent it nothing can lend the next such call what it needs.
 // 13. reserved: room for later fields, so that a caller built against this header and one built against a later one pass
