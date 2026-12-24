@@ -703,8 +703,84 @@ int wholeCalls(const std::string &driver, const std::string &dir){
 #endif
 }  // namespace
 
+#ifdef __linux__
+// W10 (gpuSlotTest --builds): nvCOMP's work memory for a read of high-level zstd: what its frames need where nvCOMP's version and
+// build are both known; the careful size, 1.5 times the newest version's, for another build of a known version, one without
+// a build id, and another version. Each in a process of its own, as nvCOMP is loaded once in one
+int builds(const char* known, const char* other, const char* none, const std::string &dir){
+    const std::vector<uint64_t> shape{256, 128, 128}, zero{0, 0, 0};
+    {
+        // (random colors of three bytes each, 1,024 of them: zstd makes many short sequences of them)
+        std::vector<uint8_t> v(shape[0]*shape[1]*shape[2]), colors(3*1024);
+        uint32_t x = 7;
+        auto next = [&](){ x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
+        for(auto &c : colors) c = (uint8_t)(next() >> 24);
+        for(size_t i = 0; i+3 <= v.size(); i += 3) std::memcpy(&v[i], &colors[3*(next()%1024)], 3);
+        zarr z;
+        z.set_fileName(dir+"/slots_builds.zarr");
+        z.set_dtype("|u1");
+        z.set_shape(shape);
+        z.set_chunks({128, 128, 128});
+        z.set_cname("zstd");
+        z.set_clevel(9);
+        z.write_zarray();
+        z.set_chunkInfo(zero, shape);
+        if(parallelWriteZarr(z, v.data(), zero, shape, shape, 8, true, false)){ std::printf("FAIL  %s\n", z.get_errString().c_str()); return 1; }
+    }
+    int failed = 0;
+    struct Case { const char* what; const char* lib; const char* version; bool exact; };
+    for(const Case &k : {Case{"a known build", known, "6100", true}, Case{"another build of a known version", other, "6100", false},
+                         Case{"a build without an id", none, "6100", false}, Case{"another version", known, "6200", false}}){
+        std::fflush(stdout);
+        const pid_t child = fork();
+        if(!child){
+            setenv("CPPZARR_NVCOMP_LIBRARY", k.lib, 1);
+            setenv("STANDIN_NVCOMP_VERSION", k.version, 1);
+            void* lib = dlopen(k.lib, RTLD_NOW | RTLD_LOCAL);
+            void (*last)(uint64_t*) = lib ? reinterpret_cast<void (*)(uint64_t*)>(dlsym(lib, "standinWorkLast")) : nullptr;
+            const Api* a = last ? api(nullptr) : nullptr;
+            if(!a || (void*)a->cuInit != dlsym(lib, "cuInit")){ std::printf("FAIL  W10 %s: the stand-in was not loaded\n", k.what); std::fflush(stdout); _exit(1); }
+            CUdeviceptr out = 0, block = 0;
+            void* ctx = nullptr;
+            a->cuDevicePrimaryCtxRetain((CUcontext*)&ctx, 0);
+            a->cuMemAlloc(&out, shape[0]*shape[1]*shape[2]);
+            zarr z(dir+"/slots_builds.zarr");
+            std::string err;
+            GpuZarrScratch own, lent;
+            // (in memory lent to the bytes needed nvCOMP gets no more than its size, but for the rounding to 4 KiB)
+            auto read = [&](GpuZarrScratch &s){
+                std::vector<GpuRegion> g(1);
+                g[0].array = &z;
+                g[0].out = (void*)(uintptr_t)out;
+                return gpuReadZarr(g, false, nullptr, 1, err, false, &s);
+            };
+            bool ok = !read(own) && !a->cuMemAlloc(&block, own.needed);
+            lent.base = (void*)(uintptr_t)block;
+            lent.bytes = own.needed;
+            ok = ok && !read(lent) && lent.used;
+            uint64_t v[4] = {0, 0, 0, 0};
+            last(v);
+            const uint64_t want = std::max(v[1], k.exact ? v[2] : v[3]);
+            ok = ok && v[2] > v[1] && v[3] > v[2] && v[0] >= want && v[0] < want+4096;
+            std::printf("%s  W10 %s: %llu bytes for nvCOMP, where its size call says %llu, the frames need %llu and the careful size is %llu%s%s\n", ok ? "ok  " : "FAIL",
+                        k.what, (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3], err.empty() ? "" : ": ", err.c_str());
+            std::fflush(stdout);
+            _exit(!ok);
+        }
+        int st = 1;
+        if(child < 0 || waitpid(child, &st, 0) != child || st){
+            failed++;
+            if(!WIFEXITED(st)) std::printf("FAIL  W10 %s: its process ended with signal %d\n", k.what, WTERMSIG(st));
+        }
+    }
+    std::printf("%d of 4 checks of nvCOMP's versions and builds passed\n", 4-failed);
+    return failed ? 1 : 0;
+}
+#endif
+
 int main(int argc, char** argv){
 #ifdef __linux__
+    if(argc == 6 && std::string(argv[1]) == "--builds") return builds(argv[2], argv[3], argv[4], argv[5]);
     if(argc == 4 && std::string(argv[1]) == "--calls") return wholeCalls(argv[2], argv[3]);
 #else
     (void)argc;

@@ -50,11 +50,13 @@ bool queued(){ for(auto &q : queues) if(!q.second.empty()) return true; return f
 int push(void* s, std::function<bool()> f, bool work = true){ Lock g(m); queues[s].push_back({std::move(f), work}); return 0; }
 // (what the zstd decompressions made so far were given and what their frames need: see standinWork)
 long zstdCalls = 0, zstdMore = 0, zstdShort = 0;
+uint64_t zstdLast[4] = {0, 0, 0, 0};            // (the last one's: see standinWorkLast)
 void zstdWork(const void* const* in, const size_t* bytes, const size_t* cap, size_t n, size_t temp){
     standin_zstdwork::Work w;
     uint64_t total = 0;
     for(size_t i = 0; i < n; i++){ addFrame(w, static_cast<const uint8_t*>(in[i]), bytes[i], cap[i]); total += cap[i]; }
     const uint64_t today = (uint64_t)(3.21*(double)total), need = workBytes(w, 6100, today);
+    zstdLast[0] = temp; zstdLast[1] = today; zstdLast[2] = workBytes(w, 6100, 0); zstdLast[3] = workBytes(w, 0, 0);
     zstdCalls++;
     zstdMore += need > today;
     zstdShort += !w.known || temp < need;
@@ -73,6 +75,8 @@ API void standinStallAt(long n, void (*f)()){ Lock g(m); launches = n; stopped =
 // The zstd decompressions so far, those whose frames need more work memory than nvCOMP's size call says, and those given less
 // than their frames need (or frames that cannot be counted)
 API void standinWork(long* calls, long* more, long* less){ Lock g(m); *calls = zstdCalls; *more = zstdMore; *less = zstdShort; }
+// The last one's bytes: given; by nvCOMP's size call; what its frames need with nvCOMP 6.1; the careful size, for an nvCOMP not known
+API void standinWorkLast(uint64_t* v){ Lock g(m); std::copy(zstdLast, zstdLast+4, v); }
 // (frees of GPU or pinned memory, and copies to host memory that is not pinned, made beside queued work that had not ended)
 API long standinBeside(){ Lock g(m); return beside; }
 // f called once, at the end of the n-th allocation of GPU memory from now
@@ -220,8 +224,9 @@ API int cuEventSynchronize(void*){ Lock g(m); runAll(); return 0; }
 API int cuEventDestroy_v2(void*){ return 0; }
 API int cuEventElapsedTime(float* t, void*, void*){ *t = 0; return 0; }
 
-// ---- nvCOMP 6.1: zstd and lz4 (a zstd decompression's temporary memory 3.21 times the decoded bytes, as nvCOMP 6.1 asks)
-API int nvcompGetProperties(uint32_t* p){ p[0] = 6100; p[1] = 12090; return 0; }
+// ---- nvCOMP 6.1 (or the version STANDIN_NVCOMP_VERSION; built with 6.1's build id, or as standinOther with another, or as
+// standinNoBuild with none): zstd and lz4 (a zstd decompression's temporary memory 3.21 times the decoded bytes, as nvCOMP 6.1 asks)
+API int nvcompGetProperties(uint32_t* p){ const char* v = std::getenv("STANDIN_NVCOMP_VERSION"); p[0] = v ? (uint32_t)std::atoi(v) : 6100; p[1] = 12090; return 0; }
 #define NVCOMP(CODEC, DTEMP) \
 API int nvcompBatched##CODEC##DecompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##DecompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = (size_t)(DTEMP*(double)total); return 0; } \

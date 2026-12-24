@@ -729,7 +729,8 @@ static void workMemoryChecks(const std::string &dir){
 }
 
 // The size src/gpu/zstdwork.h gives for that memory against nvCOMP's own answer for the compressed bytes (its ...GetTempSizeSync,
-// which no read calls: it waits for the GPU): the same for the versions of its table, never less for others. Frames of every
+// which no read calls: it waits for the GPU): the same for the builds in its table, never less for others, for which it says too
+// which line of the table fits, if any, and the build to add there. Frames of every
 // kind of block, sizes from 100 bytes to 1.5 MB, levels 1 to 22, each alone and all in one call
 static void workSizeChecks(){
 #ifdef __linux__
@@ -775,9 +776,10 @@ static void workSizeChecks(){
     ck(A->cuMemcpyHtoDAsync(d, h.data(), h.size(), s), "cuMemcpyHtoDAsync");
     ck(A->cuStreamSynchronize(s), "cuStreamSynchronize");
     using namespace gputest_zstdwork;
-    size_t lines = 0, known = 0;
+    size_t lines = 0;
     const WorkBytesOf* const table = workBytesTable(lines);
-    for(size_t i = 0; i < lines; i++) known += table[i].version == A->nv.versionNumber;
+    const uint32_t known = versionTried(A->nv.versionNumber, A->nv.build);
+    std::vector<bool> fits(lines, true);
     int wrong = 0;
     Work all;
     for(size_t i = 0; i <= n; i++){
@@ -788,7 +790,8 @@ static void workSizeChecks(){
         size_t asked = 0, total1 = 0, most = 0;
         for(size_t k = first; k < first+count; k++){ total1 += sizes[k]; most = std::max<size_t>(most, sizes[k]); }
         const int r = sync((const void* const*)(uintptr_t)(d+bytes+8*first), (const size_t*)(uintptr_t)(d+bytes+8*(n+first)), count, most, &asked, total1, NvcompOpts{}, (int*)(uintptr_t)st, s);
-        const uint64_t mine = workBytes(one ? w : all, A->nv.versionNumber, 0);
+        const uint64_t mine = workBytes(one ? w : all, known, 0);
+        for(size_t k = 0; k < lines; k++) fits[k] = fits[k] && r == 0 && workBytes(one ? w : all, table[k].version, 0) == asked;
         if(r == 0 && (known ? mine == asked : mine >= asked)) continue;
         if(!wrong++) printf("  the first: frame %zu of %zu (%llu bytes, level index %zu): nvCOMP says %zu (status %d), the headers %llu\n", i, n,
                             (unsigned long long)(one ? sizes[i] : 0), i%6, asked, r, (unsigned long long)mine);
@@ -799,6 +802,12 @@ static void workSizeChecks(){
         printf("FAIL  nvCOMP's work memory by the frames' headers differs from nvCOMP's own answer in %d of %zu cases\n", wrong, n+1);
     }
     else printf("nvCOMP's work memory by the frames' headers %s in %zu cases (nvCOMP %s)\n", known ? "is what nvCOMP says" : "is not less than nvCOMP says", n+1, version.c_str());
+    if(!known){
+        std::string like;
+        for(size_t k = 0; k < lines; k++) if(fits[k]) like += " "+std::to_string(table[k].version);
+        printf("NOTE  this build of nvCOMP %s, 0x%016llx, is not in the table of src/gpu/zstdwork.h: its sizes are those of %s\n", version.c_str(),
+               (unsigned long long)A->nv.build, like.empty() ? "none of its lines" : ("the lines"+like+" (add it there)").c_str());
+    }
     A->cuMemFree(d);
     A->cuMemFree(st);
 #endif

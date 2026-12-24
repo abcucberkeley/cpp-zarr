@@ -55,6 +55,9 @@ struct NvcompApi {
     // built with, as major * 1000 + minor * 10: 12090 for CUDA 12.9)
     char version[16];
     uint32_t versionNumber;          // (the same as nvcompGetProperties' number: 6100 for 6.1.0)
+    // (the first 8 bytes of its file's GNU build id as one big-endian number, 0: none, or not Linux: two builds of one version
+    // may need different work memory, see workVersion in gpureadzarr.cpp)
+    uint64_t build;
     uint32_t cudaVersion;
 };
 

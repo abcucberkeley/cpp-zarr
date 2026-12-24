@@ -849,6 +849,12 @@ struct Pending {
     std::vector<uint32_t> streamChunk[NCodecs];
 };
 
+// The version whose sizes of zstd's work memory hold for the nvCOMP loaded (gpu/zstdwork.h's workBytes): its own where this very
+// build was compared with the table; else 0, for which workBytes gives a careful size: no less than nvCOMP asks for, nor than
+// 1.5 times what the newest known version needs. (When a new nvCOMP comes out: tests/gputest.cpp's workSizeChecks compares
+// its sizes with the table and prints its build, which is then added there)
+uint32_t workVersion(const Api* a){ return cppzarr_zstdwork::versionTried(a->nv.versionNumber, a->nv.build); }
+
 // A run of a part's chunks in one file: its bytes in the file, and its place in the part's buffers;
 // and a piece of a run that one thread reads
 struct Run { const std::string* path; uint64_t off, bytes, at; };
@@ -2014,7 +2020,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // not known, and the part's zstd streams never go to nvCOMP: their chunks are decoded on the host)
             cppzarr_zstdwork::Work zstdWork;
             for(size_t i = 0; i < nc; i++) if(!cs[i].empty()) addWork(zstdWork, cw[i]);   // (empty: decoded on the host, or stored as it is)
-            if(!zstdWork.known || (zstdWork.frames && !cppzarr_zstdwork::workBytes(zstdWork, a->nv.versionNumber, 1))){
+            if(!zstdWork.known || (zstdWork.frames && !cppzarr_zstdwork::workBytes(zstdWork, workVersion(a), 1))){
                 zstdWork = {};
                 for(size_t i = 0; i < nc; i++){
                     bool zstd = false;
@@ -2184,7 +2190,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // (a 1000 right after a start failed in the process may be that start's error, handed on: once more)
                 if(nvStaleRetry(a, tr)) tr = size();
                 if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
-                if(k == Zstd) tb = std::max(tb, (size_t)cppzarr_zstdwork::workBytes(zstdWork, a->nv.versionNumber, tb));
+                if(k == Zstd) tb = std::max(tb, (size_t)cppzarr_zstdwork::workBytes(zstdWork, workVersion(a), tb));
                 tempBytes = std::max<size_t>({tempBytes, tb, 16});
             }
             // (where the part's buffers are: lent memory when they fit it, else the slot's own (kept), or the read's own;

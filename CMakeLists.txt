@@ -764,13 +764,24 @@ if(CPPZARR_BUILD_TESTS)
     # And whole GPU reads and writes short of GPU memory on a GPU that never runs their work, against a stand-in driver and
     # nvCOMP (tests/standincuda.cpp, built with the driver's name; Linux, no GPU): none frees memory beside its queued work
     if(UNIX AND NOT APPLE)
-        add_library(standinCuda SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/standincuda.cpp)
-        set_target_properties(standinCuda PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON OUTPUT_NAME cuda SOVERSION 1
-                              LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/standin)
-        target_include_directories(standinCuda PRIVATE ${SRC_DIR})
+        # (its build id: the start of nvCOMP 6.1.0.15's, so that the library knows it; standinOther's is of no nvCOMP, and
+        # standinNoBuild has none)
+        foreach(STANDIN IN ITEMS "standinCuda|0x40581269dad28d47" "standinOther|0x0123456789abcdef" "standinNoBuild|none")
+            string(REPLACE "|" ";" STANDIN "${STANDIN}")
+            list(GET STANDIN 0 STANDIN_NAME)
+            list(GET STANDIN 1 STANDIN_BUILD)
+            add_library(${STANDIN_NAME} SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/standincuda.cpp)
+            set_target_properties(${STANDIN_NAME} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON OUTPUT_NAME cuda SOVERSION 1
+                                  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${STANDIN_NAME})
+            target_include_directories(${STANDIN_NAME} PRIVATE ${SRC_DIR})
+            target_link_libraries(${STANDIN_NAME} PRIVATE -Wl,--build-id=${STANDIN_BUILD})
+        endforeach()
         target_link_libraries(gpuSlotTest PRIVATE ${CMAKE_DL_LIBS})
-        add_dependencies(gpuSlotTest standinCuda)
+        add_dependencies(gpuSlotTest standinCuda standinOther standinNoBuild)
         add_test(NAME gpuslots_calls COMMAND gpuSlotTest --calls $<TARGET_FILE:standinCuda> ${CMAKE_CURRENT_BINARY_DIR})
+        # (nvCOMP's work memory by its version and build)
+        add_test(NAME gpuslots_builds COMMAND gpuSlotTest --builds $<TARGET_FILE:standinCuda> $<TARGET_FILE:standinOther> $<TARGET_FILE:standinNoBuild>
+                 ${CMAKE_CURRENT_BINARY_DIR})
     endif()
     # GPU reads and writes beside CUDA graph captures, in a process of their own (tests/gputest.cpp's captureChecks;
     # skipped without an NVIDIA GPU and driver)

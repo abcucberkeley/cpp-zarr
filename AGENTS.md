@@ -187,7 +187,7 @@ PYTHONPATH=python python python/tests/test_python.py # ~2 min on 24 cores; ends 
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `blosczctx`, `gpuslots`, on Linux `gpuslots_calls` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
+- CTest: `roundtrip`, `blosczctx`, `gpuslots`, on Linux `gpuslots_*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
   `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
 - No linter or formatter. Before a commit: C++ and Python tests pass, and MATLAB's for changes under `mexSrc/`.
 

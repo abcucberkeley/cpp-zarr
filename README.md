@@ -471,7 +471,10 @@ The library keeps the GPU buffers (and pinned host memory) of GPU reads and writ
 and CuPy's allocators cannot use them: on an A100 with nvCOMP 6.1, uint16 data in blosc zstd chunks of 128^3, 1.1 GiB of
 GPU memory after a read of 1 GiB and 3.1 GiB after such a write (two thirds of it nvCOMP's own work memory, which grows
 with the number of compressed blocks in a part); a lower CPPZARR_GPU_PART_MAX_MB or CPPZARR_GPU_WRITE_PART_MB makes it
-smaller. That is for each call running at once: N threads that read or write at once keep about N times as much. (With
+smaller. To decompress zstd, nvCOMP needs about 3 times a part's decoded bytes for most data, for data of high levels up to 6.4
+times in a writer's ordinary output. An nvCOMP that cpp-zarr was not compared with, such as one newer than 6.1, gets 1.5 times
+what the newest known one needs, up to 9.7 times: of 11 kinds of data, reads took no more GPU memory for it at level 1, at most
+8 % more at level 5, and typically a third more at level 19. All this is for each call running at once: N threads that read or write at once keep about N times as much. (With
 CPPZARR_GPU_LEND=1, Python's calls borrow them from PyTorch's or CuPy's allocator instead: see "Borrow GPU memory from
 PyTorch or CuPy" below.) They are made in whatever GPU memory is free at that moment: a program that gives its cache
 back between its steps (`torch.cuda.empty_cache()`), or asks for more than it caches, while other threads read or write

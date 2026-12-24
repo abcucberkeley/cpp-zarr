@@ -20,6 +20,9 @@
 #include "../pathutil.h"
 #else
 #include <dlfcn.h>
+#ifdef __linux__
+#include <link.h>
+#endif
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -60,6 +63,48 @@ void* symbol(void* lib, const char* name){
     return (void*)GetProcAddress((HMODULE)lib, name);
 #else
     return dlsym(lib, name);
+#endif
+}
+
+// The first 8 bytes of the GNU build id of the library that function is in, as one big-endian number, from the notes of its
+// loaded file; 0: it has none, or this is not Linux
+uint64_t buildOf(const void* function){
+#ifdef __linux__
+    struct Look { uint64_t function, id; } look = {(uint64_t)(uintptr_t)function, 0};
+    dl_iterate_phdr([](dl_phdr_info* o, size_t, void* arg) -> int {
+        Look &l = *static_cast<Look*>(arg);
+        // (whether a loaded segment of the file holds the n bytes at address at, as the file counts addresses)
+        auto loaded = [&](const uint64_t at, const uint64_t n){
+            for(int i = 0; i < o->dlpi_phnum; i++){
+                const ElfW(Phdr) &p = o->dlpi_phdr[i];
+                if(p.p_type == PT_LOAD && at >= p.p_vaddr && n <= p.p_filesz && at-p.p_vaddr <= p.p_filesz-n) return true;
+            }
+            return false;
+        };
+        if(l.function < o->dlpi_addr || !loaded(l.function-o->dlpi_addr, 1)) return 0;
+        for(int i = 0; i < o->dlpi_phnum; i++){
+            const ElfW(Phdr) &p = o->dlpi_phdr[i];
+            if(p.p_type != PT_NOTE || !loaded(p.p_vaddr, p.p_filesz)) continue;
+            const char* const notes = reinterpret_cast<const char*>((uintptr_t)(o->dlpi_addr+p.p_vaddr));
+            const uint64_t align = p.p_align == 8 ? 8 : 4;
+            for(uint64_t at = 0; at+sizeof(ElfW(Nhdr)) <= p.p_filesz; ){
+                ElfW(Nhdr) h;
+                std::memcpy(&h, notes+at, sizeof(h));
+                const uint64_t name = at+sizeof(h), desc = (name+h.n_namesz+align-1)/align*align;
+                if(desc+h.n_descsz > p.p_filesz) break;
+                if(h.n_type == NT_GNU_BUILD_ID && h.n_namesz == 4 && !std::memcmp(notes+name, "GNU", 4) && h.n_descsz >= 8){
+                    for(int k = 0; k < 8; k++) l.id = l.id << 8 | (uint8_t)notes[desc+k];
+                    return 1;
+                }
+                at = (desc+h.n_descsz+align-1)/align*align;
+            }
+        }
+        return 1;
+    }, &look);
+    return look.id;
+#else
+    (void)function;
+    return 0;
 #endif
 }
 
@@ -207,6 +252,7 @@ bool useNvcomp(NvcompApi &t, void* lib, const std::string &path, int &major, std
     const std::string version = std::to_string(major)+"."+std::to_string((int)(props.version/100 % 10))+"."+std::to_string((int)(props.version % 100));
     std::strncpy(t.version, version.c_str(), sizeof(t.version)-1);
     t.versionNumber = props.version;
+    t.build = buildOf(reinterpret_cast<const void*>(getProperties));
     t.cudaVersion = props.cudartVersion;
     if(major != 5 && major != 6){
         why = "the nvCOMP found ("+path+") is version "+version+", and cpp-zarr needs nvCOMP 5 or 6";
