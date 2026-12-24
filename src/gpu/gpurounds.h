@@ -115,12 +115,54 @@ class Needs {
     bool exact = false;
     std::map<std::pair<size_t, size_t>, std::pair<bool, Four>> known;
     struct Sum { Run runs[Codecs]; uint64_t rows = 0, dec = 0; };
+    // (what the chunks before each one add up to, so that any run of chunks is summed at once: a search asks about hundreds of rounds. For each codec
+    // there is; most: the chunk's own, and longer: the first chunk after it with a longer stream)
+    struct Before { uint64_t rows = 0, dec = 0; };
+    std::vector<Before> before;
+    std::vector<int> codecs;
+    std::vector<Run> runs;
+    std::vector<size_t> longer;
+    void addUp(){
+        const size_t n = f.size();
+        before.resize(n+1);
+        for(size_t i = 0; i < n; i++){
+            before[i+1].rows = before[i].rows+f[i].rows;
+            before[i+1].dec = before[i].dec+f[i].dec;
+        }
+        for(int c = 0; c < Codecs; c++) for(const Fact &x : f) if(x.runs[c].n || x.runs[c].most){ codecs.push_back(c); break; }
+        runs.resize(codecs.size()*(n+1));
+        longer.resize(runs.size());
+        for(size_t c = 0; c < codecs.size(); c++){
+            Run* const r = &runs[c*(n+1)];
+            size_t* const l = &longer[c*(n+1)];
+            for(size_t i = 0; i < n; i++){
+                const Run &own = f[i].runs[codecs[c]];
+                r[i+1] = r[i];
+                r[i+1].add(own);
+                r[i].most = own.most;
+            }
+            for(size_t i = n; i-- > 0; ) for(l[i] = i+1; l[i] < n && r[l[i]].most <= r[i].most; ) l[i] = l[l[i]];
+        }
+    }
     Sum sums(const size_t i, const size_t k) const {
         Sum s;
-        for(size_t j = i; j < k; j++){
-            s.rows += f[j].rows;
-            s.dec += f[j].dec;
-            for(int c = 0; c < Codecs; c++) s.runs[c].add(f[j].runs[c]);
+        if(i >= k) return s;
+        s.rows = before[k].rows-before[i].rows;
+        s.dec = before[k].dec-before[i].dec;
+        for(size_t c = 0; c < codecs.size(); c++){
+            const Run* const r = &runs[c*(f.size()+1)];
+            const size_t* const l = &longer[c*(f.size()+1)];
+            Run &t = s.runs[codecs[c]];
+            t.n = r[k].n-r[i].n;
+            t.sum = r[k].sum-r[i].sum;
+            t.blocks = r[k].blocks-r[i].blocks;
+            t.sequenceBlocks = r[k].sequenceBlocks-r[i].sequenceBlocks;
+            t.literalBlocks = r[k].literalBlocks-r[i].literalBlocks;
+            t.literals = r[k].literals-r[i].literals;
+            t.sequences = r[k].sequences-r[i].sequences;
+            size_t j = i;
+            while(l[j] < k) j = l[j];
+            t.most = r[j].most;
         }
         return s;
     }
@@ -148,6 +190,7 @@ class Needs {
 public:
     Needs(const std::vector<Fact> &facts, const Tables &tables, const WorkMemory &workMemory, const Four &wholeNeed, const bool canCount)
         : f(facts), t(tables), temp(workMemory), all(wholeNeed), counted(canCount) {
+        addUp();
         const Sum s = sums(0, f.size());
         tab = tablesOf(s, f.size());
         for(const Run &r : s.runs) decoded += r.sum;
@@ -221,6 +264,8 @@ public:
     Four buffers(const size_t i, const size_t k, const uint64_t dec, const bool zstd, const uint64_t given) const {
         return {dataAt()+up16(slice(i, k)), withRoom(dec, zstd, t.spare, front), 0, given};
     }
+    // What any round with chunk i takes at the least, but nvCOMP's memory
+    Four atLeast(const size_t i) const { return buffers(i, i+1, f[i].dec, f[i].runs[ZstdRuns].n != 0, 0); }
     // What chunk i adds to a round: its stored bytes, its decoded blocks, and its streams' share of nvCOMP's memory for all
     uint64_t weight(const size_t i) const {
         uint64_t own = 0;
@@ -430,6 +475,8 @@ public:
         }
         return serves || held(b)+Page <= roomB;
     }
+    // Whether it may allow buffers b or larger ones: what it does not allow, it allows no larger, but the ones agreed
+    bool mayAllow(const Four &b) const { return allows(b) || (held(agreed) && fits(b, agreed)); }
 };
 
 // One round costs a decompression more: 2 to 2.4 ms with streams of 32 KiB. Making a part's buffers again costs 2.7 to 6.3 ms.
@@ -458,13 +505,59 @@ inline std::vector<size_t> split(const Needs &n, const size_t rounds){
     e.push_back(n.size());
     return e;
 }
+// Where split ends the round that begins at chunk i: before the first chunk after it of which less than half still belongs to it. weigh: what the
+// chunks before each one weigh, and all of them
+inline size_t cutAt(const std::vector<double> &weigh, const size_t i, const size_t last, const double to){
+    auto past = [&](const size_t j){ return j >= last || weigh[j]+(weigh[j+1]-weigh[j])/2 > to; };
+    size_t lo = i+1, step = 1;
+    if(past(lo)) return lo;
+    while(!past(lo+step)){ lo += step; step *= 2; }
+    while(step > 1){
+        step /= 2;
+        if(!past(lo+step)) lo += step;
+    }
+    return lo+1;
+}
+// The fewest rounds of split's, at most most, whose buffers are allowed: the chunk each ends before (empty: none), and in need what they take.
+// may: whether buffers of these sizes or larger ones may be allowed. Trying split and Needs::rounds for each number looks at every chunk each time,
+// up to n times for n chunks: here a number is dropped at its first round that takes too much, and all of them where one chunk alone does
+template<class May, class Allowed> std::vector<size_t> fewest(const Needs &n, const size_t most, const May &may, const Allowed &allowed, Four &need){
+    const size_t top = std::min(n.size(), most);
+    std::vector<size_t> e;
+    if(!top) return e;
+    e.push_back(n.size());
+    if(n.rounds(e, need) && allowed(need)) return e;
+    e.clear();
+    if(top < 2) return e;
+    auto grow = [](Four &all, const Four &one){ for(int b = 0; b < 4; b++) all[b] = std::max(all[b], one[b]); };
+    std::vector<double> weigh(n.size()+1);
+    Four least{{0, 0, 0, 0}};
+    for(size_t i = 0; i < n.size(); i++){
+        grow(least, n.atLeast(i));
+        weigh[i+1] = weigh[i]+(double)n.weight(i);
+    }
+    if(!may(least)) return e;
+    for(size_t r = 2; r <= top; r++){
+        need = {{0, 0, 0, 0}};
+        for(size_t i = 0; e.size() < r; i = e.back()){
+            const size_t j = e.size()+1, k = j < r ? cutAt(weigh, i, n.size()-(r-j), weigh.back()*(double)j/(double)r) : n.size();
+            Four one{};
+            if(!n.oneRound(i, k, one)) break;
+            grow(need, one);
+            if(!may(need)) break;
+            e.push_back(k);
+        }
+        if(e.size() == r && allowed(need)) return e;
+        e.clear();
+    }
+    return e;
+}
 // The fewest rounds, at most most, that the buffers have hold (empty: none)
 inline std::vector<size_t> roundsIn(const Needs &n, const Four &have, const size_t most){
     Four need{};
-    for(size_t r = 1; r <= std::min(n.size(), most); r++){
-        const std::vector<size_t> e = split(n, r);
-        if(n.rounds(e, need) && fits(need, have)) return e;
-    }
+    const auto in = [&](const Four &b){ return fits(b, have); };
+    const std::vector<size_t> even = fewest(n, most, in, in, need);
+    if(!even.empty()) return even;
     // (chunks of very different sizes: as many as fit, round by round)
     std::vector<size_t> e;
     for(size_t i = 0; i < n.size(); ){
@@ -493,10 +586,8 @@ inline Four made(const Four &need){
 // The fewest rounds, at most most, in new buffers that the ladder allows (empty: none); have: the least it ends with
 inline std::vector<size_t> roundsWithin(const Needs &n, const Ladder &l, const Four &have, const size_t most){
     Four need{};
-    for(size_t r = 1; r <= std::min(n.size(), most); r++){
-        const std::vector<size_t> e = split(n, r);
-        if(n.rounds(e, need) && l.allows(need)) return e;
-    }
+    const std::vector<size_t> even = fewest(n, most, [&](const Four &b){ return l.mayAllow(b); }, [&](const Four &b){ return l.allows(b); }, need);
+    if(!even.empty()) return even;
     const std::vector<size_t> e = roundsIn(n, have, most);
     if(!e.empty() && n.rounds(e, need) && l.allows(need)) return e;
     return {};

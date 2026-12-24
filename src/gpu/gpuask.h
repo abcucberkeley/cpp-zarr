@@ -228,18 +228,6 @@ class Offers {
         }
         return true;
     }
-    // Where split ends the round that begins at chunk i: before the first chunk after it of which less than half still belongs to it
-    size_t end(const size_t i, const size_t last, const double to) const {
-        auto past = [&](const size_t j){ return j >= last || weigh[j]+(weigh[j+1]-weigh[j])/2 > to; };
-        size_t lo = i+1, step = 1;
-        if(past(lo)) return lo;
-        while(!past(lo+step)){ lo += step; step *= 2; }
-        while(step > 1){
-            step /= 2;
-            if(!past(lo+step)) lo += step;
-        }
-        return lo+1;
-    }
     // The least block that holds one chunk of each later part, as a round of its own. Only its sizes are known: its streams are taken to
     // be like the dearest of this part's chunks. Where they are not, the read finds out once it has read them
     static bool laterBytes(const std::vector<gpurounds::Fact> &facts, const gpurounds::Tables &tables, const gpurounds::WorkMemory &temp, const Asked &a, uint64_t &bytes){
@@ -349,7 +337,7 @@ public:
             o.firstEnd = cuts.size();
             bool ok = true;
             for(size_t j = 1, i = 0, k = 0; j <= r && ok; j++, i = k){
-                k = j < r ? end(i, n-(r-j), weigh[n]*(double)j/(double)r) : n;
+                k = j < r ? gpurounds::cutAt(weigh, i, n-(r-j), weigh[n]*(double)j/(double)r) : n;
                 cuts.push_back(k);
                 ok = memory(temp, a.canCount, i, k, bytes);
                 const Four b = needs.buffers(i, k, dec[k]-dec[i], zstdIn(i, k), bytes);
