@@ -8,6 +8,8 @@
 // - each chunk holds those bytes: v2, v3 and shards, 1 and 4 threads, and more threads than chunks; read back equal;
 // - writes of blosc's zstd and of the zstd codec, one after another, and after a write that failed, too.
 // On Linux (glibc) the test counts the big allocations: writes make one a thread and keep it; every block made one before.
+// Then, as blosc is at hand: the chunks that GPU reads decompress on the CPU (decodeOnHost, src/gpu/gpucommon.h), by fewer and
+// by more threads than chunks: how threads share the blocks, the values, and the errors of damaged chunks. (No GPU.)
 //
 // Usage: bloscZctxTest [output_dir]   (defaults to the current directory)
 #include <algorithm>
@@ -24,9 +26,18 @@
 #include <thread>
 #include <vector>
 
+#include <chrono>
+#include <system_error>
 #include <omp.h>
 #include "blosc.h"
 #include "blosczctx.h"
+#include "gpu/gpucommon.h"
+#include "helperfunctions.h"
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "parallelreadzarr.h"
 #include "parallelwritezarr.h"
 #include "zarr.h"
@@ -342,6 +353,274 @@ int main(int argc, char** argv){
         return ok;
     });
 #endif
+
+    // A chunk of n bytes in blocks of bs, and its blocks stored last first
+    auto made = [&](const char* codec, const Bytes& data, const size_t ts, const int level, const int shuffle, const size_t bs){
+        Bytes out(data.size()+BLOSC_MAX_OVERHEAD);
+        const int n = blosc_compress_ctx(level, shuffle, ts, data.size(), data.data(), out.data(), out.size(), codec, bs, 1);
+        if (n <= 0) throw std::string("blosc_compress_ctx returned ")+std::to_string(n);
+        out.resize((size_t)n);
+        return out;
+    };
+    auto int32At = [](const Bytes& b, const size_t at){ int32_t v; std::memcpy(&v, b.data()+at, 4); return v; };
+    auto blocksOf = [&](const Bytes& c){ return (int32At(c, 4)+int32At(c, 8)-1)/int32At(c, 8); };
+    auto backwards = [&](const Bytes& c){
+        if (c[2] & 2) return c;     // (stored as it is: no list of its blocks)
+        const int n = blocksOf(c);
+        Bytes out(c.begin(), c.begin()+16+4*n);
+        for (int k = n-1; k >= 0; k--){
+            const int32_t from = int32At(c, 16+4*k), to = k+1 < n ? int32At(c, 16+4*(k+1)) : (int32_t)c.size(), at = (int32_t)out.size();
+            out.insert(out.end(), c.begin()+from, c.begin()+to);
+            std::memcpy(out.data()+16+4*k, &at, 4);
+        }
+        return out;
+    };
+    struct Stored { std::string codec; Bytes bytes, data; };
+    const std::string bloscName = "blosc", chunkName = "a/0.0.0";
+    // Decodes them, in runs of `least` or more (small ones: every codec's chunks are shared); the values right and nothing written outside each chunk's place, or the error given
+    auto decodes = [&](const std::vector<const Stored*>& in, const int threads, const int cpus, const std::string& want, const char* what, const uint64_t least = 1 << 18){
+        std::vector<Bytes> out(in.size());
+        std::vector<czcuda::HostChunk> todo;
+        for (size_t i = 0; i < in.size(); i++){
+            out[i].assign(in[i]->data.size()+128, 0xEE);
+            todo.push_back({&in[i]->codec, &chunkName, in[i]->bytes.data(), in[i]->bytes.size(), out[i].data()+64, in[i]->data.size()});
+        }
+        const std::string got = czcuda::decodeOnHost(todo, threads, cpus, least);
+        bool ok = got == want && czcuda::HostThreads::inUse() == 0;
+        if (!ok) std::fprintf(stderr, "    %s, %d chunks, %d threads: \"%s\" instead of \"%s\"\n", what, (int)in.size(), threads, got.c_str(), want.c_str());
+        for (size_t i = 0; i < in.size(); i++){
+            bool same = !want.empty() || std::equal(in[i]->data.begin(), in[i]->data.end(), out[i].begin()+64);
+            for (size_t k = 0; k < 64; k++) same = same && out[i][k] == 0xEE && out[i][out[i].size()-1-k] == 0xEE;
+            if (!same) std::fprintf(stderr, "    %s, %d chunks, %d threads: chunk %d is wrong\n", what, (int)in.size(), threads, (int)i);
+            ok = ok && same;
+        }
+        return ok;
+    };
+    // (what decodeChunk says of it)
+    auto errorOf = [&](const Stored& s){
+        Bytes out(s.data.size());
+        std::string why;
+        return decodeChunk(s.codec, false, s.bytes.data(), s.bytes.size(), out.data(), out.size(), why) ? "The chunk "+chunkName+" "+why : std::string();
+    };
+
+#ifdef __linux__
+    check("chunks decompressed for the GPU: no more threads than CPUs, nor than the call has, nor than other calls leave", [&](){
+        auto running = [](){
+            int n = 0;
+            for (const auto& t : std::filesystem::directory_iterator("/proc/self/task")){ (void)t; n++; }
+            return n;
+        };
+        Stored s{bloscName, {}, makeData(4 << 20, 2, 0, 3)};
+        s.bytes = made("zstd", s.data, 2, 1, 1, 1 << 16);
+        // (the pool's threads start when they are first needed, and stay)
+        const int before = running();
+        // (a thread that was joined can still be listed for some ms: up to 28 were seen)
+        auto back = [&](){
+            for (int ms = 0; running() != before && ms < 10000; ms++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return running() == before;
+        };
+        // (a process that may start no more threads: the calling one does it all. root has no such limit)
+        bool alone = true;
+        rlimit was;
+        if (!getrlimit(RLIMIT_NPROC, &was)){
+            rlimit one = was;
+            one.rlim_cur = 1;
+            setrlimit(RLIMIT_NPROC, &one);
+            bool refused = false;
+            try{ std::thread([](){}).join(); }
+            catch (const std::system_error&){ refused = true; }
+            if (refused){
+                try{ alone = decodes({&s}, 16, 16, "", "no more threads") && running() == before; }
+                catch (const std::exception& e){ std::fprintf(stderr, "    no more threads: %s\n", e.what()); alone = false; }
+            }
+            setrlimit(RLIMIT_NPROC, &was);
+            alone = back() && alone;
+            std::printf("    a process that may start no more threads: %s\n", refused ? "tried" : "NOT TRIED, this user has no such limit");
+        }
+        bool ok = decodes({&s}, 1, 16, "", "one thread") && running() == before && alone;
+        // (c-blosc2 starts threads of its own then)
+        setenv("BLOSC_NTHREADS", "4", 1);
+        ok = decodes({&s}, 16, 16, "", "BLOSC_NTHREADS of 4") && back() && chunkBlockBytes(bloscName, s.bytes.data(), s.bytes.size(), s.data.size()) == 0 && ok;
+        setenv("BLOSC_NTHREADS", "1", 1);
+        ok = chunkBlockBytes(bloscName, s.bytes.data(), s.bytes.size(), s.data.size()) == (uint64_t)int32At(s.bytes, 8) && ok;
+        unsetenv("BLOSC_NTHREADS");
+        ok = decodes({&s}, 16, 1, "", "one CPU") && running() == before && ok;
+        // (the quick codecs' chunks, and one stored as it is: a thread a chunk, however many there are)
+        for (const char* codec : {"blosclz", "lz4", "lz4hc", "zstd"}){
+            const Stored q{bloscName, made(codec, s.data, 2, codec[0] == 'z' ? 0 : 5, 1, 1 << 16), s.data};
+            ok = decodes({&q}, 16, 16, "", codec) && running() == before && ok;
+        }
+        // (other calls use 14 of 16 CPUs; then more than all, and this one still has a thread)
+        std::vector<uint8_t> out(s.data.size());
+        const std::vector<czcuda::HostChunk> todo{{&s.codec, &chunkName, s.bytes.data(), s.bytes.size(), out.data(), out.size()}};
+        {
+            const czcuda::HostThreads others(1, 14, 16);
+            ok = others.count() == 14 && czcuda::HostThreads::inUse() == 14 && ok;
+            {
+                const czcuda::HostThreads more(3, 8, 16), none(1, 8, 16);
+                ok = more.count() == 3 && none.count() == 1 && czcuda::HostThreads::inUse() == 18 && ok;
+                ok = czcuda::decodeOnHost(todo, 16, 16, 1 << 18).empty() && running() == before && ok;
+            }
+            ok = czcuda::decodeOnHost(todo, 16, 16, 1 << 18).empty() && running() == before+1 && out == s.data && ok;
+            const pid_t child = fork();
+            if (child == 0) _exit(czcuda::HostThreads::inUse() == 0 ? 0 : 1);
+            int status = 1;
+            ok = child > 0 && waitpid(child, &status, 0) == child && status == 0 && ok;
+        }
+        ok = czcuda::HostThreads::inUse() == 0 && ok;
+        // (each call that shares chunks has at most its even part of the CPUs, or what is left of them; one with a thread a chunk
+        // is not counted among them; once the others ended, a call has all CPUs again)
+        {
+            const czcuda::HostThreads first(1, 4, 16);
+            const czcuda::HostThreads second(1, 16, 16);
+            const czcuda::HostThreads third(1, 16, 16);
+            if (first.count() != 4 || second.count() != 8 || third.count() != 4){
+                std::fprintf(stderr, "    %d, %d and %d threads for three calls that share\n", first.count(), second.count(), third.count());
+                ok = false;
+            }
+        }
+        {
+            const czcuda::HostThreads plain(4, 4, 16);
+            const czcuda::HostThreads only(1, 16, 16);
+            if (only.count() != 12){ std::fprintf(stderr, "    %d threads beside a call with a thread a chunk\n", only.count()); ok = false; }
+        }
+        {
+            const czcuda::HostThreads last(1, 16, 16);
+            if (last.count() != 16){ std::fprintf(stderr, "    %d threads once the others ended\n", last.count()); ok = false; }
+        }
+        ok = czcuda::HostThreads::inUse() == 0 && ok;
+        ok = decodes({&s}, 16, 3, "", "three CPUs") && running() == before+2 && ok;
+        ok = decodes({&s}, 5, 16, "", "five threads") && running() == before+4 && ok;
+        if (!ok) std::fprintf(stderr, "    %d threads before, %d after\n", before, running());
+        const int cpus = processCpus(), may = omp_get_num_procs();
+        const double share = processCpuShare()*(double)sysconf(_SC_NPROCESSORS_ONLN);
+        if (cpus < 1 || cpus > may || cpus < std::min((double)may, share)-0.01){
+            std::fprintf(stderr, "    %d CPUs, with %d to run on and a share of %.2f\n", cpus, may, share);
+            ok = false;
+        }
+        return ok;
+    });
+#endif
+
+    check("chunks decompressed for the GPU: two threads a chunk or more share the chunks, each block once, evenly; else a chunk is one thread's", [&](){
+        const Bytes data = makeData(3000000, 2, 0, 1), small = makeData(100000, 2, 0, 1);
+        const Stored blocks{bloscName, made("zlib", data, 2, 1, 1, 1 << 15), data}, big{bloscName, made("zstd", data, 2, 1, 1, 1 << 17), data},
+                     tiny{bloscName, made("zstd", small, 2, 1, 1, 1 << 12), small}, flat{bloscName, made("zstd", data, 2, 0, 1, 1 << 17), data},
+                     quick{bloscName, made("lz4", data, 2, 5, 1, 1 << 15), data}, whole{"gzip", Bytes(100), data};
+        const Bytes none(6 << 20, 0);
+        const Stored zeros{bloscName, made("zstd", none, 2, 1, 1, 1 << 17), none};
+        std::vector<uint8_t> place(1);
+        bool ok = true;
+        auto shared = [&](const std::vector<const Stored*>& in, const int threads){
+            std::vector<czcuda::HostChunk> todo;
+            for (const Stored* s : in) todo.push_back({&s->codec, &chunkName, s->bytes.data(), s->bytes.size(), place.data(), s->data.size()});
+            return czcuda::shareChunks(todo, threads);
+        };
+        // (a chunk's bytes count up to 8 times, those of one that is mostly zeros once; lz4's chunk and one stored as it is are one thread's)
+        auto slow = [&](const Stored* s){ return std::min<uint64_t>(8, 1+20*s->bytes.size()/s->data.size()); };
+        auto alone = [&](const Stored* s){ return s == &whole || s == &quick || s == &flat; };
+        for (const int threads : {1, 2, 3, 4, 7, 8, 16}) for (int n = 1; n <= 17; n++) for (int kinds = 0; kinds < 4; kinds++){
+            std::vector<const Stored*> in;
+            uint64_t total = 0, most = 0;
+            int wholes = 0;
+            for (int i = 0; i < n; i++){
+                in.push_back(kinds == 2 && i%3 == 1 ? &whole : kinds == 3 ? (i%4 == 1 ? &flat : i%4 == 2 ? &quick : &big) : kinds && i%2 ? &big : &blocks);
+                if (alone(in.back())){ wholes++; continue; }
+                total += in.back()->data.size()*slow(in.back());
+                most = std::max(most, (uint64_t)int32At(in.back()->bytes, 8)*slow(in.back()));
+            }
+            const auto share = shared(in, threads);
+            const int others = n-wholes, runs_most = std::min<int>(threads-wholes, (int)(total >> 22));
+            bool right = share.empty() == (n >= threads || others == 0 || runs_most < 2*others) && (int)share.size() <= threads;
+            std::vector<uint64_t> next(n, 0);
+            const uint64_t runs = share.size()-std::min<size_t>(share.size(), wholes);
+            for (const auto& run : share){
+                uint64_t work = 0;
+                for (const auto& p : run){
+                    if (alone(in[p.chunk])){ right = right && !p.to && run.size() == 1; next[p.chunk]++; continue; }
+                    const uint64_t bs = (uint64_t)int32At(in[p.chunk]->bytes, 8);
+                    right = right && p.from == next[p.chunk] && p.to > p.from;
+                    next[p.chunk] = p.to;
+                    work += (p.to-p.from)*bs*slow(in[p.chunk]);
+                }
+                right = right && work <= total/std::max<uint64_t>(1, runs)+2*most;
+            }
+            for (int i = 0; i < n && !share.empty(); i++) right = right && next[i] == (alone(in[i]) ? 1u : (uint64_t)blocksOf(in[i]->bytes));
+            if (!right) std::fprintf(stderr, "    %d chunks (%d), %d threads: %d runs, not as they should be\n", n, kinds, threads, (int)share.size());
+            ok = ok && right;
+        }
+        // (a header that says blocks of 64 bytes: such a chunk is one thread's)
+        Bytes header = blocks.bytes;
+        const int32_t few = 64;
+        std::memcpy(header.data()+8, &few, 4);
+        ok = ok && chunkBlockBytes(bloscName, blocks.bytes.data(), blocks.bytes.size(), data.size()) == (uint64_t)int32At(blocks.bytes, 8) &&
+             chunkBlockBytes(bloscName, header.data(), header.size(), data.size()) == 0;
+        // (stored in a twelfth of its size, and in a byte less: one thread's then)
+        Bytes little(none.size()/12);
+        std::copy(zeros.bytes.begin(), zeros.bytes.end(), little.begin());
+        const uint64_t zeroBlocks = (uint64_t)int32At(zeros.bytes, 8);
+        ok = ok && zeroBlocks < none.size() && chunkBlockBytes(bloscName, little.data(), little.size(), none.size()) == zeroBlocks &&
+             chunkBlockBytes(bloscName, little.data(), little.size()-1, none.size()) == 0;
+        // (its bytes count twice: 12 MiB of work are three runs)
+        const Stored twelfth{bloscName, little, none};
+        ok = ok && slow(&twelfth) == 2 && shared({&twelfth}, 8).size() == 3;
+        // (too little for a second thread to be a gain)
+        return shared({&tiny}, 8).empty() && shared({&tiny, &tiny}, 8).empty() && shared({&quick}, 8).empty() && shared({&flat}, 8).empty() && shared({&zeros}, 8).empty() &&
+               shared({&big}, 8).size() == std::min<uint64_t>(std::min(8, blocksOf(big.bytes)), data.size()*slow(&big) >> 22) && slow(&big) >= 4 && ok;
+    });
+
+    check("chunks decompressed for the GPU: every codec, shuffle and item size, a shorter last block, blocks in any order, 1 to 16 threads, more and fewer than chunks", [&](){
+        bool ok = true;
+        int k = 0;
+        for (const char* codec : {"blosclz", "lz4", "lz4hc", "zlib", "zstd"}) for (const int shuffle : {0, 1, 2}) for (const size_t ts : {1, 2, 4, 8, 16}){
+            std::vector<Stored> all;
+            for (int i = 0; i < 5; i++){
+                k++;
+                // (whole blocks, and a last one of a few items; every 7th chunk's data does not compress; level 0: stored as it is)
+                const size_t bytes = (i%2 ? 1 << 20 : 1100000/ts*ts)*(i < 2 ? 3 : 1);
+                Stored s{bloscName, {}, makeData(bytes, std::min<size_t>(ts, 8), k%7 == 0 ? 2 : k%2, (uint64_t)k)};
+                s.bytes = made(codec, s.data, ts, i == 3 ? 0 : 1+k%5, shuffle, (size_t)1 << (13+k%5));
+                if (i == 1 || i == 4) s.bytes = backwards(s.bytes);
+                all.push_back(std::move(s));
+            }
+            const std::string what = std::string(codec)+", shuffle "+std::to_string(shuffle)+", "+std::to_string(ts)+" bytes an item";
+            for (const int threads : {1, 2, 3, 4, 8, 16}) for (const int n : {1, 2, 5}){
+                std::vector<const Stored*> in;
+                for (int i = 0; i < n; i++) in.push_back(&all[(i+threads)%5]);
+                ok = decodes(in, threads, 16, "", what.c_str()) && ok;
+            }
+        }
+        return ok;
+    });
+
+    check("chunks decompressed for the GPU: a damaged chunk's error is decodeChunk's, that of its first bad block; other codecs' chunks beside", [&](){
+        bool ok = true;
+        const Bytes data = makeData(4400000, 2, 0, 9);
+        Stored good{bloscName, made("zlib", data, 2, 1, 1, 1 << 14), data}, plain{"zstd", Bytes(ZSTD_compressBound(data.size())), data}, stored{"none", data, data};
+        plain.bytes.resize(ZSTD_compress(plain.bytes.data(), plain.bytes.size(), data.data(), data.size(), 1));
+        for (const int threads : {1, 2, 4, 8, 16}) ok = decodes({&good, &plain, &stored}, threads, 16, "", "codecs side by side") && ok;
+        for (const char* codec : {"blosclz", "lz4", "zlib", "zstd"}) for (int how = 0; how < 8; how++){
+            Stored s{bloscName, made(codec, data, 2, 5, 1, 1 << 14), data};
+            const int last = blocksOf(s.bytes)-1;
+            auto put = [&](const size_t at, const int32_t v){ std::memcpy(s.bytes.data()+at, &v, 4); };
+            if (how == 0) put(int32At(s.bytes, 16+4*last), INT32_MAX);                  // (the last block: the size of its stream)
+            if (how == 1) put(16+4*last, INT32_MAX);                                    // (its place)
+            if (how == 2){ put(int32At(s.bytes, 16+4*5), INT32_MAX); put(16+4*last, -1); }  // (two bad blocks, with other errors)
+            if (how == 3){ put(16+4*5, -1); put(int32At(s.bytes, 16+4*last), INT32_MAX); }
+            if (how == 4) s.bytes.resize(16+4*last);                                    // (cut short: in the list of the blocks)
+            if (how == 5) put(8, 1);                                                    // (blocks of a byte)
+            if (how == 6) put(4, (int32_t)data.size()-2);                               // (another size)
+            if (how == 7) s.bytes[2] |= 2;                                              // (said to be stored as it is)
+            const std::string want = errorOf(s);
+            if (want.empty()){ std::fprintf(stderr, "    %s, damage %d: no error\n", codec, how); ok = false; }
+            for (const int threads : {1, 2, 4, 8, 16}){
+                const std::string what = std::string(codec)+", damage "+std::to_string(how);
+                ok = decodes({&s}, threads, 16, want, what.c_str()) && ok;
+                ok = decodes({&good, &s, &plain}, threads, 16, want, what.c_str()) && ok;
+            }
+        }
+        return ok;
+    });
 
     std::error_code ec;
     for (const char* n : {"/bz_same.zarr", "/bz_blosc.zarr", "/bz_frames.zarr", "/bz_count.zarr"}) std::filesystem::remove_all(dir+n, ec);

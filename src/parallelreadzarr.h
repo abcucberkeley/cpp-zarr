@@ -84,6 +84,17 @@ uint8_t decodeChunk(const std::string &compressor, const bool chunkChecksum,
                     const void* src, uint64_t srcLen, void* dst, const uint64_t dstLen,
                     std::string &why);
 
+// Several threads can decode one blosc chunk of zlib or zstd, each some of its blocks. chunkBlockBytes: the
+// size of a chunk's blocks (the last can be shorter), or 0 for a chunk that one thread decodes whole with
+// decodeChunk: other compressors' (a zstd frame or a gzip stream has no parts to start from), blosc's quick
+// codecs' and those it stored as they are (gpu/hostthreads.h says why), one stored in less than a twelfth of
+// its size, one of a single block, blosc2's own chunks and those of the delta filter, one whose header does
+// not fit dstLen or srcLen, and any with BLOSC_NTHREADS above 1 in the environment.
+// decodeChunkBlocks decodes the blocks [from, to) of such a chunk into their places in dst (the whole chunk's
+// dstLen bytes) and writes nothing else there; false if it cannot: decodeChunk then says why.
+uint64_t chunkBlockBytes(const std::string &compressor, const void* src, uint64_t srcLen, uint64_t dstLen);
+bool decodeChunkBlocks(const void* src, uint64_t srcLen, void* dst, uint64_t dstLen, uint64_t from, uint64_t to);
+
 void* readZarrParallelHelper(const char* folderName, 
 							 uint64_t startX, uint64_t startY, uint64_t startZ,
 							 uint64_t endX, uint64_t endY, uint64_t endZ,

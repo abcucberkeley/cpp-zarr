@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 #include "cudaapi.h"
+#include "hostthreads.h"
 #include "../gpureadzarr.h"
 
 namespace czcuda {
@@ -83,6 +84,46 @@ public:
     bool narrow(Files files) const { return few > 0 && waits[Data].load() <= 0 && (files == Data || waits[Index].load() <= 0); }
 };
 Pool& pool();
+
+// A stored chunk that the CPU decompresses for the GPU, and where to (dstLen bytes)
+struct HostChunk {
+    const std::string* compressor;
+    const std::string* path;
+    const uint8_t* src;
+    uint64_t srcLen;
+    uint8_t* dst;
+    uint64_t dstLen;
+    const char* more;                // the end of the error where it cannot be decoded, or null
+};
+// Some of a chunk's blosc blocks, [from, to); to 0: all of the chunk, by decodeChunk
+struct HostPiece {
+    uint32_t chunk;
+    uint64_t from, to;
+};
+// How `threads` threads share the chunks (hostThreads says whether, and how many): each entry is one thread's work. A chunk
+// that is decoded whole (chunkBlockBytes) is one thread's; the blosc blocks of the others, one chunk's after another's, are cut
+// into runs of about the same work, so that a thread can end one chunk and begin the next. Empty: every chunk is one thread's
+std::vector<std::vector<HostPiece>> shareChunks(const std::vector<HostChunk> &chunks, int threads, uint64_t least = HostRunLeast);
+// The threads that a decodeOnHost takes, counted for all of the process's calls while it holds them, so that several reads at
+// once don't each take every CPU: up to `most`, no more than the others left of `cpus`, nor than an even part of them for each
+// call that shares chunks (most > least; else the first call takes them all, and the next waits longer than with a thread a
+// chunk each), but at least `least` (a thread a chunk, as before threads shared any)
+class HostThreads {
+public:
+    HostThreads(int least, int most, int cpus);
+    ~HostThreads();
+    HostThreads(const HostThreads&) = delete;
+    HostThreads& operator=(const HostThreads&) = delete;
+    int count() const { return n; }
+    void keep(int fewer);   // (gives the others back)
+    static int inUse();
+private:
+    uint64_t sharer;
+    int n;
+};
+// Decompresses the chunks on the pool, with up to `threads` threads; with more of them than chunks, no more than other calls
+// leave of `cpus` (0: processCpus), or one a chunk. Returns the first error, as decodeChunk says it, or "".
+std::string decodeOnHost(const std::vector<HostChunk> &chunks, int threads, int cpus = 0, uint64_t least = HostRunLeast);
 
 // ---------------------------------------------------------------- GPU state
 // A GPU read's part's reusable buffers

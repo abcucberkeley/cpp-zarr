@@ -53,6 +53,8 @@ void cppzarrSetCallThreads(int n);
 // its CPUs) or its cgroup's CPU quota, whichever is fewer. 1 where neither is known (macOS,
 // Windows).
 double processCpuShare();
+// The CPUs the process may use, at least 1: those the calling thread may run on now, and no more than processCpuShare's part of the machine's
+int processCpus();
 // The memory this process may use, in bytes: the least of its cgroup's memory limit (the
 // least of its cgroup's and their parents': Slurm sets a job's on a parent), its
 // address-space limit (ulimit -v) and the machine's physical memory, of those it can find

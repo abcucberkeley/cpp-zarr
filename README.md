@@ -383,8 +383,11 @@ use the memory, as above: then `out` must not be reused, even for a read on the 
 crc32c codec) are checked on the CPU before anything goes to the GPU. nvCOMP does not compare the checksums that some codecs keep
 themselves: chunks whose zstd frames carry one (Zarr v3's zstd codec with `checksum: true`) are decoded on the CPU, which compares
 it; those of the gzip and zlib codecs, and of blosc's zlib, are not compared on the GPU. For GPU reads, num_threads
-sets the threads that prepare the chunks; the files are read with at least 128 threads at once
-(CPPZARR_GPU_READS), since reading mostly waits on the storage. With CPPZARR_GPU_READS unset, on Linux, files that are
+sets the threads that prepare the chunks and decompress those that the CPU decompresses (with two threads or more for each
+of these, several share the blocks of a large blosc chunk of zstd or zlib; other chunks take one thread each, as do those
+stored in less than a twelfth of their size, such as ones that are mostly zeros); the
+files are read with at least 128 threads at once (CPPZARR_GPU_READS), since reading mostly waits on the storage.
+With CPPZARR_GPU_READS unset, on Linux, files that are
 already in memory are read by 7 threads for all of the process's GPU reads together, beside the threads that call
 them: they are read as fast (zstd, lz4 and uncompressed ones, on an A100), and the CPUs are left to the program, such
 as a training step beside them. The process's first reads, and those that wait on the storage, have all 128; so do

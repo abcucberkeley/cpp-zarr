@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <system_error>
 #include "kernels_ptx.h"
 #include "start_ptx.h"
+#include "../helperfunctions.h"
+#include "../parallelreadzarr.h"
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -155,7 +158,9 @@ std::string Pool::run(const int64_t n, int width, const std::function<void(int64
     j->wide.store(j->files == NoFiles || !narrow(files));
     if(width > 1){
         std::lock_guard<std::mutex> g(m);
-        while((int)threads.size() < std::min(width-1, 512)) threads.emplace_back([this]{ worker(); });
+        // (where the process may start no more of them, the run goes on with those there are, or this one alone)
+        try{ while((int)threads.size() < std::min(width-1, 512)) threads.emplace_back([this]{ worker(); }); }
+        catch(const std::system_error&){}
         if(j->files != NoFiles) j->turn = turns[j->files]++;
         jobs.push_back(j);
         // (as many threads as join it: woken all for every job, the threads of a wide pool
@@ -186,6 +191,108 @@ Pool& pool(){
     static Pool* p = new Pool;
 #endif
     return *p;
+}
+
+std::vector<std::vector<HostPiece>> shareChunks(const std::vector<HostChunk> &chunks, const int threads, const uint64_t least){
+    const size_t n = chunks.size();
+    if(n >= (size_t)std::max(1, threads)) return {};
+    // (the work of a chunk's blocks and of all of it, 0 for one decoded whole: their bytes, as hostWork counts them)
+    std::vector<uint64_t> block(n, 0), work(n, 0);
+    uint64_t total = 0, blocks = 0;
+    size_t whole = 0;
+    for(size_t i = 0; i < n; i++){
+        const HostChunk &c = chunks[i];
+        const uint64_t bs = chunkBlockBytes(*c.compressor, c.src, c.srcLen, c.dstLen);
+        if(!bs){ whole++; continue; }
+        work[i] = hostWork(c.dstLen, c.srcLen);
+        block[i] = work[i]/c.dstLen*bs;
+        total += work[i];
+        blocks += (c.dstLen+bs-1)/bs;
+    }
+    const uint64_t at = hostThreads((uint64_t)threads, whole, n-whole, blocks, total, least);
+    if(at <= n) return {};
+    const uint64_t runs = at-whole;
+    std::vector<std::vector<HostPiece>> share;
+    for(size_t i = 0; i < n; i++) if(!block[i]) share.push_back({{(uint32_t)i, 0, 0}});
+    // (a block is of the run its first byte is in)
+    for(uint64_t r = 0; r < runs; r++){
+        const uint64_t a = total*r/runs, b = total*(r+1)/runs;
+        std::vector<HostPiece> run;
+        uint64_t at = 0;
+        for(size_t i = 0; i < n; i++){
+            if(!block[i]) continue;
+            const auto firstFrom = [&](const uint64_t p){ return p <= at ? 0 : (std::min(p-at, work[i])+block[i]-1)/block[i]; };
+            const uint64_t from = firstFrom(a), to = firstFrom(b);
+            if(to > from) run.push_back({(uint32_t)i, from, to});
+            at += work[i];
+        }
+        if(!run.empty()) share.push_back(std::move(run));
+    }
+    return share;
+}
+
+namespace {
+// (the threads in the lower half, the calls that share chunks in the upper one: read and changed together)
+constexpr uint64_t OneSharer = (uint64_t)1 << 32;
+std::atomic<uint64_t> hostInUse{0};
+#ifndef _WIN32
+// (a child made by fork() has none of the parent's threads)
+struct HostInUseForkReset {
+    HostInUseForkReset(){ pthread_atfork(nullptr, nullptr, [](){ hostInUse.store(0, std::memory_order_relaxed); }); }
+} hostInUseForkReset;
+#endif
+}  // namespace
+
+HostThreads::HostThreads(const int least, const int most, const int cpus):sharer(most > least ? OneSharer : 0){
+    uint64_t others = hostInUse.load(std::memory_order_relaxed);
+    do {
+        const int sharers = (int)((others+sharer)/OneSharer), left = cpus-(int)(others%OneSharer);
+        n = std::max(least, std::min(most, std::min(left, cpus/std::max(1, sharers))));
+    } while(!hostInUse.compare_exchange_weak(others, others+sharer+(uint64_t)n, std::memory_order_relaxed));
+}
+HostThreads::~HostThreads(){ hostInUse.fetch_sub(sharer+(uint64_t)n, std::memory_order_relaxed); }
+void HostThreads::keep(const int fewer){
+    if(fewer >= n) return;
+    hostInUse.fetch_sub((uint64_t)(n-fewer), std::memory_order_relaxed);
+    n = fewer;
+}
+int HostThreads::inUse(){ return (int)(hostInUse.load(std::memory_order_relaxed)%OneSharer); }
+
+std::string decodeOnHost(const std::vector<HostChunk> &chunks, int threads, const int cpus, const uint64_t least){
+    const int n = (int)chunks.size();
+    const auto whole = [&](const int64_t i){
+        const HostChunk &c = chunks[i];
+        std::string why;
+        if(decodeChunk(*c.compressor, false, c.src, c.srcLen, c.dst, c.dstLen, why)) throw Fail("The chunk "+*c.path+" "+why+(c.more ? c.more : ""));
+    };
+    // (whether threads could share any, before this call counts as one that uses more threads than chunks)
+    uint64_t blocked = 0, total = 0;
+    if(threads > n) for(const HostChunk &c : chunks){
+        if(!chunkBlockBytes(*c.compressor, c.src, c.srcLen, c.dstLen)) continue;
+        blocked++;
+        total += hostWork(c.dstLen, c.srcLen);
+    }
+    const bool many = hostThreads((uint64_t)std::max(1, threads), (uint64_t)n-blocked, blocked, total, total, least) > (uint64_t)n;
+    const int each = std::max(1, std::min(threads, n));
+    HostThreads held(each, many ? threads : each, !many ? 0 : cpus > 0 ? cpus : processCpus());
+    const auto share = many ? shareChunks(chunks, held.count(), least) : std::vector<std::vector<HostPiece>>();
+    held.keep(share.empty() ? each : (int)share.size());
+    threads = held.count();
+    if(share.empty()) return pool().run(n, threads, whole);
+    std::vector<std::atomic<bool>> failed(n);
+    for(auto &f : failed) f.store(false);
+    const std::string err = pool().run((int64_t)share.size(), threads, [&](int64_t k){
+        for(const HostPiece &p : share[k]){
+            const HostChunk &c = chunks[p.chunk];
+            if(!p.to) whole(p.chunk);
+            else if(!failed[p.chunk].load() && !decodeChunkBlocks(c.src, c.srcLen, c.dst, c.dstLen, p.from, p.to)) failed[p.chunk].store(true);
+        }
+    });
+    if(!err.empty()) return err;
+    if(std::none_of(failed.begin(), failed.end(), [](const std::atomic<bool> &f){ return f.load(); })) return "";
+    // (a chunk some of whose blocks could not be decoded, once more as a whole: the error is that of its first bad block,
+    // whichever thread met one first)
+    return pool().run(n, threads, [&](int64_t i){ if(failed[i].load()) whole(i); });
 }
 
 // ---------------------------------------------------------------- GPU state

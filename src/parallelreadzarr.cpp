@@ -3588,6 +3588,41 @@ uint8_t decodeChunk(const std::string &compressor, const bool chunkChecksum,
     return 1;
 }
 
+uint64_t chunkBlockBytes(const std::string &compressor, const void* src, const uint64_t srcLen, const uint64_t dstLen){
+    const uint8_t* in = static_cast<const uint8_t*>(src);
+    if(compressor != "blosc" || srcLen < BLOSC_MIN_HEADER_LENGTH || srcLen > INT32_MAX || dstLen > INT32_MAX ||
+       bloscExtended(in, (int64_t)srcLen) || bloscDelta(in, (int64_t)srcLen)) return 0;
+    // (the header's flags: 0x2 for stored as it is, the codec in the upper three bits)
+    const int codec = in[2] >> 5;
+    if((in[2] & 0x2) || (codec != BLOSC_ZLIB_FORMAT && codec != BLOSC_ZSTD_FORMAT)) return 0;
+    // (stored in so little, as a chunk that is mostly zeros: memory is what limits it. With every CPU at work, by other processes
+    // too, sharing zstd's chunks of a twentieth of their size and less took up to 1.17 times as long as a thread a chunk, those
+    // of a tenth 0.86 times)
+    if(srcLen*12 < dstLen) return 0;
+    // (c-blosc2 gives each of its decoders this many threads of its own: with several decoders for one chunk there would be more
+    // than the call may use)
+    const char* const own = std::getenv("BLOSC_NTHREADS");
+    if(own && std::strtol(own, nullptr, 10) > 1) return 0;
+    int32_t nbytes = 0, blocksize = 0;
+    if(blosc2_cbuffer_sizes(in, &nbytes, nullptr, &blocksize) < 0 || (uint64_t)nbytes != dstLen || blocksize <= 0) return 0;
+    // (a header with tiny blocks is a damaged one: the lists of its blocks would take more memory than the chunk)
+    const uint64_t bs = (uint64_t)blocksize;
+    return bs >= 128 && bs < dstLen ? bs : 0;
+}
+
+bool decodeChunkBlocks(const void* src, const uint64_t srcLen, void* dst, const uint64_t dstLen, const uint64_t from, const uint64_t to){
+    int32_t nbytes = 0, blocksize = 0;
+    if(blosc2_cbuffer_sizes(src, &nbytes, nullptr, &blocksize) < 0 || (uint64_t)nbytes != dstLen || blocksize <= 0) return false;
+    const uint64_t n = (dstLen+(uint64_t)blocksize-1)/(uint64_t)blocksize;
+    std::unique_ptr<bool[]> skip(new (std::nothrow) bool[n]);
+    if(!skip) return false;
+    for(uint64_t k = 0; k < n; k++) skip[k] = k < from || k >= to;
+    // (a context of its own for each call, as decodeChunk's; blosc counts the blocks left out as decoded)
+    std::unique_ptr<blosc2_context, void (*)(blosc2_context*)> dctx(blosc2_create_dctx(BLOSC2_DPARAMS_DEFAULTS), blosc2_free_ctx);
+    return dctx && blosc2_set_maskout(dctx.get(), skip.get(), (int)n) == 0 &&
+           blosc2_decompress_ctx(dctx.get(), src, (int32_t)srcLen, dst, (int32_t)dstLen) == (int)dstLen;
+}
+
 // TODO: FIX MEMORY LEAKS
 // Wrapper used by parallelWriteZarr
 void* parallelReadZarrWriteWrapper(zarr Zarr, const bool &crop,

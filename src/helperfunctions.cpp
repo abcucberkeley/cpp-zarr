@@ -1346,6 +1346,17 @@ const int cpusAtLoad = [](){
 }
 #endif
 
+int processCpus(){
+    int n = omp_get_num_procs();
+#ifdef __linux__
+    // (processCpuShare is a share of the machine's; the quota of a container is in it alone)
+    // (the machine's CPUs asked once: it reads a file)
+    const long online = foundOnce([](){ return sysconf(_SC_NPROCESSORS_ONLN); });
+    n = std::min(n, (int)std::ceil(processCpuShare()*(double)online-1e-6));
+#endif
+    return std::max(1, n);
+}
+
 double processCpuShare(){
 #ifdef __linux__
     const double share = foundOnce([](){

@@ -2234,14 +2234,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             if(hostAt > stored){
                 growHost(a, slot, hostAt+(1 << 20), stored, laterHost);
-                err = pool().run((int64_t)nc, threads, [&](int64_t i){
-                    if(!onHost[i]) return;
+                std::vector<HostChunk> todo;
+                for(size_t i = 0; i < nc; i++){
+                    if(!onHost[i]) continue;
                     const Chunk &c = P.chunks[c0+i];
                     const Region &r = P.regions[c.region];
-                    std::string w;
-                    if(decodeChunk(r.compressor, false, slot.host+c.at, c.bytes, slot.host+hostPlace[i], r.chunkBytes, w))
-                        throw refused(c, w);
-                });
+                    todo.push_back({&r.compressor, c.path, slot.host+c.at, c.bytes, slot.host+hostPlace[i], r.chunkBytes, nvFailed ? AfterDamage : nullptr});
+                }
+                err = decodeOnHost(todo, threads);
                 if(!err.empty()) throw Fail(err);
                 for(size_t i = 0; i < nc; i++){
                     if(!onHost[i]) continue;
