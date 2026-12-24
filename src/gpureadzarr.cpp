@@ -23,6 +23,9 @@
 #pragma GCC visibility push(hidden)
 #endif
 #include "gpu/zstdwork.h"
+#define ZSTDCHECK_NAMESPACE cppzarr_zstdcheck
+#include "gpu/zstdcheck.h"
+#include "gpu/lz4walk.h"
 #ifndef _WIN32
 #pragma GCC visibility pop
 #endif
@@ -388,8 +391,9 @@ struct ZstdFrameState { bool huffman = false, seqTables = false; };
 // Whether a compressed zstd block (RFC 8878 3.1.1.3) is laid out as zstd decodes it: its literals
 // section (the header, a Huffman tree description that zstd accepts, the streams' sizes and end
 // marks) and its sequences section (their number, a mode and table description for each kind of
-// symbol, the bitstream's end mark), within the block, and no more output than a block holds.
-bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, ZstdFrameState &st){
+// symbol, the bitstream's end mark), within the block, and no more output than a block holds. weights: the tree's weights are
+// decoded too, by zstd's rules (zstdcheck.h)
+bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, const bool weights, ZstdFrameState &st){
     const uint8_t* const end = b+size;
     // ---- literals
     const int ltype = b[0] & 3, sf = (b[0] >> 2) & 3;
@@ -420,7 +424,7 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
             const uint8_t h = l[0];
             if(h < 128){
                 uint64_t used = 0;
-                if(h == 0 || 1+(uint64_t)h > comp || !fseTableOk(l+1, h, 6, 255, used)) return false;
+                if(h == 0 || 1+(uint64_t)h > comp || !fseTableOk(l+1, h, 6, 255, used) || (weights && !cppzarr_zstdcheck::fseWeightsOk(l+1, h))) return false;
                 tree = 1+(uint64_t)h;
             }
             else{
@@ -496,16 +500,13 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
 }
 
 // Whether a zstd stream is one whole frame that decodes to `want` bytes, as far as its structure
-// tells: nvCOMP decodes what it is given without checking it, and damaged frames made it read and
-// write outside its buffers (which ends the process's CUDA context) or never finish. Checked: the
-// magic number, the header (reserved bits, no dictionary, a window of at most 128 MiB, the content
+// tells. Checked: the magic number, the header (reserved bits, no dictionary, a window of at most 128 MiB, the content
 // size when it is there), every block's type and size and a compressed block's layout
-// (zstdBlockOk), and that the blocks end where the stream does. (Damage inside entropy-coded data
-// can still get through: what only decoding finds.) A stream that fails is decoded on the host,
-// which reports the damage. work: what the stream holds is added to it, for nvCOMP's work memory; a stream that
+// (zstdBlockOk), and that the blocks end where the stream does. A stream that fails is decoded on the host.
+// work: what the stream holds is added to it, for nvCOMP's work memory; a stream that
 // cannot be counted fails too, also one that would need more than 16 times its decoded bytes and 64 KiB (zstd makes such frames
 // only when it is flushed every couple of hundred bytes or less)
-bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzarr_zstdwork::Work &work){
+bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzarr_zstdwork::Work &work, const bool weights = false){
     if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
     const uint8_t fhd = p[4];
     if(fhd & 0x08) return false;                               // (reserved)
@@ -548,7 +549,7 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzar
             q += 1; made += size; upTo += size;
         }
         else{                                                  // compressed
-            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, st)) return false;
+            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, weights, st)) return false;
             q += size;
             upTo += blockMax;
         }
@@ -605,16 +606,41 @@ bool bloscPlan(const uint8_t* c, const uint64_t at, const uint64_t size, const u
     const uint64_t nblocks = (nbytes+blocksize-1)/blocksize;
     if(hdr+4*nblocks > size) return false;
     const bool dontSplit = (flags & 0x10) != 0;
+    // where the blocks start: in order, but where blosc compressed the chunk with several threads: each then wrote its block
+    // when it was ready
+    bool inOrder = true;
+    for(uint64_t b = 0; b < nblocks; b++){
+        const int32_t bst = rdi32(c+hdr+4*b);
+        if(bst < 0 || (uint64_t)bst < hdr+4*nblocks || (uint64_t)bst >= size) return false;
+        inOrder = inOrder && (b == 0 || bst > rdi32(c+hdr+4*(b-1)));
+    }
+    std::vector<int32_t> starts;
+    if(!inOrder){
+        starts.resize(nblocks);
+        memcpy(starts.data(), c+hdr, 4*nblocks);
+        std::sort(starts.begin(), starts.end());
+        // (two blocks with the same start: damaged)
+        if(std::adjacent_find(starts.begin(), starts.end()) != starts.end()) return false;
+    }
+    // Chunks with their blocks in another order, and split ones with a shorter last block: the lengths and distances of lz4 streams
+    // and the weights of zstd frames' Huffman trees are looked through first. zlib's streams, which end with a checksum that the host
+    // compares and the GPU does not, and snappy's stay on the host
+    const bool lookInside = !inOrder || (!dontSplit && ts > 1 && nbytes % blocksize);
+    if(lookInside && (codec == Deflate || codec == Snappy)) return false;
     for(uint64_t b = 0; b < nblocks; b++){
         const uint64_t bs = std::min(blocksize, nbytes-b*blocksize);
         if(bs % ts) return false;
         const int32_t bst = rdi32(c+hdr+4*b);
-        if(bst < 0 || (uint64_t)bst < hdr+4*nblocks || (uint64_t)bst >= size) return false;
-        // (a block's streams end where the next block starts, or at the chunk's end)
-        const uint64_t blockEnd = b+1 < nblocks ? (uint64_t)rdi32(c+hdr+4*(b+1)) : cbytes;
-        // (blosc 1 splits a block into its bytes' streams unless told not to; blosc 2 decides
-        // by the codec, and marks the chunk's choice the same way)
-        const uint64_t nst = (!dontSplit && ts > 1 && (bs/ts)*ts == bs) ? ts : 1;
+        // (a block's streams end where the next one in the chunk starts, or at the chunk's end)
+        uint64_t blockEnd = cbytes;
+        if(inOrder){ if(b+1 < nblocks) blockEnd = (uint64_t)rdi32(c+hdr+4*(b+1)); }
+        else{
+            const auto next = std::upper_bound(starts.begin(), starts.end(), bst);
+            if(next != starts.end()) blockEnd = (uint64_t)*next;
+        }
+        // (a block is split into its bytes' streams unless the chunk says not; never the last one if it is shorter than the
+        // others: so in c-blosc and c-blosc2, writers and readers)
+        const uint64_t nst = (!dontSplit && ts > 1 && bs == blocksize) ? ts : 1;
         const uint64_t sub = bs/nst;
         uint64_t p = (uint64_t)bst;
         const uint32_t blk = (uint32_t)blocks.size();
@@ -634,11 +660,12 @@ bool bloscPlan(const uint8_t* c, const uint64_t at, const uint64_t size, const u
                 stored = false;
                 if(codec == Deflate){
                     // (blosc's zlib streams: a zlib header, deflate data, an Adler-32)
-                    if(csize < 6 || (c[p+1] & 0x20)) return false;
+                    if(csize <= 6 || (c[p+1] & 0x20)) return false;
                     streams.push_back({blk, Deflate, at+p+2, (uint64_t)csize-6, sub, off});
                 }
                 else{
-                    if(codec == Zstd && !zstdFrameOk(c+p, (uint64_t)csize, sub, work)) return false;
+                    if(codec == Zstd && !zstdFrameOk(c+p, (uint64_t)csize, sub, work, lookInside)) return false;
+                    if(codec == LZ4 && lookInside && !lz4Fits(c+p, (uint64_t)csize, sub)) return false;
                     streams.push_back({blk, codec, at+p, (uint64_t)csize, sub, off});
                 }
             }
@@ -1957,11 +1984,11 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
                     cs[i].push_back({0, Zstd, c.at, n, r.chunkBytes, 0});
                 }
-                else if(r.compressor == "gzip" && n >= 18 && p[0] == 0x1f && p[1] == 0x8b && gpuCodec[Gzip]){
+                else if(r.compressor == "gzip" && n > 18 && p[0] == 0x1f && p[1] == 0x8b && gpuCodec[Gzip]){
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
                     cs[i].push_back({0, Gzip, c.at, n, r.chunkBytes, 0});
                 }
-                else if(r.compressor == "gzip" && n >= 6 && (p[0] & 0x0f) == 8 && ((p[0] << 8) | p[1]) % 31 == 0 && !(p[1] & 0x20) && gpuCodec[Deflate]){
+                else if(r.compressor == "gzip" && n > 6 && (p[0] & 0x0f) == 8 && ((p[0] << 8) | p[1]) % 31 == 0 && !(p[1] & 0x20) && gpuCodec[Deflate]){
                     // (a zlib stream: its deflate data, between a 2-byte header and an Adler-32)
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
                     cs[i].push_back({0, Deflate, c.at+2, n-6, r.chunkBytes, 0});

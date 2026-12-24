@@ -159,6 +159,9 @@
 //   P6 the item looked at is another one from run to run, each once in 16 runs, so that no grid of chunks can hide those that
 //      wait: where all but every 8th do, as with a box that overlaps the one before by a chunk, every run keeps every thread
 //   P7 a run that reads no files gets the threads it asked for beside one that keeps the few busy
+// And the rules for a zstd frame's Huffman trees (gpu/zstdcheck.h) beside zstd's own reader of them:
+//   H1 the trees of made data's frames are taken; of those cut short and those with 1 to 3 bytes changed none that zstd refuses, and all
+//      that it takes but a few with a count for a weight over 11 (see zstdcheck.h)
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -174,6 +177,7 @@
 #include <string>
 #include <vector>
 #ifdef __linux__
+#include <zlib.h>
 #include <dlfcn.h>
 #include <fstream>
 #include <sys/stat.h>
@@ -182,12 +186,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#include "bloscblocks.h"
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
 #define ZSTDWORK_NAMESPACE gpuslots_zstdwork
 #include "gpu/zstdwork.h"
+#define ZSTDCHECK_NAMESPACE gpuslots_zstdcheck
+#include "gpu/zstdcheck.h"
+#include <zstd.h>
 #include "gpureadzarr.h"
 #include "gpuwritezarr.h"
+#include "parallelreadzarr.h"
 #include "parallelwritezarr.h"
 
 using namespace czcuda;
@@ -339,6 +348,8 @@ std::string thrown(const Api* a, const CUcontext c, Ctx** got = nullptr){
 //   W7 on a GPU that works, whose driver refuses to make an event for want of memory from growBegin's kernel to the next buffer
 //      made or freed: each call ends right or with the error for want of memory, as no event is needed to learn that the
 //      kernel has ended
+//   W11 blosc chunks with their blocks in another order in the file, or with a shorter last one: which go to nvCOMP
+//   W13 no stream of 0 bytes goes to nvCOMP, whatever the codec
 //   W8 nvCOMP is given the work memory a read's zstd chunks need by their headers, where that is more than its size call says
 //      (8-bit RGB of 1,024 colors with clevel 9): in one part and in several, with new buffers, kept ones, the call's own and
 //      a lent block of the bytes needed; and a chunk that would need more than 16 times its bytes and 64 KiB never reaches it
@@ -353,8 +364,36 @@ struct Standin {
     long (*scarceEvents)(int);
     void (*reset)();
     void (*work)(long*, long*, long*);
+    long (*empty)(long*);
 };
 Standin sd;
+// A blosc chunk of zlib's with one byte changed in a stream that still decodes to its size (of block b: as many as there are if
+// none was found)
+bloscblocks::Bytes changedZlib(bloscblocks::Bytes c, size_t &b){
+    const size_t size = bloscblocks::rd(c, 8), all = bloscblocks::rd(c, 4), blocks = bloscblocks::count(c);
+    for(b = 0; b < blocks; b++){
+        const size_t bs = std::min(size, all-b*size), k = !(c[2] & 0x10) && bs == size ? c[3] : 1;
+        const size_t p = bloscblocks::rd(c, bloscblocks::header(c)+4*b), n = bloscblocks::rd(c, p);
+        if(n >= bs/k || n < 16) continue;
+        auto decoded = [&](std::vector<uint8_t> &v){
+            v.assign(bs/k+1, 0);
+            z_stream s{};
+            if(inflateInit2(&s, -15) != Z_OK) return false;
+            s.next_in = &c[p+4+2]; s.avail_in = (uInt)(n-6); s.next_out = v.data(); s.avail_out = (uInt)v.size();
+            const bool whole = inflate(&s, Z_FINISH) == Z_STREAM_END && s.total_out == bs/k && s.total_in == n-6;
+            inflateEnd(&s);
+            return whole;
+        };
+        std::vector<uint8_t> was, is;
+        if(!decoded(was)) continue;
+        for(size_t at = p+4+n/2; at < p+4+n-4; at++){
+            c[at] ^= 1;
+            if(decoded(is) && is != was) return c;
+            c[at] ^= 1;
+        }
+    }
+    return c;
+}
 Ctx* failing = nullptr;      // (the calls' context; W2: whose codecs another call finds cannot start)
 void codecsFail(){
     for(auto &x : failing->nvDec) x = NvCannotStart;
@@ -374,7 +413,7 @@ int wholeCalls(const std::string &driver, const std::string &dir){
     const Api* a = nullptr;
     // (the library's load of the driver finds the one loaded here, by its name)
     if(!get(sd.room, "standinFree") || !get(sd.stall, "standinStall") || !get(sd.stallAt, "standinStallAt") || !get(sd.beside, "standinBeside") ||
-       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
+       !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !get(sd.empty, "standinEmpty") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
         const char* e = lib ? nullptr : dlerror();
         std::printf("FAIL  the stand-in driver was not loaded: %s\n", e ? e : why.c_str());
         return 1;
@@ -695,6 +734,199 @@ int wholeCalls(const std::string &driver, const std::string &dir){
         setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
         for(const char* v : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) setenv(v, "2", 1);
     }
+    {
+        // W11: blosc chunks with their blocks in another order in the file, and with a shorter last block: each compressed stream goes
+        // to nvCOMP; with damaged starts none does (the stand-in decodes nothing: gputest looks at the values)
+        sd.reset();
+        sd.room((size_t)4096*MB);
+        setenv("CPPZARR_GPU_TIMEOUT", "30", 1);
+        for(const char* v : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) setenv(v, "64", 1);
+        const std::vector<uint64_t> end{100, 90, 170};
+        std::vector<uint16_t> v(end[0]*end[1]*end[2]);
+        for(size_t i = 0; i < v.size(); i++) v[i] = (uint16_t)(700+(i*7)%1023*(i/20000%2)+((i/512)*(i/512))%5);
+        CUdeviceptr out = 0;
+        a->cuMemAlloc(&out, 2*v.size());
+        std::string wrong, let, said, zlib;
+        uint64_t x = 88172645463325252ull;
+        int refusals = 0, taken = 0;
+        for(const char* cname : {"zstd", "lz4", "zlib"}){
+            const std::string to = dir+"/slots_blocks_"+cname+".zarr";
+            zarr z(to, end, 0, 1, cname, "blosc", 1, ".", "<u2", "0", {}, "F", end, 2, {0, 0, 0}, false, {1, 1, 1});
+            z.write_zarray();
+            z.set_chunkInfo(zero, end);
+            if(parallelWriteZarr(z, v.data(), zero, end, end, 16, false, false, false)){ wrong += " "+z.get_errString()+";"; continue; }
+            bloscblocks::Bytes c;
+            { std::ifstream f(to+"/0.0.0", std::ios::binary); c.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); }
+            auto given = [&](const bloscblocks::Bytes &b){
+                std::ofstream(to+"/0.0.0", std::ios::binary | std::ios::trunc).write((const char*)b.data(), (std::streamsize)b.size());
+                bloscblocks::Counter counter(a);
+                const size_t n0 = counter.n();
+                zarr y(to);
+                std::vector<GpuRegion> g(1);
+                g[0].array = &y;
+                g[0].out = (void*)(uintptr_t)out;
+                said.clear();
+                gpuReadZarr(g, false, nullptr, 1, said);
+                return counter.n()-n0;
+            };
+            const size_t streams = bloscblocks::streams(c), n = bloscblocks::count(c);
+            if(cname[1] == 'l'){
+                // (zlib's stay on the CPU, which compares their checksums: sound, and with one byte changed in a stream that still
+                // decodes to its size, to other values)
+                size_t block = 0;
+                const bloscblocks::Bytes hurt = bloscblocks::moved(changedZlib(c, block), bloscblocks::orders(n)[0].second);
+                for(const auto &o : bloscblocks::orders(n)){
+                    const size_t got = given(bloscblocks::moved(c, o.second));
+                    if(got || !said.empty()) zlib += std::string(" sound, ")+o.first+": "+std::to_string(got)+" streams for nvCOMP "+said+";";
+                }
+                const size_t want = !(c[2] & 0x10) && c[3] > 1 ? 0 : streams, asWritten = given(c);
+                if(asWritten != want || !said.empty()) zlib += " as written, a shorter last block: "+std::to_string(asWritten)+" of "+std::to_string(want)+" streams for nvCOMP "+said+";";
+                const size_t changed = given(hurt);
+                if(block >= n) zlib += " no byte found to change;";
+                if(changed || said.empty() || said.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) == 0) zlib += " a byte changed: "+std::to_string(changed)+" streams for nvCOMP, \""+said+"\";";
+                continue;
+            }
+            auto whole = [&](const char* what, const bloscblocks::Bytes &b){
+                const size_t got = given(b);
+                if(got != streams || !streams || n < 4 || !(2*v.size() % bloscblocks::rd(c, 8))) wrong += std::string(" ")+cname+", "+what+": "+std::to_string(got)+" of "+std::to_string(streams)+";";
+            };
+            whole("as written", c);
+            for(const auto &o : bloscblocks::orders(n)) whole(o.first, bloscblocks::moved(c, o.second));
+            whole("with gaps", bloscblocks::moved(c, bloscblocks::orders(n)[0].second, 7));
+            if(cname[0] == 'z'){
+                // (a frame whose tree's weights have no end mark: the last byte of the first tree's description made 0)
+                size_t trees = 0;
+                const bloscblocks::Bytes b = bloscblocks::noEndMark(c, trees);
+                if(!trees) let += " zstd, no tree found to change;";
+                if((!(c[2] & 0x10) && c[3] > 1 && given(b)) || given(bloscblocks::moved(b, bloscblocks::orders(n)[0].second))) let += " zstd, a tree's weights without their end mark;";
+            }
+            for(const auto &d : bloscblocks::damaged(c)) if(given(d.second)) let += std::string(" ")+cname+", "+d.first+";";
+            if(cname[0] == 'l'){
+                // (one byte changed inside a compressed stream, the chunk in order, with its shorter last block, and backwards: what
+                // the CPU refuses never goes to nvCOMP)
+                const size_t h = bloscblocks::header(c), from = h+4*n;
+                for(int t = 0; t < 120; t++){
+                    bloscblocks::Bytes b = c;
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                    const size_t block = (x >> 40)%n, begin = bloscblocks::rd(c, h+4*block);
+                    size_t end2 = 0;
+                    bloscblocks::streams(c, (long)block, &end2);
+                    size_t at = begin+4+(x >> 8)%(end2-begin-4);
+                    if(at < from) continue;
+                    b[at] ^= (uint8_t)(1+(x >> 50)%255);
+                    if(t % 2){
+                        // (the sizes between the streams may be what was changed: such a chunk cannot be taken apart)
+                        size_t was = 0, is = 0;
+                        for(size_t k = 0, p = begin; k < (!(c[2] & 0x10) && (block+1 < n) ? (size_t)c[3] : 1); k++){ was += bloscblocks::rd(c, p); is += bloscblocks::rd(b, p); p += 4+bloscblocks::rd(c, p); }
+                        if(was != is) continue;
+                        b = bloscblocks::moved(b, bloscblocks::orders(n)[0].second);
+                    }
+                    const size_t got = given(b);
+                    zarr y(to);
+                    y.set_chunkInfo(zero, end);
+                    std::vector<uint16_t> cpu(v.size());
+                    const bool refused = parallelReadZarr(y, cpu.data(), zero, end, end, 16, true, false, false) != 0;
+                    refusals += refused;
+                    taken += !refused && got == streams;
+                    if(refused && got) let += std::string(" ")+cname+", a byte changed that the CPU refuses;";
+                }
+            }
+        }
+        check(wrong.empty(), "W11 blosc chunks with their blocks in any order, and a shorter last one, go to nvCOMP whole"+(wrong.empty() ? "" : ": NO,"+wrong));
+        check(let.empty() && refusals >= 10 && taken >= 10, "W11 blosc chunks with damaged starts of their blocks, and lz4's with a byte changed that the CPU refuses ("+std::to_string(refusals)+", "+std::to_string(taken)+" others for nvCOMP), are left to the CPU"+(let.empty() ? "" : ": NO,"+let));
+        check(zlib.empty(), "W11 zlib's blosc chunks with their blocks in other orders are decoded on the CPU, and one with a changed byte is its error"+(zlib.empty() ? "" : ": NO,"+zlib));
+        {
+            // (snappy's, of lz4 chunks that say they are snappy's: the stand-in decodes nothing. In order, to nvCOMP; with the blocks moved, or
+            // with a shorter last one, to the CPU)
+            std::string snappy;
+            for(const bool shorter : {false, true}){
+                const std::string to = dir+"/slots_snappy.zarr";
+                const std::vector<uint64_t> box{64, 64, shorter ? 90u : 128u};
+                zarr z(to, box, 65536, 1, "lz4", "blosc", 1, ".", "<u2", "0", {}, "F", box, 2, {0, 0, 0}, false, {1, 1, 1});
+                z.write_zarray();
+                z.set_chunkInfo(zero, box);
+                if(parallelWriteZarr(z, v.data(), zero, box, box, 16, false, false, false)){ snappy += " "+z.get_errString()+";"; continue; }
+                std::string meta;
+                { std::ifstream f(to+"/.zarray"); meta.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); }
+                const size_t name = meta.find("lz4");
+                if(name != std::string::npos) std::ofstream(to+"/.zarray", std::ios::trunc) << meta.replace(name, 3, "snappy");
+                bloscblocks::Bytes c;
+                { std::ifstream f(to+"/0.0.0", std::ios::binary); c.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); }
+                const size_t streams = bloscblocks::streams(c), n = bloscblocks::count(c);
+                const bool last = bloscblocks::rd(c, 4) % bloscblocks::rd(c, 8) != 0;
+                c[2] = (uint8_t)((c[2] & 0x1f) | 2 << 5);
+                if(name == std::string::npos || !streams || n < 3 || last != shorter || (c[2] & 0x10) || c[3] != 2){ snappy += " not the chunk the check needs;"; continue; }
+                for(const bool moved : {false, true}){
+                    const bloscblocks::Bytes b = moved ? bloscblocks::moved(c, bloscblocks::orders(n)[0].second) : c;
+                    std::ofstream(to+"/0.0.0", std::ios::binary | std::ios::trunc).write((const char*)b.data(), (std::streamsize)b.size());
+                    bloscblocks::Counter counter(a);
+                    const size_t n0 = counter.n(), want = moved || shorter ? 0 : streams;
+                    zarr y(to);
+                    std::vector<GpuRegion> g(1);
+                    g[0].array = &y;
+                    g[0].out = (void*)(uintptr_t)out;
+                    std::string e;
+                    gpuReadZarr(g, false, nullptr, 1, e);
+                    if(counter.n()-n0 != want) snappy += std::string(moved ? " moved" : " in order")+(shorter ? ", a shorter last block" : "")+": "+std::to_string(counter.n()-n0)+" of "+std::to_string(want)+" "+e+";";
+                }
+            }
+            check(snappy.empty(), "W11 snappy's blosc chunks go to nvCOMP with their blocks in order, and to the CPU moved or with a shorter last one"+(snappy.empty() ? "" : ": NO,"+snappy));
+        }
+        {
+            // W13: a stream without data is the CPU's to judge (in blosc 0 bytes stand for zeros); one with a byte of it goes to nvCOMP
+            using bloscblocks::Bytes;
+            const std::string to = dir+"/slots_empty.zarr";
+            const uint32_t size = 32*32*32*2;
+            std::string bad;
+            auto le = [](Bytes &b, const uint32_t x){ for(int k = 0; k < 4; k++) b.push_back((uint8_t)(x >> 8*k)); };
+            // (blosc: one block, one stream)
+            auto blosc = [&](const int comp, const Bytes &stream){
+                Bytes b{2, 1, (uint8_t)(comp << 5 | 0x10), 2};
+                for(const uint32_t x : {size, size, (uint32_t)(24+stream.size()), 20u, (uint32_t)stream.size()}) le(b, x);
+                b.insert(b.end(), stream.begin(), stream.end());
+                return b;
+            };
+            const Bytes nothing, none{0x78, 0x9c, 0, 0, 0, 1}, one{0x78, 0x9c, 3, 0, 0, 0, 1}, gz{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0};
+            Bytes gz1 = gz;
+            gz1.insert(gz1.begin()+10, 3);
+            const char *gzip = R"({"id": "gzip", "level": 1})", *deflate = R"({"id": "zlib", "level": 1})", *zstd = R"({"id": "zstd", "level": 1})", *inBlosc = R"({"id": "blosc", "cname": "lz4", "clevel": 1, "shuffle": 0, "blocksize": 0})";
+            struct Empty { std::string what, compressor; Bytes b; size_t want; };
+            for(const Empty &e : {Empty{"zlib codec", deflate, none, 0}, Empty{"zlib codec, a byte", deflate, one, 1}, Empty{"gzip codec", gzip, gz, 0}, Empty{"gzip codec, a byte", gzip, gz1, 1},
+                                  Empty{"zlib codec, an empty file", deflate, nothing, 0}, Empty{"gzip codec, an empty file", gzip, nothing, 0}, Empty{"zstd codec, an empty file", zstd, nothing, 0},
+                                  Empty{"blosc zlib", inBlosc, blosc(3, none), 0}, Empty{"blosc zlib, a byte", inBlosc, blosc(3, one), 1}, Empty{"blosc zlib, 0 bytes", inBlosc, blosc(3, nothing), 0},
+                                  Empty{"blosc lz4, 0 bytes", inBlosc, blosc(1, nothing), 0}, Empty{"blosc lz4, a byte", inBlosc, blosc(1, Bytes(1, 0)), 1}, Empty{"blosc zstd, 0 bytes", inBlosc, blosc(4, nothing), 0}}){
+                std::filesystem::remove_all(to);
+                std::filesystem::create_directories(to);
+                std::ofstream(to+"/.zarray") << R"({"zarr_format": 2, "shape": [32, 32, 32], "chunks": [32, 32, 32], "dtype": "<u2", "order": "F", "fill_value": 0, "filters": null, "dimension_separator": ".", "compressor": )"
+                                             << e.compressor << "}";
+                std::ofstream(to+"/0.0.0", std::ios::binary).write((const char*)e.b.data(), (std::streamsize)e.b.size());
+                bloscblocks::Counter counter(a);
+                const size_t n0 = counter.n();
+                std::string err;
+                bool failed = true, cpuFails = true;
+                try{
+                    zarr y(to);
+                    y.set_chunkInfo({0, 0, 0}, {32, 32, 32});
+                    std::vector<uint16_t> cpu(size/2);
+                    cpuFails = parallelReadZarr(y, cpu.data(), {0, 0, 0}, {32, 32, 32}, {32, 32, 32}, 16, true, false, false) != 0;
+                    std::vector<GpuRegion> g(1);
+                    g[0].array = &y;
+                    g[0].out = (void*)(uintptr_t)out;
+                    failed = gpuReadZarr(g, false, nullptr, 1, err) != 0;
+                }
+                catch(const std::string &x){ err = x; }
+                const size_t got = counter.n()-n0;
+                if(got != e.want || (!e.want && failed != cpuFails)) bad += " "+e.what+": "+std::to_string(got)+" of "+std::to_string(e.want)+" streams"+(failed ? ", "+err.substr(0, 80) : "")+(cpuFails ? ", an error on the CPU" : "")+";";
+            }
+            std::filesystem::remove_all(to);
+            long all = 0;
+            const long empty = sd.empty(&all);
+            check(bad.empty() && !empty && all > 0, "W13 no stream of 0 bytes among the "+std::to_string(all)+" for nvCOMP"+(empty ? ": NO, "+std::to_string(empty) : "")+(bad.empty() ? "" : ": NO,"+bad));
+        }
+        a->cuMemFree(out);
+        setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
+        for(const char* p : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) setenv(p, "2", 1);
+    }
     check(twice.empty(), "W6 an error of a timeout says so once"+(twice.empty() ? std::string() : ": NO, "+twice));
     sd.reset();
     std::printf("%d of %d checks of whole calls passed\n", total-failures, total);
@@ -778,6 +1010,49 @@ int builds(const char* known, const char* other, const char* none, const std::st
 }
 #endif
 
+// zstd's own reader of a Huffman tree's description (its huf.h; not in zstd.h)
+extern "C" size_t HUF_readStats(unsigned char* weights, size_t size, unsigned* ranks, unsigned* symbols, unsigned* log, const void* src, size_t n);
+
+static void zstdTrees(){
+    // (t: the tree's description, its first byte the number of the others)
+    auto zstd = [](const std::vector<uint8_t> &t){
+        unsigned char weights[256];
+        unsigned ranks[16], symbols = 0, log = 0;
+        return !ZSTD_isError(HUF_readStats(weights, sizeof(weights), ranks, &symbols, &log, t.data(), t.size()));
+    };
+    // (in memory of just its size, so that a read past it can be seen by a checker)
+    auto ours = [](const std::vector<uint8_t> &t){ return gpuslots_zstdcheck::fseWeightsOk(t.data()+1, t.size()-1); };
+    uint64_t x = 88172645463325252ull;
+    auto next = [&](){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x >> 16; };
+    int trees = 0, sound = 0, n = 0, taken = 0, less = 0, more = 0;
+    for(const int kind : {5, 6, 8, 10, 14, 24, 40}){
+        // (bytes of a falling frequency, the more of them the larger kind is)
+        std::vector<uint8_t> v(100000), f(ZSTD_compressBound(v.size()));
+        for(uint8_t &b : v){ int k = 0; while(k < 250 && next()%(uint64_t)(kind+1)) k++; b = (uint8_t)k; }
+        f.resize(ZSTD_compress(f.data(), f.size(), v.data(), v.size(), 1));
+        const size_t at = bloscblocks::treeOf(f.data());
+        if(!at) continue;
+        const std::vector<uint8_t> tree(f.begin()+(long)at, f.begin()+(long)at+1+f[at]);
+        trees++;
+        sound += zstd(tree) && ours(tree);
+        auto both = [&](const std::vector<uint8_t> &t){
+            const bool z = zstd(t), o = ours(t);
+            n++;
+            taken += z;
+            less += z && !o;
+            more += o && !z;
+        };
+        for(size_t k = 1; k < tree.size(); k++){ std::vector<uint8_t> t(tree.begin(), tree.begin()+(long)k); t[0] = (uint8_t)(k-1); both(t); }
+        for(int i = 0; i < 20000; i++){
+            std::vector<uint8_t> t = tree;
+            for(int k = 1+i%3; k > 0; k--) t[1+next()%(t.size()-1)] ^= (uint8_t)(1+next()%255);
+            both(t);
+        }
+    }
+    check(trees >= 5 && sound == trees && taken >= 300 && n-taken >= 1000 && !more && less <= taken/100, "H1 zstd's Huffman trees: "+std::to_string(sound)+" of "+std::to_string(trees)+
+          " taken; of "+std::to_string(n)+" cut short or changed, "+std::to_string(taken)+" of them sound for zstd, "+std::to_string(less)+" refused that zstd takes, "+std::to_string(more)+" taken that it refuses");
+}
+
 int main(int argc, char** argv){
 #ifdef __linux__
     if(argc == 6 && std::string(argv[1]) == "--builds") return builds(argv[2], argv[3], argv[4], argv[5]);
@@ -786,6 +1061,7 @@ int main(int argc, char** argv){
     (void)argc;
     (void)argv;
 #endif
+    zstdTrees();
     const Api* a = &table();
     const std::string lost = gpuText(lostWorkText());
     Ctx* pa = nullptr;

@@ -299,8 +299,9 @@ decoded on the CPU, which reports damage; so is a sound one of so many tiny bloc
 need more than 16 times its decoded size of GPU memory for it), but damage inside a stream's entropy-coded data can
 make nvCOMP fail with a GPU error or never finish (the call then returns an error after
 CPPZARR_GPU_TIMEOUT seconds of its own GPU work, timed from when the work queued on its stream before the
-call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). An error that says "its work may
-still write into out" (after "the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (n s)" or, when
+call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). The time limit cannot end a read whose nvCOMP work is
+the process's first. After a read that the limit ended, the process may not end by itself either. SIGTERM ends it in both
+cases. An error that says "its work may still write into out" (after "the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (n s)" or, when
 waiting ended in a CUDA error, "could not confirm that the GPU finished this read (error)") returns while
 the read's GPU work may still write into the outputs: they must be kept alive and not reused (the MATLAB GPU functions
 keep the arrays they were given or made for the life of the process; the Python wrapper keeps them, and any GPU memory
@@ -361,9 +362,8 @@ limits) raises `cppzarr.GpuError`, a RuntimeError whose message
 starts with "GPU: " (in MATLAB, the identifier zarr:gpuError): the same data may well read or write on the
 CPU. Errors about the data, such as a damaged chunk, stay RuntimeErrors, but damaged data that makes nvCOMP
 fail with a CUDA error or hang comes back as a GpuError (a timeout, or a CUDA error), which a read on the
-CPU then reports as the damage it is. On a B200 with NVIDIA driver 595.91, one damaged deflate stream (blosc's zlib and
-the zlib codec use it) made nvCOMP 5.3 to 6.1 fail so that the process's CUDA context could no longer be used, by
-PyTorch or CuPy either: where such data may be damaged, read it on the CPU, or set CPPZARR_NVCOMP=0 before the
+CPU then reports as the damage it is. Damaged data can end a GPU read with a CUDA error after which the process can't
+use the GPU any more. Where data may be damaged, read it on the CPU, or set CPPZARR_NVCOMP=0 before the
 process's first GPU read or write. A GpuError's `work_may_still_run` is True when the call's GPU work may still
 use the memory, as above: then `out` must not be reused, even for a read on the CPU. Arrays with checksums (Zarr v3's
 crc32c codec) are checked on the CPU before anything goes to the GPU. For GPU reads, num_threads

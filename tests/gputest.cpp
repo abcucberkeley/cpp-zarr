@@ -33,6 +33,7 @@
 #include <zstd.h>
 #define ZSTDWORK_NAMESPACE gputest_zstdwork
 #include "gpu/zstdwork.h"
+#include "bloscblocks.h"
 #ifdef __linux__
     #include <dlfcn.h>
 #endif
@@ -527,6 +528,81 @@ static void headerChecks(const std::string &dir){
     printf("%d of %d chunks with other blosc headers read on the GPU as on the CPU\n", (total-before)-(failures-failedBefore), total-before);
 }
 
+// Blosc chunks whose blocks lie in the file in another order than in the chunk (blosc with several threads writes them so), and
+// chunks that are no multiple of their blocks: read right, each compressed stream by nvCOMP, none by the CPU (zlib's by the CPU,
+// which compares the checksum its streams end with, but in order and with no shorter block of a split chunk). With damaged
+// starts of the blocks: the CPU's values or error, and nothing to nvCOMP
+static void blockChecks(const std::string &dir){
+    using bloscblocks::Bytes;
+    const int before = total, failedBefore = failures;
+    const std::string path = dir+"/gpu_blocks.zarr";
+    std::error_code ec;
+    bloscblocks::Counter counter(A);
+    size_t all = 0;
+    int bad = 0;
+    struct Case { const char* cname; int codec; };
+    for(const Case &k : {Case{"zstd", Zstd}, Case{"lz4", LZ4}, Case{"lz4hc", LZ4}, Case{"zlib", Deflate}})
+    for(const int shuffle : {0, 1})
+    for(const int format : {2, 3})
+    for(const std::vector<uint64_t> &shape : {std::vector<uint64_t>{128, 128, 64}, std::vector<uint64_t>{100, 90, 170}}){
+        const std::string name = std::string("blosc ")+k.cname+(shuffle ? ", shuffled" : "")+", v"+std::to_string(format)+", "+std::to_string(shape[0])+" x "+std::to_string(shape[1])+" x "+std::to_string(shape[2]);
+        const size_t size = shape[0]*shape[1]*shape[2]*2;
+        Bytes data(size);
+        for(uint32_t i = 0; i < size/2; i++){ const uint16_t v = (uint16_t)(700+(i*7)%1023*(i/20000%2)+((i/512)*(i/512))%5); memcpy(&data[2*i], &v, 2); }
+        fs::remove_all(path, ec);
+        zarr Zw(path, shape, 0, 1, k.cname, "blosc", (uint64_t)shuffle, format == 3 ? "/" : ".", "<u2", "0", {}, "F", shape, 2, {0, 0, 0}, false, {1, 1, 1});
+        if(format == 3) Zw.set_zarr_format(3);
+        Zw.write_zarray();
+        Zw.set_chunkInfo({0, 0, 0}, shape);
+        if(parallelWriteZarr(Zw, data.data(), {0, 0, 0}, shape, shape, 16, false, false, false)){
+            printf("FAIL  %s: %s\n", name.c_str(), Zw.get_errString().c_str());
+            total++; failures++;
+            continue;
+        }
+        fs::path file;
+        for(const auto &e : fs::recursive_directory_iterator(path)) if(e.is_regular_file() && e.path().filename().string()[0] != '.' && e.path().filename() != "zarr.json") file = e.path();
+        Bytes c;
+        { std::ifstream f(file, std::ios::binary); c.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); }
+        const size_t n = bloscblocks::count(c), streams = bloscblocks::streams(c);
+        total++;
+        // (the second shape must leave a shorter last block)
+        const bool over = size % bloscblocks::rd(c, 8) != 0;
+        if(n < 4 || !streams || (c[2] & 2) || over != (shape[0] == 100)){ printf("FAIL  %s: a chunk of %zu blocks and %zu compressed streams%s is no test\n", name.c_str(), n, streams, over ? ", the last one shorter," : ""); failures++; continue; }
+        CUdeviceptr d = 0;
+        ck(A->cuMemAlloc(&d, size), "cuMemAlloc");
+        // (whole: the data is sound; toGpu: nvCOMP is given every stream)
+        const bool zlib = k.codec == Deflate, split = !(c[2] & 0x10) && c[3] > 1;
+        auto check = [&](const std::string &what, const Bytes &bytes, const bool whole, const bool toGpu){
+            total++;
+            std::ofstream(file, std::ios::binary | std::ios::trunc).write((const char*)bytes.data(), (std::streamsize)bytes.size());
+            zarr Z(path);
+            Z.set_chunkInfo({0, 0, 0}, shape);
+            Bytes cpu(size, 0xab), gpu(size, 0xcd);
+            const bool cpuReads = !parallelReadZarr(Z, cpu.data(), {0, 0, 0}, shape, shape, 16, true, false, false);
+            const size_t n0 = counter.n(), want = toGpu && counter.there(k.codec) ? streams : 0;
+            std::vector<GpuRegion> regions{{&Z, {0, 0, 0}, shape, (void*)(uintptr_t)d}};
+            std::string err;
+            const bool gpuReads = !gpuReadZarr(regions, false, nullptr, 4, err);
+            const size_t given = counter.n()-n0;
+            ck(A->cuMemcpyDtoHAsync(gpu.data(), d, size, nullptr), "cuMemcpyDtoHAsync");
+            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+            all += given;
+            if(given == want && gpuReads == cpuReads && (!cpuReads || gpu == cpu) && (!whole || (cpuReads && cpu == data))) return;
+            failures++;
+            if(++bad <= 20) printf("FAIL  %s, %s: %zu of %zu streams to nvCOMP; the CPU %s, the GPU %s\n", name.c_str(), what.c_str(), given, want,
+                                   !cpuReads ? "gives an error" : cpu == data ? "reads it right" : "reads other values",
+                                   !gpuReads ? ("gives an error: "+err).c_str() : gpu == data ? "reads it right" : "reads other values");
+        };
+        check("as written", c, true, !(zlib && over && split));
+        for(const auto &o : bloscblocks::orders(n)) check(o.first, bloscblocks::moved(c, o.second), true, !zlib);
+        check("backwards, with gaps", bloscblocks::moved(c, bloscblocks::orders(n)[0].second, 7), true, !zlib);
+        for(const auto &v : bloscblocks::damaged(c)) check(v.first, v.second, false, false);
+        A->cuMemFree(d);
+    }
+    fs::remove_all(path, ec);
+    printf("%d of %d chunks with their blocks in other places, or damaged, read as on the CPU (%zu streams by nvCOMP)\n", (total-before)-(failures-failedBefore), total-before, all);
+}
+
 // The memory nvCOMP's zstd decompressor works in. It asks for about 3.2 times the decoded bytes whatever the data, and for data
 // of high levels it can need more (many short matches: about 4 times; many small blocks: 6.4 times, the most seen in a writer's ordinary output): given less its kernel stops
 // with an error that ends the process's CUDA context (719), so without src/gpu/zstdwork.h's size these reads fail and all after
@@ -963,6 +1039,7 @@ int main(int argc, char** argv){
     }
     printf("%d of %d regions with missing chunks read the same on the GPU\n", (total-before)-(failures-failedBefore), total-before);
     headerChecks(dir);
+    blockChecks(dir);
     // chunks of 630,000 elements that the GPU gets as one block that is not shuffled (uncompressed, stored in blosc as they are,
     // whole gzip chunks, decoded on the host: blosclz) or as a few such blocks (blosc's zstd at level 9 without a shuffle: blocks of
     // 1 MiB; in Zarr v3, as v2 arrays are always written with byte shuffle): placed in pieces of 65,536 elements, the last one
