@@ -51,6 +51,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cmp LICENSE python/LICENSE && cmp THIRD_PARTY_NOTICES.md python/THIRD_PARTY_NOTICES.md && diff -r licenses python/licenses
 
+      - name: GPU fills go through fillMemory
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/check_gpu_fills.sh
+
       # The library's build flags and OpenMP setup are GCC-only, so Windows uses
       # MinGW. The Python tests use MSYS2's Python, so they share one toolchain.
       # MSYS2 packages GCC's OpenMP runtime (libgomp) separately from gcc.
