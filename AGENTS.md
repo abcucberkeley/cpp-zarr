@@ -94,8 +94,8 @@ int main(){
 | `CPPZARR_MADVISE_HUGEPAGE`, `CPPZARR_OUTPUTS`, `CPPZARR_OUTPUT_MIN_MB`, `CPPZARR_OUTPUT_KEEP`; `CPPZARR_READ_AHEAD_MB`, `CPPZARR_READS`, `CPPZARR_READ_AHEAD_THREADS`, `CPPZARR_BATCH_READS_PER_THREAD` | huge pages, mapping and keeping of new read outputs; read-ahead on network storage (Linux; `README.md`) |
 | `CPPZARR_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
 | `CPPZARR_NVCOMP_LIBRARY`, `CPPZARR_NVCOMP` | the libnvcomp file to load (else the `gpu` extra's); `0`: never load nvCOMP |
-| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP |
-| `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its work (default 30 + 1 per 50 MB; `0`: none, turn waits too; other waits keep the default) |
+| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP, or where nvCOMP fails |
+| `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its work, but not inside nvCOMP (default 30 + 1 per 50 MB; `0`: none, turn waits too; other waits keep the default) |
 | `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | GPU read parts: at least 32 MB, about 64; write parts 256; smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU file readers (cold: 128+); GPUDirect Storage (`src/gpureadzarr.h`) |
 | `CPPZARR_GPU_LEND` | `1`: GPU calls borrow from PyTorch or CuPy (see GPU; read at the first GPU call) |
@@ -185,7 +185,7 @@ PYTHONPATH=python python python/tests/test_python.py # ~2 min on 24 cores; ends 
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `gpuslots`, on Linux `nothrow`, `firstfork`, `gpuslots_*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
+- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `gpuslots`, on Linux `nothrow`, `firstfork`, `gpuslots_*`, `gpuagain` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
   `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
 - No linter or formatter. Before a commit: C++ and Python tests pass, and MATLAB's for changes under `mexSrc/`.
 

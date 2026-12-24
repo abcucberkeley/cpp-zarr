@@ -5,7 +5,10 @@
 // fills are made, kernels do nothing (but the one that makes nvCOMP's pointer arrays), a decompression says that it worked, a compression that each stream came to 64
 // bytes. What a call asks of the driver, and when, is so seen exactly; the values are not (the GPU tests check them).
 // While standinStall is on no work starts, as on a GPU that never runs it: a free then waits for ever in the driver, and here
-// is counted (standinBeside) and made
+// is counted (standinBeside) and made.
+// With standinReal(1) (tests/gpuagain.cpp) the values are real too: the kernels run, one block after another, from their own
+// source (src/gpu/kernels.cu), and zstd streams are decompressed by zstd itself; standinFail then makes nvCOMP fail on some
+// of them
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -14,7 +17,12 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+#include <zstd.h>
 #define ZSTDWORK_NAMESPACE standin_zstdwork
 #include "gpu/zstdwork.h"
 #define API extern "C" __attribute__((visibility("default")))
@@ -40,6 +48,8 @@ thread_local void* current = nullptr;
 void* const theCtx = (void*)(uintptr_t)0xC0;
 typedef std::lock_guard<std::recursive_mutex> Lock;
 size_t held(){ return big+(small+page-1)/page*page; }
+std::set<void*> &live = *new std::set<void*>();   // (the events there are: a call with another one, or with none, is an error, as the driver's)
+bool noEventOf(void* e){ return !live.count(e); }
 void* handle(){ Lock g(m); return (void*)(uintptr_t)(handles += 16); }
 void runAll(){
     for(bool any = true; any;){
@@ -52,6 +62,8 @@ int push(void* s, std::function<bool()> f, bool work = true){ Lock g(m); queues[
 // (what the zstd decompressions made so far were given and what their frames need: see standinWork)
 long zstdCalls = 0, zstdMore = 0, zstdShort = 0;
 long streamsRun = 0, streamsEmpty = 0;         // (see standinEmpty)
+long decompressions = 0;                       // (asked for: see standinAsked)
+void gave(){ Lock g(m); decompressions++; }
 uint64_t zstdLast[4] = {0, 0, 0, 0};            // (the last one's: see standinWorkLast)
 void zstdWork(const void* const* in, const size_t* bytes, const size_t* cap, size_t n, size_t temp){
     standin_zstdwork::Work w;
@@ -66,6 +78,72 @@ void zstdWork(const void* const* in, const size_t* bytes, const size_t* cap, siz
 std::map<void*, std::string> &kernels = *new std::map<void*, std::string>();           // (the functions given out: their names)
 struct Opts { char b[64]; };
 struct Alignments { size_t input, output, temp; };
+
+// ---- the kernels, run here: each block's 4 threads one after another, the last first (cz_gather's thread 0 needs what the
+// others found)
+struct Dim { unsigned x; };
+thread_local Dim blockIdx{0}, blockDim{4}, gridDim{1}, threadIdx{0};
+thread_local unsigned found = 0;
+void atomicAdd(unsigned long long* p, unsigned long long v){ *p += v; }
+void atomicMin(unsigned long long* p, unsigned long long v){ *p = std::min(*p, v); }
+void atomicOr(unsigned int* p, unsigned int v){ *p |= v; }
+unsigned __syncthreads_or(unsigned v){ return found |= v; }
+#define __global__
+#define __device__
+#define __forceinline__ inline
+#include "gpu/kernels.cu"
+#undef __global__
+#undef __device__
+#undef __forceinline__
+template <class... A, size_t... I> std::function<bool()> bound(void (*f)(A...), unsigned grid, void** args, std::index_sequence<I...>){
+    const std::tuple<std::remove_cv_t<A>...> v{*static_cast<std::remove_cv_t<A>*>(args[I])...};
+    return [=](){
+        gridDim.x = grid;
+        for(blockIdx.x = 0; blockIdx.x < grid; blockIdx.x++){
+            found = 0;
+            for(unsigned t = blockDim.x; t-- > 0;){ threadIdx.x = t; std::apply(f, v); }
+        }
+        return true;
+    };
+}
+template <class... A> std::function<bool()> bound(void (*f)(A...), unsigned grid, void** args){ return bound(f, grid, args, std::index_sequence_for<A...>()); }
+bool real = false;
+std::function<bool()> kernel(void* f, unsigned grid, void** args){
+    const std::string &n = kernels[f];
+    if(n == "cz_scatter32") return bound(cz_scatter32, grid, args);
+    if(n == "cz_scatter64") return bound(cz_scatter64, grid, args);
+    if(n == "cz_resolve") return bound(cz_resolve, grid, args);
+    if(n == "cz_fill") return bound(cz_fill, grid, args);
+    if(n == "cz_check") return bound(cz_check, grid, args);
+    if(n == "cz_gather32") return bound(cz_gather32, grid, args);
+    if(n == "cz_gather64") return bound(cz_gather64, grid, args);
+    if(n == "cz_pack") return bound(cz_pack, grid, args);
+    std::abort();
+}
+
+// ---- zstd's own decompression in nvCOMP's place, and its failures (see standinFail)
+int failHow = 0;
+bool spoilNext = false;
+long failAt = 0, asked = 0;
+void decompressReal(const void* const* in, const size_t* bytes, const size_t* cap, size_t* got, size_t n, void* const* out, int* status){
+    std::vector<size_t> past;
+    const bool spoilNow = spoilNext;
+    spoilNext = false;
+    for(size_t i = 0; i < n; i++){
+        const long at = asked++;
+        const int how = failHow && (failAt < 0 || at == failAt) ? failHow : 0;
+        if(how == 2) continue;
+        const size_t d = ZSTD_decompress(out[i], cap[i], in[i], bytes[i]);
+        if(how == 1 || ZSTD_isError(d)){ std::memset(out[i], 0xab, cap[i]); got[i] = 0; status[i] = 11; continue; }
+        got[i] = d;
+        status[i] = 0;
+        if(how == 3){ std::memset(static_cast<char*>(out[i])+d/2, 0xab, d-d/2); got[i] = d/2; }
+        if(how == 4){ got[i] = d+512; past.push_back(i+1); }
+        if(how == 5){ got[i] = d+512; spoilNext = true; }
+    }
+    for(const size_t i : past) if(i < n) std::memset(out[i], 0xab, std::min<size_t>(cap[i], 512));
+    if(spoilNow && n) std::memset(out[0], 0xab, std::min<size_t>(cap[0], 512));
+}
 }  // namespace
 
 // ---- for the test
@@ -79,8 +157,15 @@ API void standinStallAt(long n, void (*f)()){ Lock g(m); launches = n; stopped =
 API void standinWork(long* calls, long* more, long* less){ Lock g(m); *calls = zstdCalls; *more = zstdMore; *less = zstdShort; }
 // The last one's bytes: given; by nvCOMP's size call; what its frames need with nvCOMP 6.1; the careful size, for an nvCOMP not known
 API void standinWorkLast(uint64_t* v){ Lock g(m); std::copy(zstdLast, zstdLast+4, v); }
+// Whether the kernels and the zstd decompressions are real
+API void standinReal(int on){ Lock g(m); real = on != 0; }
+// Real zstd decompressions from now on: the stream number `at` from now (-1: every stream) fails, in one of the ways 1 to 5; 0: none.
+// Compressions (not real): 2: nothing is said about them. The streams given to the decompressor since the last call
+API long standinFail(int how, long at){ Lock g(m); const long was = asked; asked = 0; failHow = how; failAt = at; spoilNext = false; return was; }
 // The streams of the decompressions run so far, and those of them of 0 bytes
 API long standinEmpty(long* all){ Lock g(m); if(all) *all = streamsRun; return streamsEmpty; }
+// The decompressions asked for so far
+API long standinAsked(){ Lock g(m); return decompressions; }
 // (frees of GPU or pinned memory, and copies to host memory that is not pinned, made beside queued work that had not ended)
 API long standinBeside(){ Lock g(m); return beside; }
 // f called once, at the end of the n-th allocation of GPU memory from now
@@ -159,7 +244,7 @@ API int cuDeviceGetAttribute(int* v, int what, int){ *v = what == 75 ? 8 : what 
 API int cuModuleLoadDataEx(void** o, const void*, unsigned, int*, void**){ *o = handle(); return 0; }
 API int cuModuleGetFunction(void** o, void*, const char* name){ *o = handle(); Lock g(m); kernels[*o] = name; return 0; }
 API int cuModuleGetLoadingMode(int* mode){ *mode = 2; return 0; }
-API int cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* s, void** args, void**){
+API int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* s, void** args, void**){
     Lock g(m);
     // (growBegin's kernel, which has nothing to do: its arguments are 0)
     barred = scarce && !*(const uint64_t*)args[0];
@@ -168,16 +253,7 @@ API int cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned
         stall = true;
         if(stopped) stopped();
     }
-    if(kernels[f] == "cz_resolve"){
-        uint64_t v[7];
-        for(int k = 0; k < 7; k++) v[k] = *static_cast<const uint64_t*>(args[k]);
-        return push(s, [=](){
-            const uint64_t* const from[2] = {(const uint64_t*)(uintptr_t)v[0], (const uint64_t*)(uintptr_t)v[1]};
-            uint64_t* const to[2] = {(uint64_t*)(uintptr_t)v[2], (uint64_t*)(uintptr_t)v[3]};
-            for(uint64_t i = 0; i < v[6]; i++){ to[0][i] = v[4]+from[0][i]; to[1][i] = v[5]+from[1][i]; }
-            return true;
-        });
-    }
+    if(real || kernels[f] == "cz_resolve") return push(s, kernel(f, grid, args));
     return push(s, [](){ return true; });
 }
 API int cuMemHostAlloc(void** p, size_t n, unsigned){
@@ -212,21 +288,23 @@ API int cuMemsetD8Async(unsigned long long d, unsigned char v, size_t n, void* s
 API int cuStreamCreate(void** o, unsigned){ *o = handle(); return 0; }
 API int cuStreamSynchronize(void*){ Lock g(m); runAll(); return 0; }
 API int cuStreamQuery(void* s){ Lock g(m); runAll(); return queues[s].empty() ? 0 : 600; }
-API int cuEventCreate(void** o, unsigned){ { Lock g(m); if(barred){ noEvent++; return 2; } } *o = handle(); Lock g(m); events[*o] = {0, 0}; return 0; }
+API int cuEventCreate(void** o, unsigned){ { Lock g(m); if(barred){ noEvent++; return 2; } } *o = handle(); Lock g(m); events[*o] = {0, 0}; live.insert(*o); return 0; }
 API int cuEventRecord(void* e, void* s){
     Lock g(m);
+    if(noEventOf(e)) return 400;
     const long n = ++events[e].first;
     return push(s, [=](){ events[e].second = std::max(events[e].second, n); return true; }, false);
 }
 API int cuStreamWaitEvent(void* s, void* e, unsigned){
     Lock g(m);
+    if(noEventOf(e)) return 400;
     const long n = events[e].first;
     return push(s, [=](){ return events[e].second >= n; }, false);
 }
-API int cuEventQuery(void* e){ Lock g(m); runAll(); return events[e].second >= events[e].first ? 0 : 600; }
-API int cuEventSynchronize(void*){ Lock g(m); runAll(); return 0; }
-API int cuEventDestroy_v2(void*){ return 0; }
-API int cuEventElapsedTime(float* t, void*, void*){ *t = 0; return 0; }
+API int cuEventQuery(void* e){ Lock g(m); if(noEventOf(e)) return 400; runAll(); return events[e].second >= events[e].first ? 0 : 600; }
+API int cuEventSynchronize(void* e){ Lock g(m); if(noEventOf(e)) return 400; runAll(); return 0; }
+API int cuEventDestroy_v2(void* e){ Lock g(m); return live.erase(e) ? 0 : 400; }
+API int cuEventElapsedTime(float* t, void* e, void* f){ Lock g(m); if(noEventOf(e) || noEventOf(f)) return 400; *t = 0; return 0; }
 
 // ---- nvCOMP 6.1 (or the version STANDIN_NVCOMP_VERSION; built with 6.1's build id, or as standinOther with another, or as
 // standinNoBuild with none): zstd, lz4, deflate and gzip (a zstd decompression's temporary memory 3.21 times the decoded bytes, as nvCOMP 6.1 asks)
@@ -234,13 +312,14 @@ API int nvcompGetProperties(uint32_t* p){ const char* v = std::getenv("STANDIN_N
 #define NVCOMP(CODEC, DTEMP) \
 API int nvcompBatched##CODEC##DecompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##DecompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = (size_t)(DTEMP*(double)total); return 0; } \
-API int nvcompBatched##CODEC##DecompressAsync(const void* const* in, const size_t* bytes, const size_t* cap, size_t*, size_t n, void*, size_t temp, void* const*, Opts, int* status, void* s){ \
-    return push(s, [=](){ streamsRun += (long)n; streamsEmpty += (long)std::count(bytes, bytes+n, (size_t)0); if(#CODEC[0] == 'Z') zstdWork(in, bytes, cap, n, temp); std::fill(status, status+n, 0); return true; }); } \
+API int nvcompBatched##CODEC##DecompressAsync(const void* const* in, const size_t* bytes, const size_t* cap, size_t* got, size_t n, void*, size_t temp, void* const* out, Opts, int* status, void* s){ \
+    gave(); \
+    return push(s, [=](){ streamsRun += (long)n; streamsEmpty += (long)std::count(bytes, bytes+n, (size_t)0); if(#CODEC[0] == 'Z') zstdWork(in, bytes, cap, n, temp); if(real && #CODEC[0] == 'Z') decompressReal(in, bytes, cap, got, n, out, status); else std::fill(status, status+n, 0); return true; }); } \
 API int nvcompBatched##CODEC##CompressGetRequiredAlignments(Opts, Alignments* a){ *a = {1, 1, 1}; return 0; } \
 API int nvcompBatched##CODEC##CompressGetMaxOutputChunkSize(size_t n, Opts, size_t* b){ *b = n+n/255+64; return 0; } \
 API int nvcompBatched##CODEC##CompressGetTempSize(size_t, size_t, Opts, size_t* t, size_t total, void*){ *t = total; return 0; } \
 API int nvcompBatched##CODEC##CompressAsync(const void* const*, const size_t*, size_t, size_t n, void*, size_t, void* const*, size_t* bytes, Opts, int* status, void* s){ \
-    return push(s, [=](){ std::fill(bytes, bytes+n, (size_t)64); if(status) std::fill(status, status+n, 0); return true; }); }
+    return push(s, [=](){ if(failHow == 2) return true; std::fill(bytes, bytes+n, (size_t)64); if(status) std::fill(status, status+n, 0); return true; }); }
 NVCOMP(Zstd, 3.21)
 NVCOMP(LZ4, 0)
 NVCOMP(Deflate, 1)

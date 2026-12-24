@@ -51,6 +51,7 @@
 //   K3 the kernels' memory lost to a refused load of the test's own module, and other code takes that room: a warm lz4
 //      read gets the sized error "for the GPU kernels' own memory", out untouched, its slots hold no GPU buffer; the
 //      room given back: right
+//      K3w the same with a warm lz4 write, which is right, read back, once the room is given back
 //   K4 the scatter kernel's launch answers out of memory once: right; always: that sized error, its slots empty; then right
 //   K5 8 threads' first zstd reads together, the start's reserve and 40 MiB free, each free-memory answer held 50 ms
 //      before it is given: every read right
@@ -913,9 +914,15 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         check(right && decState(Zstd) == NvStarted && startLoads.load() == 2, tag+": the module's load before the start refused once: the read is right and "
               "nvCOMP's (state "+std::to_string(decState(Zstd))+"), "+std::to_string(startLoads.load())+" loads"+(r ? ": "+err.substr(0, 200) : right ? "" : ": WRONG"));
     }
-    else if(name == "K3"){
-        r = startRead(startPath(dir, "lz4"), sBig, out, 0, 0, err);
-        const bool warm = !r && holdsX(out, vBig) && decState(LZ4) == NvStarted;
+    else if(name == "K3" || name == "K3w"){
+        const bool write = name == "K3w";
+        const std::string wp = dir+"/st_K3w.zarr";
+        auto call = [&](){ return write ? startWrite(wp, "lz4", sBig, src, 0, 0, err) : startRead(startPath(dir, "lz4"), sBig, out, 0, 0, err); };
+        r = call();
+        if(write && !r) r = startRead(wp, sBig, out, 0, 0, err);
+        bool warm = !r && holdsX(out, vBig) && decState(LZ4) == NvStarted;
+        // (the write's own buffers there again, as they were at the loss)
+        if(write) warm = warm && !call();
         clearX(out, bBig);
         // (a module whose kernel calls vprintf enlarges the kernels' memory, as nvCOMP's zstd start does)
         static const char* bigPtx =
@@ -930,15 +937,16 @@ int startCase(const std::string &name, const bool strict, const std::string &dir
         const CUresult lr = A->cuModuleLoadDataEx(&mod, bigPtx, 0, nullptr, nullptr);
         const uint64_t given = freeNow(), f2 = fillTo(4*mbB);
         err.clear();
-        r = startRead(startPath(dir, "lz4"), sBig, out, 0, 0, err);
+        r = call();
         const uint64_t kept = slotBytes(context(A, SX));
         const bool untouched = r && holdsX(out, vBig, 0xab);
-        check(warm && lr == 2 && given > f1+mbB*(uint64_t)sms && r && err.rfind("GPU: Not enough GPU memory for this read (", 0) == 0 &&
+        check(warm && lr == 2 && given > f1+mbB*(uint64_t)sms && r && err.rfind(std::string("GPU: Not enough GPU memory for this ")+(write ? "write" : "read")+" (", 0) == 0 &&
               err.find(" free, for the GPU kernels' own memory)") != std::string::npos && untouched && !kept && !mayRun(err),
-              tag+": the kernels' memory lost ("+mib(f1)+" free, "+mib(given)+" after the refused load, "+mib(f2)+" once taken): a warm lz4 read gets the sized "
+              tag+": the kernels' memory lost ("+mib(f1)+" free, "+mib(given)+" after the refused load, "+mib(f2)+" once taken): a warm lz4 "+(write ? "write" : "read")+" gets the sized "
               "error, out "+(untouched ? "untouched" : "TOUCHED")+", its slots hold "+mib(kept)+": "+err.substr(0, 200));
         freeFill();
-        r = startRead(startPath(dir, "lz4"), sBig, out, 0, 0, err);
+        r = call();
+        if(write && !r) r = startRead(wp, sBig, out, 0, 0, err);
         check(!r && holdsX(out, vBig), tag+": the room given back: right"+(r ? ": "+err.substr(0, 200) : std::string()));
     }
     else if(name == "K4"){
@@ -1507,7 +1515,7 @@ void startCases(const std::string &dir){
     const ssize_t n = readlink("/proc/self/exe", self, sizeof self-1);
     if(n <= 0){ check(false, "the start cases: no /proc/self/exe"); return; }
     for(const char* name : {"N1", "N1small", "N2", "N3", "N4", "N5", "N6", "N7", "N1b", "N1k", "N1w", "N1x", "N7b", "M1", "M2", "M3",
-                            "X2a", "X2b", "X2c", "X2d", "X2e", "K1", "K2", "K3", "K4", "K5", "K6", "K8", "K9", "K10", "K11"}){
+                            "X2a", "X2b", "X2c", "X2d", "X2e", "K1", "K2", "K3", "K3w", "K4", "K5", "K6", "K8", "K9", "K10", "K11"}){
         if(!nv && name[0] != 'M') continue;
         for(const bool strict : {false, true}){
             if(!nv && strict) continue;

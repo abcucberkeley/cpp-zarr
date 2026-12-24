@@ -1146,22 +1146,30 @@ static inline uint64_t kernelAreaNeed(const Ctx &c){
 static inline NoGpuMemory noKernelArea(const Api* a, const Ctx &c){
     return NoGpuMemory(kernelAreaNeed(c), freeGpuMemory(a), false, false, 0, true);
 }
-// Every kernel of the library is launched here (grid blocks of 256 threads on g's stream; what: for the error). A launch
-// that finds no memory has lost the kernels' block (kernelArea): the same launch once more under the growth lock, when the
-// call that lost it is through (launched without the lock when that is not had in time), and then the call is short of
-// GPU memory like one whose buffers have no room (NoGpuMemory's area), so that it keeps none of its own. The work queued
-// before it on the stream is untouched, and the launch takes its place in the stream's order.
-static inline void launchKernel(const Api* a, Ctx &c, const GrowPlan &g, CUfunction f, const unsigned grid, void** args, const char* what){
-    CUresult r = a->cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, g.s, args, nullptr);
+// What runs a kernel in the context, once more where it finds no memory: it has lost the kernels' block then (kernelArea). The
+// same call again under the growth lock, when the call that lost the block is through (without the lock when that is not had
+// in time), and then the call is short of GPU memory like one whose buffers have no room (NoGpuMemory's area), so that it
+// keeps none of its own. The work queued before it on the stream is untouched, and it takes its place in the stream's order.
+template <class Queue>
+static inline void queueKernel(const Api* a, Ctx &c, const GrowPlan &g, const Queue &queue, const char* what){
+    CUresult r = queue();
     if(!r) return;
     if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
         const bool held = g.g.holds();
         if(!held) g.g.take(c, g.w, g.own, g.dflt);
-        r = a->cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, g.s, args, nullptr);
+        r = queue();
         if(!held) g.g.release();
         if(r == 2) throw noKernelArea(a, c);
     }
     ck(a, r, what);
+}
+// Every kernel of the library is launched here (grid blocks of 256 threads on g's stream; what: for the error)
+static inline void launchKernel(const Api* a, Ctx &c, const GrowPlan &g, CUfunction f, const unsigned grid, void** args, const char* what){
+    queueKernel(a, c, g, [&](){ return a->cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, g.s, args, nullptr); }, what);
+}
+// Every fill of GPU memory is queued here (n bytes at p, on g's stream): the driver may do it with a kernel of its own
+static inline void fillMemory(const Api* a, Ctx &c, const GrowPlan &g, const CUdeviceptr p, const unsigned char value, const size_t n){
+    queueKernel(a, c, g, [&](){ return a->cuMemsetD8Async(p, value, n, g.s); }, "cuMemsetD8Async");
 }
 // Whether a call of nvCOMP that returned status is to be made once more: nvStartRetry's answer for a first use; and where the
 // codec has started, for a CUDA error (1000), which nvCOMP also gives when the kernels' block is lost: yes once the block

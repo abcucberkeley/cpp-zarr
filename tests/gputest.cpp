@@ -35,6 +35,7 @@
 #include "gpu/zstdwork.h"
 #include "bloscblocks.h"
 #include "checkedframes.h"
+#include "framesizes.h"
 #ifdef __linux__
     #include <dlfcn.h>
 #endif
@@ -1119,6 +1120,14 @@ int main(int argc, char** argv){
     headerChecks(dir);
     blockChecks(dir);
     checksumChecks(dir);
+    {
+        int reads = 0, wrong = 0;
+        size_t unsized = 0;
+        const std::string bad = framesizes::check(A, dir+"/gpu_sizes.zarr", {0, -2, -32768}, reads, wrong, unsized);
+        total += reads;
+        failures += wrong;
+        printf("%s%d of %d reads of chunks of the array's size or another as on the CPU (%zu of them by nvCOMP's word)%s\n", wrong || !reads ? "FAIL  " : "", reads-wrong, reads, unsized, bad.c_str());
+    }
     // chunks of 630,000 elements that the GPU gets as one block that is not shuffled (uncompressed, stored in blosc as they are,
     // whole gzip chunks, decoded on the host: blosclz) or as a few such blocks (blosc's zstd at level 9 without a shuffle: blocks of
     // 1 MiB; in Zarr v3, as v2 arrays are always written with byte shuffle): placed in pieces of 65,536 elements, the last one

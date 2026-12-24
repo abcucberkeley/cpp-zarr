@@ -300,8 +300,13 @@ gzip codecs; other chunks (blosclz, bitshuffle, ...) are decompressed on the CPU
 The values are the same as `read_zarr`'s, missing chunks the fill value. nvCOMP checks less than
 the CPU's decoders do: the reader checks each zstd stream's structure first (one that fails is
 decoded on the CPU, which reports damage; so is a sound one of so many tiny blocks that nvCOMP would
-need more than 16 times its decoded size of GPU memory for it), but damage inside a stream's entropy-coded data can
-make nvCOMP fail with a GPU error or never finish (the call then returns an error after
+need more than 16 times its decoded size of GPU memory for it), and where nvCOMP reports an error
+for a chunk the whole read is made again on the CPU: the values are those of a read on the CPU (the first such read
+of a process says so on stderr; with CPPZARR_GPU_STRICT=1 the read fails instead), or the chunk is
+damaged and the read fails with the CPU's reason. A chunk whose frame decodes to another size than the chunk's is an error
+of the file, as on the CPU. (Some writers' frames don't tell their size: one is decoded on the GPU only where its blocks can't hold more than a
+chunk, else on the CPU, as many of chunks over 128 KiB are.) But damage inside a stream's entropy-coded data can
+also make nvCOMP fail with a GPU error that ends the read, or never finish (the call then returns an error after
 CPPZARR_GPU_TIMEOUT seconds of its own GPU work, timed from when the work queued on its stream before the
 call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). The time limit cannot end a read whose nvCOMP work is
 the process's first. After a read that the limit ended, the process may not end by itself either. SIGTERM ends it in both
@@ -773,7 +778,7 @@ Set them before the program starts, since most are read once. [AGENTS.md](AGENTS
 | `CPPZARR_KEEP_MB` | host memory kept between calls, in MB (1024, or an eighth of the memory the process may use; `0`: none) |
 | `CPPZARR_GPU_LEND` | `1`: GPU calls from Python borrow idle GPU memory of PyTorch or CuPy (see "Borrow GPU memory from PyTorch or CuPy") |
 | `CPPZARR_NVCOMP`, `CPPZARR_NVCOMP_LIBRARY` | `0`: do not use nvCOMP, so the CPU decompresses and compresses; the nvCOMP library file to load |
-| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail where they would use the CPU for want of nvCOMP |
+| `CPPZARR_GPU_STRICT` | `1`: GPU calls fail where they would use the CPU for want of nvCOMP, or because nvCOMP failed |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its own GPU work (30 plus 1 per 50 MB; `0`: no limit) |
 | `CPPZARR_GPU_READS` | threads that read files for a GPU read (128, and 7 for files already in memory) |
 | `CPPZARR_CUFILE_LIBRARY` | the libcufile file to load for GPUDirect Storage, used where its nvidia-fs driver is loaded (`CPPZARR_GDS=0`: never) |

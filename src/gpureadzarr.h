@@ -50,7 +50,8 @@
 //
 // Environment variables: CPPZARR_NVCOMP_LIBRARY (nvCOMP's library file); CPPZARR_NVCOMP (0: nvCOMP
 // is not loaded, and its codecs are decompressed and compressed on the host); CPPZARR_GPU_STRICT (1:
-// a read or write that would decompress or compress on the host for want of nvCOMP fails instead,
+// a read or write that would decompress or compress on the host for want of nvCOMP, or decompress there
+// what nvCOMP reports an error for, fails instead,
 // with the reason, also while GPU memory is too short for its start on a GPU or once it could not start there; a call
 // given lent memory gets item 9's request first); CPPZARR_GPU_TIMEOUT
 // (seconds a read waits for its own GPU work before it fails, timed from when the work queued on its

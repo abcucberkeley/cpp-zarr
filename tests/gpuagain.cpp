@@ -1,0 +1,503 @@
+// GPU reads whose zstd streams nvCOMP fails on, without a GPU (Linux; tests/standincuda.cpp is the driver and nvCOMP, with
+// real kernels and real zstd): such a read is made again on the CPU before it is given up.
+//   A1 every value right, whichever stream fails (the first, one inside, all) and in each way the stand-in has (how 1 to 5: the ways
+//      the test makes a stream fail), for blosc's zstd at clevel 9 (Zarr v2, and v3 with shards) and plain zstd of levels 19 and
+//      22 with and without a checksum, whole arrays and a region that cuts chunks, in one part and in several, after a good
+//      read that left its statuses in the buffers
+//   A2 it is said once on stderr in a process
+//   A3 a damaged chunk is still an error, the CPU's own, and a damaged array's is found in the first part
+//   A6 what the error advises (to start a new process) is there where nvCOMP failed and the CPU cannot decompress a chunk either, also
+//      another chunk than nvCOMP's, and not where the reader's own check kept a chunk from nvCOMP, nor where the read is right
+//   A8 the same where the device has no room for a part's buffers beside the part before it, which nvCOMP fails on, or for a later
+//      part's, or where nvCOMP fails on the part that had no room, for one array and two in a call, with and without lent memory:
+//      the read is right, or ends with the error for want of memory
+//   A4 with CPPZARR_GPU_STRICT=1 (a process of its own) such a read fails, as a GPU error; a damaged chunk's error is the CPU's
+//   A9 chunks of another size than the array's are the CPU's errors
+//   A5 a write whose compressor says nothing about its streams fails
+//   A13 each fill of GPU memory (cuMemsetD8Async) of a read and of a write in turn finds no memory, as where the kernels' memory
+//      is lost: once, right; always, the error "for the GPU kernels' own memory", and no GPU buffer kept
+// Usage: gpuAgainTest <the stand-in driver> <scratch folder>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+#include <zstd.h>
+#include "gpu/cudaapi.h"
+#include "gpureadzarr.h"
+#include "gpuwritezarr.h"
+#include "parallelreadzarr.h"
+#include "parallelwritezarr.h"
+#include "zarr.h"
+#include "framesizes.h"
+
+namespace fs = std::filesystem;
+using namespace czcuda;
+
+static int total = 0, failures = 0;
+static void check(const bool ok, const std::string &what){
+    total++;
+    failures += !ok;
+    std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    std::fflush(stdout);
+}
+
+static const std::vector<uint64_t> shape{70, 64, 90}, zero{0, 0, 0};
+static const uint64_t side = 32, chunkBytes = side*side*side*2;
+static std::vector<uint16_t> data;
+static const Api* A = nullptr;
+static long (*fail)(int, long) = nullptr;
+static void (*room)(size_t) = nullptr;
+static size_t leave = 0;
+static long (*asked)() = nullptr;
+static long shortFrom = -1;                      // (the decompressions asked for when the room became short; -1: it did not)
+static void squeeze(){ room(leave); shortFrom = asked(); }
+
+// data's region [start, end), in F order
+static std::vector<uint16_t> part(const std::vector<uint64_t> &start, const std::vector<uint64_t> &end){
+    std::vector<uint16_t> v;
+    for(uint64_t z = start[2]; z < end[2]; z++) for(uint64_t y = start[1]; y < end[1]; y++) for(uint64_t x = start[0]; x < end[0]; x++)
+        v.push_back(data[x+shape[0]*(y+shape[1]*z)]);
+    return v;
+}
+
+// the region read on the stand-in GPU: "" and its values, or the error
+static std::string read(const std::string &path, const std::vector<uint64_t> &start, const std::vector<uint64_t> &end, std::vector<uint16_t> &out){
+    zarr z(path);
+    uint64_t n = 1;
+    for(int d = 0; d < 3; d++) n *= end[d]-start[d];
+    CUdeviceptr p = 0;
+    if(A->cuMemAlloc(&p, 2*n)) return "no memory for the output";
+    std::memset((void*)(uintptr_t)p, 0xcd, 2*n);
+    std::vector<GpuRegion> g{{&z, start, end, (void*)(uintptr_t)p}};
+    std::string err;
+    const bool bad = gpuReadZarr(g, false, nullptr, 2, err) != 0;
+    out.resize(n);
+    std::memcpy(out.data(), (void*)(uintptr_t)p, 2*n);
+    A->cuMemFree(p);
+    return bad ? err.empty() ? "?" : err : "";
+}
+
+// the driver's fill, refused for want of memory at the refuseAt-th of a call, and after it too when refuseOn
+static CUresult (*realFill)(CUdeviceptr, unsigned char, size_t, CUstream) = nullptr;
+static int fills = 0, refuseAt = 0, refused = 0;
+static bool refuseOn = false;
+static CUresult fillOrNot(CUdeviceptr p, unsigned char v, size_t n, CUstream s){
+    fills++;
+    if(refuseAt && (fills == refuseAt || (refuseOn && fills > refuseAt))){ refused++; return (CUresult)2; }
+    return realFill(p, v, n, s);
+}
+// A13 for one call: what is wrong, or "". call: the error or "" where its result is right; what: its name in the error
+static std::string refusals(const char* what, const std::function<std::string()> &call, int &n){
+    std::string wrong;
+    Api* w = const_cast<Api*>(A);
+    realFill = w->cuMemsetD8Async;
+    w->cuMemsetD8Async = &fillOrNot;
+    fills = refuseAt = 0;
+    const std::string good = call();
+    n = fills;
+    if(!good.empty()) wrong += " with none refused: "+good+";";
+    for(int at = 1; at <= n; at++) for(const bool on : {false, true}){
+        fills = refused = 0;
+        refuseAt = at;
+        refuseOn = on;
+        const std::string e = call(), how = std::string(on ? " always from fill " : " once at fill ")+std::to_string(at)+": ";
+        refuseAt = 0;
+        size_t before = 0, after = 0, all = 0;
+        A->cuMemGetInfo(&before, &all);
+        if(on) gpuReleaseBuffers();
+        A->cuMemGetInfo(&after, &all);
+        if(!on && (!e.empty() || refused != 1)) wrong += how+(e.empty() ? std::to_string(refused)+" refused" : e)+";";
+        if(on && (e.rfind(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory for this "+std::string(what)+" (", 0) || e.find("for the GPU kernels' own memory") == std::string::npos)) wrong += how+(e.empty() ? "NO ERROR" : e)+";";
+        if(before != after) wrong += how+std::to_string(after-before)+" bytes kept;";
+        if(wrong.size() > 1500) break;
+    }
+    w->cuMemsetD8Async = realFill;
+    return wrong;
+}
+
+static uint32_t crc32c(const std::vector<uint8_t> &b){
+    uint32_t c = ~0u;
+    for(const uint8_t v : b){ c ^= v; for(int k = 0; k < 8; k++) c = (c >> 1) ^ (0x82F63B78u & (0u-(c & 1))); }
+    return ~c;
+}
+
+// a v3 array of plain zstd chunks (C order: the shape as given is the reverse of data's, whose F order is then the file's C order)
+static void plain(const std::string &path, const int level, const bool checksum){
+    fs::remove_all(path);
+    fs::create_directories(path);
+    std::ofstream(path+"/zarr.json") << R"({"zarr_format": 3, "node_type": "array", "shape": [70, 64, 90], "data_type": "uint16", "fill_value": 0, )"
+        R"("chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [32, 32, 32]}}, "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, )"
+        R"("codecs": [{"name": "transpose", "configuration": {"order": [2, 1, 0]}}, {"name": "bytes", "configuration": {"endian": "little"}}, )"
+        R"({"name": "zstd", "configuration": {"level": )" << level << R"(, "checksum": false}})" << (checksum ? R"(, {"name": "crc32c"})" : "") << R"(], "attributes": {}})";
+    for(uint64_t i = 0; i*side < shape[0]; i++) for(uint64_t j = 0; j*side < shape[1]; j++) for(uint64_t k = 0; k*side < shape[2]; k++){
+        std::vector<uint16_t> c(chunkBytes/2, 0);
+        for(uint64_t z = 0; z < side && k*side+z < shape[2]; z++) for(uint64_t y = 0; y < side && j*side+y < shape[1]; y++) for(uint64_t x = 0; x < side && i*side+x < shape[0]; x++)
+            c[x+side*(y+side*z)] = data[i*side+x+shape[0]*(j*side+y+shape[1]*(k*side+z))];
+        std::vector<uint8_t> b(ZSTD_compressBound(chunkBytes));
+        b.resize(ZSTD_compress(b.data(), b.size(), c.data(), chunkBytes, level));
+        if(checksum){ const uint32_t s = crc32c(b); b.insert(b.end(), (const uint8_t*)&s, (const uint8_t*)&s+4); }
+        const std::string dir = path+"/c/"+std::to_string(i)+"/"+std::to_string(j);
+        fs::create_directories(dir);
+        std::ofstream(dir+"/"+std::to_string(k), std::ios::binary).write((const char*)b.data(), (std::streamsize)b.size());
+    }
+}
+
+// what f prints on stderr
+static std::string said(const std::string &file, const std::function<void()> &f){
+    std::fflush(stderr);
+    const int was = dup(2);
+    if(!std::freopen(file.c_str(), "w", stderr)) return "?";
+    f();
+    std::fflush(stderr);
+    dup2(was, 2);
+    close(was);
+    std::ifstream in(file);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+static int count(const std::string &s, const std::string &what){
+    int n = 0;
+    for(size_t at = s.find(what); at != std::string::npos; at = s.find(what, at+1)) n++;
+    return n;
+}
+
+int main(int argc, char** argv){
+    if(argc < 3){ std::printf("usage: gpuAgainTest <the stand-in driver> <scratch folder>\n"); return 2; }
+    const bool strict = argc > 3;                     // (A4, started by this test)
+    // (a folder of its own in the scratch folder: a second copy of the test there would remove this one's arrays)
+    const std::string driver = argv[1], dir = strict ? std::string(argv[2]) : std::string(argv[2])+"/again_"+std::to_string(getpid());
+    fs::create_directories(dir);
+    setenv("CPPZARR_NVCOMP_LIBRARY", driver.c_str(), 1);
+    for(const char* v : {"CPPZARR_NVCOMP", "CPPZARR_GPU_STRICT", "CPPZARR_GPU_LEND", "CPPZARR_GDS", "CPPZARR_GPU_TIMEOUT", "CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) unsetenv(v);
+    if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
+    void* lib = dlopen(driver.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void (*real)(int) = nullptr;
+    if(lib){ real = reinterpret_cast<void (*)(int)>(dlsym(lib, "standinReal")); fail = reinterpret_cast<long (*)(int, long)>(dlsym(lib, "standinFail")); }
+    auto hook = lib ? reinterpret_cast<void (*)(long, void (*)())>(dlsym(lib, "standinHook")) : nullptr;
+    asked = lib ? reinterpret_cast<long (*)()>(dlsym(lib, "standinAsked")) : nullptr;
+    if(lib) room = reinterpret_cast<void (*)(size_t)>(dlsym(lib, "standinFree"));
+    std::string why;
+    if(!real || !fail || !hook || !asked || !room || !(A = api(&why)) || (void*)A->cuInit != dlsym(lib, "cuInit")){ std::printf("FAIL  the stand-in driver was not loaded: %s\n", why.c_str()); return 1; }
+    real(1);
+    CUdevice dev = 0;
+    CUcontext ctx = nullptr;
+    A->cuDeviceGet(&dev, 0);
+    A->cuDevicePrimaryCtxRetain(&ctx, dev);
+    A->cuCtxSetCurrent(ctx);
+    uint64_t x = 88172645463325252ull;
+    data.resize(shape[0]*shape[1]*shape[2]);
+    for(uint64_t i = 0; i < data.size(); i++){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; data[i] = (uint16_t)((i/7)%3000+((x >> 24)&7)); }
+
+    struct Array { std::string name, path; };
+    std::vector<Array> arrays;
+    for(const int format : {2, 3}){
+        const std::string path = dir+"/again_blosc_v"+std::to_string(format)+".zarr";
+        arrays.push_back({"blosc zstd, clevel 9, Zarr v"+std::to_string(format)+(format == 3 ? ", shards" : ""), path});
+        if(strict) continue;
+        fs::remove_all(path);
+        zarr z(path, format == 3 ? std::vector<uint64_t>{64, 64, 64} : std::vector<uint64_t>{side, side, side}, 0, 9, "zstd", "blosc", 1, format == 3 ? "/" : ".", "<u2", "0", {}, "F",
+               shape, format, zero, format == 3, format == 3 ? std::vector<uint64_t>{side, side, side} : std::vector<uint64_t>{1, 1, 1});
+        z.write_zarray();
+        z.set_chunkInfo(zero, shape);
+        if(parallelWriteZarr(z, data.data(), zero, shape, shape, 16, false, false, false)){ std::printf("FAIL  %s was not written: %s\n", path.c_str(), z.get_errString().c_str()); return 1; }
+    }
+    for(const int level : {19, 22, -22}){
+        const std::string path = dir+"/again_zstd"+std::to_string(std::abs(level))+(level < 0 ? "c" : "")+".zarr";
+        arrays.push_back({"plain zstd "+std::to_string(std::abs(level))+(level < 0 ? " and crc32c" : ""), path});
+        if(!strict) plain(path, std::abs(level), level < 0);
+    }
+    const std::vector<uint64_t> from{5, 3, 11}, to{61, 50, 80};
+    // (and one with a chunk that is not stored: the fill value there)
+    const std::string holed = dir+"/again_holed.zarr";
+    if(!strict){
+        fs::remove_all(holed);
+        fs::copy(arrays[2].path, holed, fs::copy_options::recursive);
+        fs::remove(holed+"/c/1/0/1");
+    }
+    const std::string hurt = dir+"/again_damaged.zarr", all = dir+"/again_all_damaged.zarr", err = dir+"/again_stderr.txt";
+    std::vector<uint16_t> out;
+    // (what must be: the CPU's own words for a damaged chunk, not a GPU error)
+    auto damaged = [&](const char* label){
+        fail(0, 0);
+        const std::string e = read(hurt, zero, shape, out);
+        check(e.find("could not be decompressed (zstd)") != std::string::npos && e.find("/c/1/1/1") != std::string::npos && e.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) != 0,
+              std::string(label)+" a damaged chunk is an error, the CPU's: \""+e.substr(e.find_last_of('/') == std::string::npos ? 0 : e.find_last_of('/')+1, 100)+"\"");
+    };
+
+    if(strict){
+        for(const Array &a : arrays){
+            fail(0, 0);
+            const std::string good = read(a.path, zero, shape, out);
+            const bool same = good.empty() && out == data;
+            fail(1, 5);
+            const std::string e = read(a.path, zero, shape, out);
+            check(same && e.rfind(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and nvCOMP", 0) == 0 && e.find("could not decompress 1 of ") != std::string::npos,
+                  "A4 "+a.name+", CPPZARR_GPU_STRICT=1: a good read is right, and one that nvCOMP fails on is a GPU error"+(same ? "" : " (the good one: "+good+")")+(e.empty() ? ": NO ERROR" : ""));
+        }
+        damaged("A4 CPPZARR_GPU_STRICT=1:");
+        return failures ? 1 : 0;
+    }
+
+    // A2's first: one line for the whole process
+    std::string lines;
+    long failed = 0, reads = 0;
+    lines = said(err, [&](){
+        for(const char* mb : {"32", "0.05"}){
+            setenv("CPPZARR_GPU_PART_MB", mb, 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", mb[0] == '3' ? "64" : mb, 1);
+            for(const Array &a : arrays){
+                std::string bad;
+                long n = 0;
+                for(const bool cut : {false, true}) for(const int how : {0, 1, 2, 3, 4, 5}) for(const long at : {0L, 5L, cut ? 11L : 17L, -1L}){
+                    if(!how && at) continue;
+                    const std::vector<uint64_t> &s = cut ? from : zero, &e = cut ? to : shape;
+                    fail(how, at);
+                    const std::string why2 = read(a.path, s, e, out);
+                    const long given = fail(0, 0);
+                    n++;
+                    failed += how != 0;
+                    const std::string label = std::string(cut ? "a region" : "whole")+", failure "+std::to_string(how)+" at stream "+std::to_string(at);
+                    if(bad.empty() && !why2.empty()) bad = label+": "+why2;
+                    else if(bad.empty() && out != part(s, e)) bad = label+": OTHER VALUES";
+                    // (every chunk was given to nvCOMP, so that the failures asked for came: the array has 3 x 2 x 3, the region is in 2 x 2 x 3)
+                    // (with several parts, a read that nvCOMP fails in stops giving it more)
+                    if(bad.empty() && given < (how && mb[0] != '3' ? at+1 : cut ? 12 : 18)) bad = label+": only "+std::to_string(given)+" streams for nvCOMP";
+                }
+                reads += n;
+                check(bad.empty(), "A1 "+a.name+", parts of "+mb+" MB: "+std::to_string(n)+" reads right"+(bad.empty() ? "" : ": NO, "+bad));
+            }
+        }
+    });
+    {
+        std::vector<uint16_t> want = data;
+        for(uint64_t z = 32; z < 64; z++) for(uint64_t y = 0; y < 32; y++) for(uint64_t x2 = 32; x2 < 64; x2++) want[x2+shape[0]*(y+shape[1]*z)] = 0;
+        std::string bad;
+        for(const int how : {0, 1, 4, 5}) for(const long at : {0L, 5L}){
+            fail(how, at);
+            const std::string why2 = read(holed, zero, shape, out);
+            if(bad.empty() && (!why2.empty() || out != want)) bad = "failure "+std::to_string(how)+" at stream "+std::to_string(at)+": "+(why2.empty() ? "OTHER VALUES" : why2);
+        }
+        fail(0, 0);
+        fs::remove_all(holed);
+        check(bad.empty(), "A1 an array with a chunk that is not stored: 8 reads right"+(bad.empty() ? "" : ": NO, "+bad));
+    }
+    check(count(lines, "cpp-zarr: nvCOMP") == 1 && count(lines, "\n") == 1, "A2 said once on stderr for "+std::to_string(failed)+" such reads of "+std::to_string(reads)+": "+lines.substr(0, 60)+"...");
+    setenv("CPPZARR_GPU_PART_MB", "32", 1);
+    setenv("CPPZARR_GPU_PART_MAX_MB", "64", 1);
+    {
+        int n = 0, wrong = 0;
+        size_t unsized = 0;
+        const std::string bad = framesizes::check(A, dir+"/again_sizes.zarr", {0, 2, -2, 65536, -32768}, n, wrong, unsized);
+        check(bad.empty() && n == 36 && unsized == 6, "A9 "+std::to_string(n)+" reads of chunks of the array's size or another as on the CPU, "+std::to_string(unsized)+" of them by nvCOMP's word"+(bad.empty() ? "" : ": NO,"+bad));
+    }
+
+    // A3: bytes inside the compressed data changed (found by decoding alone: the frame's layout stays as it was)
+    for(const std::string &p : {hurt, all}){ fs::remove_all(p); fs::copy(arrays[2].path, p, fs::copy_options::recursive); }
+    int spoiled = 0;
+    auto spoil = [&](const fs::path &file){
+        std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+        std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()), d(chunkBytes);
+        // (a place where one changed byte makes zstd fail)
+        for(size_t at = b.size()/2; at+8 < b.size(); at++){
+            b[at] ^= 0x55;
+            if(ZSTD_isError(ZSTD_decompress(d.data(), d.size(), b.data(), b.size()))) break;
+            b[at] ^= 0x55;
+        }
+        spoiled += ZSTD_isError(ZSTD_decompress(d.data(), d.size(), b.data(), b.size())) != 0;
+        f.clear();
+        f.seekp(0);
+        f.write(b.data(), (std::streamsize)b.size());
+    };
+    spoil(hurt+"/c/1/1/1");
+    int files = 1;
+    for(const auto &e : fs::recursive_directory_iterator(all+"/c")) if(e.is_regular_file()){ spoil(e.path()); files++; }
+    check(spoiled == files, "A3 "+std::to_string(spoiled)+" of "+std::to_string(files)+" chunks damaged so that zstd fails");
+    damaged("A3");
+    {
+        const std::string advice = "Don't rely on what this process holds on the GPU any more: start a new process";
+        auto ends = [&](const std::string &s){ return s.size() >= advice.size() && s.compare(s.size()-advice.size(), advice.size(), advice) == 0; };
+        fail(0, 0);
+        const std::string both = read(hurt, zero, shape, out);
+        // (a sound chunk that nvCOMP fails on first, and the damaged one found as the read is made again: nvCOMP is given what fails in 18 chunks)
+        setenv("CPPZARR_GPU_PART_MB", "0.05", 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", "0.05", 1);
+        fail(1, 0);
+        const std::string later = read(hurt, zero, shape, out);
+        fail(0, 0);
+        setenv("CPPZARR_GPU_PART_MB", "32", 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", "64", 1);
+        const std::string head = dir+"/again_head.zarr";
+        fs::remove_all(head);
+        fs::copy(arrays[2].path, head, fs::copy_options::recursive);
+        { std::fstream f(head+"/c/1/1/1", std::ios::in | std::ios::out | std::ios::binary); f.put('\0'); }
+        const std::string own = read(head, zero, shape, out);
+        fs::remove_all(head);
+        // (a sound chunk 2 bytes short, before the damaged one or behind it: the advice is there)
+        bool mixed = true;
+        for(const char* const c : {"/c/0/0/0", "/c/2/1/2"}){
+            fs::copy(hurt, head, fs::copy_options::recursive);
+            std::ifstream f(head+c, std::ios::binary);
+            const std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::vector<char> d(chunkBytes), z(ZSTD_compressBound(chunkBytes));
+            ZSTD_CCtx* const cc = ZSTD_createCCtx();
+            ZSTD_CCtx_setParameter(cc, ZSTD_c_contentSizeFlag, 0);
+            const size_t was = ZSTD_decompress(d.data(), d.size(), b.data(), b.size()), n = ZSTD_compress2(cc, z.data(), z.size(), d.data(), d.size()-2);
+            ZSTD_freeCCtx(cc);
+            std::ofstream(head+c, std::ios::binary | std::ios::trunc).write(z.data(), (std::streamsize)n);
+            fail(0, 0);
+            const std::string e2 = read(head, zero, shape, out);
+            const long given = fail(0, 0);
+            mixed = mixed && was == chunkBytes && ends(e2) && given == 18;
+            fs::remove_all(head);
+        }
+        check(mixed, "A6 the advice is there where one chunk is damaged and another one, before or behind it, a sound frame of another size");
+        fail(1, 5);
+        std::string sound;
+        const std::string line = said(err, [&](){ sound = read(arrays[2].path, zero, shape, out); });
+        fail(0, 0);
+        check(ends(both) && ends(later) && later.find("/c/1/1/1") != std::string::npos && !own.empty() && own.find("start a new process") == std::string::npos &&
+              sound.empty() && out == data && line.find("start a new process") == std::string::npos && lines.find("start a new process") == std::string::npos,
+              "A6 the advice to start a new process: "+std::string(ends(both) ? "" : "NOT ")+"there where nvCOMP and the CPU fail, "+(ends(later) ? "" : "NOT ")+"in the read made again, "+
+              (own.find("start a new process") == std::string::npos ? "not" : "BUT ALSO")+" where nvCOMP was not given the chunk (\""+own.substr(own.find_last_of('/')+1, 60)+"\"), nor where the read is right");
+    }
+    setenv("CPPZARR_GPU_PART_MB", "0.05", 1);
+    setenv("CPPZARR_GPU_PART_MAX_MB", "0.05", 1);
+    fail(0, 0);
+    const std::string e = read(all, zero, shape, out);
+    const long given = fail(0, 0);
+    check(e.find("could not be decompressed (zstd)") != std::string::npos && e.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) != 0 && given <= (files-1)/2,
+          "A3 a wholly damaged array of "+std::to_string(files-1)+" chunks fails once "+std::to_string(given)+" of them were given to nvCOMP");
+
+    // A8: 22 chunks that compress badly and 54 that compress well: the third part holds over twice the decoded bytes of the first two (over 1 MiB, the
+    // smallest buffer), and needs a new buffer
+    {
+        const std::vector<uint64_t> tall{32, 32, 32*76};
+        const std::string path = dir+"/again_tall.zarr";
+        std::vector<uint16_t> want(32*32*32*76);
+        for(size_t i = 0; i < want.size(); i++){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; want[i] = (uint16_t)((i/900)%3000+((x >> 24) & (i < 22*32768 ? 4095 : 7))); }
+        fs::remove_all(path);
+        zarr w(path, {side, side, side}, 0, 5, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", tall, 2, zero, false, {1, 1, 1});
+        w.write_zarray();
+        w.set_chunkInfo(zero, tall);
+        if(parallelWriteZarr(w, want.data(), zero, tall, tall, 16, false, false, false)){ std::printf("FAIL  %s was not written: %s\n", path.c_str(), w.get_errString().c_str()); return 1; }
+        setenv("CPPZARR_GPU_PART_MB", "0.5", 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", "0.5", 1);
+        const size_t bytes = 2*want.size(), plenty = (size_t)4096 << 20;
+        room(plenty);
+        CUdeviceptr to2 = 0, block = 0;
+        A->cuMemAlloc(&to2, 2*bytes);
+        for(const int arrays2 : {1, 2}) for(const int lend : {0, 1, 2}){
+            GpuZarrScratch s;
+            std::string bad;
+            long n = 0, right = 0, both = 0, later = 0;
+            auto once = [&](const int how, const long at, const long nth, const size_t left){
+                gpuReleaseBuffers();
+                room(plenty);
+                std::memset((void*)(uintptr_t)to2, 0xcd, 2*bytes);
+                zarr z1(path), z2(path);
+                std::vector<GpuRegion> g{{&z1, zero, tall, (void*)(uintptr_t)to2}};
+                if(arrays2 == 2) g.push_back({&z2, zero, tall, (void*)(uintptr_t)(to2+bytes)});
+                const long before = asked();
+                shortFrom = -1;
+                fail(how, at);
+                leave = left;
+                if(nth) hook(nth, squeeze);
+                if(!nth && how){ room(left); shortFrom = before; }
+                std::string e;
+                const bool failed2 = gpuReadZarr(g, false, nullptr, 2, e, false, &s) != 0;
+                hook(0, nullptr);
+                const long given = fail(0, 0);
+                room(plenty);
+                bool same = !failed2;
+                for(int k = 0; k < arrays2 && same; k++) same = !std::memcmp((void*)(uintptr_t)(to2+k*bytes), want.data(), bytes);
+                n++;
+                right += same;
+                if(same && shortFrom >= 0 && given > at){ both++; later += shortFrom-before >= 2; }
+                if(!same && bad.empty() && !(failed2 && how && e.find("Not enough GPU memory") != std::string::npos))
+                    bad = "failure "+std::to_string(how)+" at stream "+std::to_string(at)+", "+std::to_string(left)+" bytes left after buffer "+std::to_string(nth)+": "+(failed2 ? e : "OTHER VALUES");
+            };
+            once(0, 0, 0, 0);
+            const uint64_t need = s.needed;
+            if(lend){
+                A->cuMemAlloc(&block, need);
+                s = GpuZarrScratch();
+                s.base = (void*)(uintptr_t)block;
+                s.bytes = lend == 1 ? need : need/2;
+            }
+            for(const int how : {1, 5}) for(const long at : {0L, 30L, 60L, 70L}) for(const size_t left : {(size_t)2000, (size_t)3000000}) for(long nth = 0; nth < 13; nth += nth < 6 ? 1 : 2) once(how, at, nth, left);
+            if(lend) A->cuMemFree(block);
+            check(bad.empty() && (lend == 1 || (both > 20 && later > 10)), "A8 "+std::to_string(arrays2)+(arrays2 == 1 ? " array, " : " arrays, ")+(!lend ? "no lent memory" : lend == 1 ? "lent memory" : "too little lent memory")+": "+std::to_string(n)+" reads, "+
+                  std::to_string(right)+" right, "+std::to_string(both)+" of them with little room left and a stream that fails, "+std::to_string(later)+" from the third part on, the others an error for want of memory"+(bad.empty() ? "" : ": NO, "+bad));
+        }
+        A->cuMemFree(to2);
+        fs::remove_all(path);
+    }
+
+    // A5 (compressions are not real here: 64 bytes a stream)
+    {
+        real(0);
+        CUdeviceptr in = 0;
+        A->cuMemAlloc(&in, 2*data.size());
+        std::memcpy((void*)(uintptr_t)in, data.data(), 2*data.size());
+        std::string got[2];
+        for(const int how : {0, 2}){
+            const std::string path = dir+"/again_written.zarr";
+            fs::remove_all(path);
+            zarr z(path, {side, side, side}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, zero, false, {1, 1, 1});
+            z.write_zarray();
+            z.set_chunkInfo(zero, shape);
+            fail(how, -1);
+            got[how/2] = gpuWriteZarr(z, (const void*)(uintptr_t)in, zero, shape, shape, {1, shape[0], shape[0]*shape[1]}, 16, false, false, true, nullptr) ? z.get_errString() : "";
+            fail(0, 0);
+            fs::remove_all(path);
+        }
+        check(got[0].empty() && !got[1].empty(), "A5 a write whose compressor says nothing about its streams fails: \""+got[1].substr(0, 90)+"\""+(got[0].empty() ? "" : "; AND ONE THAT WORKS FAILS: "+got[0]));
+        A->cuMemFree(in);
+        real(1);
+    }
+    {
+        // (a chunk that is not stored: the read fills its place too)
+        const std::string path = dir+"/again_refused.zarr";
+        plain(path, 3, false);
+        fs::remove(path+"/c/1/1/1");
+        std::vector<uint16_t> want(data), out;
+        for(uint64_t z = side; z < 2*side; z++) for(uint64_t y = side; y < 2*side; y++) for(uint64_t x = side; x < 2*side; x++) want[x+shape[0]*(y+shape[1]*z)] = 0;
+        int n = 0, m = 0;
+        std::string bad = refusals("read", [&](){ const std::string e = read(path, zero, shape, out); return e.empty() && out != want ? std::string("OTHER VALUES") : e; }, n);
+        check(bad.empty() && n >= 4, "A13 a read whose "+std::to_string(n)+" fills of GPU memory in turn find no memory: right after one, the error for the kernels' memory and nothing kept after more"+(bad.empty() ? "" : ": NO,"+bad));
+        CUdeviceptr in = 0;
+        A->cuMemAlloc(&in, 2*data.size());
+        std::memcpy((void*)(uintptr_t)in, data.data(), 2*data.size());
+        real(0);
+        bad = refusals("write", [&](){
+            fs::remove_all(path);
+            zarr z(path, {side, side, side}, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", shape, 2, zero, false, {1, 1, 1});
+            z.write_zarray();
+            z.set_chunkInfo(zero, shape);
+            return gpuWriteZarr(z, (const void*)(uintptr_t)in, zero, shape, shape, {1, shape[0], shape[0]*shape[1]}, 16, false, false, true, nullptr) ? z.get_errString() : std::string();
+        }, m);
+        real(1);
+        check(bad.empty() && m >= 2, "A13 a write whose "+std::to_string(m)+" fills in turn find no memory: likewise"+(bad.empty() ? "" : ": NO,"+bad));
+        A->cuMemFree(in);
+        fs::remove_all(path);
+    }
+    std::fflush(stdout);
+    const pid_t child = fork();
+    if(child == 0){ execl(argv[0], argv[0], argv[1], dir.c_str(), "strict", (char*)nullptr); _exit(9); }
+    int st = 0;
+    waitpid(child, &st, 0);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "A4 CPPZARR_GPU_STRICT=1, in a process of its own");
+    for(const Array &a : arrays) fs::remove_all(a.path);
+    for(const std::string &p : {hurt, all, err}) fs::remove_all(p);
+    std::printf("%d of %d checks of streams nvCOMP fails on passed\n", total-failures, total);
+    std::error_code gone;
+    fs::remove_all(dir, gone);
+    return failures ? 1 : 0;
+}

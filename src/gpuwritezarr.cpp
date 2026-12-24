@@ -1387,7 +1387,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             }
             ownWork = true;
             ck(a, a->cuMemcpyHtoDAsync(din, sl.hin, inBytes, s), "cuMemcpyHtoDAsync");
-            ck(a, a->cuMemsetD8Async(work+p.resAt[2], 0, 4*nch, s), "cuMemsetD8Async");
+            fillMemory(a, *cx, grow, work+p.resAt[2], 0, 4*nch);
             gather(din, din+corgAt, din+coutAt, din+cbaseAt, din+p.baseAt, unc, work+p.resAt[2], nch, celems, L.be,
                    L.nblocks, L.bstride, L.pstride, L.shuffle ? 1 : 0, L.split ? 1 : 0, sharded ? 0 : 1, grow);
             if(prof) a->cuEventRecord(p.ev[3], s);
@@ -1403,6 +1403,8 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
                                                         (void* const*)(uintptr_t)pout, (size_t*)(uintptr_t)(work+p.resAt[0]), opts,
                                                         (int*)(uintptr_t)(work+p.resAt[1]), s);
                 };
+                // (statuses that are no success until nvCOMP sets them: a stream it says nothing about fails the write)
+                fillMemory(a, *cx, grow, work+p.resAt[1], 0xff, 4*nst);
                 // (as for the sizing above: the compressor's first compression in the context, lz4's start)
                 int cr = compress();
                 if(nvCallAgain(a, *cx, grow, cx->nvComp[L.codec], cr, nvPartName(L.codec, false))){
