@@ -86,9 +86,9 @@ void zstdWork(const void* const* in, const size_t* bytes, const size_t* cap, siz
     zstdMore += need > today;
     zstdShort += !w.known || temp < need;
 }
-// The fewest bytes behind the decoded bytes of a decompression up to the end of their buffer or to anything else given with it, since
-// standinSpare was called (and the decompressions looked at)
-size_t spareLeast = ~size_t(0);
+// The fewest bytes behind the decoded bytes of a decompression up to the end of their buffer or to anything else given with it, and in front
+// of them from the start of their buffer on, since standinSpare was called (and the decompressions looked at)
+size_t spareLeast = ~size_t(0), frontLeast = ~size_t(0);
 long spareSeen = 0;
 void spareBehind(const void* const* in, const size_t* cap, size_t n, std::vector<const void*> others, void* const* out){
     uint64_t last = 0;
@@ -99,6 +99,7 @@ void spareBehind(const void* const* in, const size_t* cap, size_t n, std::vector
     uint64_t end = std::max(last, b->first+b->second);
     for(const void* p : others) if(p && (uint64_t)(uintptr_t)p >= last) end = std::min(end, (uint64_t)(uintptr_t)p);
     spareLeast = std::min<size_t>(spareLeast, end-last);
+    for(size_t i = 0; i < n; i++) frontLeast = std::min<size_t>(frontLeast, (uint64_t)(uintptr_t)out[i] < b->first ? 0 : (uint64_t)(uintptr_t)out[i]-b->first);
     spareSeen++;
 }
 // What every decompression must hold, or the process ends: its outputs lie apart, and a zstd frame that does not tell its size has room for what
@@ -237,7 +238,7 @@ API void standinStallAt(long n, void (*f)()){ Lock g(m); launches = n; stopped =
 API void standinWork(long* calls, long* more, long* less){ Lock g(m); *calls = zstdCalls; *more = zstdMore; *less = zstdShort; }
 // The last one's bytes: given; by nvCOMP's size call; what its frames need with nvCOMP 6.1; the careful size, for an nvCOMP not known
 API void standinWorkLast(uint64_t* v){ Lock g(m); std::copy(zstdLast, zstdLast+4, v); }
-API long standinSpare(size_t* least){ Lock g(m); const long was = spareSeen; *least = spareLeast; spareLeast = ~size_t(0); spareSeen = 0; return was; }
+API long standinSpare(size_t* least, size_t* front){ Lock g(m); const long was = spareSeen; *least = spareLeast; *front = frontLeast; spareLeast = frontLeast = ~size_t(0); spareSeen = 0; return was; }
 // Whether the kernels and the zstd decompressions are real, and compressions store their streams as they are
 API void standinReal(int on){ Lock g(m); real = on != 0; }
 // Real zstd decompressions from now on: the stream number `at` from now (-1: every stream) fails, in one of the ways 1 to 5, or a check of the output does (6 to 9); 0: none.

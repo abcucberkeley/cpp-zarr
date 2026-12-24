@@ -927,7 +927,9 @@ const char* const AfterDamage = ". Don't rely on what this process holds on the 
 // How a part's GPU buffers lie: the decoded bytes have DecodedSpare bytes behind them that nothing of the read's own is in (in the
 // slot's buffer, the read's own or lent memory alike: it counts as theirs), and in lent memory they come after the stored bytes
 // with the tables and the streams' pointers and results, before nvCOMP's work memory (the numbers: comp, dec, work, temp)
+// (with zstd's streams more, and as much in front of them: gpurounds::withRoom)
 const size_t DecodedSpare = 128 << 10;
+static_assert(gpurounds::ZstdRuns == Zstd && DecodedSpare <= gpurounds::ZstdSpare, "");
 const int LentOrder[4] = {0, 2, 1, 3};
 
 // Guards: known bytes behind the last chunk of each array of the call (of those in the part), and at the end of the room, set
@@ -2355,23 +2357,25 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             groupStart[nRounds*groups.size()] = blocks.size();
             stats.streams += streams.size();
-            // decoded blocks' places in the decode buffer, from its start in every round
+            // decoded blocks' places in the decode buffer, from the room in front of them on in every round
             std::vector<uint64_t> decAt(blocks.size(), 0);
-            uint64_t decTotal = 0, decEnd = 0;
+            const bool zstdHere = std::any_of(streams.begin(), streams.end(), [](const Stream &t){ return t.codec == Zstd; });
+            const uint64_t front = gpurounds::frontOf(zstdHere);
+            uint64_t decTotal = front, decEnd = front;
             // (and the guards' offsets there: of every round, from guardFrom on, behind the last chunk of each array, and at the end of
-            // DecodedSpare. decB: the room of the part as one. It has room for a guard behind every chunk, and so has the table, so that neither goes by
+            // DecodedSpare. decB: the part as one, with the room in front of it and behind it. It has room for a guard behind every chunk, and so has the table, so that neither goes by
             // how the part is cut into rounds)
             std::vector<uint64_t> guard, guardFrom(nRounds+1, 0);
             size_t decB = 0;
             for(size_t i = 0; i < nc; i++) decB += decodedIn(i);
-            decB = decB ? decB+DecodedSpare : 16;
+            decB = gpurounds::withRoom(decB, zstdHere, DecodedSpare, front);
             size_t rdAt = 0;
             auto roundEnds = [&](){
-                if(decTotal){
+                if(decTotal > front){
                     guard.push_back(decEnd);
                     guard.push_back(decTotal+DecodedSpare-GuardBytes);
                 }
-                decTotal = 0;
+                decTotal = front;
                 guardFrom[++rdAt] = guard.size();
             };
             uint32_t regionWas = 0;
@@ -2379,7 +2383,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 while(i >= groupStart[(rdAt+1)*groups.size()]) roundEnds();
                 if(blocks[i].storedAt >= 0) continue;
                 const uint32_t region = P.chunks[c0+blocks[i].chunk].region;
-                if(decTotal && region != regionWas){
+                if(decTotal > front && region != regionWas){
                     guard.push_back(decEnd);
                     decTotal = al16(decEnd+GuardBytes);
                 }
@@ -2781,7 +2785,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 }
                 // (with GPUDirect Storage the stored bytes and tables stay in the slot's buffer, registered with cuFile)
                 const size_t lendNeed[4] = {cf ? 0 : (size_t)total, decB, workB, tempBytes};
-                q.lentNeed = nRounds > 1 ? lentBytes(std::array<size_t, 4>{{(size_t)partNeed[0], (size_t)partNeed[1], (size_t)partNeed[2], (size_t)partNeed[3]}}.data(), 4) : lentBytes(lendNeed, 4);
+                size_t blockNeed[4] = {lendNeed[0], lendNeed[1], lendNeed[2], lendNeed[3]};
+                if(nRounds > 1) for(int k = 0; k < 4; k++) blockNeed[k] = (size_t)partNeed[k];
+                // (what of the room in front of the decoded blocks the buffers before them are)
+                const size_t before = (size_t)gpurounds::frontThere({{blockNeed[0], blockNeed[1], blockNeed[2], blockNeed[3]}}, front);
+                blockNeed[1] -= before;
+                q.lentNeed = lentBytes(blockNeed, 4);
                 lent.want(q.id, q.lentNeed, !partCap);
                 PartBufs &v = q.bufs;
                 auto slotView = [&](){
@@ -2794,7 +2803,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(scratch && cf) growComp(a, cf, slot, total, stored, cx->copyStream, laterDev, tight, cx);
                 if(scratch) at = lent.take(q.id, q.lentNeed);
                 if(at){
-                    layOut(v, at, lendNeed, 4, LentOrder);
+                    layOut(v, at, blockNeed, 4, LentOrder);
+                    v.p[1] -= before;
+                    v.b[1] += before;
                     if(cf){ v.p[0] = slot.comp; v.b[0] = slot.compBytes; }
                     startReady(a, *cx, grow);
                 }

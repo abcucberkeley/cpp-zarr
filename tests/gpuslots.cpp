@@ -376,7 +376,7 @@ struct Standin {
     long (*scarceEvents)(int);
     void (*reset)();
     void (*work)(long*, long*, long*);
-    long (*spare)(size_t*);
+    long (*spare)(size_t*, size_t*);
     void (*end)(int);
     long (*empty)(long*);
     long (*pageable)();
@@ -852,8 +852,9 @@ int wholeCalls(const std::string &driver, const std::string &dir){
                 }
             }
         }
-        // W12: 128 KiB behind each part's decoded bytes that nothing of the read's own is in, before nvCOMP's memory too: in the slots'
-        // buffers, the read's own and lent memory, in one part and in several, two of them side by side in one block
+        // W12: 128 KiB, with zstd 1 MiB, behind each part's decoded bytes that nothing of the read's own is in, before nvCOMP's memory too: in the slots'
+        // buffers, the read's own and lent memory, in one part and in several, two of them side by side in one block. With zstd as much in front of
+        // them, from the start of their buffer or of the lent memory on
         {
             std::string less;
             long looked = 0;
@@ -870,17 +871,17 @@ int wholeCalls(const std::string &driver, const std::string &dir){
                     GpuZarrScratch own, lent;
                     CUdeviceptr block = 0;
                     auto read = [&](const char* what, GpuZarrScratch* s, const bool several){
-                        size_t least = 0;
-                        sd.spare(&least);
+                        size_t least = 0, front = 0;
+                        sd.spare(&least, &front);
                         zarr y(to);
                         std::vector<GpuRegion> g(1);
                         g[0].array = &y;
                         g[0].out = (void*)(uintptr_t)out;
                         std::string err;
                         const bool failed = gpuReadZarr(g, false, nullptr, 1, err, false, s);
-                        const long n = sd.spare(&least);
+                        const long n = sd.spare(&least, &front);
                         looked += n;
-                        if(failed || n < (several ? 3 : 1) || least < (128 << 10)) less += std::string(" ")+cname+", parts of "+mb+" MB, "+what+": "+(failed ? err : std::to_string(least)+" bytes in "+std::to_string(n)+" decompressions")+";";
+                        if(failed || n < (several ? 3 : 1) || least < size_t(cname[0] == 'z' ? 1024 : 128) << 10 || front < size_t(cname[0] == 'z' ? 1024 : 0) << 10) less += std::string(" ")+cname+", parts of "+mb+" MB, "+what+": "+(failed ? err : std::to_string(least)+" bytes behind, "+std::to_string(front)+" in front in "+std::to_string(n)+" decompressions")+";";
                     };
                     const bool several = mb[0] == '0';
                     gpuReleaseBuffers();
@@ -896,7 +897,7 @@ int wholeCalls(const std::string &driver, const std::string &dir){
                 }
             }
             for(const char* p : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB"}) setenv(p, "64", 1);
-            check(less.empty(), "W12 at least 128 KiB behind the decoded bytes of "+std::to_string(looked)+" decompressions"+(less.empty() ? "" : ": NO,"+less));
+            check(less.empty(), "W12 at least 128 KiB, with zstd 1 MiB, behind the decoded bytes, and with zstd 1 MiB in front of them, of "+std::to_string(looked)+" decompressions"+(less.empty() ? "" : ": NO,"+less));
         }
         check(wrong.empty(), "W11 blosc chunks with their blocks in any order, and a shorter last one, go to nvCOMP whole"+(wrong.empty() ? "" : ": NO,"+wrong));
         check(let.empty() && refusals >= 10 && taken >= 10, "W11 blosc chunks with damaged starts of their blocks, and lz4's with a byte changed that the CPU refuses ("+std::to_string(refusals)+", "+std::to_string(taken)+" others for nvCOMP), are left to the CPU"+(let.empty() ? "" : ": NO,"+let));

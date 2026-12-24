@@ -498,6 +498,22 @@ static int decompress(const bool lz4, const void* const* from, const size_t* byt
             std::fprintf(stderr, "given %zu, needs %zu, asks %zu, %zu frames\n", tempBytes, needs, asks, n);
             isBad("less temporary memory than the frames need", tempBytes);
         }
+        // (with zstd 1 MiB behind the decoded blocks that nothing else of the call is in, up to the end of their buffer)
+        if(!lz4 && n){
+            uint64_t last = 0;
+            for(size_t i = 0; i < n; i++) last = std::max(last, (uint64_t)(uintptr_t)to[i]+room[i]);
+            uint64_t end = 0;
+            { Lock g; auto b = blocks.upper_bound(last-1); if(b != blocks.begin()){ --b; end = b->first+b->second.bytes; } }
+            for(const void* p : {(const void*)from, (const void*)bytes, (const void*)room, (const void*)to, (const void*)got, (const void*)status, (const void*)temp})
+                if(p && (uint64_t)(uintptr_t)p >= last) end = std::min(end, (uint64_t)(uintptr_t)p);
+            for(size_t i = 0; i < n; i++) if((uint64_t)(uintptr_t)from[i] >= last) end = std::min(end, (uint64_t)(uintptr_t)from[i]);
+            if(end < last+M) isBad("less than 1 MiB behind the decoded blocks", last);
+            // (and in front of them, from the start of their buffer on)
+            uint64_t first = last, start = 0;
+            for(size_t i = 0; i < n; i++) first = std::min(first, (uint64_t)(uintptr_t)to[i]);
+            { Lock g; auto b = blocks.upper_bound(first); if(b != blocks.begin()){ --b; start = b->first; } }
+            if(first < start+M) isBad("less than 1 MiB in front of the decoded blocks", first);
+        }
         // (all of the temporary memory is written, so that nothing else may lie in it)
         if(temp && tempBytes) std::memset(temp, 0xAA, tempBytes);
         std::vector<char> fine(n);

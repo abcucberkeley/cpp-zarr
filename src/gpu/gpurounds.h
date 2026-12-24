@@ -46,7 +46,8 @@ struct Fact {
     bool dear = false;                   // (a round with it is: see MoreRounds)
 };
 
-// What a part's tables take whatever its chunks: the regions' and groups' (fixed), and each chunk's (chunk); and the room behind its decoded blocks (spare)
+// What a part's tables take whatever its chunks: the regions' and groups' (fixed), and each chunk's (chunk); and the room behind its decoded blocks
+// where none of them is zstd's (spare, see withRoom)
 // streams: per codec, the tables of 8 bytes a stream
 struct Tables {
     uint64_t fixed = 0, chunk = 0, spare = 0;
@@ -83,9 +84,22 @@ inline bool fits(const Four &need, const Four &have){
 typedef std::function<int(int k, const Run &run, bool exact, uint64_t &bytes)> WorkMemory;
 // That memory by the count, at the most what nvCOMP asks for
 inline uint64_t byCount(const uint64_t count, const uint64_t asked){ return std::min(asked, (count+64+4095)/4096*4096); }
-// Room to spare behind the decoded blocks where nvCOMP gets less than it asks for: what that saves, within these
-constexpr uint64_t LeastSpare = uint64_t(128) << 10, MostSpare = uint64_t(4) << 20;
-inline uint64_t spareBehind(const uint64_t given, const uint64_t asked){ return given < asked ? std::min(MostSpare, std::max(LeastSpare, asked-given)) : 0; }
+// The decoded blocks of a part, or of a round (dec bytes; zstd: some are of zstd streams), with the room behind the decoded blocks, which nothing of
+// the read's own is in: spare, with zstd's ZstdSpare. The one place that says it, for parts of any size, their rounds, the slots' buffers and lent memory
+constexpr uint64_t ZstdSpare = uint64_t(1) << 20;
+constexpr int ZstdRuns = 0;   // (zstd's place in Fact::runs)
+// front: the room in front of them, of a part with zstd's streams (frontOf), the same in all of its rounds: the first block starts behind it
+constexpr uint64_t ZstdFront = uint64_t(1) << 20;
+inline uint64_t frontOf(const bool zstd){ return zstd ? ZstdFront : 0; }
+inline uint64_t withRoom(const uint64_t dec, const bool zstd, const uint64_t spare, const uint64_t front){ return dec ? front+dec+(zstd ? std::max(spare, ZstdSpare) : spare) : 16; }
+// In lent memory the part's first buffer and its streams' pointers and results lie in front of the decoded blocks: only what is missing of front is added
+constexpr uint64_t BlockAlign = 4096;   // (each buffer's place in a block: a multiple)
+inline uint64_t frontThere(const Four &n, const uint64_t front){
+    const auto up = [](const uint64_t v){ return (v+BlockAlign-1)/BlockAlign*BlockAlign; };
+    return n[1] > front ? std::min(front, up(n[0])+up(n[2])) : 0;
+}
+// Buffers of these sizes as they lie in a block
+inline Four inBlock(Four n, const uint64_t front){ n[1] -= frontThere(n, front); return n; }
 
 // The needs of a part's chunks, from its facts
 class Needs {
@@ -94,6 +108,7 @@ class Needs {
     const WorkMemory temp;
     uint64_t tab = 0, work = 0;   // (the whole part's tables, and its streams' pointers and results)
     uint64_t decoded = 0;         // (what its streams decode to)
+    uint64_t front = 0;           // (see frontOf)
     const Four all;               // (what the whole part needs)
     const bool counted;           // (whether zstd's memory can be had by the count)
     Four least{{0, 0, 0, 0}};     // (the whole part's needs so)
@@ -119,7 +134,7 @@ class Needs {
         }
         return true;
     }
-    uint64_t decodedOf(const Sum &s) const { return s.dec ? s.dec+t.spare : 16; }
+    static uint64_t decodedOf(const Sum &s, const uint64_t spare, const uint64_t front){ return withRoom(s.dec, s.runs[ZstdRuns].n != 0, spare, front); }
     static uint64_t workOf(const Sum &s){
         uint64_t n = 1;
         for(int c = 0; c < Codecs; c++) n = std::max(n, s.runs[c].n);
@@ -136,10 +151,11 @@ public:
         const Sum s = sums(0, f.size());
         tab = tablesOf(s, f.size());
         for(const Run &r : s.runs) decoded += r.sum;
+        front = frontOf(s.runs[ZstdRuns].n != 0);
         work = workOf(s);
         least = all;
         uint64_t tb = 0;
-        if(counted && tempOf(s, true, tb)){ least[1] += spareBehind(tb, all[3]); least[3] = tb; }
+        if(counted && tempOf(s, true, tb)) least[3] = tb;
     }
     // Whether rounds, and the part whole as one, go by the count from here on. What smaller parts need (part) never does
     void byCount(const bool on){ exact = on && counted; }
@@ -168,13 +184,15 @@ public:
         stored += up16(end-off);
         uint64_t tb = 0;
         const bool ok = tempOf(s, false, tb);
-        n = {stored+tablesOf(s, k-i), decodedOf(s), workOf(s), tb};
+        n = {stored+tablesOf(s, k-i), decodedOf(s, t.spare, frontOf(s.runs[ZstdRuns].n != 0)), workOf(s), tb};
         known[{i, k}] = {ok, n};
         return ok;
     }
     // The tables of the whole part, which its rounds share, and where a round's stored bytes start behind them and the pointers
     uint64_t tables() const { return tab; }
     uint64_t dataAt() const { return tab+work; }
+    // The room in front of its decoded blocks
+    uint64_t inFront() const { return front; }
     // Where a round from chunk i on starts in the staging buffer, and its bytes there
     uint64_t from(const size_t i) const { return f[i].placed/16*16; }
     uint64_t slice(const size_t i, const size_t k) const { return f[k-1].placed+f[k-1].stored-from(i); }
@@ -194,10 +212,14 @@ public:
         const Sum s = sums(i, k);
         uint64_t tb = 0;
         if(!tempOf(s, false, tb)) return false;
-        const uint64_t asked = tb;
         if(exact && !tempOf(s, true, tb)) return false;
-        n = {tab+work+up16(slice(i, k)), decodedOf(s)+spareBehind(tb, asked), 0, tb};
+        n = buffers(i, k, s.dec, s.runs[ZstdRuns].n != 0, tb);
         return true;
+    }
+    // The buffers of a round of chunks i to k, not the part whole: dec, its decoded blocks (zstd: some are of zstd streams); given, nvCOMP's memory.
+    // The one place that sizes them
+    Four buffers(const size_t i, const size_t k, const uint64_t dec, const bool zstd, const uint64_t given) const {
+        return {dataAt()+up16(slice(i, k)), withRoom(dec, zstd, t.spare, front), 0, given};
     }
     // What chunk i adds to a round: its stored bytes, its decoded blocks, and its streams' share of nvCOMP's memory for all
     uint64_t weight(const size_t i) const {

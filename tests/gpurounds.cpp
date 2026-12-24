@@ -409,13 +409,16 @@ int run(std::vector<Array> &all, const uint32_t seed, const int sequences, const
         smaller = was;
         // (reads of one size anywhere: from what the reads before left too, but counted against the ones in smaller parts throughout)
         if(what == "same size") for(size_t i = 1; i < todo.size(); i++) was[i] = go(todo, LastSmaller, i+1).back();
+        bool before = true;
         for(size_t i = 0; i < todo.size(); i++){
             const std::string t = what+", read "+std::to_string(i)+": "+text(todo[i].b, (double)(todo[i].room/MiB));
             check(!was[i].err.empty() || now[i].err.empty(), t+": refused in rounds alone: "+now[i].err);
             check(now[i].values, t+": wrong values");
-            // (reads of one size: nor than the ones in smaller parts throughout)
-            if(what == "same size" && i) check(!smaller[i].err.empty() || now[i].s.free >= smaller[i].s.free, t+": "+std::to_string(now[i].s.free/MiB)+" MiB left, "+std::to_string(smaller[i].s.free/MiB)+
+            // (reads of one size: nor than the ones in smaller parts throughout, as long as those have served every read before: one that they refuse
+            // leaves them nothing, and the rounds that serve it the buffers they keep. From the same state, the bound itself: every read, below)
+            if(what == "same size" && i && before) check(!smaller[i].err.empty() || now[i].s.free >= smaller[i].s.free, t+": "+std::to_string(now[i].s.free/MiB)+" MiB left, "+std::to_string(smaller[i].s.free/MiB)+
                                                " by smaller parts throughout; "+now[i].list+" and "+smaller[i].list+", before "+now[i-1].list+" and "+smaller[i-1].list);
+            before = before && smaller[i].err.empty();
             check(!was[i].err.empty() || now[i].s.free >= was[i].s.free, t+": "+std::to_string(now[i].s.free/MiB)+" MiB left, "+std::to_string(was[i].s.free/MiB)+
                   " by smaller parts; "+now[i].list+" and "+was[i].list+", before "+(i ? now[i-1].list : "")+" and "+(i ? was[i-1].list : ""));
             // (nor less at any moment of the read than smaller parts from the same state leave at their least)
