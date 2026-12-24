@@ -18,6 +18,7 @@
 #include <tuple>
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
+#include "gpu/gpurounds.h"
 // (hidden: its functions are inline, and the library would export some of them and their tables, on Linux as symbols of which a
 // process has only one. On Windows there is no such setting, and the names, in a namespace of this library, are harmless)
 #define ZSTDWORK_NAMESPACE cppzarr_zstdwork
@@ -253,6 +254,20 @@ void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size
     if(temp) growDeviceLater(a, slot.temp, slot.tempBytes, temp, dev, tight, &cx);
 }
 
+// The GPU buffers of c's slots that no call holds, reads' and writes', which freeOrKeep's idle frees let go: their pages, and of those of
+// at most half a page, which share pages, the bytes and how many. Under c's lock
+void idleBuffers(const Ctx &c, gpurounds::Holds &h){
+    const auto add = [&](const std::initializer_list<size_t> b){
+        for(const size_t v : b){
+            h.others += gpurounds::pages(v);
+            if(v && v <= gpurounds::Page/2){ h.small += v; h.smalls++; }
+        }
+    };
+    for(const auto &s : c.slots) if(!s->busy && !s->lost && !s->dead) add({s->compBytes, s->decBytes, s->workBytes, s->tempBytes});
+    for(const auto &s : c.writeSlots)
+        if(!s->busy && !s->lost && !s->dead) add({s->dinBytes, s->uncBytes, s->compBytes, s->workBytes, s->tempBytes, s->dopsBytes, s->packedBytes});
+}
+
 // A slot of the context for a read's next part: prefer, the slot its last part used, whose buffers fit, when no other
 // call has taken it meanwhile; any other otherwise (takeSlot)
 Slot& takeSlotAgain(Ctx &c, Slot* prefer){
@@ -334,6 +349,12 @@ struct Stream {
     uint64_t at, bytes, outBytes, outOffset;
     uint64_t room;                   // (its block's)
 };
+
+// What a run of zstd streams holds, as counted from their headers
+void holds(gpurounds::Run &r, const cppzarr_zstdwork::Work &w){
+    r.blocks = w.blocks; r.sequenceBlocks = w.sequenceBlocks; r.literalBlocks = w.literalBlocks;
+    r.literals = w.literals; r.sequences = w.sequences;
+}
 
 uint32_t rd32(const uint8_t* p){ uint32_t v; memcpy(&v, p, 4); return v; }
 int32_t rdi32(const uint8_t* p){ int32_t v; memcpy(&v, p, 4); return v; }
@@ -1032,7 +1053,7 @@ void readGds(const Api* a, const Cufile* cf, CUcontext ctx, CUstream copyStream,
 // What CPPZARR_GPU_PROFILE prints about a read
 struct ReadStats {
     uint64_t stored = 0, onHost = 0, streams = 0;
-    size_t parts = 0;
+    size_t parts = 0, rounds = 0;
     double find = 0, host = 0, read = 0;
     float gpu[3] = {0, 0, 0};
     int gds = 0;                     // read with cuFile: 1 compatibility mode, 2 GPUDirect Storage
@@ -1246,6 +1267,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // (freedAgainAt: the part, by its first chunk, tried again as it was after later frees that let go nothing of its
     // own: once a part, then it is cut; see again)
     size_t freedAgainAt = ~size_t(0);
+    // (leftAt: the smallest part, by its first chunk, that was tried again without what its refused try had made)
+    size_t leftAt = ~size_t(0);
     RoomTurn turn(a);
     // GPU memory lent to the read (scratch, see GpuZarrScratch): its parts' places in it, and what they needed; lending:
     // a scratch whose call makes no buffers of its own to keep (keep false). mine: the buffers the read made for itself
@@ -1753,6 +1776,22 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             if(s0 < P.chunks.size()) parts.push_back({s0, P.chunks.size()});
         };
+        // A first part with no room whole, in a read alone in its context, is done in rounds (gpurounds.h), and the parts after it too, one
+        // part in flight: its files read once, its GPU work in buffers that stay for the next read. ladder: what the read would hold
+        // at its end by the smaller parts below, which it never goes above; roundsSlot: the slot of its rounds; noRounds: smaller parts from here
+        // on. They live as long as the read
+        std::unique_ptr<gpurounds::Ladder> ladder;
+        Slot* roundsSlot = nullptr;
+        bool noRounds = false;
+        // (past: served only by what smaller parts do before they fail, see again; lastSlot: the last part's)
+        bool past = false;
+        Slot* lastSlot = nullptr;
+        // (hadRounds: some of its parts were done in rounds; ladderTo: the chunk that ladder was followed to)
+        bool hadRounds = false;
+        size_t ladderTo = 0;
+        // (oneSlot: one of them, or buffers of rounds let go for it; askedOf: the most that the read's parts asked of each slot)
+        bool oneSlot = false;
+        std::vector<std::pair<Slot*, gpurounds::Four>> askedOf;
         // Whether there is a part pi. Where nvCOMP failed (nvFailed) the parts in flight end, and the read starts again, once, from its
         // fills and its first part, with every chunk decoded on the host
         auto more = [&](size_t &pi){
@@ -1771,6 +1810,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             fillMissing();
             pi = 0;
             replan(0);
+            // (no rounds, and nothing to follow, with nothing decoded on the GPU)
+            noRounds = true;
+            ladder.reset();
             return true;
         };
         for(size_t pi = 0; more(pi); ){
@@ -1817,6 +1859,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             Pending &q = pending.back();
             Slot &slot = *q.slot;
+            lastSlot = &slot;
             const CUstream s = slot.stream;
             const size_t c0 = part.first, nc = part.second-part.first;
             // (the part's chunks as they are before it is set up, and the profile's counts, for a part that is tried again)
@@ -1914,10 +1957,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     // not yet: with GPUDirect Storage the stored bytes' buffer is made in readGds, which frees nothing,
                     // after the first try took the slot of the part before it)
                     bool room = false;
-                    if(!droppedOwn && freesNow(a, *cx)){
+                    // (also the buffers of rounds, where this part cannot go on in them: the ones made after are those of smaller parts)
+                    if((!droppedOwn || (noRounds && roundsSlot)) && freesNow(a, *cx)){
                         dropDevice(*pending.back().slot, laterDev);
                         dropMine(pending.back().slot);
                         droppedOwn = true;
+                        roundsSlot = nullptr;
                         room = true;
                     }
                     if(room || !freedIdle){
@@ -1950,6 +1995,20 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     partCap = cap;
                     return;
                 }
+                // (more: 0 does without, for the tests)
+                const char* const roundsSet = std::getenv("CPPZARR_GPU_ROUNDS");
+                const bool more = !roundsSet || std::atoi(roundsSet) != 0;
+                // (its smallest part, beside the buffers that a refused try of it made: they go as well, and it is tried once more)
+                Slot &own = *pending.back().slot;
+                if(more && !e.setup && !e.area && !startOnly && leftAt != c0 && (own.compBytes || own.decBytes || own.workBytes || own.tempBytes) && freesNow(a, *cx)){
+                    leftAt = c0;
+                    past = true;
+                    dropDevice(own, laterDev);
+                    dropMine(&own);
+                    droppedOwn = true;
+                    freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                    return;
+                }
                 // (whether it is nvCOMP's start that lacks room, the part's buffers alone fitting the free memory: then the
                 // read does without it, below; a read whose buffers alone do not fit is short of memory as it was before)
                 uint64_t nowFree = 0;
@@ -1980,6 +2039,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     // (its turn: the rest of the read in parts of their planned size again, one in flight)
                     replan(pi);
                     partCap = 0;
+                    leftAt = ~size_t(0);
                     return true;
                 };
                 // (for nvCOMP's start alone a read that is not strict does not wait: it goes on without it, below, unless the
@@ -2036,6 +2096,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 bool roomy = false;
                 for(size_t i = c0; i < c0+nc; i++) if(P.chunks[i].roomy && !P.chunks[i].host) P.chunks[i].host = roomy = true;
                 if(roomy) return;
+                // (its smallest part of several chunks: halved, down to one. Not for a caller that can lend memory: the error asks it first)
+                if(more && !e.setup && !e.area && !startOnly && !lending && nc > 1 && cutPart(pi, all/2)){
+                    leftAt = ~size_t(0);
+                    past = true;
+                    return;
+                }
                 noMemory = true;
                 throw Fail(noMemoryText(a, cx, "read", NoGpuMemory(need, e.setup ? freeGpuMemory(a) : freeB, e.setup, e.host, e.extra, e.area), freedIdle,
                                         !e.setup && !e.area && !startOnly, nr > 1, lending, lent.room(), asked));
@@ -2250,13 +2316,34 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, (int64_t)hostPlace[i]});
                 }
             }
-            // one list of the part's blocks, group by group, and of its streams
+            // (the part's rounds, new for each part and each try of it: the chunk each ends before, one round without; roundNeed: the buffers, where they are not just the part's; shift: from
+            // a round's stored bytes' places in the staging buffer to theirs on the GPU, where they follow the part's tables)
+            std::vector<size_t> ends{nc};
+            gpurounds::Four roundNeed{};
+            std::vector<uint64_t> shift{0};
+            bool chosen = false;
+            // (refused whole though it seemed to fit: see planPart; asked: the room there is then, everything let go)
+            int tried = 0;
+            gpurounds::Holds asked;
+            // (partNeed: what the part needs whole; asCut: smaller parts from this later part on, at most this large, as they would be by now)
+            gpurounds::Four partNeed{};
+            uint64_t asCut = 0;
+            // (what chunk i of the part decodes to on the GPU, with room for a guard behind it)
+            auto decodedIn = [&](const size_t i){
+                uint64_t n = 0;
+                for(const Block &b : cb[i]) if(b.storedAt < 0) n += al16(roomOf(b));
+                return n ? n+GuardBytes : 0;
+            };
+        layOutPart:
+            const size_t nRounds = ends.size();
+            // one list of the part's blocks, round by round and group by group, and of its streams
             std::vector<Block> blocks;
             std::vector<Stream> streams;
-            std::vector<uint64_t> groupStart(groups.size()+1, 0);
-            for(uint64_t gi = 0; gi < groups.size(); gi++){
-                groupStart[gi] = blocks.size();
-                for(size_t i = 0; i < nc; i++){
+            std::vector<uint64_t> groupStart(nRounds*groups.size()+1, 0);
+            for(uint64_t rg = 0; rg < nRounds*groups.size(); rg++){
+                const uint64_t gi = rg%groups.size(), rd = rg/groups.size();
+                groupStart[rg] = blocks.size();
+                for(size_t i = rd ? ends[rd-1] : 0; i < ends[rd]; i++){
                     if(P.regions[P.chunks[c0+i].region].group != gi) continue;
                     for(auto &st : cs[i]){
                         Stream t = st;
@@ -2266,15 +2353,30 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     for(auto &b : cb[i]) blocks.push_back(b);
                 }
             }
-            groupStart[groups.size()] = blocks.size();
+            groupStart[nRounds*groups.size()] = blocks.size();
             stats.streams += streams.size();
-            // decoded blocks' places in the decode buffer
+            // decoded blocks' places in the decode buffer, from its start in every round
             std::vector<uint64_t> decAt(blocks.size(), 0);
             uint64_t decTotal = 0, decEnd = 0;
-            // (and the guards' offsets there: behind the last chunk of each array, and at the end of the room)
-            std::vector<uint64_t> guard;
+            // (and the guards' offsets there: of every round, from guardFrom on, behind the last chunk of each array, and at the end of
+            // DecodedSpare. decB: the room of the part as one. It has room for a guard behind every chunk, and so has the table, so that neither goes by
+            // how the part is cut into rounds)
+            std::vector<uint64_t> guard, guardFrom(nRounds+1, 0);
+            size_t decB = 0;
+            for(size_t i = 0; i < nc; i++) decB += decodedIn(i);
+            decB = decB ? decB+DecodedSpare : 16;
+            size_t rdAt = 0;
+            auto roundEnds = [&](){
+                if(decTotal){
+                    guard.push_back(decEnd);
+                    guard.push_back(decTotal+DecodedSpare-GuardBytes);
+                }
+                decTotal = 0;
+                guardFrom[++rdAt] = guard.size();
+            };
             uint32_t regionWas = 0;
             for(size_t i = 0; i < blocks.size(); i++){
+                while(i >= groupStart[(rdAt+1)*groups.size()]) roundEnds();
                 if(blocks[i].storedAt >= 0) continue;
                 const uint32_t region = P.chunks[c0+blocks[i].chunk].region;
                 if(decTotal && region != regionWas){
@@ -2286,27 +2388,25 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 decEnd = decTotal+roomOf(blocks[i]);
                 decTotal = al16(decEnd);
             }
-            const size_t decB = decTotal ? decTotal+DecodedSpare : 16;
-            if(decTotal){
-                guard.push_back(decEnd);
-                guard.push_back(decB-GuardBytes);
-            }
+            while(rdAt < nRounds) roundEnds();
+            guard.resize(2*nc, 0);
 
             // ---- the tables the GPU reads, after the data in the staging buffer
             // (a row a thread group's work: a block, or a piece of an unshuffled one, see placePieces; rowStart: each group's first)
-            std::vector<uint64_t> rowStart(groups.size()+1, 0);
+            std::vector<uint64_t> rowStart(groupStart.size(), 0);
             uint64_t nb = 0;
-            for(uint64_t gi = 0, i = 0; gi < groups.size(); gi++){
-                for(; i < groupStart[gi+1]; i++) nb += placePieces(blocks[i].nelem, blocks[i].shuffled);
-                rowStart[gi+1] = nb;
+            for(size_t rg = 0, i = 0; rg+1 < rowStart.size(); rg++){
+                for(; i < groupStart[rg+1]; i++) nb += placePieces(blocks[i].nelem, blocks[i].shuffled);
+                rowStart[rg+1] = nb;
             }
             std::vector<std::pair<const void*, uint64_t>> tables;
             std::vector<uint64_t> bsrc(nb), bfirst(nb);
             std::vector<uint32_t> bnel(nb), bchunk(nb);
             std::vector<uint8_t> bflags(nb);
-            for(size_t i = 0, row = 0; i < blocks.size(); i++){
+            for(size_t i = 0, row = 0, rd = 0; i < blocks.size(); i++){
                 const Block &b = blocks[i];
-                const uint64_t src = b.storedAt >= 0 ? ((uint64_t)b.storedAt | (uint64_t(1) << 63)) : decAt[i];
+                while(b.chunk >= ends[rd]) rd++;
+                const uint64_t src = b.storedAt >= 0 ? (((uint64_t)b.storedAt+shift[rd]) | (uint64_t(1) << 63)) : decAt[i];
                 const uint64_t pieces = placePieces(b.nelem, b.shuffled), ts = b.nelem ? b.bytes/b.nelem : 0;
                 for(uint64_t k = 0; k < pieces; k++, row++){
                     const uint64_t e = k*PlacePiece;
@@ -2331,22 +2431,35 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             bool roomy[NCodecs] = {};
             // (a stream that does not start where nvCOMP needs it to, deflate's at a multiple of 4
             // bytes, is copied to a place that does, after the chunks decoded on the host)
-            struct Copy { uint64_t from, to, bytes; };
+            struct Copy { uint64_t from, to, bytes; size_t round; };
             std::vector<Copy> copies, moves;
             uint64_t dataEnd = hostAt;
+            // (each round's first stream of a codec, and past the last round's)
+            std::vector<std::array<uint64_t, NCodecs>> firstOf(nRounds+1);
+            size_t inRound = 0;
+            firstOf[0].fill(0);
+            auto roundsTo = [&](const size_t rd){
+                while(inRound < rd){
+                    inRound++;
+                    for(int k = 0; k < NCodecs; k++) firstOf[inRound][k] = sin[k].size();
+                }
+            };
             for(size_t i = 0; i < streams.size(); i++){
                 const Stream &st = streams[i];
+                size_t rd = inRound;
+                while(blocks[st.block].chunk >= ends[rd]) rd++;
+                roundsTo(rd);
                 const uint64_t to = decAt[st.block]+st.outOffset;
-                if(st.codec < 0){ copies.push_back({st.at, to, st.bytes}); continue; }
+                if(st.codec < 0){ copies.push_back({st.at+shift[rd], to, st.bytes, rd}); continue; }
                 uint64_t at = st.at;
                 const uint64_t need = std::max<uint64_t>(a->nv.decAlign[st.codec].input, 1);
                 if(at % need){
                     const uint64_t al = std::max<uint64_t>(need, 16);
                     at = (dataEnd+al-1)/al*al;
-                    moves.push_back({st.at, at, st.bytes});
+                    moves.push_back({st.at, at, st.bytes, rd});
                     dataEnd = at+st.bytes;
                 }
-                sin[st.codec].push_back(at);
+                sin[st.codec].push_back(at+shift[rd]);
                 sbytes[st.codec].push_back(st.bytes);
                 scap[st.codec].push_back(std::max(st.outBytes, st.room));
                 swant[st.codec].push_back(st.outBytes);
@@ -2354,6 +2467,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 sout[st.codec].push_back(to);
                 q.streamChunk[st.codec].push_back((uint32_t)(c0+blocks[st.block].chunk));
             }
+            roundsTo(nRounds);
             if(!moves.empty()){
                 growHost(a, slot, dataEnd, hostAt, laterHost);
                 for(const auto &m : moves) memcpy(slot.host+m.to, slot.host+m.from, m.bytes);
@@ -2374,7 +2488,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             q.guarded = false;
             for(int k = 0; k < NCodecs; k++) q.guarded = q.guarded || !sin[k].empty();
-            if(q.guarded) put("guard", guard.data(), 8*guard.size());
+            put("guard", guard.data(), 8*guard.size());
             const uint64_t total = tab;
             growHost(a, slot, total, dataEnd, laterHost);
             {
@@ -2392,23 +2506,36 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // nvCOMP asks for is a guess from the decoded sizes (3.2 times them for most), and data of high levels can need more,
             // up to 6.4 times in a writer's ordinary output: its kernel then stops with an error that ends the process's CUDA context. So never
             // less than the frames' headers say)
-            size_t tempBytes = 0;
-            for(int k = 0; k < NCodecs; k++){
-                const uint64_t n = sin[k].size();
-                if(!n) continue;
-                // (by what the streams decode to, not by their room)
-                uint64_t maxOut = *std::max_element(swant[k].begin(), swant[k].end()), totOut = 0;
-                for(auto v : swant[k]) totOut += v;
+            // workMemory: for any run of its streams, the whole part's or a round's
+            auto workMemory = [&](const int k, const gpurounds::Run &r, const bool exact, uint64_t &bytes){
                 NvcompOpts o{};
                 size_t tb = 0;
-                auto size = [&](){ return a->nv.tempSize6[k] ? a->nv.tempSize6[k](n, maxOut, o, &tb, totOut, s) : a->nv.tempSize5[k](n, maxOut, o, &tb, totOut); };
+                auto size = [&](){ return a->nv.tempSize6[k] ? a->nv.tempSize6[k](r.n, r.most, o, &tb, r.sum, s) : a->nv.tempSize5[k](r.n, r.most, o, &tb, r.sum); };
                 int tr = size();
                 // (a 1000 right after a start failed in the process may be that start's error, handed on: once more)
                 if(nvStaleRetry(a, tr)) tr = size();
+                bytes = tb;
+                if(k == Zstd){
+                    cppzarr_zstdwork::Work w;
+                    w.frames = r.n; w.decoded = r.sum;
+                    w.blocks = r.blocks; w.sequenceBlocks = r.sequenceBlocks; w.literalBlocks = r.literalBlocks; w.literals = r.literals; w.sequences = r.sequences;
+                    const uint64_t count = cppzarr_zstdwork::workBytes(w, workVersion(a), bytes);
+                    // (64 bytes more, then rounded up to whole pages)
+                    bytes = std::max(bytes, (count+64+4095)/4096*4096);
+                    if(exact && workVersion(a)) bytes = gpurounds::byCount(count, bytes);
+                }
+                return tr;
+            };
+            size_t tempBytes = 0;
+            for(int k = 0; k < NCodecs; k++){
+                if(sin[k].empty()) continue;
+                gpurounds::Run run;
+                for(const uint64_t v : swant[k]) run.add(v);           // (what the streams decode to, not their room)
+                if(k == Zstd) holds(run, zstdWork);
+                uint64_t tb = 0;
+                const int tr = workMemory(k, run, false, tb);
                 if(tr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not size its work memory (status "+std::to_string(tr)+")");
-                // (64 bytes more, then rounded up to whole pages)
-                if(k == Zstd) tb = std::max(tb, ((size_t)cppzarr_zstdwork::workBytes(zstdWork, workVersion(a), tb)+64+4095)/4096*4096);
-                tempBytes = std::max<size_t>({tempBytes, tb, 16});
+                tempBytes = std::max<size_t>({tempBytes, (size_t)tb, 16});
             }
             // (where the part's buffers are: lent memory when they fit it, else the slot's own (kept), or the read's own;
             // see GpuZarrScratch. A part whose decompression is a context's first use of a decompressor needs nvStartNeed
@@ -2419,6 +2546,206 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // a decompressor has not started, and held through the decompression that starts the last of them; see growBegin)
             NvStartGuard startGuard;
             const GrowPlan grow{decNeed, -1, s, timeout, timeoutDflt, turn.waits, startGuard};
+            const size_t workB = perCodec*NCodecs+16*NCodecs+64;
+            // The part's needs, whole and for any run of its chunks (null: they do not add up as counted there). Changes nothing
+            auto needsOf = [&](const gpurounds::Four &whole){
+                std::vector<gpurounds::Fact> facts(nc);
+                for(size_t i = 0; i < nc; i++){
+                    const Chunk &c = P.chunks[c0+i];
+                    gpurounds::Fact &f = facts[i];
+                    f.path = c.path;
+                    f.at = asWas[i].first;
+                    f.bytes = asWas[i].second;
+                    f.placed = c.at;
+                    f.stored = c.bytes;
+                    for(const Block &b : cb[i]) f.rows += placePieces(b.nelem, b.shuffled);
+                    f.dec = decodedIn(i);
+                    for(const Stream &t : cs[i]) if(t.codec >= 0) f.runs[t.codec].add(t.outBytes);
+                    if(f.runs[Zstd].n) holds(f.runs[Zstd], cw[i]);
+                    for(const Stream &t : cs[i]) f.dear = f.dear || ((t.codec == Zstd || t.codec == Deflate || t.codec == Gzip) && t.outBytes > gpurounds::DearStream);
+                }
+                gpurounds::Tables fixed;
+                fixed.chunk = 8*ndim+16;     // (the guards' table: two a chunk)
+                fixed.spare = DecodedSpare;
+                for(int k = 0; k < NCodecs; k++) fixed.streams[k] = roomy[k] ? 5 : 4;
+                fixed.fixed = al16(8*nr)+2*al16(8*nr*ndim)+al16(8*gdims.size())+al16(4*gaxes.size());
+                std::unique_ptr<gpurounds::Needs> needs(new gpurounds::Needs(facts, fixed, workMemory, whole, workVersion(a) != 0));
+                gpurounds::Four same{};
+                if(!needs->ascending() || !needs->part(0, nc, same) || same != whole) needs.reset();
+                return needs;
+            };
+            // How the part is done (gpurounds::planPart), once its needs are known: whole, or in rounds where it has no room whole. Not asked where
+            // its slot's buffers hold it, nor beside another call, where a buffer waits to be freed, with GPUDirect Storage, chunks decoded on
+            // the host, streams moved for their alignment or a decompressor still to start: as ever then, in smaller parts where there is no
+            // room, and so for the read's later parts. In two steps: lookAt says how, and changes nothing of the read, its slot or the context's
+            // buffers (only the kernels, where the driver had dropped them, are loaded again, as any try of a part does); carryOut does it.
+            // asked: whether there is anything to do; planned: whether planPart was asked, whose answer way is; needs, holds: what it went by; steps:
+            // the ladder after it; follows: a later part, in smaller parts after rounds: what those alone would hold is followed on, in steps
+            struct Look {
+                bool asked = false, planned = false, follows = false;
+                std::unique_ptr<gpurounds::Needs> needs;
+                gpurounds::Holds holds;
+                std::unique_ptr<gpurounds::Ladder> steps;
+                gpurounds::Plan way;
+            };
+            const gpurounds::Four whole{{total, decB, workB, tempBytes}};
+            auto lookAt = [&](){
+                Look l;
+                gpurounds::Holds &holds = l.holds;
+                holds.have = {{slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes}};
+                // (buffers of rounds that hold the part whole, but more than smaller parts would have kept for it: asked too)
+                for(int k = 0; k < 4; k++) holds.asIf[k] = slot.asIf[k];
+                const bool theirs = !pi && gpurounds::ownBuffers(whole, holds.have, holds.asIf);
+                if(noRounds && ladder && pi){
+                    if(c0 < ladderTo) return l;
+                    l.asked = l.follows = true;
+                    const std::unique_ptr<gpurounds::Needs> n = cf || hostRoute || nvStartExtra(*cx, decNeed, -1) ? nullptr : needsOf(whole);
+                    if(!n) return l;
+                    size_t cuts = 0;
+                    gpurounds::Four most{};
+                    l.steps.reset(new gpurounds::Ladder(*ladder));
+                    if(!l.steps->next(*n, 0, cuts, most)) l.steps->someServe();
+                    return l;
+                }
+                if(noRounds || (!tried && !ladder && (pi || tight || (gpurounds::fits(whole, holds.have) && !theirs)))) return l;
+                l.asked = true;
+                const char* const set = std::getenv("CPPZARR_GPU_ROUNDS");
+                if((set && !std::atoi(set)) || cf || hostRoute || lending || lent.room() || pending.size() != 1 || hostAt > stored || !moves.empty() ||
+                   nvStartExtra(*cx, decNeed, -1) || !freesNow(a, *cx)) return l;
+                l.needs = needsOf(whole);
+                if(!l.needs) return l;
+                // (the device is asked once a read, and once the kernels have their memory back where the driver had dropped it, as in a part's
+                // first try; without room for that, that try says so. The lock let go: the frees come before it is taken for new buffers)
+                if(tried) holds = asked;
+                else if(!ladder){
+                    try{ growBegin(a, *cx, grow); }
+                    catch(const NoGpuMemory&){ startGuard.release(); return l; }
+                    catch(const StartBusy&){ return l; }
+                    holds.freeB = freeGpuMemory(a);
+                    startGuard.release();
+                    if(!holds.freeB) return l;
+                }
+                {
+                    std::lock_guard<std::mutex> g(cx->m);
+                    if(!cx->laterDev.empty() || !cx->laterHost.empty()) return l;
+                    if(!tried) idleBuffers(*cx, holds);
+                }
+                holds.waits = slot.waits;
+                holds.last = pi+1 == parts.size();
+                if(ladder && !tried) l.steps.reset(new gpurounds::Ladder(*ladder));
+                l.way = gpurounds::planPart(*l.needs, holds, minPart, l.steps, tried);
+                l.planned = true;
+                // (2, for the tests: such a read says so)
+                if(set && l.way.untold && std::atoi(set) == 2) throw Fail(CPPZARR_GPU_ERROR_PREFIX "What smaller parts would hold cannot be told");
+                return l;
+            };
+            // (the buffers of rounds go, before smaller parts make theirs)
+            auto roundsGo = [&](){
+                kernelDone();
+                dropDevice(slot, laterDev);
+                droppedOwn = true;
+                roundsSlot = nullptr;
+            };
+            auto carryOut = [&](Look &l){
+                if(!l.asked) return;
+                const gpurounds::Holds &holds = l.holds;
+                if(l.follows){
+                    ladder = std::move(l.steps);
+                    ladderTo = c0+nc;
+                    if(roundsSlot && ladder && pi+1 == parts.size() && !ladder->allows(holds.have)) roundsGo();
+                    return;
+                }
+                const gpurounds::Plan &p = l.way;
+                noRounds = true;
+                partNeed = whole;
+                asCut = !pi ? 0 : l.planned && p.cap ? p.cap : !tried && ladder ? ladder->cap() : 0;
+                if(l.planned || tried) ladder = std::move(l.steps);
+                if(!l.planned) return;
+                tried = !p.close ? 0 : p.way == gpurounds::Plan::AsEver ? 1 : 2;
+                if(tried) asked = holds.letGo();
+                // (a free waits for the kernel that starts nvCOMP's memory, without the read's time limit: waited for here)
+                if(p.way != gpurounds::Plan::AsEver && !p.there) kernelDone();
+                if(p.way != gpurounds::Plan::AsEver && !p.there && !p.grown){
+                    // (every buffer let go first, as where smaller parts are tried)
+                    dropDevice(slot, laterDev);
+                    droppedOwn = true;
+                    freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                }
+                slot.waits = p.waits;
+                for(int k = 0; k < 4; k++) slot.asIf[k] = p.asIf[k];
+                if(p.anew){
+                    // (CPPZARR_GPU_ROUNDS=4, for the tests: fails here, and says so)
+                    const char* const set = std::getenv("CPPZARR_GPU_ROUNDS");
+                    if(set && std::atoi(set) == 4) throw Fail(CPPZARR_GPU_ERROR_PREFIX "This read makes new buffers of its own");
+                    oneSlot = true;
+                    kernelDone();
+                    dropDevice(slot, laterDev);
+                }
+                ladderTo = c0+nc;
+                if(p.way == gpurounds::Plan::AsEver){
+                    // (smaller parts from here: the buffers of rounds go first, those that take this part now and at its shortfall are its own)
+                    if(roundsSlot && (!gpurounds::fits(whole, holds.have) || (holds.last && ladder && !ladder->allows(holds.have)))) roundsGo();
+                    if(!hadRounds) ladder.reset();
+                    return;
+                }
+                noRounds = false;
+                asCut = 0;
+                tight = true;
+                roundsSlot = &slot;
+                hadRounds = oneSlot = true;
+                if(p.larger || p.counted) roundNeed = p.need;
+                if(p.way == gpurounds::Plan::Whole) return;
+                ends = p.ends;
+                roundNeed = p.need;
+                shift.clear();
+                for(size_t rd = 0; rd < ends.size(); rd++) shift.push_back(l.needs->dataAt()-l.needs->from(rd ? ends[rd-1] : 0));
+            };
+            // (CPPZARR_GPU_ROUNDS=3, for the tests: looks twice, and fails where the first look changed anything)
+            auto plan = [&](){
+                const char* const set = std::getenv("CPPZARR_GPU_ROUNDS");
+                const bool twice = set && std::atoi(set) == 3;
+                auto state = [&](){
+                    std::lock_guard<std::mutex> g(cx->m);
+                    std::vector<uint64_t> v{(uint64_t)slot.waits, slot.busy, tight, noRounds, droppedOwn, freedIdle, (uint64_t)tried, (uint64_t)(uintptr_t)ladder.get(), (uint64_t)(uintptr_t)roundsSlot,
+                                            cx->laterDev.size(), cx->laterHost.size(), laterDev.size(), laterHost.size(), slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes,
+                                            slot.comp, slot.dec, slot.work, slot.temp, slot.hostBytes, parts.size(), ends.size(), shift.size(), hadRounds, ladderTo, slot.asIf[0], slot.asIf[1], slot.asIf[2], slot.asIf[3]};
+                    v.insert(v.end(), roundNeed.begin(), roundNeed.end());
+                    return v;
+                };
+                std::vector<uint64_t> was;
+                if(twice) was = state();
+                Look l = lookAt();
+                if(twice){
+                    const Look o = lookAt();
+                    if(state() != was || o.asked != l.asked || o.planned != l.planned || o.way.way != l.way.way || o.way.ends != l.way.ends || o.way.need != l.way.need || o.way.waits != l.way.waits ||
+                       o.way.there != l.way.there || o.way.grown != l.way.grown || o.way.close != l.way.close || o.way.cap != l.way.cap || o.way.asIf != l.way.asIf || o.way.anew != l.way.anew || o.follows != l.follows || !o.steps != !l.steps || (o.steps && !o.steps->same(*l.steps)))
+                        throw Fail(CPPZARR_GPU_ERROR_PREFIX "Looking at how a part is done changed it");
+                }
+                carryOut(l);
+            };
+            if(!chosen){
+                chosen = true;
+                plan();
+                if(asCut){
+                    partCap = asCut;
+                    if(cutPart(pi, asCut)){
+                        // (planned again from its chunks as they were: nothing of it is queued)
+                        lent.give(q.id);
+                        for(size_t i = 0; i < nc; i++){
+                            P.chunks[c0+i].at = asWas[i].first;
+                            P.chunks[c0+i].bytes = asWas[i].second;
+                        }
+                        stats = statsWas;
+                        continue;
+                    }
+                }
+                stats.rounds += ends.size();
+                if(ends.size() > 1){
+                    stats.streams -= streams.size();
+                    for(auto &v : q.streamChunk) v.clear();
+                    goto layOutPart;
+                }
+            }
             // The part's chunks of the decompressors off names decoded on the host after all, as for a decompressor that could
             // not start before this read, for want of nvCOMP for the reason why (said once on stderr; with CPPZARR_GPU_STRICT
             // the read fails): the part, and those after it, planned again. None of its GPU work is queued, or it has ended (kernelDone)
@@ -2452,10 +2779,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     ckSetupHost(a, a->cuMemHostAlloc(&p, 4096, 0), "cuMemHostAlloc");
                     slot.small = static_cast<uint8_t*>(p);
                 }
-                const size_t workB = perCodec*NCodecs+16*NCodecs+64;
                 // (with GPUDirect Storage the stored bytes and tables stay in the slot's buffer, registered with cuFile)
                 const size_t lendNeed[4] = {cf ? 0 : (size_t)total, decB, workB, tempBytes};
-                q.lentNeed = lentBytes(lendNeed, 4);
+                q.lentNeed = nRounds > 1 ? lentBytes(std::array<size_t, 4>{{(size_t)partNeed[0], (size_t)partNeed[1], (size_t)partNeed[2], (size_t)partNeed[3]}}.data(), 4) : lentBytes(lendNeed, 4);
                 lent.want(q.id, q.lentNeed, !partCap);
                 PartBufs &v = q.bufs;
                 auto slotView = [&](){
@@ -2475,7 +2801,20 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // (in a context marked "cannot tell", which frees nothing, a call lent no room uses and grows the slot's own
                 // buffers as with keep: buffers of its own would stay in the context's list for the context's life, call after call)
                 else if(!scratch || scratch->keep || cx->cannotTell.load()){
-                    reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow);
+                    {
+                        const gpurounds::Four need = roundNeed[0] ? roundNeed : gpurounds::Four{{total, decB, workB, tempBytes}};
+                        size_t i = 0;
+                        while(i < askedOf.size() && askedOf[i].first != &slot) i++;
+                        if(i == askedOf.size()) askedOf.push_back({&slot, need});
+                        for(int k = 0; k < 4; k++) askedOf[i].second[k] = std::max(askedOf[i].second[k], need[k]);
+                    }
+                    if(roundNeed[0]) reservePart(a, cf, *cx, slot, roundNeed[0], 0, roundNeed[1], roundNeed[2], roundNeed[3], tight, laterDev, laterHost, freedIdle, grow);
+                    else reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow);
+                    // (a part as ever: smaller parts would have grown theirs for it too)
+                    if(roundsSlot != &slot && slot.asIf[0]){
+                        const uint64_t need[4] = {total, decB, workB, tempBytes};
+                        for(int k = 0; k < 4; k++) if(need[k]) slot.asIf[k] = std::max(slot.asIf[k], tight ? need[k] : std::max(need[k], gpurounds::Page/2));
+                    }
                     slotView();
                 }
                 else if(total <= slot.compBytes && decB <= slot.decBytes && workB <= slot.workBytes && tempBytes <= slot.tempBytes){
@@ -2496,6 +2835,20 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             catch(const NoGpuMemory &e){
                 startGuard.release();
+                // (refused whole where it seemed to fit, by less than a page: planned again, whole in new buffers or in rounds)
+                if(tried && !e.setup && !e.area && !e.extra){
+                    noRounds = false;
+                    stats.rounds--;
+                    plan();
+                    stats.rounds += ends.size();
+                    if(!noRounds){
+                        stats.streams -= streams.size();
+                        for(auto &v : q.streamChunk) v.clear();
+                        goto layOutPart;
+                    }
+                }
+                // (rounds refused after all: smaller parts)
+                noRounds = true;
                 again(e, decNeed);
                 continue;
             }
@@ -2522,47 +2875,83 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // (after a wait for its turn: its frees made and its part tried again, the gate let down)
             turn.lowerGate();
             queued = true;
-            const CUdeviceptr comp = q.bufs.p[0], dec = q.bufs.p[1], work = q.bufs.p[2];
+            // (in rounds the buffer of the stored bytes starts with the tables, which go up once, before the first round's bytes and apart
+            // from them, and the streams' pointers and results; tabs: where the tables would start if the whole staging buffer were on the GPU)
+            const uint64_t tabAt = al16(dataEnd);
+            const CUdeviceptr comp = q.bufs.p[0], tabs = nRounds > 1 ? comp-tabAt : comp, dec = q.bufs.p[1], work = nRounds > 1 ? comp+al16(total-tabAt) : q.bufs.p[2];
             const CUdeviceptr checks = work+perCodec*NCodecs;
             if(prof) for(CUevent &e : q.ev) ck(a, a->cuEventCreate(&e, 0), "cuEventCreate");
             // (from here on the part's own work is queued: before, an error has only allocated)
             ownWork = true;
             if(prof) a->cuEventRecord(q.ev[0], s);
             const uint64_t onGpu = cf ? stored : 0;
-            if(total > onGpu) ck(a, a->cuMemcpyHtoDAsync(comp+onGpu, slot.host+onGpu, total-onGpu, s), "cuMemcpyHtoDAsync");
-            for(const auto &cpy : copies) ck(a, a->cuMemcpyDtoDAsync(dec+cpy.to, comp+cpy.from, cpy.bytes, s), "cuMemcpyDtoDAsync");
+            // (a round's stored bytes, over the ones of the round before it, which are placed by then: one stream)
+            auto upload = [&](const size_t rd){
+                const Chunk &from = P.chunks[c0+(rd ? ends[rd-1] : 0)], &to = P.chunks[c0+ends[rd]-1];
+                const uint64_t at = from.at/16*16;
+                ck(a, a->cuMemcpyHtoDAsync(comp+shift[rd]+at, slot.host+at, to.at+to.bytes-at, s), "cuMemcpyHtoDAsync");
+            };
+            auto copyRaw = [&](const size_t rd){
+                for(const auto &cpy : copies) if(cpy.round == rd) ck(a, a->cuMemcpyDtoDAsync(dec+cpy.to, comp+cpy.from, cpy.bytes, s), "cuMemcpyDtoDAsync");
+            };
+            // (nvCOMP's own memory of a round, taken once the round's stored bytes are on their way)
+            auto roundTemp = [&](const size_t){ return std::make_pair(q.bufs.p[3], q.bufs.b[3]); };
+            if(nRounds > 1){
+                ck(a, a->cuMemcpyHtoDAsync(comp, slot.host+tabAt, total-tabAt, s), "cuMemcpyHtoDAsync");
+                upload(0);
+            }
+            else if(total > onGpu) ck(a, a->cuMemcpyHtoDAsync(comp+onGpu, slot.host+onGpu, total-onGpu, s), "cuMemcpyHtoDAsync");
+            copyRaw(0);
             if(prof) a->cuEventRecord(q.ev[1], s);
             fillMemory(a, *cx, grow, checks, 0, 16*NCodecs+16);
-            // (the guards: set with the first codec's pointers, compared after each codec's streams)
-            CUdeviceptr gat = q.guarded ? comp+where["guard"] : 0, ghit = checks+16*NCodecs;
-            uint64_t gn = q.guarded ? guard.size() : 0, gset = gn;
+            // (the guards: each round's set with its first codec's pointers, and compared after its last one's streams)
+            CUdeviceptr ghit = checks+16*NCodecs;
             const uint64_t* const gp = guardPattern();
             auto groupsFor = [](const uint64_t n){ return (unsigned)std::min<uint64_t>((n+255)/256, 1024); };
+            auto compareGuards = [&](CUdeviceptr gat, uint64_t gn){
+                if(!gn) return;
+                CUdeviceptr none = 0;
+                uint64_t n0 = 0;
+                void* cargs[] = {&none, &none, &none, &n0, &none, (void*)&dec, &gat, &gn, &ghit, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
+                launchKernel(a, *cx, grow, cx->check, groupsFor(gn), cargs, "cuLaunchKernel (check)");
+            };
+            // (the decoded sizes and statuses filled with NoStatus first: a stream nvCOMP says nothing about does not pass
+            // for a good one with what an earlier part left there)
+            for(int k = 0; k < NCodecs; k++){
+                const uint64_t n = sin[k].size();
+                if(!n) continue;
+                const std::string kn = std::to_string(k);
+                const CUdeviceptr got = work+perCodec*k+2*al16(8*nmax), st = got+al16(8*nmax);
+                fillMemory(a, *cx, grow, got, 0xff, (st-got)+4*n);
+                q.results[k] = {got, st, where["in"+kn], where["bytes"+kn], where[(roomy[k] ? "want" : "cap")+kn]};
+            }
+            // (one round after the other: decompressed, checked after the last one, and placed)
+            bool startFailed = false;
+            for(size_t rd = 0; rd < nRounds && !startFailed; rd++){
+            if(rd){
+                upload(rd);
+                copyRaw(rd);
+            }
+            const std::pair<CUdeviceptr, size_t> tempAt = roundTemp(rd);
+            CUdeviceptr gat = tabs+where["guard"]+8*guardFrom[rd];
+            uint64_t gn = q.guarded ? guardFrom[rd+1]-guardFrom[rd] : 0, gset = gn;
             try{
                 for(int k = 0; k < NCodecs; k++){
-                    const uint64_t n = sin[k].size();
+                    const uint64_t n0 = firstOf[rd][k], n = firstOf[rd+1][k]-n0;
                     if(!n) continue;
                     const std::string kn = std::to_string(k);
-                    const CUdeviceptr inp = work+perCodec*k, outp = inp+al16(8*nmax), got = outp+al16(8*nmax), st = got+al16(8*nmax);
-                    const CUdeviceptr ck_ = checks+16*k;
-                    const std::string wants = (roomy[k] ? "want" : "cap")+kn;
-                    // (the first bad stream's index starts as the largest: atomicMin lowers it)
-                    fillMemory(a, *cx, grow, ck_+8, 0xff, 8);
-                    CUdeviceptr tin = comp+where["in"+kn], tout = comp+where["out"+kn];
+                    const CUdeviceptr inp = work+perCodec*k+8*n0, outp = inp+al16(8*nmax), got = outp+al16(8*nmax), st = work+perCodec*k+3*al16(8*nmax)+4*n0;
+                    CUdeviceptr tin = tabs+where["in"+kn]+8*n0, tout = tabs+where["out"+kn]+8*n0;
                     CUdeviceptr pin = inp, pout = outp;
                     uint64_t nn = n;
                     void* rargs[] = {&tin, &tout, &pin, &pout, (void*)&comp, (void*)&dec, &nn, &gat, &gset, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
                     launchKernel(a, *cx, grow, cx->resolve, groupsFor(std::max(n, gset)), rargs, "cuLaunchKernel (resolve)");
                     gset = 0;
-                    // (the decoded sizes and statuses filled with NoStatus first: a stream nvCOMP says nothing about does not pass
-                    // for a good one with what an earlier part left there)
-                    fillMemory(a, *cx, grow, got, 0xff, (st-got)+4*n);
-                    q.results[k] = {got, st, where["in"+kn], where["bytes"+kn], where[wants]};
                     NvcompOpts o{};
                     auto decompress = [&](){
-                        return a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(comp+where["bytes"+kn]),
-                                                        (const size_t*)(uintptr_t)(comp+where["cap"+kn]), (size_t*)(uintptr_t)got, n,
-                                                        (void*)(uintptr_t)q.bufs.p[3], q.bufs.b[3], (void* const*)(uintptr_t)outp, o,
+                        return a->nv.decompressAsync[k]((const void* const*)(uintptr_t)inp, (const size_t*)(uintptr_t)(tabs+where["bytes"+kn]+8*n0),
+                                                        (const size_t*)(uintptr_t)(tabs+where["cap"+kn]+8*n0), (size_t*)(uintptr_t)got, n,
+                                                        (void*)(uintptr_t)tempAt.first, tempAt.second, (void* const*)(uintptr_t)outp, o,
                                                         (int*)(uintptr_t)st, s);
                     };
                     // (a context's first decompression with codec k is nvCOMP's start there: a CUDA error of it is tried once
@@ -2575,9 +2964,19 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     }
                     if(dr) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP could not start decompressing (status "+std::to_string(dr)+", "+a->nvcompPath+")"+
                                       nvcompCannotRunHint(dr, "decompress"));
-                    CUdeviceptr pst = st, pgot = got, pwant = comp+where[wants], pck = ck_;
-                    void* cargs[] = {&pst, &pgot, &pwant, &nn, &pck, (void*)&dec, &gat, &gn, &ghit, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
-                    launchKernel(a, *cx, grow, cx->check, groupsFor(std::max(n, gn)), cargs, "cuLaunchKernel (check)");
+                }
+                // (the decompressions' results, every round's, looked at once, after the last one, and its guards with them; another round's by themselves)
+                uint64_t gcmp = gset ? 0 : gn;
+                if(rd+1 < nRounds){ compareGuards(gat, gcmp); gcmp = 0; }
+                for(int k = 0; k < NCodecs && rd+1 == nRounds; k++){
+                    uint64_t nn = sin[k].size();
+                    if(!nn) continue;
+                    CUdeviceptr pgot = work+perCodec*k+2*al16(8*nmax), pst = pgot+al16(8*nmax), pwant = tabs+where[(roomy[k] ? "want" : "cap")+std::to_string(k)], pck = checks+16*k;
+                    // (the first bad stream's index starts as the largest: atomicMin lowers it)
+                    fillMemory(a, *cx, grow, pck+8, 0xff, 8);
+                    void* cargs[] = {&pst, &pgot, &pwant, &nn, &pck, (void*)&dec, &gat, &gcmp, &ghit, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
+                    launchKernel(a, *cx, grow, cx->check, groupsFor(std::max(nn, gcmp)), cargs, "cuLaunchKernel (check)");
+                    gcmp = 0;
                 }
             }
             // (a decompressor that could not start here after all, and does not again: nothing of the part has written into
@@ -2591,23 +2990,24 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(!lostWhy.empty()) throw Fail(lostWhy);
                 for(CUevent &e : q.ev) if(e){ a->cuEventDestroy(e); e = nullptr; }
                 toHost(nvCannotStartWhy(nvPartName(std::max(nvCannotNow(*cx, decNeed, -1), 0), true)), [](const int st){ return st == NvCannotStart; });
-                continue;
+                startFailed = true;
+                break;
             }
             // (the part's decompressors have started)
-            startGuard.release();
-            if(prof) a->cuEventRecord(q.ev[2], s);
+            if(!rd) startGuard.release();
+            if(prof && rd+1 == nRounds) a->cuEventRecord(q.ev[2], s);
             // place every block, group by group
             for(const auto &kv : groups){
-                const uint64_t gi = kv.second, b0 = rowStart[gi], b1 = rowStart[gi+1];
+                const uint64_t gi = kv.second, b0 = rowStart[rd*groups.size()+gi], b1 = rowStart[rd*groups.size()+gi+1];
                 if(b1 == b0) continue;
                 const uint64_t ts = std::get<0>(kv.first);
                 const auto &inner = std::get<1>(kv.first);
                 uint64_t ce = 1;
                 for(auto v : inner) ce *= v;
-                CUdeviceptr pbsrc = comp+where["bsrc"]+8*b0, pbnel = comp+where["bnel"]+4*b0, pbfirst = comp+where["bfirst"]+8*b0;
-                CUdeviceptr pbchunk = comp+where["bchunk"]+4*b0, pbflags = comp+where["bflags"]+b0, pcreg = comp+where["creg"];
-                CUdeviceptr pcorg = comp+where["corg"], prout = comp+where["rout"], prshape = comp+where["rshape"];
-                CUdeviceptr prstride = comp+where["rstride"], pgdims = comp+where["gdims"]+8*gi*ndim, pgaxes = comp+where["gaxes"]+4*gi*ndim;
+                CUdeviceptr pbsrc = tabs+where["bsrc"]+8*b0, pbnel = tabs+where["bnel"]+4*b0, pbfirst = tabs+where["bfirst"]+8*b0;
+                CUdeviceptr pbchunk = tabs+where["bchunk"]+4*b0, pbflags = tabs+where["bflags"]+b0, pcreg = tabs+where["creg"];
+                CUdeviceptr pcorg = tabs+where["corg"], prout = tabs+where["rout"], prshape = tabs+where["rshape"];
+                CUdeviceptr prstride = tabs+where["rstride"], pgdims = tabs+where["gdims"]+8*gi*ndim, pgaxes = tabs+where["gaxes"]+4*gi*ndim;
                 CUdeviceptr phost = comp, pdec = dec;
                 int nd = (int)ndim, tsv = (int)ts, sw = std::get<3>(kv.first), wd = std::get<4>(kv.first);
                 void* args[] = {&pbsrc, &pbnel, &pbfirst, &pbchunk, &pbflags, &pcreg, &pcorg, &prout, &prshape, &prstride,
@@ -2617,17 +3017,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 launchKernel(a, *cx, grow, ce < 0xffffffffULL ? cx->scatter32 : cx->scatter64, (unsigned)nblk, args, "cuLaunchKernel (scatter)");
             }
             // (in a read of several parts in lent memory the check is made twice: once more when the part's blocks are placed)
-            if(q.guarded && q.bufs.from == 1 && parts.size() > 1){
-                CUdeviceptr none = 0;
-                uint64_t n0 = 0;
-                void* cargs[] = {&none, &none, &none, &n0, &none, (void*)&dec, &gat, &gn, &ghit, (void*)&gp[0], (void*)&gp[1], (void*)&gp[2], (void*)&gp[3]};
-                launchKernel(a, *cx, grow, cx->check, groupsFor(gn), cargs, "cuLaunchKernel (check)");
+            if(q.bufs.from == 1 && parts.size() > 1 && !gset) compareGuards(gat, gn);
             }
+            if(startFailed) continue;
             ck(a, a->cuMemcpyDtoHAsync(slot.small, checks, 16*NCodecs+16, s), "cuMemcpyDtoHAsync");
             if(prof) a->cuEventRecord(q.ev[3], s);
             ck(a, a->cuEventCreate(&q.done, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
             ck(a, a->cuEventRecord(q.done, s), "cuEventRecord");
-            q.decBytes = decTotal;
+            q.decBytes = decB;
             q.firstChunk = c0;
             q.inFile = std::move(asWas);
             stats.host += now()-h0;
@@ -2652,6 +3049,34 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // a new one, each read.
         // (and the buffers the read made for itself alone)
         dropMine(nullptr);
+        // (after rounds: no more held than by smaller parts, the later parts' too)
+        if(roundsSlot || (hadRounds && ladder && lastSlot)){
+            std::lock_guard<std::mutex> g(cx->m);
+            Slot &r = roundsSlot ? *roundsSlot : *lastSlot;
+            if(!r.busy && !r.lost && !r.dead && (!ladder || !ladder->allows({r.compBytes, r.decBytes, r.workBytes, r.tempBytes}))) dropDevice(r, laterDev);
+        }
+        // (such a read failed once, and left nothing: the first two of them leave nothing either, their program may still be making buffers of its own)
+        if((past || (hadRounds && ladder && ladder->beyond())) && lastSlot && cx->pastSmallest.fetch_add(1) < 2){
+            std::lock_guard<std::mutex> g(cx->m);
+            if(!lastSlot->busy && !lastSlot->lost && !lastSlot->dead) dropDevice(*lastSlot, laterDev);
+        }
+        // (after rounds all parts have gone through one slot, which holds the most that any needs: the next read that goes through
+        // two leaves in each what its own parts need, as smaller parts would)
+        const char* const roundsSet = std::getenv("CPPZARR_GPU_ROUNDS");
+        if(tookSlot && !scratch && (!roundsSet || std::atoi(roundsSet)) && freesNow(a, *cx)){
+            std::lock_guard<std::mutex> g(cx->m);
+            for(auto &q : cx->slots){
+                Slot &r = *q;
+                if(r.busy || r.lost || r.dead) continue;
+                const gpurounds::Four have{{r.compBytes, r.decBytes, r.workBytes, r.tempBytes}};
+                if(tight && oneSlot) r.single = gpurounds::held(have) > 0;
+                if(tight || !r.single || askedOf.size() < 2) continue;
+                r.single = false;
+                gpurounds::Four need{};
+                for(const auto &w : askedOf) if(w.first == &r) need = w.second;
+                if(gpurounds::held(have) > gpurounds::held(need)+2*gpurounds::Page) dropLarger(r, need.data(), gpurounds::Page, laterDev);
+            }
+        }
         if(tookSlot) freeOrKeep(a, *cx, laterDev, laterHost, hostRoute || onHostNow || (nvAsked && !nvHave) ? trimSlots : nullptr, cx, false, &ctxCall);
         report();
         if(prof){
@@ -2673,13 +3098,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             fprintf(stderr, "cppzarr GPU read: %zu regions, %zu chunks (%llu decoded on the host), %llu streams in %zu parts, %.1f MB "
                     "read, %.1f MB out | find %.1f ms, then reading %.1f ms%s and setting up %.1f ms | on the GPU: copy %.1f, decompress "
-                    "%.1f, place %.1f ms | done at %.1f ms | GPU buffers kept: %.0f MiB (stored %.0f, decoded %.0f, nvCOMP's %.0f)%s%s%s\n",
+                    "%.1f, place %.1f ms | done at %.1f ms | GPU buffers kept: %.0f MiB (stored %.0f, decoded %.0f, nvCOMP's %.0f)%s%s%s%s\n",
                     P.regions.size(), P.chunks.size(), (unsigned long long)stats.onHost,
                     (unsigned long long)stats.streams, stats.parts, stats.stored/1e6, outBytes/1e6, stats.find, stats.read,
                     stats.gds == 2 ? " (GPUDirect Storage)" : stats.gds == 1 ? " (cuFile, compatibility mode)" : "",
                     stats.host-stats.read, stats.gpu[0], stats.gpu[1], stats.gpu[2], now(),
                     (held[0]+held[1]+held[2])/1048576.0, held[0]/1048576.0, held[1]/1048576.0, held[2]/1048576.0,
                     tight ? " | short of GPU memory: one part at a time, in smaller parts where needed" : "",
+                    stats.rounds > stats.parts ? (" | "+std::to_string(stats.rounds)+" rounds (all but the first one's copy and the last one's placing under decompress)").c_str() : "",
                     nvAsked && !nvHave ? " | no nvCOMP: its codecs' chunks decoded on the host" :
                     startShort ? " | nvCOMP's start short of GPU memory: its codecs' chunks decoded on the host" : "",
                     lentProfile(scratch, lent, ownMade).c_str());

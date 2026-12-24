@@ -138,6 +138,11 @@ struct Slot {
     CUdeviceptr comp = 0, dec = 0, work = 0, temp = 0;
     size_t compBytes = 0, decBytes = 0, workBytes = 0, tempBytes = 0;
     bool compRegistered = false;     // (comp registered with cuFile, which then reads into it directly)
+    // 1: its buffers were chosen for rounds, see gpurounds.h; 2: since then the whole part had room once. Lives as long as those buffers:
+    // set where a read's part is planned (the pass after a borrowed one too), 0 again where they are let go or freed
+    int waits = 0;
+    uint64_t asIf[4] = {0, 0, 0, 0};   // (gpurounds::Holds, too)
+    bool single = false;               // (there when a read ended whose parts, some in rounds, all went through one slot)
 };
 // A GPU write's part's reusable buffers: pinned host memory for what goes to the GPU (tables and
 // the current contents of chunks the write cuts) and what comes back (the compressed sizes, then
@@ -182,6 +187,8 @@ struct Ctx {
     // not (keepsBuffers), and a buffer a slot outgrows there is let go only once the bigger one is made, at least twice
     // its size (growDeviceLater))
     std::atomic<bool> cannotTell{false};
+    // (the reads that only what smaller parts do before they fail could serve, or rounds, since gpuReleaseBuffers)
+    std::atomic<unsigned> pastSmallest{0};
     CUstream copyStream = nullptr;   // (GDS reads: the stored bytes' copies to the host, on their own)
     std::mutex m;
     // (its slots set aside, the only count of them: changed under m alone, and read without it by its own calls' check
@@ -832,6 +839,9 @@ struct CallInFlight {
 // work queued. Each size is cleared with its pointer, so that a push_back that throws (std::bad_alloc) leaves no slot
 // with a null buffer and a size (which a later call would take as there, and use)
 static inline void dropDevice(Slot &s, std::vector<uint64_t> &dev){
+    s.waits = 0;
+    for(uint64_t &v : s.asIf) v = 0;
+    s.single = false;
     if(s.compRegistered){
         if(const Cufile* cf = cufile(nullptr)) cf->bufDeregister((const void*)(uintptr_t)s.comp);
         s.compRegistered = false;
@@ -840,6 +850,21 @@ static inline void dropDevice(Slot &s, std::vector<uint64_t> &dev){
     size_t* const b[4] = {&s.compBytes, &s.decBytes, &s.workBytes, &s.tempBytes};
     for(int k = 0; k < 4; k++){
         if(*p[k]) dev.push_back((uint64_t)*p[k]);
+        *p[k] = 0;
+        *b[k] = 0;
+    }
+}
+// (only those more than over bytes larger than need)
+static inline void dropLarger(Slot &s, const uint64_t* need, const uint64_t over, std::vector<uint64_t> &dev){
+    CUdeviceptr* const p[4] = {&s.comp, &s.dec, &s.work, &s.temp};
+    size_t* const b[4] = {&s.compBytes, &s.decBytes, &s.workBytes, &s.tempBytes};
+    for(int k = 0; k < 4; k++){
+        if(!*p[k] || *b[k] <= need[k]+over) continue;
+        if(!k && s.compRegistered){
+            if(const Cufile* cf = cufile(nullptr)) cf->bufDeregister((const void*)(uintptr_t)s.comp);
+            s.compRegistered = false;
+        }
+        dev.push_back((uint64_t)*p[k]);
         *p[k] = 0;
         *b[k] = 0;
     }

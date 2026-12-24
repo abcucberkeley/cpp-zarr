@@ -465,6 +465,7 @@ void releaseGpuBuffers(const Api* a){
         // (nor is a context marked "cannot tell" freed: work may run there that no slot can be asked about, and a free
         // would wait for it; see Ctx's cannotTell)
         if(x->cannotTell.load()) continue;
+        x->pastSmallest = 0;
         for(const uint64_t d : x->laterDev) a->cuMemFree((CUdeviceptr)d);
         for(const uint64_t h : x->laterHost) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
         x->laterDev.clear();
@@ -480,6 +481,9 @@ void releaseGpuBuffers(const Api* a){
             for(CUdeviceptr* p : {&s->comp, &s->dec, &s->work, &s->temp}) if(*p){ a->cuMemFree(*p); *p = 0; }
             for(uint8_t** p : {&s->host, &s->small}) if(*p){ a->cuMemFreeHost(*p); *p = nullptr; }
             s->hostBytes = s->compBytes = s->decBytes = s->workBytes = s->tempBytes = 0;
+            s->waits = 0;
+            for(uint64_t &v : s->asIf) v = 0;
+            s->single = false;
         }
         for(auto &s : x->writeSlots){
             if(s->busy || s->lost || s->dead) continue;

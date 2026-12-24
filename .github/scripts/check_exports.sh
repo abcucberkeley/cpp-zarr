@@ -9,9 +9,10 @@
 # Nor does it export a name of a header kept out of the installation whose code is inline and in a namespace of its own
 # (the ones shared with cpp-tiff, such as src/gpu/zstdwork.h: "#define <X>_NAMESPACE cppzarr_<x>"), nor, on Linux, a
 # unique symbol (nm's type u: of a static in an inline function or a template, one for the whole process whichever
-# libraries hold it). Such a header is included with its names hidden. Not
-# checked, until it is known what links to them: the names of the GPU code's own (namespace czcuda), of which some are
-# exported as well. Nor is Windows, whose library exports every global name.
+# libraries hold it). Such a header is included with its names hidden.
+# And on Linux every C++ name in a namespace or a class is in one of those that $scopes lists: a new one is hidden, or
+# added there on purpose. Not checked, until it is known what links to them: which names of the GPU code's own (namespace
+# czcuda) are exported. Nor is Windows, whose library exports every global name.
 # usage: check_exports.sh <installed library> [<Python module>]
 set -u
 lib=$1; mod=${2:-}
@@ -79,6 +80,22 @@ if [ -n "$found" ]; then
     bad=1
 fi
 if [ "$(uname -s)" != Darwin ]; then
+    # (the classes of the installed headers, the GPU code, and one class of the writer's)
+    scopes='zarr DtypeInfo GpuRegion GpuZarrScratch czcuda ShardOut'
+    # (demangled names in, each one's outermost namespace or class out: without what stands before a class's tables, template arguments, parameters
+    # and return types)
+    scopesOf(){
+        sed -E 's/^(guard variable|typeinfo name|typeinfo|vtable|VTT|construction vtable|TLS init function|TLS wrapper function) for //; s/^((non-)?virtual|covariant return) thunk to //' |
+            sed -E -e ':a' -e 's/<[^<>]*>//g' -e 'ta' | sed -E 's/\(.*//' | grep '::' | sed -E 's/::.*//; s/.* //' | sort -u
+    }
+    probed=$(printf '%s\n' _ZN4zarrC1Ev _ZN9gpurounds4heldEv _ZTVN3new5ClassE _ZN3tplIN4zarrEE1fEv _Z6globalN3arg1TE | demangle | scopesOf | tr '\n' ' ')
+    [ "$probed" = 'gpurounds new tpl zarr ' ] || { echo "the check finds these namespaces and classes in its probes: $probed"; bad=1; }
+    found=$(printf '%s\n' "$names" | scopesOf | grep -vxF -f <(printf '%s\n' $scopes) || true)
+    if [ -n "$found" ]; then
+        echo "$lib exports names in namespaces or classes that are not on the list here:" $found
+        for f in $found; do printf '%s\n' "$names" | grep -E "(^|[^A-Za-z0-9_])$f::" | head -5; done
+        bad=1
+    fi
     # (none since src/parallelwork.h is hidden: up to 1.9 a process had one ForkSafety and one IoPool for all builds of
     # cpp-zarr in it, whatever their layout in each)
     unique=$(nm -D --defined-only "$lib" | awk '$2 == "u" {print $3}' | sed 's/@.*//' | demangle | sed 's/^guard variable for //' | sort -u)
