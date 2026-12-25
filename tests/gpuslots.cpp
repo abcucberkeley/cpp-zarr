@@ -1773,6 +1773,10 @@ static void zstdPlaces(){
           is(roomShape(8, 300*MB, 511*MB, MB), 0, 0) && roomNeeds(false, RoomShape(16*MB, 256*MB, 16), 16*MB, 50*MB, 7*MB) == 214*MB && roomNeeds(false, RoomShape(16*MB, 256*MB, 16), 0, 50*MB, 7*MB) == 150*MB &&
           roomNeeds(true, RoomShape(16*MB, 256*MB, 16), 16*MB, 50*MB, 7*MB) == 135*MB && roomNeeds(true, RoomShape(16*MB, 256*MB, 16), 0, 50*MB, 7*MB) == 135*MB,
           "H4 its memory: at most a quarter of what the part's buffers hold with it, or 16 MiB; and how much is free where it is made");
+    const RoomShape least = roomLeast(1);
+    const auto times = [](const uint64_t behind){ const RoomShape s = roomLeast(behind); return s.front == 4*MB && s.behind == s.pieces*4*MB ? (long)s.pieces : -1L; };
+    check(times(0) == 32 && times(128*MB) == 32 && times(128*MB+1) == 64 && times(256*MB) == 64 && times(256*MB+1) == 128 && times(1024*MB) == 128 && times(all) == 128, "H4 how long that is: 128 MiB, 256 or 512");
+    check(is(least, 4*MB, 128*MB) && least.behind/least.pieces == 4*MB && roomNeeds(true, least, 4*MB, 50*MB, 7*MB) == 39*MB && roomNeeds(true, least, 0, 50*MB, 7*MB) == 39*MB, "H4 the room where less than that is free: 128 MiB from a block of 4 MiB");
     // (the byte more a sequence: with it a frame goes 1948 bytes beyond 256 MiB, without it 100 less, so that the longer room is the one that serves)
     gpuslots_zstdcheck::SeqTables u;
     u.literals.names(gpuslots_zstdcheck::Literals, 1);

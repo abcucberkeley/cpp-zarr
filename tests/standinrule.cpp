@@ -612,6 +612,8 @@ long standinRoomCalls(){ Lock g; return roomCalls; }
 long standinRoomsMade(){ Lock g; return roomsMade; }
 long standinRoomsGone(){ Lock g; return roomsGone; }
 long standinRoomLeft(){ Lock g; return (long)(handles.size()+ranges.size()+maps.size()+files.size()); }
+// (the bytes of the largest block repeated in the rooms there are, 0: none)
+size_t standinRoomBlock(){ Lock g; size_t n = 0; for(const auto &h : handles) n = std::max(n, h.second.bytes); return n; }
 int cuMemAddressReserve(Ptr* p, size_t n, size_t, Ptr, unsigned long long){
     Lock g;
     if(refusedNow("reserve")) return 801;

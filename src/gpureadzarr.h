@@ -68,7 +68,7 @@
 //
 // GPU memory: a read keeps the GPU buffers of its two parts in flight for the next call (the stored bytes, the
 // decoded blocks and nvCOMP's own work memory, which is most of it: 1.1 GiB after a read of 1 GiB of uint16 in
-// blosc zstd chunks on an A100; gpuReleaseBuffers frees them; with room behind the decoded blocks, gpu/gpuroom.h, 16 MiB more, or 64 MiB beside 192 MiB of them and more, 80 with both kinds), unless the caller lends it GPU memory for them
+// blosc zstd chunks on an A100; gpuReleaseBuffers frees them; with room behind the decoded blocks, gpu/gpuroom.h, 16 MiB more, or 4 MiB where little is free, or 64 MiB beside 192 MiB of them and more, 84 with every kind), unless the caller lends it GPU memory for them
 // (GpuZarrScratch, below: with CPPZARR_GPU_LEND=1 the Python wrapper lends PyTorch's and CuPy's memory). A read whose next part the GPU lacks the memory for
 // lets its GPU work so far end, and goes on with one part in flight, the
 // library's own idle buffers freed (when no other GPU read or write is under way in its CUDA context) and parts cut

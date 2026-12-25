@@ -985,8 +985,22 @@ static inline RoomShape roomShape(const uint64_t front, const uint64_t behind, c
 static inline uint64_t roomNeeds(const bool onePart, const RoomShape &s, const uint64_t takes, const uint64_t holds, const uint64_t makes){
     return onePart ? 8*std::max<uint64_t>(takes, s.behind/s.pieces)+makes : 4*takes+3*holds;
 }
+// The room for a read of one part where less than that is free, for frames that ask for so much behind: from a block of 4 MiB, 128 MiB behind, or 256 or 512
+static inline RoomShape roomLeast(const uint64_t behind){
+    const size_t block = (size_t)4 << 20;
+    size_t n = 32;
+    while(n < 128 && n*block < behind) n *= 2;
+    return RoomShape(block, n*block, n);
+}
+// What a part's decode buffer is to be made anew with: the room that its frames ask for, the one to take where there is not enough memory free for that
+// (behind 0: none), and whether the read has no other part
+struct RoomWish {
+    RoomShape room, least;
+    bool onePart;
+    RoomWish(const RoomShape &r = RoomShape(), const RoomShape &l = RoomShape(), const bool one = false) : room(r), least(l), onePart(one) {}
+};
 // The room is worth making once following frames that it would have spared took more than RoomWorthNs in the context (Ctx's followedNs, and this part's):
-// a room of 16 pieces takes about a third of that to make and to let go again, one of 64 about as long.
+// a room of 16 pieces takes about a third of that to make and to let go again, one of 64 about as long, one of 128 twice.
 // Each time it is not had, for want of memory or because the driver refused, or is let go as a read is short of memory, the count starts again and twice
 // as much is asked for, up to RoomMostNs: a program that is short again and again has it made ever more seldom
 constexpr int64_t RoomWorthNs = 6000000, RoomMostNs = 64*RoomWorthNs;

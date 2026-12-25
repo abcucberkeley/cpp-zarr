@@ -496,7 +496,7 @@ times in a writer's ordinary output. An nvCOMP that cpp-zarr was not compared wi
 what the newest known one needs, up to 9.7 times: of 11 kinds of data, reads took no more GPU memory for it at level 1, at most
 8 % more at level 5, and typically a third more at level 19. A chunk whose frame doesn't tell its size takes, and keeps,
 room for what its blocks can hold, up to 4 times its decoded bytes. Where zstd reads use a spare block
-of GPU memory, they keep 16 MiB of GPU memory more on that GPU, or 64 MiB beside buffers of 192 MiB and more (80 MiB with buffers of both kinds), until
+of GPU memory, they keep 16 MiB of GPU memory more on that GPU, or 4 MiB where little is free, or 64 MiB beside buffers of 192 MiB and more (84 MiB with buffers of every kind), until
 `gpu_release_buffers()` or a read that is short of GPU memory. All this is for each call running at once: N threads that read or write at once keep about N times as much. (With
 CPPZARR_GPU_LEND=1, Python's calls borrow them from PyTorch's or CuPy's allocator instead: see "Borrow GPU memory from
 PyTorch or CuPy" below.) They are made in whatever GPU memory is free at that moment: a program that gives its cache
