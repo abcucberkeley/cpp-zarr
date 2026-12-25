@@ -5,7 +5,7 @@
 > version, a build, test or release step) updates this file in the same commit, and
 > `python3 .github/scripts/check_agents_md.py` must pass. If something here is wrong, fix it; do not work around it.
 >
-> Checked against release `1.9.0`.
+> Checked against release `1.10.0`.
 
 ## What this is
 
@@ -24,9 +24,9 @@ C order, NumPy's data types and bfloat16; GPU memory reads and writes on Linux. 
 ### Install and check
 
 ```sh
-python -m pip install "cpp-zarr>=1.9" # wheels only: Linux x86-64, macOS arm64, Windows x86-64
-python -m pip install "cpp-zarr[gpu]>=1.9" # adds nvCOMP; gpu=True also needs CuPy: pip install "cupy-cuda12x[ctk]"
-python -c "import importlib.metadata as m, cppzarr; print(m.version('cpp-zarr'))" # 1.9.0
+python -m pip install "cpp-zarr>=1.10" # wheels only: Linux x86-64, macOS arm64, Windows x86-64
+python -m pip install "cpp-zarr[gpu]>=1.10" # adds nvCOMP; gpu=True also needs CuPy: pip install "cupy-cuda12x[ctk]"
+python -c "import importlib.metadata as m, cppzarr; print(m.version('cpp-zarr'))" # 1.10.0
 ```
 
 bfloat16 needs `ml_dtypes`. MATLAB: a GitHub release's `linuxMatlab.tar.gz`, `macArmMatlab.tar.gz`, `windowsMatlab.zip`

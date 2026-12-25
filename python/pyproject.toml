@@ -23,7 +23,7 @@ test-command = "python {project}/tests/test_python.py"
 skip = "pp* *musllinux*"
 environment = {CXX="g++", CC="gcc", LD_LIBRARY_PATH="/project/build/install/lib64:$LD_LIBRARY_PATH"}
 # The build image, pinned by its digest (2026.10.26-1, cibuildwheel 4.3.5's default, with CPython 3.15; the one that
-# builds 1.9.0), the same as cpp-tiff's: a wheel bundles the image's libgomp under a name made from its hash
+# built 1.9.0 and builds 1.10.0), the same as cpp-tiff's: a wheel bundles the image's libgomp under a name made from its hash
 # (libgomp-6a29c32d.so.1.0.0 from this one; libgomp-e985bcbb.so.1.0.0 from 2026.06.04-1, which built 1.7.3 to
 # 1.8.4), and programs that link the one both projects' wheels bundle share one OpenMP runtime with them. A newer
 # image renames it: change it in both projects together, and tell those who link it.

@@ -22,7 +22,7 @@ endif()
 
 project(
   cpp-zarr
-  VERSION 1.9.0
+  VERSION 1.10.0
   LANGUAGES CXX)
 
 # Warnings, added to the flags given on the command line or in CXXFLAGS
