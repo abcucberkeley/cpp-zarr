@@ -14877,10 +14877,12 @@ print(json.dumps(dict(states=states, reasons=reasons, used=used, right=right, he
 def test_gpu_idle_training(tmp, libs):
     """A training loop of one Python thread with PyTorch, with nothing set: read into a tensor, forward, backward(), optimizer step, 60 times, on a GPU
     full but for 64 MiB beside the memory that PyTorch keeps from the steps before; one loop reads its loss at each step, one does not, so that its
-    reads begin while the GPU still works on the step before. The values, every loss, the weights and the memory left are those of the same loop with
-    CPPZARR_GPU_LEND=0, every read says what came of it, and where the loss is read at least one borrows. How many do depends on what else the machine
-    does: one loan that was held up can keep the later reads of a process from borrowing. So only with CPPZARR_TEST_QUIET=1, for a machine on which
-    nothing else runs, they are counted: at least 50 with the loss read, 10 without, in one of up to three processes. Needs nvCOMP and 4 GB free"""
+    reads begin while the GPU still works on the step before. The values, every loss, the weights and what PyTorch holds are those of the same loop
+    with CPPZARR_GPU_LEND=0, and so is the GPU memory left once gpu_release_buffers() has freed the reads' own (before that they take what there is,
+    whatever is missing): of two processes with 0, which may differ by up to 14 MiB, and 2 MiB beside that; every read says what came of it, and
+    where the loss is read at least one borrows. How many do depends on what else the machine does: one loan that was held up can keep the later
+    reads of a process from borrowing. So only with CPPZARR_TEST_QUIET=1, for a machine on which nothing else runs, they are counted: at least 50
+    with the loss read, 10 without, in one of up to three processes. Needs nvCOMP and 4 GB free"""
     name = 'a training loop whose reads borrow idle memory'
     if 'torch' not in libs or not cppzarr.gpu_nvcomp_version()[0]:
         print(f'{name}  skipped (no PyTorch or no nvCOMP)')
@@ -14945,13 +14947,16 @@ for i in range(60):
     losses.append(step())
     if sys.argv[2] == 'read':
         losses[-1].item()
-print(json.dumps(dict(came=came, right=right, grew=torch.cuda.memory_reserved() - held, left=free(),
+torch.cuda.synchronize()
+grew, holds = torch.cuda.memory_reserved() - held, torch.cuda.memory_allocated()
+cppzarr.gpu_release_buffers()
+print(json.dumps(dict(came=came, right=right, grew=grew, holds=holds, left=free(),
                       losses=[float(l) for l in losses], weights=[float(w.double().abs().sum()) for w in net.parameters()])))
 """
     bad, said, quiet = [], [], os.environ.get('CPPZARR_TEST_QUIET') == '1'
     for loop, least in (('read', 50 if quiet else 1), ('queued', 10 if quiet else 0)):
         runs = []
-        for lend in ('0', '', '', '') if quiet else ('0', ''):
+        for lend in ('0', '0', '', '', '') if quiet else ('0', '0', ''):
             env = dict(os.environ, CPPZARR_GPU_LEND=lend, CPPZARR_GPU_PROFILE='1', CUBLAS_WORKSPACE_CONFIG=':4096:8')
             for k in ('CPPZARR_GPU_ASK', 'PYTORCH_CUDA_ALLOC_CONF', 'PYTORCH_ALLOC_CONF'):
                 env.pop(k, None)
@@ -14962,22 +14967,28 @@ print(json.dumps(dict(came=came, right=right, grew=torch.cuda.memory_reserved() 
             got = json.loads(run.stdout.splitlines()[-1])
             runs.append(got)
             zero, borrowed = runs[0], got['came'].get('borrowed', 0)
-            # (64 KiB: what the driver's own share differs by now and then, between two processes with 0 too)
-            if (not got['right'] or got['grew'] or any(got[k] != zero[k] for k in ('losses', 'weights')) or abs(got['left'] - zero['left']) > 65536
+            # (the driver's own share differs from process to process, with 0 too)
+            left = sorted(q['left'] for q in runs[:2])
+            beside = left[-1] - left[0] + (2 << 20)
+            if len(runs) == 2 and beside > 16 << 20:
+                bad.append(f'loss {loop}: two processes with 0 left {left} bytes free, more than 14 MiB apart: nothing to compare with')
+            if (not got['right'] or got['grew'] or any(got[k] != zero[k] for k in ('losses', 'weights', 'holds'))
+                    or not left[0] - beside <= got['left'] <= left[-1] + beside
                     or (lend == '0' and borrowed)):
-                bad.append(f"loss {loop}, CPPZARR_GPU_LEND={lend!r}: values right {got['right']}, PyTorch's memory grew by {got['grew']}, {got['left']} bytes free "
-                           f"(with 0 {zero['left']}), losses and weights as with 0 {[got[k] == zero[k] for k in ('losses', 'weights')]}, {got['came']}")
+                bad.append(f"loss {loop}, CPPZARR_GPU_LEND={lend!r}: values right {got['right']}, PyTorch's memory grew by {got['grew']}, {got['holds']} bytes of it in use (with 0 "
+                           f"{zero['holds']}), {got['left']} bytes free "
+                           f"(with 0 {left}), losses and weights as with 0 {[got[k] == zero[k] for k in ('losses', 'weights')]}, {got['came']}")
             # (nothing, not used and borrowed: none failed in lent memory, or may still run there)
             if sum(got['came'].values()) != 60 or (lend == '' and any(k[:7] not in ('borrowe', 'state 0', 'state 1', 'state 2') for k in got['came'])):
                 bad.append(f"loss {loop}, CPPZARR_GPU_LEND={lend!r}: what came of the 60 reads: {got['came']}")
             if lend == '':
                 why = collections.Counter(re.sub(r'[0-9.]{3,}', 'N', part.strip()) for line in run.stderr.splitlines() for part in line.split(' | ') if 'not lent' in part or 'asks nobody' in part)
-                print(f"  loss {loop}: {borrowed} of 60 reads of the training loop borrowed: {got['came']}; {dict(why)}")
+                print(f"  loss {loop}: {borrowed} of 60 reads of the training loop borrowed: {got['came']}; {got['left']} bytes left, with 0 {left}; {dict(why)}")
                 if borrowed >= least:
                     break
         else:
             bad.append(f'loss {loop}: no process borrowed for {least} of its 60 reads')
-        said.append(f"loss {loop}: {[r['came'].get('borrowed', 0) for r in runs[1:]]} of 60 reads borrowed")
+        said.append(f"loss {loop}: {[r['came'].get('borrowed', 0) for r in runs[2:]]} of 60 reads borrowed")
     print(f"{name} ({'; '.join(said)})  {f'FAIL {bad}' if bad else 'OK'}")
     return not bad
 
