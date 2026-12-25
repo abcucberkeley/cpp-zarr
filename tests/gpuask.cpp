@@ -44,10 +44,12 @@ using gpurounds::Four;
 using gpurounds::Run;
 using gpuask::Work;
 
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-constexpr double slack = 1e9;
-#else
 constexpr double slack = 5;
+// (under a sanitizer, and in a build that is not optimised, times are printed, not judged)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || (defined(__GNUC__) && !defined(__OPTIMIZE__))
+constexpr bool timed = false;
+#else
+constexpr bool timed = true;
 #endif
 // (O5: made from const inputs, read through const)
 static_assert(std::is_constructible<gpuask::Offers, const std::vector<Fact>&, const gpurounds::Tables&, const gpurounds::WorkMemory&, const gpurounds::Needs&, const gpuask::Asked&>::value, "");
@@ -273,8 +275,8 @@ template<class F> std::pair<double, double> timeOf(const F &f){
     return {t[0], t[100]};
 }
 std::string us(const std::pair<double, double> &t){
-    char b[64];
-    std::snprintf(b, sizeof b, "%.1f us (median %.1f)", t.first, t.second);
+    char b[96];
+    std::snprintf(b, sizeof b, "%.1f us (median %.1f)%s", t.first, t.second, timed ? "" : ", time not judged");
     return b;
 }
 
@@ -370,7 +372,7 @@ int main(int argc, char** argv){
             for(int j = 0; j < 32; j++) addWork(all, made[0][0][0].record);
             const bf::Batch b2 = gpuask::batchOf(all, (double)all.stored, t, 2), b1 = gpuask::batchOf(all, (double)all.stored, t, 1);
             const double two = bf::planMs(k, all, gpuask::planOf(b2), t.cpus, 1), whole = bf::planMs(k, all, gpuask::planOf(b1), t.cpus, 1), cpu = bf::cpuMs(k, all, b1.decoded, b1.frames, t.cpus, b1.units);
-            if(k.measured != fit || !(whole > 0) || !(two > whole) || !(cpu > 0) || (!fit && (k.batch != h.batch || k.allFrames != h.allFrames || k.retry != 32)) || (fit && k.batch == h.batch))
+            if(k.measured != fit || !(whole > 0) || !(two > whole) || !(cpu > 0) || (!fit && (k.batch != h.batch || k.allFrames != h.allFrames || k.retry != 8)) || (fit && k.batch == h.batch))
                 bad += " "+std::to_string(cards[i].first)+" at "+std::to_string(cards[i].second);
         }
         check(bad.empty(), "Q4 prices for six cards, two of them measured"+(bad.empty() ? "" : ": NO,"+bad));
@@ -400,7 +402,7 @@ int main(int argc, char** argv){
             {"uploadGBs", &K::uploadGBs, {6.330290590744754, 11.957039297755578}},
             {"eachMs", &K::eachMs, {0.0, 0.41671008234489426}},
             {"fixedMs", &K::fixedMs, {0.16133051279457927, 0.15451772340634565}},
-            {"lentMs", &K::lentMs, {2.099, 2.898}},
+            {"lentMs", &K::lentMs, {0.0, 0.0}},
             {"afterGBs", &K::afterGBs, {1999.9999999999998, 1999.9999996878537}},
             {"cpuPower", &K::cpuPower, {0.8994212395813603, 0.7626559353696891}},
             {"firstMargin", &K::firstMargin, {2.3, 2.3}},
@@ -423,7 +425,7 @@ int main(int argc, char** argv){
             const K k = gpuask::pricesFor(o.first, o.second), n = gpuask::pricesFor(o.first == 7 ? 7 : 8, o.first == 7 ? 1.335 : 1.41);
             for(double K::* const at : {&K::cpuByte, &K::cpuLiteral, &K::cpuSequence, &K::cpuCopied, &K::cpuFrameUs, &K::cpuPower, &K::readGBs, &K::readPower, &K::readFrameUs, &K::uploadGBs,
                                         &K::eachMs, &K::fixedMs, &K::lentMs, &K::afterGBs, &K::firstMargin, &K::firstMarginGpu}) if(k.*at != n.*at) off += " "+std::to_string(o.first)+" at "+std::to_string(o.second);
-            if(k.measured || k.retry != 32 || k.ghz != o.second) off += " "+std::to_string(o.first)+" at "+std::to_string(o.second)+" (measured)";
+            if(k.measured || k.retry != 8 || k.ghz != o.second) off += " "+std::to_string(o.first)+" at "+std::to_string(o.second)+" (measured)";
         }
         check(off.empty(), "Q4 other cards: not measured, with the caller's side of the nearer one"+(off.empty() ? "" : ": NO,"+off));
         // (by the clock and the multiprocessors that a card names: the two cards themselves, one like the first, slices of the second, a number that could not
@@ -452,7 +454,7 @@ int main(int argc, char** argv){
         for(const Named &c : timed){
             const double ghz = gpuask::pricedClock(c.major, c.ghz, c.processors);
             const K k = gpuask::pricesFor(c.major, ghz), h = bf::constantsFor(c.major, ghz, false);
-            bool same = h.measured && !k.measured && k.retry == 32 && k.ghz == h.ghz;
+            bool same = h.measured && !k.measured && k.retry == 8 && k.ghz == h.ghz;
             for(double K::* const at : {&K::batch, &K::literals, &K::sequences, &K::further, &K::copied, &K::frameBytes, &K::allLiterals, &K::allSequences, &K::allBytes, &K::allFrames, &K::beside}) same = same && k.*at == h.*at;
             const bf::Answer a = first(k);
             check(same && a.way == bf::AsWithZero && std::string(a.why) == "the first read" && a.zeroMs > 2*a.lentMs, "Q4 "+std::to_string(c.major)+" at "+std::to_string(ghz)+" GHz: the header's prices, not measured; a first read told "+
@@ -490,7 +492,7 @@ int main(int argc, char** argv){
                                     w.mostLiterals, w.mostSequences, w.mostCopied, w.mostDecoded, w.mostBlocks};
             for(int i = 0; i < 16; i++) used[i] = v[i];
         });
-        check(t.first <= bar && used[0] && used[1] == s[Zstd], "Q5 5,000 chunks: "+us(t));
+        check((!timed || t.first <= bar) && used[0] && used[1] == s[Zstd], "Q5 5,000 chunks: "+us(t));
     }
     // O1, O2, O5
     {
@@ -672,7 +674,7 @@ int main(int argc, char** argv){
                 read = std::min({read, bf::planMs(k, w, gpuask::planOf(b), crew.cpus, 1), bf::cpuMs(k, w, b.decoded, b.frames, crew.cpus, b.units)});
             }
             const double most = regions > 64 ? 10*read*bar/50 : bar;
-            check(w.known && t.first <= most, "O4 "+std::to_string(regions)+" regions, "+std::to_string(c.size())+" chunks: "+std::to_string(n)+" offers in "+us(t)+", "+std::to_string(calls)+" size calls"+
+            check(w.known && (!timed || t.first <= most), "O4 "+std::to_string(regions)+" regions, "+std::to_string(c.size())+" chunks: "+std::to_string(n)+" offers in "+us(t)+", "+std::to_string(calls)+" size calls"+
                   (regions > 64 ? ", "+std::to_string(t.first/read/10)+" % of the read's "+std::to_string(read)+" ms" : "; by split and Needs "+us(plain)));
         }
         gpuask::SizeCalls s;

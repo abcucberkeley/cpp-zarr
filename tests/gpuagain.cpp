@@ -16,6 +16,7 @@
 //   A9 chunks of another size than the array's are the CPU's errors
 //   A10 zstd frames that do not tell their size are read right, by nvCOMP where they get room for what their blocks can hold
 //   A11 such a chunk is read right however little GPU memory is free, down to what a read decoded on the CPU needs
+//   A14 beside such chunks that have no room, the CPU decompresses those alone, in one part and in several, where the GPU has room for the others
 //   A5 a write whose compressor says nothing about its streams fails
 //   A13 each fill of GPU memory (cuMemsetD8Async) of a read and of a write in turn finds no memory, as where the kernels' memory
 //      is lost: once, right; always, the error "for the GPU kernels' own memory", and no GPU buffer kept
@@ -34,6 +35,7 @@
 #include <vector>
 #include <zstd.h>
 #include "gpu/cudaapi.h"
+#include "gpu/gpurounds.h"
 #include "gpureadzarr.h"
 #include "gpuwritezarr.h"
 #include "parallelreadzarr.h"
@@ -421,6 +423,65 @@ int main(int argc, char** argv){
         A->cuMemFree(p);
         fs::remove_all(path);
     }
+
+    // 8 chunks of side^3 uint16, the first ones with 3 times the room, read with from..to MiB of GPU memory free; small: 8 chunks of 32^3 of another array too
+    struct Free { const char* mb; uint64_t side; int loose; size_t from, to, each; bool crc, small; };
+    // (MiB that the library leaves around a part's decoded zstd blocks: where the chunks begin to have room goes by them)
+    const size_t around = (size_t)((gpurounds::ZstdFront+gpurounds::ZstdSpare+(512 << 10)) >> 20);
+    const auto beside = [&](const Free &f){
+        setenv("CPPZARR_GPU_PART_MB", f.mb, 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", f.mb[0] == '4' ? "4" : "64", 1);
+        const std::string path = dir+"/again_room.zarr";
+        const std::vector<uint16_t> v = looseframes::cube(path, f.side, f.loose, looseframes::Room, f.crc ? crc32c : nullptr);
+        const std::vector<uint64_t> whole{2*f.side, 2*f.side, 2*f.side}, cube32{64, 64, 64};
+        const std::vector<uint16_t> v2 = f.small ? looseframes::cube(path+"2", 32, 0, looseframes::Room) : std::vector<uint16_t>();
+        room((size_t)4096 << 20);
+        CUdeviceptr p = 0;
+        A->cuMemAlloc(&p, 2*(v.size()+v2.size()));
+        std::string bad, seen;
+        int n = 0;
+        for(size_t mib = f.from; p && mib <= f.to; mib += f.each, n++){
+            gpuReleaseBuffers();
+            room(mib << 20);
+            std::memset((void*)(uintptr_t)p, 0xcd, 2*(v.size()+v2.size()));
+            zarr y(path), y2(f.small ? path+"2" : path);
+            std::vector<GpuRegion> g{{&y, zero, whole, (void*)(uintptr_t)p}};
+            if(f.small) g.push_back({&y2, zero, cube32, (void*)(uintptr_t)(p+2*v.size())});
+            std::string e;
+            long calls0 = 0, calls = 0, more = 0, less = 0;
+            fail(0, 0);
+            work(&calls0, &more, &less);
+            const bool read = !gpuReadZarr(g, f.crc, nullptr, 2, e), right = read && !std::memcmp((void*)(uintptr_t)p, v.data(), 2*v.size()) && !std::memcmp((void*)(uintptr_t)(p+2*v.size()), v2.data(), 2*v2.size());
+            work(&calls, &more, &less);
+            const long given = fail(0, 0);
+            seen += " "+std::to_string(given)+"/"+std::to_string(calls-calls0);
+            // (small: those are nvCOMP's, though none of the large ones has room. 128^3: the driver has room for one of them. Parts of 32 MB: with less than 10 MiB
+            // no round has two. 7 of 8: where the read finds beforehand that one of nvCOMP's would be left, all on the CPU; below 8 MiB it is the driver's refusal
+            // that sends those chunks there, and the one that is left stays nvCOMP's. Else never one at a time. tight: the first two steps of those that go by
+            // around, where the first chunks have no room yet. three: there the last part's three chunks may be refused, and go to the CPU whole)
+            const bool tight = n < 2 && f.loose < 7 && (f.side > 64 || f.mb[0] == '4'), three = n == 1 && f.loose == 2 && f.side == 64 && f.mb[0] == '4';
+            const bool well = f.small ? given == 8 : f.side > 64 ? given > 0 && (!tight || given <= 8-f.loose) : f.mb[0] == '3' && mib < 10 ? true : f.loose == 7 ? mib < 8 || mib > 9 || !given :
+                              (three && given == 3) || ((tight ? given == 8-f.loose : given >= 8-f.loose) && calls-calls0 < given);
+            if(bad.empty() && (!right || !well)) bad = std::to_string(mib)+" MiB free: "+(!read ? e : !right ? "OTHER VALUES" : std::to_string(given)+" streams for nvCOMP in "+std::to_string(calls-calls0));
+        }
+        gpuReleaseBuffers();
+        room((size_t)4096 << 20);
+        A->cuMemFree(p);
+        fs::remove_all(path);
+        fs::remove_all(path+"2");
+        check(bad.empty() && n == (int)((f.to-f.from)/f.each+1), "A14 "+std::to_string(f.loose)+" of 8 chunks of "+std::to_string(f.side)+"^3"+(f.crc ? " and crc32c" : "")+(f.small ? " beside 8 of 32^3" : "")+" with 3 times the room, parts of "+f.mb+" MB, "+
+              std::to_string(f.from)+" to "+std::to_string(f.to)+" MiB of GPU memory free: "+std::to_string(n)+" reads right, streams for nvCOMP and its calls:"+seen+(bad.empty() ? "" : ": NO, "+bad));
+    };
+    for(const int loose : {1, 2, 7}) beside({"32", 64, loose, 6, 14, 1, false, false});
+    for(const int loose : {1, 2}) beside({"4", 64, loose, 6+around, 14+around, 1, false, false});
+    // (where all six that are left must be nvCOMP's)
+    beside({"4", 64, 2, 6+around, 6+around, 1, false, false});
+    beside({"4", 64, 7, 6, 14, 1, false, false});
+    beside({"4", 64, 1, 6+around, 14+around, 1, true, false});
+    for(const int loose : {1, 2}) beside({"32", 128, loose, 28+around, 34+around, 2, false, false});
+    beside({"32", 128, 8, 20, 24, 2, false, true});
+    setenv("CPPZARR_GPU_PART_MB", "32", 1);
+    setenv("CPPZARR_GPU_PART_MAX_MB", "64", 1);
 
     // A3: bytes inside the compressed data changed (found by decoding alone: the frame's layout stays as it was)
     for(const std::string &p : {hurt, all}){ fs::remove_all(p); fs::copy(arrays[2].path, p, fs::copy_options::recursive); }

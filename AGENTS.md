@@ -180,14 +180,15 @@ MEX files: `.github/scripts/build_mex.m` (MATLAB line under "Test") builds all s
 # other writers' arrays, CI's pins (Python 3.11+, network)
 python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"') && python tests/make_test_arrays.py
 export CPPZARR_REQUIRE_TEST_ARRAYS=1 # as CI: fail, not skip, without them
-ctest --test-dir build --output-on-failure # ~9 min on 4 cores; writes in build/
+ctest --test-dir build --output-on-failure # ~15 min on 4 cores; writes in build/
 PYTHONPATH=python python python/tests/test_python.py # ~2 min on 24 cores; ends "cppzarr Python round-trip tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `gpuask`, `gpuslots`, on Linux `nothrow`, `firstfork`, `gpuslots_*`, `gpuagain`, `gpurounds`, `gpulimit` (no GPU; every case
-  with `CPPZARR_TEST_LONG=1`); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
+- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `lenderform`, `gpuask*`, `gpuslots*`, on Linux `nothrow`, `firstfork`, `gpuagain`, `gpurounds`, `gpulimit`, `gpulent*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
   `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
+  Before a release also with `CPPZARR_TEST_LONG=1` (`gpurounds`, `gpulimit`, `gpuaskread`: every case; `gpulent*`: every size, block, room and row, 200 reads
+  in a row for 24), and with `CPPZARR_TEST_TIMES=1` on a quiet machine: then `gpuaskread` and `gpulent` also fail on times.
 - No linter or formatter. Before a commit: C++ and Python tests pass, and MATLAB's for changes under `mexSrc/`.
 
 ### Tests that CI does not run

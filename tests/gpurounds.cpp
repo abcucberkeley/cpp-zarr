@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -31,6 +32,7 @@ void standinProgram(int);
 void standinFree(size_t);
 void standinState(StandinState*, int);
 void standinLend(Ptr, size_t);
+long standinTake(Ptr);
 void standinPlace(int);
 void standinLastPage(int);
 void standinLie(size_t);
@@ -39,6 +41,7 @@ void standinTemp(double);
 void standinList(char*, size_t);
 uint64_t standinPlaced();
 void standinNoStart(long);
+void standinStall(long);
 const char* standinBadWhat();
 int cuMemAlloc_v2(Ptr*, size_t);
 int cuMemFree_v2(Ptr);
@@ -229,6 +232,58 @@ Gone goneRead(const Box &b, const size_t mib, const long left){
     munmap(f, sizeof(Gone));
     return r;
 }
+// A read of two arrays, a's of a codec that nvCOMP has started and b's of one that it has not, in parts of mb MB, by a caller that lends nothing and says that nothing
+// is cached: runs, its decompressions; ease: with room for all of it; wrong: other values with no error, or the process died
+struct Two { bool ok, wrong, startShort; uint64_t needed, least; long runs, ease; };
+Two twoCodecs(const Box &a, const Box &b, const size_t mib, const char* const mb){
+    Two* const f = static_cast<Two*>(mmap(nullptr, sizeof(Two), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0));
+    if(f == MAP_FAILED) return Two{};
+    std::fflush(stdout);
+    const pid_t p = fork();
+    if(!p){
+        start(320);
+        unsetenv("CPPZARR_GPU_LIMIT");
+        setenv("CPPZARR_GPU_PART_MB", mb, 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", mb, 1);
+        const Step s = step(a);
+        gpuReleaseBuffers();
+        roomOf(mib*MiB);
+        StandinState z;
+        standinState(&z, 1);
+        const Ptr second = out+2*a.n*a.n*a.n;
+        std::memset((void*)(uintptr_t)out, 0x5B, 2*a.n*a.n*a.n+2*b.n*b.n*b.n);
+        zarr za(a.a->path), zb(b.a->path);
+        std::vector<GpuRegion> r(2);
+        for(int k = 0; k < 2; k++){
+            const Box &x = k ? b : a;
+            GpuRegion &g = r[k];
+            g.start = x.at;
+            g.end = {x.at[0]+x.n, x.at[1]+x.n, x.at[2]+x.n};
+            g.array = k ? &zb : &za;
+            g.array->set_chunkInfo(g.start, g.end);
+            g.out = (void*)(uintptr_t)(k ? second : out);
+        }
+        std::string err;
+        GpuZarrScratch lent;
+        lent.nothingCached = true;
+        const bool told = gpuReadZarr(r, false, nullptr, 2, err, false, &lent) || !err.empty();
+        f->wrong = !s.err.empty() || !s.values || (!told && !(right(a) && right(b, second)));
+        f->ok = !told && !f->wrong;
+        standinState(&z, 1);
+        f->startShort = lent.startShort;
+        f->needed = lent.needed;
+        f->least = lent.least;
+        f->runs = z.counts[4];
+        f->ease = s.s.counts[4];
+        _exit(0);
+    }
+    int st = 0;
+    const bool ended = p > 0 && waitpid(p, &st, 0) == p && !st;
+    Two r = ended ? *f : Two{};
+    r.wrong = r.wrong || !ended;
+    munmap(f, sizeof(Two));
+    return r;
+}
 void rounds(const bool on){ if(on) unsetenv("CPPZARR_GPU_ROUNDS"); else setenv("CPPZARR_GPU_ROUNDS", "0", 1); }
 // Whether b has chunks that blosc stores raw: none of nvCOMP's
 bool storedIn(const Box &b){
@@ -284,6 +339,8 @@ void start(const size_t side = 320){
     standinPlace(1);
     standinLag(2);
 }
+// Next to nothing a decompression, and many of them: less than half a MiB, eight times or more
+bool dribbled(const long chunks, const long times, const Array &a){ return times >= 8 && 2*(double)(chunks*a.chunk*a.chunk*a.chunk)/(double)times < 512*1024; }
 // Reads short of memory on the CPU, where the GPU has no room for them. all: the arrays, the damaged one last
 int limit(const std::vector<Array> &all, const bool full, const int sequences, const int job){
     // 0. Before nvCOMP's start, with room for neither it nor (at the lower ones) the smallest part's buffers: said as without the limit, and no more needed; also
@@ -315,6 +372,23 @@ int limit(const std::vector<Array> &all, const bool full, const int sequences, c
     }
     check(job || (gone == 6 && goneCpu == 5), "nvCOMP does not start: "+std::to_string(gone)+" first reads, "+std::to_string(goneCpu)+" with no buffer on the GPU");
     check(job || (compared >= 6 && said >= 3 && refused >= 2), "nvCOMP's start short: hardly any read compared");
+    // 0c. A read of two codecs, the second one's start short at a later part, with the parts before it in more decompressions than at ease: it says what the CPU's way
+    // needs, two parts at the most, and not the part before the turn as well
+    int turned = 0, inMore = 0;
+    if(!job){
+        const Array *l = nullptr, *z = nullptr;
+        for(const Array &a : all){ if(a.name == "l128") l = &a; if(a.name == "z64") z = &a; }
+        for(const size_t mib : {15, 16, 17, 18, 19, 24, 40}){
+            const Two w = twoCodecs(Box{l, {0, 0, 0}, 256}, Box{z, {0, 0, 0}, 128}, mib, "3");
+            check(!w.wrong, "two codecs, "+std::to_string(mib)+" MiB: other values, or the process died");
+            if(!w.ok || !w.startShort) continue;
+            turned++;
+            inMore += w.runs > w.ease;
+            check(w.needed && w.needed <= 2*w.least, "two codecs, "+std::to_string(mib)+" MiB: needed "+std::to_string(w.needed)+", its largest part "+std::to_string(w.least));
+        }
+        std::printf("two codecs, the second one's start short: %d reads, %d of them in more decompressions before it\n", turned, inMore);
+        check(turned >= 3 && inMore, "two codecs: hardly any read turned");
+    }
     start();
     setTo("CPPZARR_GPU_LIMIT", nullptr);
     // (each case is done by the first process that comes to it; what is done once is the first one's)
@@ -352,7 +426,7 @@ int limit(const std::vector<Array> &all, const bool full, const int sequences, c
     const size_t own = kept.libBytes;
     check(own < 4096, std::to_string(own)+" bytes held without buffers");
     for(const Array &a : all){
-        if(a.name == "damaged" || (!full && a.name == "thirds")) continue;
+        if(a.name == "damaged" || a.name == "thin" || (!full && a.name == "thirds")) continue;
         for(const uint64_t n : {(uint64_t)64, (uint64_t)200}) for(const size_t mib : {0, 2, 6, 10, 24, 40, 60, 100, 140}){
             // (the short test: at 24 MiB all, four of them where hardly anything fits or most does, and one with room for one chunk a round and one for two)
             const bool four = a.name == "z64" || a.name == "l128" || a.name == "deep" || a.name == "shard";
@@ -389,8 +463,10 @@ int limit(const std::vector<Array> &all, const bool full, const int sequences, c
                     const bool singly = storedIn(b) ? 2*chunks <= 3*batches : batches >= chunks;
                     counts->chosen++;
                     if(d.way == "GPU" && singly && parts && chunks) counts->large[chunks > 1]++;
-                    if(d.way == "CPU" && singly && !parts && chunks > 1) counts->singly++;
-                    check(d.way == (singly && !parts && chunks > 1 ? "CPU" : "GPU"), t+": "+d.way+", "+std::to_string(d.s.s.counts[4])+" batches, GPU without the limit, "+std::to_string(chunks)+" chunks in "+std::to_string(was.s.s.counts[4])+" batches"+(parts ? ", served by smaller parts" : ""));
+                    // (nor those of next to nothing a decompression: below)
+                    const bool little = dribbled(chunks, batches, a);
+                    if(d.way == "CPU" && ((singly && !parts && chunks > 1) || little)) counts->singly++;
+                    check(d.way == ((singly && !parts && chunks > 1) || little ? "CPU" : "GPU"), t+": "+d.way+", "+std::to_string(d.s.s.counts[4])+" batches, GPU without the limit, "+std::to_string(chunks)+" chunks in "+std::to_string(was.s.s.counts[4])+" batches"+(parts ? ", served by smaller parts" : ""));
                 }
                 if(was.way == "fails"){
                     counts->served++;
@@ -414,6 +490,88 @@ int limit(const std::vector<Array> &all, const bool full, const int sequences, c
             check(d.s.err.empty() && d.s.values && d.way == "CPU" && was > 20, "stored and compressed, "+text(b, (double)mib)+": "+d.way+", "+std::to_string(d.s.s.counts[4])+" decompressions, "+std::to_string(was)+" without the limit "+d.s.err);
         }
     }
+    // Small chunks with room for a few at a time: on the CPU where the read would decompress next to nothing at a time, many times over; not with more
+    // room, nor a read of a few such times, nor one that never goes to the CPU (CPPZARR_GPU_LIMIT=0, CPPZARR_GPU_STRICT, memory of the caller's)
+    for(const Array &a : all){
+        if(a.name != "z32" || !mine()) continue;
+        int cpu = 0, gpu = 0, few = 0;
+        GpuZarrScratch cached;
+        cached.keep = true;
+        // (a call that is to run in lent memory, got none and has nothing cached: refused where the CPU takes the other, for its caller to make it again with nothing passed)
+        GpuZarrScratch nowhere;
+        nowhere.keep = false;
+        nowhere.nothingCached = true;
+        for(const uint64_t n : {(uint64_t)224, (uint64_t)64}) for(size_t mib = 2; mib <= 40; mib += mib < 12 ? 1 : 4){
+            const Box b{&a, {0, 0, 0}, n};
+            const long chunks = (long)((n/32)*(n/32)*(n/32));
+            const std::string t = "a few small chunks at a time, "+text(b, (double)mib)+": ";
+            auto as = [&](const char* const how, const char* const strict, GpuZarrScratch* const scratch){
+                gpuReleaseBuffers();
+                setTo("CPPZARR_GPU_STRICT", strict);
+                passed = scratch;
+                one(b, mib, how);
+                const Did d = one(b, mib, how);
+                passed = nullptr;
+                setTo("CPPZARR_GPU_STRICT", nullptr);
+                return d;
+            };
+            const Did was = as("0", nullptr, nullptr), d = as(nullptr, nullptr, nullptr), strict = as(nullptr, "1", nullptr), lends = as(nullptr, nullptr, &cached);
+            const Did none = as(nullptr, nullptr, &nowhere), noneStrict = as(nullptr, "1", &nowhere);
+            if(was.way != "GPU") continue;
+            const long times = was.s.s.counts[4];
+            const bool little = dribbled(chunks, times, a);
+            const std::string how = std::to_string(times)+" decompressions without the limit, "+d.way+" with it, "+std::to_string(d.s.s.counts[4]);
+            std::printf("  %s%s\n", t.c_str(), how.c_str());
+            check(d.s.err.empty() && d.s.values && d.way == (little ? "CPU" : "GPU") && (little || d.s.s.counts[4] == times), t+how+" "+d.s.err);
+            check(strict.way == "GPU" && strict.s.values && strict.s.s.counts[4] == times, t+"strict: "+strict.way+", "+std::to_string(strict.s.s.counts[4])+", "+how);
+            check(lends.way == "GPU" && lends.s.values && lends.s.s.counts[4] == times, t+"the caller's memory: "+lends.way+", "+std::to_string(lends.s.s.counts[4])+", "+how);
+            // (refused also at 64^3 with 6 and 7 MiB, whatever this limit says: a part that has no room is halved only for a call with nothing passed, here into two)
+            const bool halved = n == 64 && (mib == 6 || mib == 7);
+            check(!halved || times == 2, t+how);
+            check(little || halved ? none.s.err.find("Not enough GPU memory") != std::string::npos : none.way == "GPU" && none.s.values && none.s.s.counts[4] == times,
+                  t+"lent nothing: "+none.way+", "+std::to_string(none.s.s.counts[4])+" "+none.s.err+", "+how);
+            check(noneStrict.way == "GPU" && noneStrict.s.values && noneStrict.s.s.counts[4] == times, t+"lent nothing, strict: "+noneStrict.way+", "+std::to_string(noneStrict.s.s.counts[4])+" "+noneStrict.s.err+", "+how);
+            if(little) check(d.s.s.libBytes <= was.s.s.libBytes, t+std::to_string(d.s.s.libBytes)+" bytes kept, "+std::to_string(was.s.s.libBytes)+" without the limit");
+            (little ? cpu : gpu)++;
+            few += times > 1 && times < 8;
+        }
+        std::printf("a few small chunks at a time: %d reads on the CPU, %d on the GPU, %d of those a few times only\n", cpu, gpu, few);
+        check(cpu > 1 && gpu > 3 && few > 0, "a few small chunks at a time: each way taken");
+    }
+    // Reads with nothing to decompress (none: uncompressed chunks; raw: blosc stored them as they are), and of small chunks a third of which is compressed
+    // (thin: few values a decompression, but not with the stored chunks'), stay on the GPU with the same room; also with CPPZARR_GPU_STRICT=1. What tells the
+    // way is how much the GPU placed from the host's memory. (From 4 MiB: with less, the limit moves the first two for want of room)
+    for(const Array &a : all){
+        if((a.name != "none" && a.name != "raw" && a.name != "thin") || !mine()) continue;
+        int stayed = 0, small = 0;
+        for(const char* const strict : {(const char*)nullptr, "1"}) for(size_t mib = 4; mib <= 40; mib += mib < 12 ? 1 : 4){
+            const Box b{&a, {0, 0, 0}, 256};
+            uint64_t placed[2] = {}, buffers[2] = {};
+            long times[2] = {};
+            bool served = false;
+            const std::string t = "few values or none to decompress, "+text(b, (double)mib)+(strict ? ", strict: " : ": ");
+            for(const int with : {0, 1}){
+                gpuReleaseBuffers();
+                setTo("CPPZARR_GPU_STRICT", strict);
+                one(b, mib, with ? nullptr : "0");
+                const uint64_t before = standinPlaced();
+                const Did d = one(b, mib, with ? nullptr : "0");
+                placed[with] = standinPlaced()-before;
+                buffers[with] = d.s.s.libBytes;
+                times[with] = d.s.s.counts[4];
+                setTo("CPPZARR_GPU_STRICT", nullptr);
+                if(!with) served = d.s.err.empty();
+                check(d.s.values && (!with || !served || d.s.err.empty()), t+d.s.err);
+            }
+            if(!served) continue;
+            const std::string how = std::to_string(placed[1])+" bytes placed from the host's memory in "+std::to_string(times[1])+" decompressions, "+std::to_string(placed[0])+" in "+std::to_string(times[0])+" without the limit; "+std::to_string(buffers[1])+" and "+std::to_string(buffers[0])+" kept";
+            std::printf("  %s%s\n", t.c_str(), how.c_str());
+            check(placed[0] == placed[1] && !times[0] == !times[1] && buffers[0] == buffers[1], t+how);
+            stayed++;
+            small += mib < 8;
+        }
+        check(stayed > 10 && small > 2, "few values or none to decompress, "+a.name+": "+std::to_string(stayed)+" reads that the GPU serves, "+std::to_string(small)+" of them with next to no room");
+    }
     // 4. CPPZARR_GPU_STRICT: fails as without the limit, and says so; uncompressed chunks are placed all the same
     setTo("CPPZARR_GPU_STRICT", "1");
     for(const Array &a : all){
@@ -424,17 +582,23 @@ int limit(const std::vector<Array> &all, const bool full, const int sequences, c
         else check(d.s.err.find("Not enough GPU memory") != std::string::npos && d.s.err.find("CPPZARR_GPU_STRICT") != std::string::npos, "strict, "+a.name+": \""+d.s.err+"\"");
     }
     setTo("CPPZARR_GPU_STRICT", nullptr);
-    // What the caller passes: a read goes the same way with nothing or with memory said to be kept nowhere; one that says its allocator may hold some, or
+    // What the caller passes: a read goes the same way with nothing, with a lender that has nothing or with memory said to be kept nowhere; one that says its allocator may hold some, or
     // that is to run in lent memory, is never moved to the CPU: it gets the error first, for its caller to lend some
     for(const Array &a : all){
         if((a.name != "z64" && a.name != "l128") || !mine()) continue;
+        // (a lender to ask, which has nothing)
+        GpuZarrScratch::Lender none;
+        none.lend = [](void*, const GpuZarrScratch::Need*, GpuZarrScratch::Piece*) -> uint64_t { return 0; };
+        none.back = [](void*, uint64_t, uint64_t){};
+        GpuZarrScratch toAsk;
+        toAsk.lender = &none;
         GpuZarrScratch nowhere, cached, lent, lentNowhere;
         nowhere.keep = nowhere.nothingCached = cached.keep = lentNowhere.nothingCached = true;
         lent.keep = lentNowhere.keep = false;
         struct Row { const char* name; GpuZarrScratch* scratch; bool error; };
         for(const size_t mib : {0, 140}){
             std::string plain;
-            for(const Row &r : {Row{"nothing", nullptr, false}, Row{"nothing cached", &nowhere, false}, Row{"memory cached", &cached, true}, Row{"to run in lent memory", &lent, true}, Row{"to run in lent memory, nothing cached", &lentNowhere, true}}){
+            for(const Row &r : {Row{"nothing", nullptr, false}, Row{"nothing cached", &nowhere, false}, Row{"only a lender to ask", &toAsk, false}, Row{"memory cached", &cached, true}, Row{"to run in lent memory", &lent, true}, Row{"to run in lent memory, nothing cached", &lentNowhere, true}}){
                 gpuReleaseBuffers();
                 passed = r.scratch;
                 const Did d = one(Box{&a, {1, 2, 3}, 200}, mib, nullptr);
@@ -447,6 +611,79 @@ int limit(const std::vector<Array> &all, const bool full, const int sequences, c
                 check(d.way == "fails" || d.s.values, t+": wrong values");
             }
         }
+    }
+    // 4b. A read that is to run in lent memory, was lent none, and says that nothing is cached: short of memory it is done as one with nothing passed, in as many
+    // decompressions, read after read, and holds nothing between them; it says what it needs at ease, so that the next one can be lent that, and then runs in it as at ease.
+    // Where the other is refused with the limit off, so is it, and where the CPU takes the other instead of a part of one chunk it is refused (its caller goes on with
+    // nothing passed). One that doesn't say that nothing is cached goes on as ever, without rounds
+    for(const Array &a : all){
+        if((a.name != "z64" && a.name != "l128" && a.name != "shard" && a.name != "deep") || !mine()) continue;
+        int inRounds = 0, onlyNowhere = 0, refused = 0;
+        const uint64_t n = std::min({a.shape[0], a.shape[1], a.shape[2], (uint64_t)320});
+        const Box b{&a, {0, 0, 0}, n};
+        for(const char* const strict : {(const char*)nullptr, "1"}){
+            setTo("CPPZARR_GPU_STRICT", strict);
+            GpuZarrScratch nowhere, maybe;
+            nowhere.keep = maybe.keep = false;
+            nowhere.nothingCached = true;
+            gpuReleaseBuffers();
+            passed = &nowhere;
+            const Did ease = one(b, 2000, nullptr);
+            const uint64_t needs = nowhere.needed;
+            check(ease.s.err.empty() && ease.s.values && needs && !nowhere.tight, "lent nothing, "+text(b, 2000)+": "+ease.s.err);
+            for(const size_t mib : {4, 12, 20, 30, 40, 60, 80, 100, 140, 200}){
+                const std::string t = std::string("lent nothing, ")+(strict ? "strict, " : "")+text(b, (double)mib)+": ";
+                gpuReleaseBuffers();
+                passed = nullptr;
+                const Did plain = one(b, mib, "0");
+                gpuReleaseBuffers();
+                const bool onCpu = one(b, mib, nullptr).way == "CPU";
+                gpuReleaseBuffers();
+                passed = &nowhere;
+                for(int i = 0; i < 3; i++){
+                    const Did d = one(b, mib, nullptr);
+                    const std::string u = t+"read "+std::to_string(i)+": ";
+                    check(d.s.err.empty() == plain.s.err.empty() || (onCpu && !d.s.err.empty()), u+"\""+d.s.err+"\", with nothing passed \""+plain.s.err+"\"");
+                    check(d.s.err.empty() ? d.s.values : d.s.err.find("Not enough GPU memory") != std::string::npos, u+"wrong values, or "+d.s.err);
+                    check(!onCpu || !d.s.err.empty(), u+"on the GPU, "+std::to_string(d.s.s.counts[4])+" decompressions, where the CPU takes it with nothing passed");
+                    check(!d.s.err.empty() || d.s.s.counts[4] == plain.s.s.counts[4], u+std::to_string(d.s.s.counts[4])+" decompressions, "+std::to_string(plain.s.s.counts[4])+" with nothing passed");
+                    check(d.s.s.libBytes <= own, u+std::to_string(d.s.s.libBytes)+" bytes held after it");
+                    check(!d.s.err.empty() || d.s.s.counts[4] <= ease.s.s.counts[4] || (nowhere.tight && nowhere.needed >= needs), u+"needed "+std::to_string(nowhere.needed)+", "+std::to_string(needs)+" at ease; tight "+std::to_string(nowhere.tight));
+                }
+                refused += !plain.s.err.empty();
+                if(!plain.s.err.empty() || onCpu || plain.s.s.counts[4] <= ease.s.s.counts[4]) continue;
+                inRounds++;
+                passed = &maybe;
+                gpuReleaseBuffers();
+                const Did other = one(b, mib, nullptr);
+                check(other.s.err.empty() ? other.s.values : other.s.err.find("Not enough GPU memory") != std::string::npos, t+"nothing said of a cache: "+other.s.err);
+                onlyNowhere += !other.s.err.empty();
+                // (the program finds idle memory: a block of what the last read said it needs)
+                GpuZarrScratch block;
+                block.keep = false;
+                Ptr at = 0;
+                standinProgram(1);
+                standinFree(size_t(8) << 30);
+                const int bad = cuMemAlloc_v2(&at, nowhere.needed);
+                standinProgram(0);
+                check(!bad, t+"no block");
+                standinLend(at, nowhere.needed);
+                block.base = (void*)(uintptr_t)at;
+                block.bytes = nowhere.needed;
+                passed = &block;
+                const Did d = one(b, mib, nullptr);
+                check(d.s.err.empty() && d.s.values && block.used && !block.tight && d.s.s.counts[4] == ease.s.s.counts[4], t+"then lent "+std::to_string(nowhere.needed)+" bytes: "+d.s.err+", used "+std::to_string(block.used)+", tight "+
+                      std::to_string(block.tight)+", "+std::to_string(d.s.s.counts[4])+" decompressions, "+std::to_string(ease.s.s.counts[4])+" at ease");
+                standinTake(at);
+                standinProgram(1);
+                cuMemFree_v2(at);
+                standinProgram(0);
+            }
+        }
+        setTo("CPPZARR_GPU_STRICT", nullptr);
+        passed = nullptr;
+        std::printf("lent nothing, %s: %d levels where a read needs more decompressions than at ease, at %d of them refused where nothing is said of a cache; %d refused whatever is passed\n", a.name.c_str(), inRounds, onlyNowhere, refused);
+        check(inRounds >= 2 && onlyNowhere && refused, "lent nothing, "+a.name+": hardly any level tells the ways apart");
     }
     // 5. A damaged chunk on this way: the read fails and names it; and the next read is right
     gpuReleaseBuffers();
@@ -739,6 +976,37 @@ void more(const std::vector<Array> &all, const int job, const int jobs){
     }
     standinLastPage(1);
 }
+// One chunk of 128^3 after 256^3 of small ones, again and again, on a device that never gives its last page: the buffers of the small ones would do for it but
+// for one, and that one is refused where it needs that page. Then the read makes them all anew, and stays on the GPU
+const Array* smallChunks = nullptr;
+void inTurn(const std::vector<Array> &all){
+    const Array* one = nullptr;
+    for(const Array &a : all) if(a.name == "sb") one = &a;
+    const char* const was = std::getenv("CPPZARR_GPU_PART_MB");
+    const std::string mb = was ? was : "";
+    unsetenv("CPPZARR_GPU_PART_MB");
+    rounds(true);
+    standinLastPage(0);
+    withValues = true;
+    standinPlace(1);
+    long refused = 0;
+    for(size_t mib = 24; mib < 30; mib++){
+        gpuReleaseBuffers();
+        roomOf(mib*MiB);
+        for(int i = 0; i < 5; i++) for(const Array* const a : {smallChunks, one}){
+            const Step r = step(Box{a, {0, 0, 0}, a == one ? 128u : 256u});
+            check(r.err.empty() && r.values && !r.s.bad && r.s.counts[1] <= 1, "two arrays in turn, not the last page, "+std::to_string(mib)+" MiB, "+a->name+", time "+std::to_string(i+1)+": "+std::to_string(r.s.counts[1])+" buffers refused, "+
+                  (r.values ? "" : "wrong values, ")+(r.s.bad ? standinBadWhat() : "")+r.err);
+            refused += i > 1 && r.s.counts[1];
+        }
+    }
+    check(refused > 0, "two arrays in turn, not the last page: no buffer refused");
+    std::printf("two arrays in turn, not the last page: %ld reads refused a buffer and served\n", refused);
+    withValues = false;
+    standinPlace(0);
+    standinLastPage(1);
+    setTo("CPPZARR_GPU_PART_MB", was ? mb.c_str() : nullptr);
+}
 // Ten reads of one place in a row with the same room, in parts a quarter of the usual size at the most (CPPZARR_GPU_PART_MB): from the third on rounds make no
 // buffer more than smaller parts do, but for at least as many decompressions fewer, and what they do and leave comes to rest where it does in smaller
 // parts; and no less memory is free at any moment than smaller parts from the same state leave at theirs
@@ -792,6 +1060,7 @@ int settle(const std::vector<Array> &all, const std::vector<Array> &regions, con
         }
     }
     more(swept, job, jobs);
+    if(!job) inTurn(all);
     for(size_t i = (size_t)job; i < loopsAt.size(); i += jobs) loop(regions, loopsAt[i]);
     for(uint32_t i = (uint32_t)job; i < (uint32_t)sequences*4; i += (uint32_t)jobs) loop(regions, seed*100000+i);
     return failed;
@@ -1135,6 +1404,97 @@ int run(std::vector<Array> &all, const uint32_t seed, const int sequences, const
     byTheRule();
     return failed;
 }
+// Short sequences of reads after which one wrong choice of the rounds is seen: that a page more is left held than smaller parts leave, at the most, or, where they
+// have no room for the read, than they leave then. Each read in the room given (roomOf). They depend on what each part needs: some show their choice with one or
+// two rooms alone. If a check fails after a change of the parts, look for the room at which it shows again; don't move the number
+struct Row { const char* name; uint64_t n; Vec at; size_t mib; };
+struct Case { const char *what, *part; int page; std::vector<Row> rows; };
+const std::vector<Case> cases{
+    // (rooms of 41 to 45 show it)
+    {"what smaller parts would hold in a second slot", "4", 1, {{"z64", 256, {0, 0, 0}, 44}, {"l128", 160, {0, 0, 0}, 44}}},
+    // (12 alone)
+    {"smaller parts after rounds in one read", "4", 0, {{"even", 256, {0, 0, 0}, 12}, {"even", 256, {0, 0, 0}, 12}, {"even", 256, {0, 0, 0}, 12}}},
+    // (40 and 41)
+    {"what a refusal beside kept buffers leaves", "8", 0, {{"z32", 128, {53, 7, 50}, 40}, {"z64", 192, {0, 8, 124}, 40}, {"z32", 96, {48, 139, 0}, 40}}},
+    // (98 to 104)
+    {"a slot that held the other's parts too", "8", 1, {{"l128", 160, {0, 0, 0}, 101}, {"even", 192, {75, 0, 0}, 101}, {"deep", 256, {0, 0, 0}, 101}, {"l128", 160, {0, 0, 0}, 101}, {"l128", 160, {0, 0, 0}, 101}}},
+    // (these, or each one more)
+    {"the pages of the small buffers", nullptr, 1, {{"deep", 160, {0, 0, 0}, 79}, {"z32", 256, {0, 0, 0}, 76}, {"z32", 256, {0, 0, 0}, 69}, {"z32", 256, {0, 0, 0}, 67}}},
+    // (18 alone)
+    {"one buffer too small", nullptr, 1, {{"l128", 96, {0, 0, 231}, 18}, {"mix", 128, {0, 0, 0}, 18}}},
+    // (82 to 85)
+    {"a part that fits whole, in turn with another", "8", 1, {{"z32", 256, {0, 0, 0}, 82}, {"deep", 160, {0, 0, 0}, 82}, {"z32", 256, {0, 0, 0}, 82}, {"deep", 160, {0, 0, 0}, 82}}},
+    // (8 and 9)
+    {"what the whole read may leave", "4", 1, {{"shard", 256, {0, 0, 0}, 9}, {"shard", 256, {0, 0, 0}, 9}, {"shard", 256, {0, 0, 0}, 9}, {"shard", 256, {0, 0, 0}, 9}}},
+    // (32 and 33)
+    {"a tiny last part", "4", 1, {{"shard", 160, {0, 0, 0}, 32}, {"shard", 160, {0, 0, 0}, 32}, {"shard", 160, {0, 0, 0}, 32}}},
+};
+const Array &named(const std::vector<Array> &all, const std::string &name){
+    for(const Array &a : all) if(a.name == name) return a;
+    std::printf("no array %s\n", name.c_str());
+    std::fflush(stdout);
+    _exit(9);
+}
+// (nvCOMP started for each kind of array)
+void begin(const std::vector<Array> &all){
+    start(384);
+    setTo("CPPZARR_GPU_LIMIT", "0");
+    rounds(true);
+    for(const Array &a : all) if(a.name != "damaged"){ const Step w = step(Box{&a, {0, 0, 0}, 128}); check(w.err.empty() && w.values, "warm-up, "+a.name+": "+w.err); }
+}
+// The wait for the kernel that sets up nvCOMP's memory, before buffers are given back for the read's own: with a GPU that runs nothing any more it ends by the
+// read's time limit. A free beside that kernel would wait without one, which the driver's stand-in notes as bad
+int waits(const std::vector<Array> &all){
+    setTo("CPPZARR_GPU_TIMEOUT", "1");
+    begin(all);
+    gpuReleaseBuffers();
+    standinLastPage(1);
+    const Box b{&named(all, "l128"), {0, 0, 0}, 256};
+    roomOf(45*MiB);
+    const Step first = step(b);
+    check(first.err.empty() && first.values && !first.s.bad, "before the GPU stops: "+first.err+"; "+standinBadWhat());
+    roomOf(30*MiB);
+    standinStall(0);
+    const std::string err = read(b);
+    StandinState s;
+    standinState(&s, 0);
+    check(!err.empty() && !s.bad, "the GPU stopped, buffers to give back: \""+err+"\"; "+standinBadWhat());
+    std::printf("the GPU stopped: \"%s\"\n", err.c_str());
+    return failed;
+}
+int choices(const std::vector<Array> &all){
+    const std::clock_t began = std::clock();
+    begin(all);
+    for(const Case &c : cases){
+        setTo("CPPZARR_GPU_PART_MB", c.part);
+        setTo("CPPZARR_GPU_PART_MAX_MB", c.part);
+        standinLastPage(c.page);
+        std::vector<Step> now, was;
+        for(const bool on : {false, true}){
+            gpuReleaseBuffers();
+            rounds(on);
+            withValues = on;
+            for(const Row &r : c.rows){ roomOf(r.mib*MiB); (on ? now : was).push_back(step(Box{&named(all, r.name), r.at, r.n})); }
+        }
+        const std::string t = std::string(c.what)+": ";
+        std::string told;
+        for(size_t i = 0; i < now.size(); i++){
+            check(now[i].err.empty() && now[i].values && !now[i].s.bad, t+"read "+std::to_string(i+1)+": "+now[i].err+"; "+standinBadWhat());
+            const auto say = [](const Step &s){ return std::to_string(s.s.libBytes/MiB)+" MiB, "+std::to_string(s.s.counts[4])+" decompressions, "+std::to_string(s.s.counts[0])+" buffers made"+(s.err.empty() ? "" : ", refused"); };
+            told += "\n  "+say(now[i])+"; in smaller parts "+say(was[i]);
+        }
+        std::printf("%s(%.1f s)%s\n", t.c_str(), (double)(std::clock()-began)/CLOCKS_PER_SEC, told.c_str());
+        check(now.back().s.libBytes <= was.back().s.libBytes+2*MiB, t+"held at the end"+told);
+        // (a second sign of three of them: at most one decompression more than in smaller parts, buffers that are kept in the end, and none let go in between)
+        const std::string w = c.what;
+        const size_t second = now.size() > 1 ? now[1].s.libBytes : 0;
+        if(w == "a part that fits whole, in turn with another") check(now[2].s.counts[4] <= was[2].s.counts[4]+1, t+"decompressions of the third read"+told);
+        if(w == "what the whole read may leave") check(now.back().s.counts[0]*2 <= now[0].s.counts[0], t+"buffers made by the last read"+told);
+        if(w == "a tiny last part") check(second+2*MiB >= now.back().s.libBytes && second+2*MiB >= was[1].s.libBytes, t+"held after the second read"+told);
+    }
+    std::printf("single choices: %zu sequences, %.1f s of CPU time\n", cases.size(), (double)(std::clock()-began)/CLOCKS_PER_SEC);
+    return failed;
+}
 }  // namespace
 
 int main(int argc, char** argv){
@@ -1154,6 +1514,7 @@ int main(int argc, char** argv){
     std::vector<Array> swept{{"mz", "zstd", "n", 64, 0, {320, 320, 320}, {}, ""}, {"mp", "plain", "S", 64, 0, {320, 320, 320}, {}, ""}, {"ml", "lz4", "h", 64, 0, {320, 320, 320}, {}, ""}};
     if(limits) for(const uint64_t k : {0, 1}) all.insert(all.begin()+9, {k ? "big" : "bigl", k ? "zstd" : "lz4", "d", 256, 0, {256, 256, 256}, {}, ""});
     if(limits) all.insert(all.end()-1, {"thirds", "zstd", "rrz", 64, 0, {320, 320, 320}, {}, ""});
+    if(limits) all.insert(all.end()-1, {"thin", "zstd", "rrz", 32, 0, {256, 256, 256}, {}, ""});
     if(limits) all.insert(all.end()-1, {"sum", "zstd", "q", 64, 0, {320, 320, 320}, {}, ""});
     if(limits) ::mkdir((dir+"/limit").c_str(), 0700);
     {
@@ -1169,12 +1530,13 @@ int main(int argc, char** argv){
     void* const shared = mmap(nullptr, sizeof(Counts), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if(shared == MAP_FAILED) return 2;
     counts = static_cast<Counts*>(shared);
+    for(const Array &a : all) if(a.name == "z32") smallChunks = &a;
     // (each part in a process of its own, the arrays' writing too: this one never calls the library)
     std::fflush(stdout);
     std::vector<pid_t> pids;
     std::vector<Array*> each;
     for(std::vector<Array>* const v : {&all, &small, &swept, &regions}) for(Array &a : *v) each.push_back(&a);
-    for(int j = -jobs; j < (limits ? jobs : 2*jobs); j++){
+    for(int j = -jobs; j < (limits ? jobs : 2*jobs+2); j++){
         // (the arrays first, by as many processes)
         if(!j){
             bool written = true;
@@ -1184,7 +1546,7 @@ int main(int argc, char** argv){
         }
         const pid_t p = fork();
         if(!p){
-            if(j >= 0){ const int f = limits ? limit(all, full, sequences, j) : j < jobs ? run(all, seed, sequences, j, jobs) : settle(small, regions, swept, seed, sequences, j-jobs, jobs); std::printf("process %d: %d checks, %d failed\n", j, checks, f); std::fflush(stdout); _exit(f ? 1 : 0); }
+            if(j >= 0){ const int f = limits ? limit(all, full, sequences, j) : j < jobs ? run(all, seed, sequences, j, jobs) : j == 2*jobs ? choices(all) : j > 2*jobs ? waits(all) : settle(small, regions, swept, seed, sequences, j-jobs, jobs); std::printf("process %d: %d checks, %d failed\n", j, checks, f); std::fflush(stdout); _exit(f ? 1 : 0); }
             for(size_t i = (size_t)(-1-j); i < each.size(); i += (size_t)jobs) write(*each[i]);
             if((all.size()-1)%(size_t)jobs != (size_t)(-1-j)) _exit(0);
             // (one sequence more than a zstd block may have,

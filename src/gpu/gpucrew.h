@@ -1,6 +1,6 @@
 #ifndef GPUCREW_H
 #define GPUCREW_H
-// What the forecasts of gpuask.h and gpulimit.h both go by: who decodes the chunks of a GPU read that go to the CPU, and the clock that the prices are
+// What the forecasts of gpuask.h go by: who decodes the chunks of a GPU read that go to the CPU, and the clock that the prices are
 // for. Nothing else here
 #include <algorithm>
 #include <cmath>
@@ -13,10 +13,11 @@
 namespace gpuask {
 
 // Whether several threads decode one chunk's Blosc blocks when the CPU decodes a part. THE one switch: it goes with the reader that does so
-constexpr bool ThreadsShareAChunk = false;
+constexpr bool ThreadsShareAChunk = true;
 
-// Who decodes on the CPU: the threads the call may use, all of them, and the pieces that one thread decodes as a whole: the chunks, or the
-// Blosc blocks of them all (0: no Blosc) where threads share a chunk. No more threads work than there are pieces, which the forecast sees
+// Who decodes on the CPU: the threads the call may use, all of them, and the pieces that one thread decodes as a whole: the chunks, or, where
+// threads share a chunk, `blocks`: the pieces as the reader counts them, a chunk that it gives to one thread as one (0: it shares none of
+// them). It has to be the reader's own rule that counts: not every chunk of Blosc's is shared. No more threads work than there are pieces, which the forecast sees
 // to: they never come here already cut to the chunks, or a read of few chunks with many blocks would be told as slow as with one
 struct Crew { int cpus; double units; };
 inline Crew threadsFor(const int threads, const uint64_t chunks, const uint64_t blocks, const bool share = ThreadsShareAChunk){

@@ -1,5 +1,5 @@
 #pragma once
-// borrowforecast.h, version 8: which way is faster for a read short of GPU memory, through a borrowed block or as with borrowing off ("as with 0")?
+// borrowforecast.h, version 10: which way is faster for a read short of GPU memory, through a borrowed block or as with borrowing off ("as with 0")?
 //
 // A forecast, corrected by the times of the process's own reads. The GPU's time comes from what the headers of the zstd frames say of the work in them, the number of batches and constants of
 // the card; the CPU's from the same and constants of the machine. For another codec the caller brings its own forecast (Question::given).
@@ -27,8 +27,10 @@
 //   Not known beforehand, its length is taken from the last three reads that saw some, the longest; before any, as with 0. What is learnt of a way is its time without that work; where the work hid
 //   that time, only that it was no longer than what was waited. The tables the constants were fitted to hold no read beside running kernels: only what this form says of them is known.
 // - A content that borrows goes as with 0 again after 2, then 8, then every 32 borrowed reads (later where borrowing is far ahead, sooner where it gains little), to compare with. One that was not worth
-//   it, or was never tried because of what others of its sort had shown, is tried after 8 reads of its sort (32 on a card that was not measured), then after twice as many ..., if the constants alone tell it
-//   faster by the margin a content not tried yet needs (gain; hopeCpu or hopeCpuOnce where 0 decodes on the CPU).
+//   it is tried again after 16 reads of its sort, one that was never tried because of what others of its sort had shown after 8, then each time after twice as many, if the constants alone tell it
+//   faster by the margin a content not tried yet needs (gain; hopeCpu or hopeCpuOnce where 0 decodes on the CPU). The reads as with 0 since the sort's last loan are counted, so not while others of its sort are lent. (For a later version)
+//   A comparison that cannot teach (compared) counts as made: only its time, as the most that 0 can need, is kept. Where none can, 0's time is known no better than that. One without a time, as of a read that failed, is made again.
+//   A borrowed read whose time is not its own, as it waited for its storage, counts as one all the same (waited); its time stands for nothing but against that of reads as with 0 that waited too, and is not in the sum above.
 //
 // The same file is carried by cpp-tiff and cpp-zarr: C++11, standard library only, nothing of TIFF, Zarr or CUDA in it, no file access, no allocation, no lock
 // (nothing that a fork or an interrupt could leave held), no exception. Before the include each library names the namespace it all lives in, so that both can be in one process:
@@ -45,7 +47,7 @@
 #ifndef BORROWFORECAST_NAMESPACE
 #error "define BORROWFORECAST_NAMESPACE, a name of the library's own, before including borrowforecast.h"
 #endif
-#define BORROWFORECAST_VERSION 8
+#define BORROWFORECAST_VERSION 10
 #ifndef ZSTDWORK_NAMESPACE
 #define ZSTDWORK_NAMESPACE BORROWFORECAST_NAMESPACE
 #endif
@@ -138,6 +140,9 @@ struct Answer {
     double toldZeroMs = 0, toldLentMs = 0; // how much of each time was told (again, before), not forecast
     uint32_t sameZero = 0, sameLent = 0;   // what tells this read from others of its sort: the constants' forecast, the shares of literals and of stored bytes
     int sort = 0;                          // the sort of content, made from the headers (0 .. State::sorts - 1)
+    bool due = false;                      // for compared: as with 0, to compare
+    double offerMs = 0;                    // lentMs as a lender is to be told it that weighs a loan against zeroMs: the same, but for a try, made although the block is not told faster, the time it is made for (half of toldZeroMs + zeroMs at most)
+    bool second = false;                   // and: to borrow once more, though the block was found no faster before (lentMs may then be above zeroMs)
     const char* why = "";                  // a few words for a profile line; never null
 };
 
@@ -162,6 +167,31 @@ inline Answer ask(const State &state, const Constants &constants, const Question
 // (busy: Busy(ms), a type of its own since a call as older versions had it, with another time in that place, would compile and be read as this one)
 struct Busy { double ms; explicit Busy(double v) : ms(v) {} };
 inline void tell(State &state, const Constants &constants, const Answer &answer, Way went, double waitedMs, Busy busy = Busy(0));
+
+// A comparison that was made counts as made, whether tell can be given it or not. Once after EVERY read that went as with 0, before tell where tell is called too, with all the answers the read was given,
+// one for each size of block it asked about; not after a read that borrowed, all of it or part. A read that a lender refused is one, whatever the reason. Without it a comparison that never can be told, or that
+// was told for another size of block, stays due, and the content (or that size) never borrows again. Its time, where tell is not given it, counts as spent reading, and a second try (Answer::second) that was
+// lent nothing counts as made; the rest is for a read where one of the answers was "to compare with" (Answer::due).
+// One that asked about several sizes, and finds one that is due told faster than the fastest told Borrow, goes as with 0 and asks no lender: it is the comparison, for all that are due.
+// waitedMs: the read's time as for tell. Below 0 only where tell is called with it right after, or where there IS none: the read failed. One without a time is no comparison: the content stays due, and goes as
+// with 0, until one has a time. So never below 0 (nor 0, as after too much was taken off: then hand over the whole time) for a read that ended well but that tell is not given, all of which HAVE a time, too long at worst:
+//   - it went another way than the one asked about, or such waits cannot be told apart on this system: disturbed is false, another one would say no more;
+//   - it waited for its storage or for another read, its files took long to open or other files' time is in it, it is the process's first: disturbed is true. (Not so a wait for room on the GPU: a read with borrowing off
+//     waits there too, so it is 0's own time, and told.)
+// The time can only lower what 0 is taken to need (zeroMs), never raise it; lowZeroMs, the least it may need, comes nearer to that where 0 was not measured for this content before. disturbed: it holds more than the
+// read's own: then the comparison is made again at the next read, whatever reads are told between them, until 8 reads as with 0 of the sort have waited, whose times are what loans that wait are held against (waited).
+// From then on twice more, the next time once and then no more, until a read as with 0 of the sort is told; and, 8 times in all, while it takes less than those did by a fifth. While none of the comparisons of a sort can
+// be told, the next one comes after twice as many borrowed reads each time, 32 borrowed reads at most (or sooner, where borrowing gains little: Constants::compare, as ever).
+// "the first read" is not due: a content that needs one before it may borrow (Constants::firstMargin), all of whose reads wait, never borrows. (For a later version)
+inline void compared(State &state, const Answer* answers, int count, double waitedMs, bool disturbed);
+
+// A loan whose time is not its own. Once after every read that BORROWED, ended well, and that tell is not given: it waited for its storage or for another read, its files took long to open or other
+// files' time is in it, it was the process's first, no time is left of it, or such waits cannot be told apart on this system. (One that went another way than told, and did not wait, is told, with Busy(-1).)
+// waitedMs: the read's time as for compared, the waits in it; 0 or below where there is none.
+// It counts as a borrowed read, so that comparisons with 0 come as often as after loans that were told. It moves no measured time and nothing in what borrowing may cost: a wait is no loss. What it took is held against what
+// the reads as with 0 of its sort that waited took on average (compared has those): where loans that wait take longer than these, by six such reads in all, none is lent to a content whose last loan waited or of which no loan is
+// known, until reads as with 0 have made up for it, each for 1/64 of one ("not faster where it waits")
+inline void waited(State &state, const Answer &answer, double waitedMs);
 
 // The caller looked for memory because ask said Borrow, and found none it could use; or a read through the block failed and went as with 0 after all: what that took, in ms (a second at most), counts
 // as lost, in the same account as a try that was not worth it. tell is called as well, with AsWithZero and the time without the look. How long to wait before the next look is the caller's (it knows the clock and the size of the read);
@@ -225,8 +255,8 @@ struct Constants {
     double firstMargin = 2.8;    // if 0's forecast is more than so many times the borrowed one's. Each library's own, by what a wrong first read costs it
     double firstMarginGpu = 2;   // the same where both ways are the GPU's, on any card: else the first read of a process goes as with 0 (of 1,835 reads, their kind of data or their card left out, the one
                                  // that needed the most, 1.08 times as long borrowed, was told 1.70 times as fast)
-    double retry = 8;            // a content that was not worth borrowing for, or was never tried since others were not worth it, is tried after this many reads of its sort if these constants alone tell it faster by the
-                                 // margin a content not tried yet needs, then after twice as many (32 on a card not measured)
+    double retry = 8;            // a content that was not worth borrowing for, or was never tried since others were not worth it, is tried after this many reads of its sort (tried once and dear: first after twice as many) if these constants alone tell it faster by the
+                                 // margin a content not tried yet needs, then after twice as many ... On a card not measured too: what the dear reads took is known by then, and what trying may cost is bounded (budget)
     double hope = 0.05;          // a way through the block not measured yet is tried where its forecast is at most this share slower, too: once tried it is known;
     double hopeCpu = -0.20;      // where 0 decodes on the CPU only where it is told at least this share faster (as a number below 0): what slows the GPU, as a clock lowered beside a training step, slows the block alone
     double atMost = 3;           // one read counts in the account as at most so many times as long as 0 is told: a stopped process is no slow read (of the reads told to be worth it, the worst took 1.84 times as long)
@@ -254,13 +284,15 @@ struct State {
     std::atomic<uint32_t> reads;
     std::atomic<uint64_t> busy;                  // how long the program's work went on in the last three reads that began beside it
     std::atomic<int64_t> fixedUs[2];
+    std::atomic<uint32_t> untold[sorts][2];      // for each way of 0: comparisons in a row that counted and tell was not given (up to 5), disturbed ones since the last that counted so (<< 4), those without any time (<< 10), and the count of the reads as with 0 that tell was given (<< 16): once that has moved on, only the disturbed ones still hold
+    std::atomic<uint32_t> waits[sorts][2];       // for each way of 0: reads that waited (packed: see Waits)
     State(const State&) = delete;
     State& operator=(const State&) = delete;
 };
 
 // ---- What the tests found
 //
-// 1,835 reads measured on four cards, each timed both ways, were played through ask and tell in made-up programs, with constants fitted without their kind of data or without their card. "Beyond": what a
+// 1,835 reads measured on four cards, each timed both ways, were played through ask and tell in made-up programs, with constants fitted without their kind of data or without their card (then with 32 in place of 8 for Constants::retry). "Beyond": what a
 // program lost against 0 more than 20 ms or 2 %, whichever is more. The searches look for the worst program (order, contents, reads disturbed) and find a bad one, not always the worst.
 //   the same read again and again, a new process each, with the constants below: above 1.05 times as long as with 0 were 26 of the 1,835 after 2 reads (up to 1.20), 16 after 3 (1.13), 5 after 5 (1.08),
 //     none after 10 or more. None beyond
@@ -275,8 +307,24 @@ struct State {
 //     100,800 programs: 11 by 30 ms at most, two by 173 ms (0.8 % of their reading). Off by up to 20 times: in 232 of 33,600, the worst by 2.6 of 22.5 seconds and 3.8 of 113, since one read counts as atMost says
 //   several threads that begin at once, each with a content of its own (errors of the forecast at random): 2 % or 75 ms, all threads' waits together, passed in
 //     31 of 20,000 programs with 4 threads, 85 with 16; none with 1
-//   16 threads whose first borrowed reads all stand still at once: each counts as a try not worth it, so the next try comes only after some 8,000 reads of the sort. In made-up programs on
-//     one card about 45 % of what borrowing can win in 4,000 reads, 75 % in 20,000, 90 % in 60,000. It ends by itself
+//   16 reads at once of one content, whose first loans all stand still by half a second: together one try not worth it. The next loan comes once what they lost is within the budget again, after some 2,500 reads. Of what
+//     borrowing can win 26 % in 4,000 reads, 59 % in 20,000, 65 % in 60,000 (69 % where none stands still). With a content each 45, 64 and 67 % (95 %): 374 of
+//     2,256 contents were not lent again (39 where none stands still), 333 of them beside others of their sort that were
+//   a content that gains, whose loans take 1.3 times as long as with 0 for a while, then as before (1,025 of the reads): after 100 dear reads the next loan comes after 17 reads (median; 51 in 9 of 10 programs), after 300 after
+//     204 (254), after 1,000 after 66 (299). Dear for good: 9 loans in 5,000 reads on average, none of 1,682 programs above 1.05, the worst 1.015 after 1,000 reads, 1.032 where the loans take 5 times as long
+//   1 to 12 contents, 1, 4 or 16 reads at once, 0 up to 2.5 times faster or loans as much slower in phases of 20 to 1,000 reads, up to one loan in ten standing still: above 1.05 after 40 / 200 / 1,000 / 3,000 reads 14,081 /
+//     3,388 / 84 / 1 of 200,000 programs, the worst 1.054 after 3,000
+//   every read waits for its storage, both ways alike, by 0.1 to 3 times 0's time (always the same, or at random), so that none can be told but that it was made (compared, waited): 1,682 of the reads, each a program of 1,000
+//     after 0 to 40 told loans, with 0 as fast as before or 2.6 times faster from some read on: above 1.05 times as long as with 0 was 1 of 107,648 (1.054). Contents that gain are lent in 90 % of the reads where the waits are
+//     alike, 90 to 51 % where they are at random (fewer where a few waits are very long: 14 to 50 %); one that was never told a loan, on a card not measured, in 12 % (most of them never: "the first read"). With waited left out, 26 to 44 % of the programs that had been told a
+//     loan and whose 0 got faster were above 1.05, up to 1.94
+//   programs of 1 to 12 contents, 20 to 100 % of the reads waiting, 0 up to 2.6 times faster or a way 1.5 times slower from some read on: 15 of 40,000 above 1.05 after 1,000 reads (1.108), 31 after 200 (1.148), 91 after 40 (1.203)
+//   one content, 10 to 80 % of its reads waiting, 0 1.5 or 3 times faster within the first 40 reads: none of 28,032 above 1.05 after 1,000 reads (1.047), 633 after 200 (1.150)
+//   every comparison waits by half of what it takes and no loan does, and the wait is not held to be 0's own: where 0 gets 1.5 times faster, the time compared is given is as long as before, and nothing shows it: 1,457 of
+//     6,608 above 1.05 after 1,000 reads (1.248), against 0 without the waits. 3 times faster shows: none (1.031)
+//   systems that count no waits (every one but Linux, and some containers), where every loan goes through waited: folders of 100 to 400 files that differ a little, in 1 to 33 pieces, 0 up to 2.6 times faster or the block 1.5
+//     times slower from some read on: above 1.05 after 40 / 200 / 1,000 reads 61 / 192 / 249 of 80,000 programs, the worst 1.477 after 1,000. Where no time changes 2 of 20,000 (1.059). It ends: after 5,000 reads 34 of 20,000
+//     (1.129). Contents that gain are lent in 13 to 19 % of the reads. The same with waits counted: 90 / 135 / 55 of 112,000, the worst 1.118
 //   100,000 reads of twelve contents in one process, 1 to 3 % noise: each new content borrowed as soon and as often as in a new process, the old ones as often at the end as at the beginning
 // So with one thread, contents that keep their times and nvCOMP running already: 2 % or 20 ms, and 46 ms at the most found. Where times change or reads are disturbed there is no such bound, but
 // the loss ends: 0's time is measured again and again
@@ -318,7 +366,8 @@ inline void bytesOf(const Plan &p, double &decoded, double &frames, double &unit
 // The threads that have a unit to work on
 inline double busy(const int cpus, const double units){ return more(1, less((double)cpus, units)); }
 
-inline int sizeOf(const double decoded){ return decoded <= 25e6 ? 0 : decoded <= 100e6 ? 1 : decoded <= 400e6 ? 2 : 3; }
+// (the bytes of all the batches, added up: offered in 11 rounds a hair more than in 8, which must not be another sort)
+inline int sizeOf(const double all){ const double decoded = all*(1 - 1e-9); return decoded <= 25e6 ? 0 : decoded <= 100e6 ? 1 : decoded <= 400e6 ? 2 : 3; }
 // The sort of a read: what most of its content is made of, the size of its frames and its own
 inline int sortOf(const Work &w, const double decoded){
     const double all = (double)w.decoded, size = all/(double)w.frames;
@@ -329,7 +378,7 @@ inline int sortOf(const Work &w, const double decoded){
 inline bool fits(const double ms, const double hostMs){ return ms > 0 && ms < 1e9 && hostMs >= 0 && hostMs <= ms; }
 
 // What is learnt of a way with a sort: the logarithm of time over forecast (off), the least of it so far (least, of the way of 0 only), how many reads there were (n, up to 15), how many tries
-// in a row were not worth it (bad), their count, and the count of the other way at the last of them (mark). In one atomic word, so that no reader sees half of one
+// in a row were not worth it (bad: the first dear loan and each dear second try), their count, and the count of the other way at the last of them (mark). In one atomic word, so that no reader sees half of one
 struct Learnt {
     double off, least;
     unsigned n, bad, count, mark;
@@ -374,6 +423,19 @@ inline Seen unpackSeen(const uint64_t v){
     Seen l;
     l.key = (uint32_t)(v & 0xFFFFF); l.off = from12(v >> 20); l.apart = from12(v >> 32); l.n = (unsigned)(v >> 44) & 7; l.since = (unsigned)(v >> 47) & 63; l.age = (unsigned)(v >> 53);
     return l;
+}
+// (the entry of a block that was borrowed for this content, but never without a wait: it counts the borrowed reads, nothing was measured)
+inline bool onlyWaited(const Seen &l){ return l.apart < -1.5; }
+// What reads that waited took, over the forecast of 0 (the waits are in it): those as with 0 on average (mean, of 8, n: how many), and by how many such reads the borrowed ones took longer (over)
+struct Waits {
+    double mean, over;
+    unsigned n;
+};
+inline uint32_t pack(const Waits &w){ return (uint32_t)(less(63.9, w.mean)*1024 + 0.5) | w.n << 16 | (uint32_t)(less(63.9, w.over)*64 + 0.5) << 20; }
+inline Waits unpackWaits(const uint32_t v){
+    Waits w;
+    w.mean = (v & 0xFFFF)/1024.; w.n = v >> 16 & 0xF; w.over = (v >> 20)/64.;
+    return w;
 }
 inline uint32_t keyOf(const Work &w, const double raw){
     const double all = (double)w.decoded; const auto part = [&](const uint64_t v){ return (uint32_t)less(15, 16*(double)v/all); };
@@ -492,6 +554,9 @@ inline double timesOf(const double ms, const double told, const double raw, cons
 }
 // (the last three, in ms/16, 21 bits each and 1 more than the value)
 inline double lastBusy(const State &s){ const uint64_t v = s.busy.load(std::memory_order_relaxed); uint64_t m = 0; for(int i = 0; i < 3; i++){ const uint64_t x = (v >> (21*i)) & 0x1FFFFF; if(x > m) m = x; } return m ? (double)(m - 1)/16 : -1; }
+// (how often the number of borrowed reads before the next comparison is doubled, none having been told since; << 4: the disturbed ones, which stay, told ones between them or not: another content's would hold this one up for good; << 10: those without any time)
+inline unsigned untoldOf(const State &s, const int sort, const int way0, const unsigned count){ const uint32_t v = s.untold[sort][way0].load(std::memory_order_relaxed); return v >> 16 == count ? v & 0xFFFF : v & 0x3F0; }
+enum { compareAgain = 2, waitsKnown = 8, compareBlind = 1 };
 inline void noteBusy(State &s, const double ms){
     const uint64_t x = 1 + (uint64_t)less(2e6, std::ceil(16*ms)); uint64_t was = s.busy.load(std::memory_order_relaxed);
     while(!s.busy.compare_exchange_weak(was, ((was << 21) | x) & 0x7FFFFFFFFFFFFFFFULL, std::memory_order_relaxed)){}
@@ -531,7 +596,7 @@ inline Answer ask(const State &state, const Constants &k, const Question &q){
         // (busy, for how long is not known: what the last such reads saw, the longest of three)
         a.busyMs = q.busyMs < 0 ? lastBusy(state) : q.busyMs;
         a.zeroMs = a.lowZeroMs = zeroAt(a, 1, a.busyMs);
-        a.lentMs = a.rawLentMs > 0 ? lentAt(a, 1, a.busyMs) : 0;
+        a.offerMs = a.lentMs = a.rawLentMs > 0 ? lentAt(a, 1, a.busyMs) : 0;
     }
     if(!lentRuns){ a.why = "no way through the block"; return a; }
     if(q.zeroFails){ a.way = Borrow; a.why = "it fails otherwise"; return a; }
@@ -549,7 +614,7 @@ inline Answer ask(const State &state, const Constants &k, const Question &q){
     if(a.busyMs < 0){ a.why = "the program's own work not timed yet"; return a; }
     const Learnt z = load(state, a.sort, way0), b = load(state, a.sort, 2);
     Seen sameZ = Seen(), sameB = Seen();
-    const bool seenZ = find(state, a.sort, way0, a.sameZero, sameZ) >= 0, seenB = find(state, a.sort, 2, a.sameLent, sameB) >= 0;
+    const bool seenZ = find(state, a.sort, way0, a.sameZero, sameZ) >= 0, foundB = find(state, a.sort, 2, a.sameLent, sameB) >= 0, seenB = foundB && !onlyWaited(sameB);
     // (how far off each way's forecast is, and how sure that is: from this very read, seen before; else from its sort, the same content in another size, all others; else, where both ways are the
     // GPU's, from the other way)
     double off0 = z.off, least0 = z.least, unsure0 = k.zeroSort, offB = b.off, unsureB = k.lentSort;
@@ -582,31 +647,40 @@ inline Answer ask(const State &state, const Constants &k, const Question &q){
     // (0 was found above its forecast, for this read or its sort: the block, never measured, may be as far off. Not where only others showed it: that would cost too much where just the CPUs are slow)
     if(!seenB && !b.n && (seenZ || z.n)) unsureB = more(unsureB, off0 - offB);
     // (a content that borrowed eight times on what others said of 0)
-    if(!seenZ && seenB && sameB.since >= 8){ known0 = 0; since0 = 99; }
+    const unsigned untold = untoldOf(state, a.sort, way0, z.count), doubled = untold & 0xF;
+    if(!seenZ && foundB && sameB.since >= (doubled < 2 ? 8u << doubled : 32u)){ known0 = 0; since0 = 99; }
     a.times = std::exp(off0);
     a.zeroMs = zeroAt(a, a.times, a.busyMs);
     a.lowTimes = std::exp(least0 - unsure0);
     // (one or two times far above the forecast may have been disturbed ones: until there are more, they count only so far)
     if(!seenZ || known0 < 4) a.lowTimes = less(a.lowTimes, std::exp(k.trusted));
     a.lowZeroMs = zeroAt(a, a.lowTimes, a.busyMs);
-    a.lentMs = lentAt(a, std::exp(offB), a.busyMs);
+    a.offerMs = a.lentMs = lentAt(a, std::exp(offB), a.busyMs);
     double highLent = lentAt(a, std::exp(offB + unsureB), a.busyMs);
     const double worth = b.n ? 1 - k.gain : 1 + (once && k.hopeCpuOnce >= -1 ? k.hopeCpuOnce : q.zeroOnCpu ? k.hopeCpu : k.hope);
-    if(!(a.lentMs < worth*a.zeroMs)){
+    const bool second = !(a.lentMs < worth*a.zeroMs);
+    if(second){
         // (tried and not worth it, or not tried since others were not: once more after k.retry reads of the sort, then twice as many ..., where the constants alone say so, since what was measured may
         // have been a disturbed read)
         const unsigned since = (z.count - b.mark) & 0xFFFF;
         if(since < ((unsigned)more(1, less(1024, k.retry)) << (b.bad < 10 ? b.bad : 10)) || !(lentAt(a, 1, a.busyMs) < less(1 - k.gain, worth)*a.zeroMs)){ a.why = "not faster"; return a; }
         highLent = a.lentMs;
     }
+    // (its last loan waited, as far as is known, and loans that wait took longer than reads as with 0 that did)
+    if((!foundB || sameB.apart < 0) && unpackWaits(state.waits[a.sort][way0].load(std::memory_order_relaxed)).over >= 6){ a.why = "not faster where it waits"; return a; }
     const bool far = highLent < k.far*less(a.lowZeroMs, zeroAt(a, 1, a.busyMs));
     // (where borrowing gains little a comparison costs little, and a change of 0's time is the likelier to turn it round: then more often)
-    const unsigned wait = far ? (known0 == 0 ? 4u : known0 == 1 ? 6u : known0 == 2 ? 16u : 32u) : known0 == 0 ? 1u : known0 == 1 ? 2u : known0 == 2 ? 8u : 32u;
-    if(since0 >= wait || (double)since0 >= more(2, k.compare*(1 - a.lentMs/a.zeroMs))){ a.why = "to compare with"; return a; }
+    const unsigned wait = (far ? (known0 == 0 ? 4u : known0 == 1 ? 6u : known0 == 2 ? 16u : 32u) : known0 == 0 ? 1u : known0 == 1 ? 2u : known0 == 2 ? 8u : 32u) << doubled;
+    if((untold >> 10) >= compareBlind || since0 >= (wait < 32 ? wait : 32u) || (double)since0 >= more(2, k.compare*(1 - a.lentMs/a.zeroMs))){ a.due = true; a.why = "to compare with"; return a; }
     // (no more than tell will count: else one read that stood still, tried again, would hold up all others until 2 % of the reading covers its whole time)
     const double risk = less(more(0, highLent - a.lowZeroMs), more(1, k.atMost)*a.zeroMs);
     if((double)state.lostUs.load(std::memory_order_relaxed) + 1e3*risk > more(1e3*k.allowMs, k.budget*(double)state.spentUs.load(std::memory_order_relaxed))){ a.why = "not sure enough yet"; return a; }
     a.way = Borrow;
+    a.second = second;
+    // (a try: the time it is made for, the constants' own, or, never measured, the least that it may take. Not told faster at all: no more than half of 0's either, or work of other threads that is
+    // short beside the read would keep it from being tried for good)
+    if(second) a.offerMs = less(a.lentMs, lentAt(a, 1, a.busyMs));
+    if(!(a.lentMs < (1 - k.gain)*a.zeroMs)) a.offerMs = less(second ? a.offerMs : lentAt(a, std::exp(offB - unsureB), a.busyMs), 0.5*(a.toldZeroMs + a.zeroMs));
     a.why = "faster";
     return a;
 }
@@ -640,9 +714,9 @@ inline void tell(State &state, const Constants &k, const Answer &a, const Way we
     Seen l = Seen();
     const uint32_t key = went == Borrow ? a.sameLent : a.sameZero;
     const int at = find(state, sort, way, key, l, &place);
-    if(at < 0){ l = Seen(); l.key = key; l.off = e; }
+    if(at >= 0) place = at;
+    if(at < 0 || (learnt && onlyWaited(l))){ const unsigned since = at < 0 ? 0 : l.since; l = Seen(); l.key = key; l.off = e; l.since = since; }
     else{
-        place = at;
         if(learnt){
             l.apart = std::fabs(e - l.off);
             const double d = l.n < 2 && went == Borrow ? e - l.off : more(-0.3, less(0.3, e - l.off));
@@ -670,13 +744,114 @@ inline void tell(State &state, const Constants &k, const Answer &a, const Way we
                 s.least = e < s.least ? e : s.least + 0.05*(e - s.least);
             }
             s.n++;
-            if(went == Borrow) s.bad = ms > zeroNow ? s.bad + 1 : 0;
+            // (a content that had gained much is lent some times more before what is learnt of it tells it dear: with the first, one try. From then on each second try counts)
+            if(went == Borrow) s.bad = !(ms > zeroNow) ? 0 : a.second || !s.bad ? s.bad + 1 : s.bad;
         }
         else if(s.n){ s.off = less(s.off, longest); s.least = less(s.least, longest); }
         s.count++;
         s.mark = others;
         is = pack(s);
     }while(!slot.compare_exchange_weak(was, is, std::memory_order_relaxed));
+}
+
+inline void compared(State &state, const Answer* const answers, const int count, const double waitedMs, const bool disturbed){
+    using namespace inside;
+    if(count < 1) return;
+    // (reading all the same, and what borrowing may cost is a share of the time spent reading: no more than 0 is taken to need, whatever disturbed it)
+    if(answers[0].learns && waitedMs > 0 && waitedMs < 1e9) state.spentUs.fetch_add((uint64_t)(1e3*less(waitedMs, answers[0].zeroMs)), std::memory_order_relaxed);
+    // (nothing was lent for a second try: the next after as many reads as this one)
+    for(int i = 0; i < count; i++) if(answers[i].second){
+        const int of = answers[i].sort & (State::sorts - 1);
+        const unsigned zeros = load(state, of, answers[i].zeroOnCpu ? 0 : 1).count;
+        uint64_t was = state.learnt[of][2].load(std::memory_order_relaxed);
+        while(!state.learnt[of][2].compare_exchange_weak(was, (was & 0xFFFFFFFFFFFFULL) | (uint64_t)zeros << 48, std::memory_order_relaxed)){}
+    }
+    const int64_t fixed = state.fixedUs[0].load(std::memory_order_relaxed);
+    const double ms = fixed >= 0 && waitedMs > 0 ? (double)fixed/1e3 : waitedMs;
+    const bool timed = ms > 0 && ms < 1e9;
+    // (what waiting takes as with 0, for waited. One that stood still counts as five; less: it took less than the others by a fifth)
+    bool known = false, takesLess = false;
+    if(answers[0].learns){
+        std::atomic<uint32_t> &word = state.waits[answers[0].sort & (State::sorts - 1)][answers[0].zeroOnCpu ? 0 : 1];
+        uint32_t was = word.load(std::memory_order_relaxed), is;
+        do{
+            Waits w = unpackWaits(was);
+            if(timed){
+                const double x = ms/answers[0].rawZeroMs;
+                known = w.n >= waitsKnown; takesLess = w.n && x < 0.8*w.mean;
+                if(w.n < waitsKnown) w.n++;
+                w.mean += ((w.n > 1 ? less(x, 5*w.mean) : x) - w.mean)/w.n;
+            }
+            w.over = more(0, w.over - 1./64);
+            is = pack(w);
+        }while(is != was && !word.compare_exchange_weak(was, is, std::memory_order_relaxed));
+    }
+    int first = 0;
+    while(first < count && !answers[first].due) first++;
+    if(first >= count) return;
+    const Answer &a = answers[first];                            // (the content and the way of 0 are the same in all)
+    // (0 needs no more than what was waited, over what the forecast was of; no time: nothing new)
+    const double believed = std::log(a.times), longest = timed ? std::log(more(ms - a.toldZeroMs, 0.05*ms)/(a.rawZeroMs - a.toldZeroMs)) : 99;
+    const int sort = a.sort & (State::sorts - 1), way0 = a.zeroOnCpu ? 0 : 1;
+    const unsigned now = state.reads.load(std::memory_order_relaxed), told = load(state, sort, way0).count, untold = untoldOf(state, sort, way0, told), doubled = untold & 0xF, tries = untold >> 4 & 0x3F;
+    const bool again = disturbed && timed && (!known || tries < ((unsigned)compareAgain >> doubled) || (takesLess && tries < waitsKnown));
+    // (those without a time: over at the first one that has a time and isn't to be made again)
+    const unsigned blind = !timed ? (untold >> 10) + 1 : again ? untold >> 10 : 0;
+    state.untold[sort][way0].store((uint32_t)(told << 16 | (blind < 63 ? blind : 63) << 10 | (!timed ? tries << 4 | doubled : again ? (tries + 1) << 4 | doubled : doubled < 5 ? doubled + 1 : 5)), std::memory_order_relaxed);
+    // (this very read, both its ways. As with 0 never measured, and less than believed: that is the nearest there is to a measure)
+    Seen l = Seen();
+    int place = 0;
+    const int at = find(state, sort, way0, a.sameZero, l, &place);
+    if(at < 0){ l = Seen(); l.key = a.sameZero; l.off = 99; }
+    if(at >= 0 || longest < believed){ l.off = less(l.off, longest); l.n = l.n ? l.n : 1; if(!again) l.since = 0; l.age = now; state.seen[at < 0 ? place : at].store(pack(l), std::memory_order_relaxed); }
+    if(!again) for(int i = first; i < count; i++) if(answers[i].due){
+        const int block = find(state, sort, 2, answers[i].sameLent, l);
+        if(block >= 0){ l.since = 0; l.age = now; state.seen[block].store(pack(l), std::memory_order_relaxed); }
+    }
+    // (its sort)
+    std::atomic<uint64_t> &slot = state.learnt[sort][way0];
+    const unsigned others = load(state, sort, 2).count;
+    uint64_t was = slot.load(std::memory_order_relaxed), is;
+    do{
+        Learnt s = unpack(was);
+        if(s.n){ s.off = less(s.off, longest); s.least = less(s.least, longest); }
+        else if(longest < believed){ s.off = s.least = longest; s.n = 1; }
+        if(!again) s.mark = others;
+        is = pack(s);
+    }while(!slot.compare_exchange_weak(was, is, std::memory_order_relaxed));
+}
+
+inline void waited(State &state, const Answer &a, const double waitedMs){
+    using namespace inside;
+    if(!a.learns) return;
+    const int64_t fixed = state.fixedUs[1].load(std::memory_order_relaxed);
+    const double ms = fixed >= 0 && waitedMs > 0 ? (double)fixed/1e3 : waitedMs;
+    const unsigned now = state.reads.fetch_add(1, std::memory_order_relaxed);
+    const int sort = a.sort & (State::sorts - 1), way0 = a.zeroOnCpu ? 0 : 1;
+    // (this very read, both its ways: a borrowed one more. The block's says that the last one waited)
+    Seen l = Seen();
+    int place = 0;
+    const int zero = find(state, sort, way0, a.sameZero, l);
+    if(zero >= 0){ l.since++; l.age = now; state.seen[zero].store(pack(l), std::memory_order_relaxed); }
+    const int block = find(state, sort, 2, a.sameLent, l, &place);
+    if(block < 0){ l = Seen(); l.key = a.sameLent; l.n = 1; l.apart = -2; }
+    else if(!onlyWaited(l)) l.apart = -1;
+    l.since++; l.age = now;
+    state.seen[block < 0 ? place : block].store(pack(l), std::memory_order_relaxed);
+    // (its sort: one more. A second try is made)
+    const unsigned zeros = load(state, sort, way0).count;
+    uint64_t was = state.learnt[sort][2].load(std::memory_order_relaxed), is;
+    do{ Learnt s = unpack(was); s.count++; s.mark = zeros; is = pack(s); }while(!state.learnt[sort][2].compare_exchange_weak(was, is, std::memory_order_relaxed));
+    // (against those as with 0 that waited; one that stood still counts as five of them)
+    if(!(ms > 0 && ms < 1e9)) return;
+    std::atomic<uint32_t> &word = state.waits[sort][way0];
+    uint32_t old = word.load(std::memory_order_relaxed), next;
+    do{
+        Waits w = unpackWaits(old);
+        if(!w.n) return;
+        w.over = more(0, w.over + less(ms/(a.rawZeroMs*more(w.mean, 1./1024)), 5) - 1);
+        next = pack(w);
+    }while(next != old && !word.compare_exchange_weak(old, next, std::memory_order_relaxed));
 }
 
 inline void foundNothing(State &state, const double lookMs){
@@ -687,12 +862,11 @@ inline Constants constantsFor(const int computeMajor, const double ghz, const bo
     Constants c;
     c.ghz = ghz > 0.1 && ghz < 10 ? ghz : 1;
     c.overlaps = overlaps;
-    // (the cards measured, as capability + GHz/10, each with its prices; another card gets the nearest's, and what its reads show counts for longer than they do)
+    // (the cards measured, as capability + GHz/10, each with its prices; another card gets the nearest's, and its first read goes as with 0)
     const double cards[] = {7.1335, 8.141, 8.2715, 10.1965}, card = computeMajor + c.ghz/10;
     int nearest = 0;
     for(int i = 1; i < 4; i++) if(std::fabs(card - cards[i]) < std::fabs(card - cards[nearest])) nearest = i;
     c.measured = (int)cards[nearest] == computeMajor && std::fabs(card - cards[nearest]) < 0.002*c.ghz;
-    if(!c.measured) c.retry = 32;
     if(nearest == 0){ c.batch = 0.07738; c.literals = 0.1596; c.sequences = 0.5141; c.copied = 0.01032; c.frameBytes = 0.0007395; c.allLiterals = 0.03527; c.allSequences = 0.1313; c.allBytes = 0.008881; c.allFrames = 0.03054; c.beside = 0.7925; c.readGBs = 6.609; c.readPower = 1.001; c.readFrameUs = 1.852; c.uploadGBs = 7.244; c.eachMs = 0.1609; c.fixedMs = 1.888; c.lentMs = 2.099; c.cpuByte = 0.1935; c.cpuLiteral = 1.192; c.cpuSequence = 10.15; c.cpuCopied = 0.2648; c.cpuFrameUs = 1.264; c.cpuPower = 1.001; c.further = 0.1196; }
     else if(nearest == 1){ c.batch = 0.04272; c.literals = 0.1028; c.sequences = 0.5516; c.copied = 0.007689; c.frameBytes = 0.0021; c.allLiterals = 0.009127; c.allSequences = 0; c.allBytes = 0.01243; c.allFrames = 0.09151; c.beside = 0.1295; c.readGBs = 40; c.readPower = 1.001; c.readFrameUs = 1.598; c.uploadGBs = 10.47; c.eachMs = 0.3599; c.fixedMs = 1.223; c.lentMs = 2.898; c.cpuByte = 0.1379; c.cpuLiteral = 0.8492; c.cpuSequence = 7.229; c.cpuCopied = 0.1887; c.cpuFrameUs = 0.9005; c.cpuPower = 0.9253; c.further = 0.1829; }
     else if(nearest == 2){ c.batch = 0.07431; c.literals = 0.1002; c.sequences = 0.5075; c.copied = 0.009245; c.frameBytes = 0.0007299; c.allLiterals = 0.01836; c.allSequences = 0; c.allBytes = 0.008208; c.allFrames = 0; c.beside = 0.1295; c.readGBs = 14.99; c.readPower = 0.6212; c.readFrameUs = 0.2979; c.uploadGBs = 21.56; c.eachMs = 0.3731; c.fixedMs = 1.133; c.lentMs = 0; c.cpuByte = 0.1204; c.cpuLiteral = 0.7415; c.cpuSequence = 6.313; c.cpuCopied = 0.1648; c.cpuFrameUs = 0.7863; c.cpuPower = 0.9867; c.further = 0.2886; }
@@ -704,6 +878,8 @@ inline Constants constantsFor(const int computeMajor, const double ghz, const bo
 inline void State::reset(){
     for(auto &s : learnt) for(auto &w : s) w.store(0, std::memory_order_relaxed);
     for(auto &s : seen) s.store(0, std::memory_order_relaxed);
+    for(auto &s : untold) for(auto &w : s) w.store(0, std::memory_order_relaxed);
+    for(auto &s : waits) for(auto &w : s) w.store(0, std::memory_order_relaxed);
     spentUs.store(0, std::memory_order_relaxed);
     lostUs.store(0, std::memory_order_relaxed);
     reads.store(0, std::memory_order_relaxed);

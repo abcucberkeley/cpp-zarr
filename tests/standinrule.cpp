@@ -29,6 +29,7 @@
 #define ZSTDWORK_NAMESPACE standin_zstdwork
 #include "gpu/zstdwork.h"
 
+extern "C" { static void holdUp(useconds_t); }          // (by the process's clock, below)
 namespace {
 typedef unsigned long long Ptr;
 std::recursive_mutex m;                                 // (all of the stand-in's state)
@@ -104,7 +105,7 @@ std::map<void*, std::deque<Op>> queues;
 std::map<void*, Event> events;
 int lag = 0;
 useconds_t makes = 0, freeTakes = 0;
-void making(){ if(makes && !program) usleep(makes); }
+void making(){ if(makes && !program) holdUp(makes); }
 long stallAfter = -1;                                   // (-1: no stall; n: n more pieces of work run, then none)
 // (the program's own stream, the default one, is never stalled: the library's time limit begins once its work has ended)
 bool runStream(void* s, std::deque<Op> &q){
@@ -216,11 +217,11 @@ struct Team {
         done.wait(l, [&]{ return !left; });
     }
 };
+static Team* team(){ static Team* const t = new Team; return t; }   // (one for all that is spread, whatever its type)
 template<class F> static void spread(const size_t n, const F &f){
-    static Team* const team = new Team;
     std::atomic<size_t> next{0};
     const std::function<void()> work = [&]{ for(size_t i; (i = next++) < n; ) f(i); };
-    if(n > 1) team->run(work); else work();
+    if(n > 1) team()->run(work); else work();
 }
 template<typename T, typename U> static T atomicAdd(T* p, U v){ const T w = *p; *p = w+(T)v; return w; }
 template<typename T, typename U> static T atomicMin(T* p, U v){ const T w = *p; if((T)v < w) *p = (T)v; return w; }
@@ -245,9 +246,10 @@ void standinReserve(const size_t b){ Lock g; reserveBytes = b; }
 void standinArea(const size_t n){ Lock g; areaNeed = n; areaThere = false; areaLost = areaRefused = 0; }
 void standinAreaState(long* lost, long* refused){ Lock g; *lost = areaLost; *refused = areaRefused; }
 size_t standinAtLaunch(){ Lock g; return atLaunch; }
-// (f runs once, as the next kernel is about to be launched: what the program does at that moment)
+// (f runs once, as the kernel of that number, from 1 in names' order, is about to be launched the next time: what the program does at that moment)
 static std::atomic<void (*)()> before{nullptr};
-void standinBefore(void (*f)()){ before = f; }
+static std::atomic<int> beforeKernel{0};
+void standinBefore(const int k, void (*f)()){ beforeKernel = k; before = f; }
 void standinRefuseAt(const long k){ Lock g; refuseAt = k; }
 // (from now on every launch of the kernel of that number, from 1 in names' order, fails, or every launch with 6; every copy to the GPU with
 // copies. Not the k-th launch: a read that borrows launches others than one that does not, so that would be another failure)
@@ -313,23 +315,32 @@ void standinList(char* to, const size_t n){
 }
 
 // ---- the process's clock (steady_clock's): the library acts by it (for 1 s after nvCOMP's start found no room it does not ask again), so what a read
-// does would depend on the machine's speed. From standinClock on, slow times slower than it is, and standinWait's milliseconds later
+// does would depend on the machine's speed. From standinClock on, slow times slower than it is, and standinWait's milliseconds later. Slowed so, it goes on by steps, so that what a read
+// takes is counted, not timed: standinSteps' milliseconds for each MiB that a read places and for each look at an event, before it answers. standinClock(1): at its own pace again, never back
 static std::atomic<int64_t> clockFrom{0}, clockMore{0};
+static std::atomic<int64_t> placeStep{0}, lookStep{0}, readStep{0};
 static std::atomic<int> clockSlow{0};
 static int64_t realNow(){ timespec t; syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec*1000000000+t.tv_nsec; }
 void standinClock(const int slow){ clockFrom = realNow(); clockSlow = slow; }
-void standinWait(const long ms){ clockMore += (int64_t)ms*1000000; }
+void standinWait(const double ms){ clockMore += (int64_t)(1e6*ms); }
+void standinSteps(const double placed, const double look){ placeStep = (int64_t)(1e6*placed); lookStep = (int64_t)(1e6*look); }
+// (and so many ms for each time that somebody reads the clock: what the library does between two of its readings takes no counted time else)
+void standinReading(const double ms){ readStep = (int64_t)(1e6*ms); }
+static int64_t clockNow(){ return clockSlow ? clockFrom+(realNow()-clockFrom)/clockSlow+clockMore : realNow(); }
 int clock_gettime(clockid_t c, timespec* t) noexcept{
     if(c != CLOCK_MONOTONIC || !clockSlow) return (int)syscall(SYS_clock_gettime, c, t);
-    const int64_t n = clockFrom+(realNow()-clockFrom)/clockSlow+clockMore;
+    clockMore += readStep;
+    const int64_t n = clockNow();
     t->tv_sec = n/1000000000; t->tv_nsec = n%1000000000;
     return 0;
 }
 
-static int64_t busyUntil = 0;
-void standinBusy(const double ms){ const int64_t until = realNow()+(int64_t)(1e6*ms); { Lock g; busyUntil = std::max(busyUntil, until); } push(nullptr, "wait", {}, [until]{ return realNow() >= until; }); }
+static void holdUp(const useconds_t us){ if(clockSlow > 1) clockMore += 1000*(int64_t)us; else usleep(us); }
+
+static int64_t busyUntil = 0;                           // (by the process's clock)
+void standinBusy(const double ms){ const int64_t until = clockNow()+(int64_t)(1e6*ms); { Lock g; busyUntil = std::max(busyUntil, until); } push(nullptr, "wait", {}, [until]{ return clockNow() >= until; }); }
 // (what waits for all GPU work waits for that too)
-static void drain(){ for(int64_t n = busyUntil-realNow(); n > 0; n = busyUntil-realNow()) usleep((useconds_t)(n/1000+1)); runAll(); }
+static void drain(){ for(int64_t n = busyUntil-clockNow(); n > 0; n = busyUntil-clockNow()) if(clockSlow > 1) clockMore += n; else usleep((useconds_t)(n/1000+1)); runAll(); }
 
 // ---- the driver
 int cuInit(unsigned){ return 0; }
@@ -380,7 +391,7 @@ int cuMemFree_v2(Ptr p){
     if(!program) takenByOthers();
     return 0;
 }
-int cuMemGetInfo_v2(size_t* f, size_t* t){ if(freeTakes && !program) usleep(freeTakes); Lock g; *f = freeNow()+lie; *t = deviceBytes; counts[3]++; early += !launches; return 0; }
+int cuMemGetInfo_v2(size_t* f, size_t* t){ if(freeTakes && !program) holdUp(freeTakes); Lock g; *f = freeNow()+lie; *t = deviceBytes; counts[3]++; early += !launches; return 0; }
 int cuPointerGetAttribute(void* out, int what, Ptr p){
     Lock g;
     auto it = blocks.upper_bound(p);
@@ -420,7 +431,7 @@ uint64_t standinPlaced(){ Lock g; return placedFrom; }   // (the bytes that kern
 int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads, unsigned, unsigned, unsigned, void* st, void** v, void**){
     int k = 0;
     while(k < NKernels && f != kernel[k]) k++;
-    if(void (*const now)() = before.exchange(nullptr)) now();
+    if(k+1 == beforeKernel) if(void (*const now)() = before.exchange(nullptr)) now();
     {
         Lock g;
         atLaunch = 0;
@@ -456,6 +467,11 @@ int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads,
             const long was = bad;
             good({b[5]+((const uint64_t*)(uintptr_t)b[7])[i], 16}, "a mark behind the decoded blocks");
             if(bad != was) return true;
+        }
+        if(k < 2 && placeStep){
+            uint64_t n = 0;
+            for(unsigned i = 0; i < grid; i++) n += ((const unsigned*)(uintptr_t)b[1])[i]*b[15];
+            clockMore += (int64_t)((double)n/M*(double)placeStep);
         }
         // (what each piece is placed from: from the host's bytes, or from the decoded ones)
         if(k < 2) for(unsigned i = 0; i < grid; i++){
@@ -552,6 +568,7 @@ int cuEventSynchronize(void* e){ Lock g; runAll(); const Event &v = events[e]; i
 int cuEventQuery(void* e){
     Lock g;
     Event &v = events[e];
+    clockMore += lookStep;
     if(v.done >= v.want) return 0;
     if(stallAfter < 0 && ++v.polls < lag) return 600;
     runAll();

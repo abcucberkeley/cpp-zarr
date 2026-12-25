@@ -1,5 +1,6 @@
 #ifndef GPUREADZARR_H
 #define GPUREADZARR_H
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -82,7 +83,8 @@
 // on, after the caller's stream is checked again for a capture begun meanwhile); then it goes on without GPU buffers: its
 // chunks are decompressed on the CPU into its slot's pinned host memory, at most CPPZARR_GPU_PART_MAX_MB of stored and decoded
 // bytes a part (or a chunk), and the kernels place the values straight from there. So does a read alone in its context that
-// smaller parts cannot serve and that rounds could give to nvCOMP one chunk at a time only. With CPPZARR_GPU_STRICT=1 (unless
+// smaller parts cannot serve and that rounds could give to nvCOMP one chunk at a time only, or that would take the GPU eight
+// decompressions or more, for less than 512 KiB of values each. With CPPZARR_GPU_STRICT=1 (unless
 // its chunks are uncompressed), or a GpuZarrScratch (its caller can lend it memory), it fails with "GPU: Not enough GPU
 // memory for this read (N MiB more needed, M MiB free, for its smallest part): ..." and what gives memory back, its GPU
 // work finished and none of its GPU buffers kept (freed later while other calls are under way). (The frees a read short
@@ -290,9 +292,15 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 //    nvCOMP to reach the question of item 9); a start found short once room is made, the CPU route for the codecs not
 //    started (a write: through host memory) and the short second, with no sized error for a caller with keep false and
 //    the asked-once state of item 9 untouched (a later call without it is still asked); a setup's error without the
-//    give-back words. Nothing else changes: the block, keep, needed, used and least, the ladder. And whatever the caller
+//    give-back words. Nothing else changes for a write, or for a read with keep or a block. And whatever the caller
 //    says, a call that turns to the CPU for want of nvCOMP's start reports as needed what that route needed from the
 //    turn on, not the GPU route's plan: no block gives the start its memory (item 8).
+//    A read with keep false, no block and this set, short of GPU memory, does its parts as a call with no scratch does, in several
+//    decompressions one after another where that needs less memory, in the library's own buffers, which it lets go at its end; needed and
+//    tight still tell what it takes at ease, so that the next call can be lent that. With no room for its smallest part, or where the CPU
+//    would take the part instead of single chunks or of next to nothing decompressed at a time (see above), it gets the sized error with
+//    this set too, also a read that the GPU could serve: called once more with no scratch it takes the way it would have taken from the
+//    start, in parts of the same size, and goes on decompressed on the CPU only where that one does.
 // 11. startShort (out, keep or not): the call did a codec's work on the CPU because nvCOMP's start found too little GPU
 //    memory (a read's chunks decoded on the host, a write compressed through host memory), within the short second
 //    too (the sibling library cpp-tiff's field and meaning). A caller that said nothingCached can then look at its
@@ -300,7 +308,11 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* st
 // 12. tight (out, keep or not): the call ran its parts one at a time, smaller where needed, or without GPU buffers, for want of GPU memory (what
 //    the profile line calls "short of GPU memory"), also when it then failed; false when it had the room (the sibling
 //    library cpp-tiff's field and meaning). A caller that lent it nothing can lend the next such call what it needs.
-// 13. reserved: room for later fields, so that a caller built against this header and one built against a later one pass
+// 13. lender (in, null: none): who can lend a read idle GPU memory during the call, once the read knows what it needs. What is asked
+//    and answered, and the rules for both sides, are with the struct's Need and Lender below. A read that is short of GPU
+//    memory asks at most once, where the lender's when and what it would gain say so; state and reason tell what came of it. A write ignores it. With when AskAlways, or with a block lent (base, bytes),
+//    keep decides as without a lender; else a read with no block counts as one with no scratch and keeps its own buffers.
+// 14. reserved: room for later fields, so that a caller built against this header and one built against a later one pass
 //    a struct of the same size (the sibling library cpp-tiff's struct ends the same way). Leave it zero; the library
 //    ignores it for now. A later field takes its place there, never the padding after the bools (which may hold
 //    anything), and its zero means what the library does without it.
@@ -317,8 +329,110 @@ struct GpuZarrScratch {
     bool startShort = false;
     // (out: the call ran one part at a time, in smaller parts where needed, for want of GPU memory: item 12)
     bool tight = false;
-    // (zero, ignored for now: item 13)
-    uint64_t reserved[8] = {};
+    // A piece of idle GPU memory lent; one way to run in lent memory (so many pieces, each of so many bytes, sure to serve; ms: how
+    // long the pieces would be out, as the library expects); and what a read asks for. Need is the library's, valid until lend returns.
+    // A piece begins at a multiple of 256 and has the offer's bytes at least. It may be bigger: nothing behind the offer's bytes is used.
+    // The pieces of an answer do not overlap
+    struct Piece { void* base; uint64_t bytes; };
+    struct Offer { uint64_t bytes, pieces; double ms; };
+    struct Need {
+        uint64_t size;               // sizeof(Need) as the library was built: read no field behind it
+        void* stream;                // the caller's stream: the pieces must be idle for work queued there
+        void* context;               // the CUDA context they must be in; current on the thread that asks
+        void* callerContext;         // the one current on the thread that called the library, noted before anything else; null: none
+        const Offer* offers;         // the order in which the lender tries them, fewest parts first: it takes the first that idle memory serves
+        uint64_t count;              // how many, 1 to 16
+        uint64_t part;               // 0: asked at the read's first part
+        uint64_t restReads;          // the parts still to be read from storage after this question. 0 also says that the caller's stream was
+                                     // empty when the question was put, and that until back the library waits for nothing but its own work
+                                     // in the pieces: a lender that must hold up the program's other threads meanwhile gives only then, and
+                                     // else, if a piece would serve, says Unread
+        uint64_t onlyLook;           // 1: answer as if you took, but take nothing, change nothing and promise nothing: nothing is out after
+                                     // it, back is not called, no thread of the program is held up, and the question itself is asked anew
+        double zeroMs;               // what the read takes with borrowing off, as the library expects, from its beginning to its end; where each
+                                     // part is asked for by itself, the part's share of it. 0: it may be asked for in any case: it would fail, it is not known, or when is
+                                     // AskAlways. For a lender that holds up the program's other threads while an offer's ms pass: they lose by it once the share of
+                                     // a CPU they use is above 1 - ms/zeroMs
+    };
+    // What became of the call's last question. MayRun: the read's work may still use the pieces: keep them alive and unused for good. Off:
+    // the library's switch says never. Unread, which lend sets as it returns 0: a piece would serve, but only a read that has nothing left
+    // to read from storage. This library asks once it has read the first part, so that this is a read of several parts: it goes on without, and is
+    // not asked about again. Busy: other work came onto the caller's stream
+    // during a question that said it was empty: the pieces go back unused. TakenBack: the lender took them back by itself, see claim.
+    // Threw: lend or back did not return, see Lender. OthersRun, which lend sets as it returns 0, before it has looked for any memory:
+    // asking is not worth it now, since the program's other threads need the time in which they would stand still, or it is not known yet
+    // whether they do, or the read would gain less than a question costs.
+    // The pauses between questions are the library's alone, however the lender wants to be asked: a lender needs none of its own. After a
+    // question in vain it puts off the next one for 50 times what asking cost the read, then for twice as long each time, 5 s at the most.
+    // That holds for reads of about that size, but not for one that could do with a much smaller block (below 3/4 of the smallest that
+    // would have served the refused read), and until a read of that size or a larger one has borrowed a block no smaller than that one.
+    // From the second OthersRun in a row on it puts off the next question of a read of any size for 50 times that cost, always the same,
+    // until one has borrowed. Neither holds for a read that would fail. In vain are Nothing and Unused, Busy and TakenBack among them, and a question that
+    // only looked and found nothing; not Unread. NotAsked with NoRoom or OthersRun: short of memory, but put off by the one pause or the
+    // other
+    enum State : uint64_t { NotAsked = 0, Nothing = 1, Unused = 2, Used = 3, Again = 4, MayRun = 5 };
+    enum Reason : uint64_t { NoReason = 0, OtherContext = 1, NotGpuMemory = 2, TooSmall = 3, NoRoom = 4, Capture = 5, SetAside = 6, NoThread = 7, Threw = 8, Off = 9, Unread = 10, Busy = 11, TakenBack = 12, OthersRun = 13, Ending = 14 };
+    enum Claim : uint64_t { Untouched = 0, InUse = 1, TakenByLender = 2 };
+    // When to ask: where borrowing is faster, and, for data that has no forecast, where the GPU has no room for the read; wherever there is an
+    // offer (CPPZARR_GPU_LEND=1); only where the read would fail without: most that the GPU has no room for go to the CPU, so that these are few
+    // AskAlways is for a caller that calls again: if nobody lends and the read's smallest part has no room, it fails with "Not enough GPU
+    // memory", needed says how much it wanted, and the same read called again with no GpuZarrScratch goes on where it can, decompressed on
+    // the CPU if need be, as with CPPZARR_GPU_LEND=0
+    enum When : uint64_t { ByForecast = 0, AskAlways = 1, ElseFails = 2 };
+    // The caller's: alive and in one place until the call returns, and free to serve many calls, one after another (two at once would
+    // share claim and what is marked out), each of which sets what is marked out anew. size: LenderLeast at least; later fields come at the
+    // end, and one is read or written only where size covers it. A smaller lender, one without lend or back, or one with a kind above 3
+    // counts as none: nothing of it is called or written, and a read with no block goes as one with no scratch. For lend and back:
+    // - A call may ask several questions, one at a time, each with no piece out: one that only looks, one more after Unread, one for
+    //   each part. back comes once for each that gave pieces, for all of them, before the next. An answer that names no offer counts as
+    //   pieces given (unless the question only looked): back comes, with Threw. The library resets claim before each question.
+    // - lend does not wait for GPU work: it gives what is idle already, or nothing.
+    // - A lender that cannot give the pieces back keeps them for good, returns, and answers 0 from then on.
+    // - They run on a thread of the library's, one for the whole call, and the thread that called the library waits meanwhile: it must
+    //   hold no lock that they need (in Python: the GIL is released).
+    // - No exception leaves them. One of the library's own C++ runtime is caught as a last resort: nothing was given then, or the pieces
+    //   count as not given back, and the reason is Threw; one of another runtime (a program with a libgcc or a C++ library of its own)
+    //   ends the process. What lend had taken by then, or before its thread ended, is the lender's to give back, before it leaves: back
+    //   is not called for it.
+    // - They return only once nothing of the lender's will touch claim again, whatever they answer: only while pieces are out may a
+    //   thread of the lender's do so. One that came later would take the next question's pieces, or write into a Lender that is gone.
+    // - A GPU read or write that they make themselves waits for no other call of this library: it goes with the memory there is, or on the
+    //   CPU, or fails for want of memory. They must not wait for one that another thread makes, which may wait for the read that waits for
+    //   them. lend and back must call nothing of the sibling library that takes a lock or waits (cpp-zarr's for cpp-tiff's, and the other
+    //   way round): it does not know their thread, and may let it wait for a call that waits, through a lender of its own, for this one.
+    enum : uint64_t { LenderLeast = 104 };
+    struct Lender {
+        uint64_t size = sizeof(Lender);
+        void* arg = nullptr;
+        uint64_t (*lend)(void* arg, const Need* need, Piece* pieces) = nullptr;   // 0: nothing; k: offers[k-1], its pieces in pieces[0 .. 8), cleared before
+        void (*back)(void* arg, uint64_t state, uint64_t reason) = nullptr;       // once if lend gave any piece, for all of them, else never
+        uint64_t kind = 0;                         // 0 to 3, which allocator is asked: looks in vain pause apart
+        uint64_t when = ByForecast;
+        uint64_t state = NotAsked, reason = NoReason;  // out, on every return
+        uint64_t ownBatches = 0, batches = 0;      // out: the parts of the read's own plan, and those whose GPU work was begun, which may be more
+        double askMs = 0, backMs = 0;              // out: what lend and back took
+        // Whose the pieces are while they are out; each side changes it from Untouched, by compare-exchange, so that one of them wins. The
+        // library makes it InUse before it does anything with them: only then does it look at their context, kind, size and alignment, and
+        // pieces that will not do go back at once (Unused; OtherContext, NotGpuMemory or TooSmall). A lender that holds up the program's
+        // other threads, and has done so for longer than it will, may make it TakenByLender: it then takes the pieces back at once, and
+        // lets the threads go on only after that. The library, which finds that out before it has touched them, still calls back (Unused,
+        // TakenBack), and goes on by its plan for a read that was lent nothing, not with the pieces' layout in memory of its own.
+        // So Unused comes with claim at any of the three. back tries the same exchange first, which stops a thread of its own, and then
+        // returns the pieces, unless claim was TakenByLender already: only that means that nothing is left to return
+        std::atomic<uint64_t> claim{Untouched};
+        // true once lend and back may never return, as their thread may sleep for good: in Python, once it ends, for a thread that asks for
+        // the GIL (from 3.13.8 on; before, the thread is ended there, which the library sees by itself where that unwinds its stack, as on
+        // Linux with glibc: null then). Null: the library waits for them without a limit. The thread that called the library asks it, every
+        // 20 ms while lend or back runs: without the GIL, so it takes no lock, waits for nothing and calls nothing that does. After a yes
+        // the call goes on without them (reason Ending), and they may still be running when it has returned, or come back later: so whoever
+        // has said yes keeps this struct, and all that arg leads to, for good. They write into this struct only while ending cannot begin
+        // to say yes (in Python: with the GIL held). In size 112
+        bool (*ending)(void* arg) = nullptr;
+    };
+    // (null: none; item 13)
+    Lender* lender = nullptr;
+    // (zero, ignored for now: item 14)
+    uint64_t reserved[7] = {};
 };
 // gpuReadZarr with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regions, const bool cOrder, void* stream, const int threads,

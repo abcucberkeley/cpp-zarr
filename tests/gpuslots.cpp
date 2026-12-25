@@ -162,9 +162,15 @@
 //   P6 the item looked at is another one from run to run, each once in 16 runs, so that no grid of chunks can hide those that
 //      wait: where all but every 8th do, as with a box that overlaps the one before by a chunk, every run keeps every thread
 //   P7 a run that reads no files gets the threads it asked for beside one that keeps the few busy
+//   P8 an item that waits is found behind many short ones whose work took longer than its wait
+//   P9 items that wait long for a CPU, and hardly otherwise, leave the few threads (Linux)
+//   P10 the short sleeps of items are not taken for a wait of a longer one behind them (Linux)
 // And the rules for a zstd frame's Huffman trees (gpu/zstdcheck.h) beside zstd's own reader of them:
 //   H1 the trees of made data's frames are taken; of those cut short and those with 1 to 3 bytes changed none that zstd refuses, and all
 //      that it takes but a few with a count for a weight over 11 (see zstdcheck.h)
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -182,8 +188,11 @@
 #ifdef __linux__
 #include <zlib.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <fstream>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #endif
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -220,7 +229,7 @@ void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 // GpuZarrScratch's layout (gpureadzarr.h, item 13): a caller built against this header and a library with a field more in
 // place of reserved agree on every field before it, as long as the size and the places stay
 static_assert(sizeof(GpuZarrScratch) == 120 && offsetof(GpuZarrScratch, nothingCached) == 48 && offsetof(GpuZarrScratch, startShort) == 49 &&
-              offsetof(GpuZarrScratch, tight) == 50 && offsetof(GpuZarrScratch, reserved) == 56, "GpuZarrScratch's layout");
+              offsetof(GpuZarrScratch, tight) == 50 && offsetof(GpuZarrScratch, lender) == 56 && offsetof(GpuZarrScratch, reserved) == 64, "GpuZarrScratch's layout");
 
 namespace {
 int failures = 0, total = 0;
@@ -336,6 +345,11 @@ std::string thrown(const Api* a, const CUcontext c, Ctx** got = nullptr){
 }
 
 #ifdef __linux__
+// How often this program and the library in it asked for the process's number, a system call each time
+static std::atomic<int> pidsAsked{0};
+extern "C" pid_t getpid(void) noexcept { pidsAsked++; return (pid_t)syscall(SYS_getpid); }
+#endif
+#ifdef __linux__
 // ---- W: whole reads and writes short of GPU memory on a GPU that never runs their work (gpuSlotTest --calls <stand-in driver>
 // <folder>, a CTest case and a process of its own; Linux: tests/standincuda.cpp is the driver and nvCOMP there): growBegin
 // queues a kernel before the buffers, and a cuMemFree beside it waits in the driver without a limit, under the context's lock
@@ -420,23 +434,281 @@ void otherEnds(){ failing->inFlight--; }
 // (W9: the kernel launched now ends the context)
 int endsWith = 0;
 void contextEnds(){ sd.end(endsWith); }
-int wholeCalls(const std::string &driver, const std::string &dir){
-    setenv("CPPZARR_NVCOMP_LIBRARY", driver.c_str(), 1);
-    setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
-    for(const char* v : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB", "CPPZARR_GPU_WRITE_PART_MB"}) setenv(v, "2", 1);
-    for(const char* v : {"CPPZARR_NVCOMP", "CPPZARR_GPU_STRICT", "CPPZARR_GPU_WRITE_HOST", "CPPZARR_GPU_LEND", "CPPZARR_GDS"}) unsetenv(v);
-    void* lib = dlopen(driver.c_str(), RTLD_NOW | RTLD_LOCAL);
+// The stand-in driver loaded, and the library's load finding it by its name: null, and said, when not
+const Api* loadStandin(const std::string &driver, void* &lib){
+    lib = dlopen(driver.c_str(), RTLD_NOW | RTLD_LOCAL);
     auto get = [&](auto &f, const char* name){ f = reinterpret_cast<std::decay_t<decltype(f)>>(lib ? dlsym(lib, name) : nullptr); return f != nullptr; };
     std::string why;
     const Api* a = nullptr;
-    // (the library's load of the driver finds the one loaded here, by its name)
     if(!get(sd.room, "standinFree") || !get(sd.stall, "standinStall") || !get(sd.stallAt, "standinStallAt") || !get(sd.beside, "standinBeside") ||
        !get(sd.hook, "standinHook") || !get(sd.scarceEvents, "standinScarceEvents") || !get(sd.reset, "standinReset") || !get(sd.work, "standinWork") || !get(sd.spare, "standinSpare") || !get(sd.end, "standinEnd") || !get(sd.empty, "standinEmpty") ||
        !get(sd.pageable, "standinPageable") || !(a = api(&why)) || (void*)a->cuInit != dlsym(lib, "cuInit")){
         const char* e = lib ? nullptr : dlerror();
         std::printf("FAIL  the stand-in driver was not loaded: %s\n", e ? e : why.c_str());
-        return 1;
+        return nullptr;
     }
+    return a;
+}
+// ---- Q: whole reads and writes of a caller that gives a lender, and calls begun inside a read's question (gpuSlotTest --lender
+// <stand-in driver> <folder>, a process of its own; Linux). The array is not compressed, so no read of it asks: lend and back are never called
+//   Q1 a read and a write given a lender end as without, the lender's state NotAsked, its counts as they were, neither function called
+//      (a caller built with this header and run with the library from before the field was tried once by hand: the read is right, the state
+//      stays NotAsked; one whose size is too small is ignored. 1.9.0 has no GpuZarrScratch, so no lender can reach it)
+//   Q2 the CUDA context noted for a lender is that of the thread that called: a read, a write; and a write in a child made by
+//      fork(), on the thread that forked, which hands it to another thread
+//   Q3 while a read is in its question (counted as under way) and another waits for its turn, the entry gate up: a read, a write and a
+//      release of buffers inside the question end right within 1 s, and a read there that is short of memory ends within 1 s with the
+//      error for want of memory; the waiting read then ends right. The time limit is 4 s, so that a wait shows
+//   Q4 the GPU memory a read leaves held: with a lender asked by the forecast (or where it would fail else) as with no scratch, with one
+//      asked always as a call lent nothing
+//   Q5 what CPPZARR_GPU_PROFILE's line says of lent memory
+//   Q8 with room a read and a write given a lender ask for the process's number as often as without
+int lenderCalls(const std::string &driver, const std::string &dir){
+    setenv("CPPZARR_NVCOMP_LIBRARY", driver.c_str(), 1);
+    setenv("CPPZARR_GPU_TIMEOUT", "4", 1);
+    setenv("CPPZARR_GPU_PROFILE", "1", 1);
+    for(const char* v : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB", "CPPZARR_GPU_WRITE_PART_MB"}) setenv(v, "2", 1);
+    for(const char* v : {"CPPZARR_NVCOMP", "CPPZARR_GPU_STRICT", "CPPZARR_GPU_WRITE_HOST", "CPPZARR_GPU_LEND", "CPPZARR_GDS"}) unsetenv(v);
+    const std::vector<uint64_t> shape{64, 64, 64}, zero{0, 0, 0};
+    const size_t bytes = 64*64*64*2, MB = 1 << 20;
+    std::vector<uint16_t> data(bytes/2, 7);
+    auto array = [&](const char* name){
+        zarr z;
+        z.set_fileName(dir+"/lender_"+name+".zarr");
+        z.set_shape(shape);
+        z.set_chunks({32, 32, 32});
+        z.set_cname("none");
+        z.write_zarray();
+        z.set_chunkInfo(zero, shape);
+        return z;
+    };
+    {
+        // (in parallel, so that the forking thread has a team of threads, as a program that read before it forked)
+        zarr z = array("read");
+        if(parallelWriteZarr(z, data.data(), zero, shape, shape, 16, true, false)){ std::printf("FAIL  the array was not written\n"); return 1; }
+    }
+    static std::atomic<int> asked{0};
+    GpuZarrScratch::Lender l;
+    l.lend = [](void*, const GpuZarrScratch::Need*, GpuZarrScratch::Piece*) -> uint64_t { asked++; return 0; };
+    l.back = [](void*, uint64_t, uint64_t){ asked++; };
+    auto read = [&](const CUdeviceptr out, GpuZarrScratch* s){
+        zarr z(dir+"/lender_read.zarr");
+        std::vector<GpuRegion> g(1);
+        g[0].array = &z;
+        g[0].out = (void*)(uintptr_t)out;
+        std::string err;
+        return gpuReadZarr(g, false, nullptr, 1, err, false, s) ? err.empty() ? std::string("?") : err : std::string();
+    };
+    auto write = [&](const CUdeviceptr in, const char* name, GpuZarrScratch* s){
+        zarr z = array(name);
+        return gpuWriteZarr(z, (const void*)(uintptr_t)in, zero, shape, shape, {1, 64, 64*64}, 16, false, false, true, nullptr, s) ? z.get_errString() : std::string();
+    };
+    void* const mine = (void*)(uintptr_t)0x51;
+    // (the child first: one of a parent that used CUDA has no GPU)
+    std::fflush(stdout);
+    const pid_t pid = fork();
+    if(pid == 0){
+        void* lib = nullptr;
+        const Api* a = loadStandin(driver, lib);
+        if(!a) _exit(9);
+        sd.reset();
+        CUdeviceptr in = 0;
+        a->cuMemAlloc(&in, bytes);
+        Ctx &c = context(a, memoryContext(a, (void*)(uintptr_t)in));
+        GpuZarrScratch s;
+        s.lender = &l;
+        a->cuCtxSetCurrent((CUcontext)mine);
+        const std::string e = write(in, "child", &s);
+        _exit(!e.empty() ? 1 : c.callerContext.load() != mine ? 2 : 0);
+    }
+    int status = -1;
+    waitpid(pid, &status, 0);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "Q2 a write in a child made by fork(), handed to another thread: the caller's context noted (child "+
+          std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1)+": 1 the write failed, 2 another context)");
+    void* lib = nullptr;
+    const Api* a = loadStandin(driver, lib);
+    if(!a) return 1;
+    sd.reset();
+    CUdeviceptr o[2] = {0, 0};
+    for(CUdeviceptr &p : o) a->cuMemAlloc(&p, bytes);
+    Ctx &c = context(a, memoryContext(a, (void*)(uintptr_t)o[0]));
+    sd.room(4096*MB);
+    for(const bool writes : {false, true}){
+        GpuZarrScratch s;
+        s.lender = &l;
+        l.state = writes ? 0 : 77;
+        l.reason = writes ? 0 : 77;
+        l.ownBatches = l.batches = 5;
+        l.askMs = l.backMs = 5;
+        c.callerContext = nullptr;
+        a->cuCtxSetCurrent((CUcontext)mine);
+        const std::string e = writes ? write(o[0], "written", &s) : read(o[0], &s);
+        check(e.empty() && l.state == GpuZarrScratch::NotAsked && l.reason == GpuZarrScratch::NoReason && l.ownBatches == (writes ? 5u : 0u) && l.batches == l.ownBatches && l.askMs == (double)l.batches && l.backMs == l.askMs && asked.load() == 0,
+              std::string("Q1 a ")+(writes ? "write" : "read")+" given a lender: "+(e.empty() ? "right" : e.substr(0, 150))+", state "+std::to_string(l.state)+", "+std::to_string(asked.load())+" calls of it");
+        check(c.callerContext.load() == mine, std::string("Q2 a ")+(writes ? "write" : "read")+": the caller's context noted");
+        // (with room a lender costs no system call: each call checks once that it is in the process that loaded the driver)
+        int pids[2];
+        for(const bool lends : {false, true}){
+            pidsAsked = 0;
+            const std::string f = writes ? write(o[0], "written", lends ? &s : nullptr) : read(o[0], lends ? &s : nullptr);
+            pids[lends] = f.empty() ? pidsAsked.load() : -1;
+        }
+        check(pids[0] > 0 && pids[1] == pids[0], std::string("Q8 a ")+(writes ? "write" : "read")+" with room: "+std::to_string(pids[1])+" questions for the process with a lender, "+std::to_string(pids[0])+" without");
+    }
+    {
+        GpuZarrScratch s;
+        GpuZarrScratch::Lender small;
+        small.size = 96;
+        small.state = small.reason = 77;
+        s.lender = &small;
+        c.callerContext = nullptr;
+        const std::string e = read(o[0], &s);
+        check(e.empty() && small.state == 77 && small.reason == 77 && !c.callerContext.load(), "Q1 a lender whose struct is smaller than the first there was: ignored, nothing written to it"+(e.empty() ? "" : ": "+e.substr(0, 150)));
+    }
+    {
+        // (a caller built against a later header, with more fields behind)
+        struct Later { GpuZarrScratch::Lender l; uint64_t more = 77; } later;
+        GpuZarrScratch s;
+        later.l.size = sizeof(Later);
+        later.l.lend = l.lend;
+        later.l.back = l.back;
+        later.l.state = later.l.reason = 77;
+        s.lender = &later.l;
+        c.callerContext = nullptr;
+        a->cuCtxSetCurrent((CUcontext)mine);
+        const std::string e = read(o[0], &s);
+        check(e.empty() && later.l.state == GpuZarrScratch::NotAsked && later.l.reason == GpuZarrScratch::NoReason && later.more == 77 && c.callerContext.load() == mine,
+              "Q1 a lender whose struct is larger than this library's: served, nothing written behind"+(e.empty() ? "" : ": "+e.substr(0, 150)));
+    }
+    {
+        // (the mark of a question is its thread's alone: another passes no gate for it)
+        bool other = true, own = false;
+        insideQuestion() = true;
+        std::thread([&](){ other = insideQuestion(); }).join();
+        own = insideQuestion();
+        insideQuestion() = false;
+        check(own && !other, "Q3 a thread in a question, and another: "+std::to_string(own)+", "+std::to_string(other));
+    }
+    // (Q5: what a read says of lent memory in CPPZARR_GPU_PROFILE's line, from stderr by way of a file)
+    auto says = [&](GpuZarrScratch* s, std::string &e){
+        const std::string f = dir+"/lender_line.txt";
+        std::fflush(stderr);
+        const int was = dup(2), to = open(f.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if(was < 0 || to < 0){ e = "stderr was not taken"; return std::string(); }
+        dup2(to, 2);
+        e = read(o[0], s);
+        std::fflush(stderr);
+        dup2(was, 2);
+        close(was);
+        close(to);
+        std::ifstream in(f);
+        const std::string t((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::remove(f.c_str());
+        return t;
+    };
+    {
+        std::string e[5];
+        GpuZarrScratch lentNone, asks, block, both;
+        asks.lender = &l;
+        CUdeviceptr b = 0;
+        a->cuMemAlloc(&b, 16*MB);
+        block.base = (void*)(uintptr_t)b;
+        block.bytes = 16*MB;
+        both.base = block.base;
+        both.bytes = block.bytes;
+        both.lender = &l;
+        const std::string t[5] = {says(nullptr, e[0]), says(&lentNone, e[1]), says(&asks, e[2]), says(&block, e[3]), says(&both, e[4])};
+        auto has = [&](const int i, const char* w){ return t[i].find(w) != std::string::npos; };
+        check((e[0]+e[1]+e[2]+e[3]).empty() && has(0, "GPU read:") && has(1, "GPU read:") && !has(0, "lent") && has(1, " | lent 0 MiB: used 0, needed ") && has(1, ", made its own ") && has(2, " | not lent: unasked") && has(3, " | lent 16 MiB"),
+              "Q5 the profile's line: what was lent, used and needed to a caller with a scratch, a word why nothing was lent to one with a lender, else nothing: "+t[2].substr(t[2].find(" | not") == std::string::npos ? 0 : t[2].find(" | not"), 60));
+        check(e[4].empty() && has(4, " | lent 16 MiB") && both.used > 0 && both.used == block.used, "Q5 a block and a lender: the block is used, "+std::to_string(both.used)+" bytes of it, "+std::to_string(block.used)+" with no lender");
+        a->cuMemFree(b);
+    }
+    // (Q4: what a read leaves held on the GPU, once nothing was)
+    auto heldBy = [&](GpuZarrScratch* s, std::string &e){
+        gpuReleaseBuffers();
+        size_t before = 0, after = 0, t = 0;
+        a->cuMemGetInfo(&before, &t);
+        e = read(o[0], s);
+        a->cuMemGetInfo(&after, &t);
+        return before-after;
+    };
+    {
+        std::string e[5];
+        GpuZarrScratch none, by, else_, always;
+        by.lender = else_.lender = always.lender = &l;
+        const size_t noScratch = heldBy(nullptr, e[0]), lentNothing = heldBy(&none, e[1]);
+        l.when = GpuZarrScratch::ByForecast;
+        const size_t held0 = heldBy(&by, e[2]);
+        l.when = GpuZarrScratch::ElseFails;
+        const size_t held2 = heldBy(&else_, e[3]);
+        l.when = GpuZarrScratch::AskAlways;
+        const size_t held1 = heldBy(&always, e[4]);
+        l.when = GpuZarrScratch::ByForecast;
+        check((e[0]+e[1]+e[2]+e[3]+e[4]).empty() && noScratch > lentNothing && held0 == noScratch && held2 == noScratch && held1 == lentNothing,
+              "Q4 GPU memory held after a read: "+std::to_string(noScratch)+" bytes with no scratch, "+std::to_string(held0)+" and "+std::to_string(held2)+
+              " with a lender asked by the forecast or where it fails else; "+std::to_string(lentNothing)+" lent nothing, "+std::to_string(held1)+" with one asked always");
+        // (a block too small for the read: what it makes for itself is not kept, whether a lender is given beside it or not)
+        std::string f[2];
+        CUdeviceptr small = 0;
+        const bool made = a->cuMemAlloc(&small, 64 << 10) == 0;
+        GpuZarrScratch alone, beside;
+        alone.base = beside.base = (void*)(uintptr_t)small;
+        alone.bytes = beside.bytes = 64 << 10;
+        beside.lender = &l;
+        const size_t heldAlone = heldBy(&alone, f[0]), heldBeside = heldBy(&beside, f[1]);
+        a->cuMemFree(small);
+        check(made && (f[0]+f[1]).empty() && heldAlone < noScratch && heldBeside == heldAlone,
+              "Q4 GPU memory held after a read lent a block too small for it: "+std::to_string(heldAlone)+" bytes, "+std::to_string(heldBeside)+" with a lender beside the block; "+std::to_string(noScratch)+" with no scratch");
+    }
+    // (Q3: the read in its question is one more under way; the other one short of memory beside it)
+    gpuReleaseBuffers();
+    // (as a read that has no other way than to fail)
+    setenv("CPPZARR_GPU_LIMIT", "0", 1);
+    c.inFlight++;
+    sd.room(0);
+    std::string waited = "never ended";
+    std::thread waits([&](){ waited = read(o[1], nullptr); });
+    const auto t0 = std::chrono::steady_clock::now();
+    auto since = [](const std::chrono::steady_clock::time_point t){ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t).count(); };
+    while(c.roomWanted.load() == 0 && since(t0) < 3) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool up = c.roomWanted.load() > 0;
+    std::string er, ew, es;
+    double tr = 0, ts = 0;
+    std::thread inside([&](){
+        insideQuestion() = true;
+        auto t = std::chrono::steady_clock::now();
+        es = read(o[0], nullptr);
+        ts = since(t);
+        sd.room(4096*MB);
+        t = std::chrono::steady_clock::now();
+        er = read(o[0], nullptr);
+        ew = write(o[0], "inside", nullptr);
+        gpuReleaseBuffers();
+        tr = since(t);
+        insideQuestion() = false;
+    });
+    inside.join();
+    const bool still = c.roomWanted.load() > 0;
+    c.inFlight--;
+    waits.join();
+    unsetenv("CPPZARR_GPU_LIMIT");
+    check(up && still && er.empty() && ew.empty() && tr < 1, "Q3 a read, a write and a release of buffers inside a read's question, another waiting for its turn (gate up "+
+          std::to_string(up)+", "+std::to_string(still)+" after): "+std::to_string(tr)+" s"+(er.empty() && ew.empty() ? "" : ": "+er.substr(0, 150)+ew.substr(0, 150)));
+    check(es.find("ot enough GPU memory") != std::string::npos && ts < 1, "Q3 a read short of memory there: "+std::to_string(ts)+" s: "+es.substr(0, 120));
+    check(waited.empty() && c.inFlight.load() == 0 && c.waiting.load() == 0 && c.roomWanted.load() == 0, "Q3 the read that waited: "+(waited.empty() ? std::string("right") : waited.substr(0, 150)));
+    sd.reset();
+    std::printf("%d of %d checks of a caller's lender passed\n", total-failures, total);
+    return failures ? 1 : 0;
+}
+int wholeCalls(const std::string &driver, const std::string &dir){
+    setenv("CPPZARR_NVCOMP_LIBRARY", driver.c_str(), 1);
+    setenv("CPPZARR_GPU_TIMEOUT", "0.02", 1);
+    for(const char* v : {"CPPZARR_GPU_PART_MB", "CPPZARR_GPU_PART_MAX_MB", "CPPZARR_GPU_WRITE_PART_MB"}) setenv(v, "2", 1);
+    for(const char* v : {"CPPZARR_NVCOMP", "CPPZARR_GPU_STRICT", "CPPZARR_GPU_WRITE_HOST", "CPPZARR_GPU_LEND", "CPPZARR_GDS"}) unsetenv(v);
+    void* lib = nullptr;
+    const Api* a = loadStandin(driver, lib);
+    if(!a) return 1;
     const size_t MB = 1 << 20;
     const std::vector<uint64_t> shape{128, 128, 256}, zero{0, 0, 0};
     const size_t bytes = 128*128*256*2;
@@ -1271,6 +1543,7 @@ int main(int argc, char** argv){
     if(argc == 6 && std::string(argv[1]) == "--builds") return builds(argv[2], argv[3], argv[4], argv[5]);
     if(argc == 4 && std::string(argv[1]) == "--calls") return wholeCalls(argv[2], argv[3]);
     if(argc == 4 && std::string(argv[1]) == "--profile") return profiles(argv[2], argv[3]);
+    if(argc == 4 && std::string(argv[1]) == "--lender") return lenderCalls(argv[2], argv[3]);
 #else
     (void)argc;
     (void)argv;
@@ -2702,6 +2975,25 @@ int main(int argc, char** argv){
               "L11 a call's waits share one limit of 0.6 s: had after "+std::to_string(s1)+" s, given up after "+std::to_string(s2)+" s more ("+
               std::to_string(sum)+" in all), and with no time left had at once with no other call under way ("+std::to_string(s3)+" s)");
         // (with a wait for the growth lock between two for the turn; then the limit 0)
+        // (and inside another read's question: false at once with others under way, nothing counted, the gate not raised; and the gate
+        // passed while another call holds it up)
+        {
+            RoomTurn t(a);
+            const int64_t n0 = c.turnWaits.load();
+            c.inFlight++;
+            insideQuestion() = true;
+            bool had = true;
+            const double inS = secondsOf([&](){ had = t.wait(c, 0.6); });
+            const bool none = c.turnWaits.load() == n0 && c.roomWanted.load() == 0 && c.waiting.load() == 0;
+            c.roomWanted++;
+            const double gateS = secondsOf([&](){ roomGate(c, 0.6); });
+            insideQuestion() = false;
+            const double outS = secondsOf([&](){ roomGate(c, 0.1); });
+            c.roomWanted--;
+            c.inFlight--;
+            check(!had && inS < 0.1 && none && gateS < 0.1 && outS > 0.09, "L11 inside another read's question a call has no turn, at once ("+std::to_string(inS)+
+                  " s), and passes the entry gate ("+std::to_string(gateS)+" s; outside it waited its "+std::to_string(outS)+" s)");
+        }
         double firstS = 0, lockS = 0, turnS = 0, zeroLock = 0, zeroTurn = 0;
         bool l1 = true, l2 = true, z1 = true, z2 = false;
         {
@@ -3169,7 +3461,7 @@ int main(int argc, char** argv){
                   " MiB; the lock not had: '"+late.busyWhy+"', and with nothing to start "+lateGrow.log);
         }
     }
-    // P1 to P7
+    // P1 to P10
     {
         typedef Pool::Files Files;
         // (the most items under way at once, and whether each ran once: us of work, or of sleep, where given of those items only)
@@ -3295,6 +3587,82 @@ int main(int argc, char** argv){
         files.join();
         check(full && beside2.most > narrowMost && beside2.once, "P7 no files, beside a run with few threads: "+std::to_string(beside2.most)+" threads; "+
               std::to_string(taken)+" in the run beside"+(full ? "" : ", NOT the case to test"));
+        // (short items of work, then one that sleeps for less time than those took together, in every run until every thread is asked for: found by
+        // its own time, whatever its thread did before it. Up to 16 runs, as a thread's first such item may be missed)
+        settle(p, Pool::Data, 100);
+        int tries = 0;
+        const bool from = p.narrow(Pool::Data) == limits;
+        for(; tries < 16 && p.narrow(Pool::Data); tries++){
+            p.run(1024, 128, [&](int64_t i){
+                if(i%128 == 127) std::this_thread::sleep_for(std::chrono::microseconds(300));
+                else for(const auto t = std::chrono::steady_clock::now(); std::chrono::steady_clock::now()-t < std::chrono::microseconds(30);){}
+            }, Pool::Data);
+        }
+        check(from && !p.narrow(Pool::Data), std::string("P8 items that wait 0.3 ms among many short ones: ")+(p.narrow(Pool::Data) ? "NOT FOUND in " : "found in ")+std::to_string(tries)+" runs");
+    #ifdef __linux__
+        // (all on one CPU: each item sleeps for a moment, computes for longer than that and waits longest for the CPU, which the others have.
+        // Now and then, in about one run in 200, one still counts as waiting: more than half of 10 runs do where that time is not taken off.
+        // Not where the kernel does not tell it)
+        {
+            const bool told = [](){ std::ifstream f("/proc/thread-self/schedstat"); uint64_t ran = 0, queued = 0; return (f >> ran >> queued) && ran; }();
+            int unsettled = 0, taken9 = 0;
+            std::thread one9([&](){
+                cpu_set_t may, cpu;
+                CPU_ZERO(&may);
+                CPU_ZERO(&cpu);
+                int c = 0;
+                if(!sched_getaffinity(0, sizeof(may), &may)) while(c < CPU_SETSIZE-1 && !CPU_ISSET(c, &may)) c++;
+                CPU_SET(c, &cpu);
+                sched_setaffinity(0, sizeof(cpu), &cpu);
+                // (its threads are started by this one, and so stay on its CPU)
+                Pool &s = *new Pool(7);
+                for(int k = 0; k < 10; k++){
+                    for(int n = 0; n < 100 && !s.narrow(Pool::Data); n++) look(s, Pool::Data, 20, false);
+                    unsettled += !s.narrow(Pool::Data);
+                    s.run(128, 128, [](int64_t){
+                        std::this_thread::sleep_for(std::chrono::microseconds(1));
+                        for(const auto t = std::chrono::steady_clock::now(); std::chrono::steady_clock::now()-t < std::chrono::microseconds(400);){}
+                    }, Pool::Data);
+                    taken9 += !s.narrow(Pool::Data);
+                }
+            });
+            one9.join();
+            check(!told || (!unsettled && taken9 <= 5), "P9 items that wait for a CPU, not for the storage: taken for the latter in "+std::to_string(taken9)+" of 10 runs"+(unsettled ? ", BUT not begun with few threads" : "")+(told ? "" : " (the kernel does not tell)"));
+        }
+    #endif
+    #ifdef __linux__
+        // (on one thread, the other busy with the first item: 16 short ones, half of them asleep for about 20 us, as threads that read one
+        // page of a tmpfs are, then one that computes. No more than these: every item that did not wait takes one off what a wait left.
+        // Up to 160 runs for 40 whose sleeps ended within 45 us: one that took over 50 is no short item)
+        {
+            Pool &s = *new Pool(1);
+            int unsettled = 0, taken10 = 0, judged = 0;
+            for(int k = 0; k < 160 && judged < 40; k++){
+                // (for two threads, as below: a run for 128 starts as many, and one that has not been asked before counts all the time it ever waited for a CPU)
+                for(int n = 0; n < 100 && !s.narrow(Pool::Data); n++) s.run(128, 2, [](int64_t){
+                    for(const auto t = std::chrono::steady_clock::now(); std::chrono::steady_clock::now()-t < std::chrono::microseconds(20);){}
+                }, Pool::Data);
+                unsettled += !s.narrow(Pool::Data);
+                std::atomic<bool> through{false}, slow{false};
+                s.run(18, 2, [&](int64_t i){
+                    const auto t = std::chrono::steady_clock::now();
+                    if(i && i < 17 && i%2){
+                        prctl(PR_SET_TIMERSLACK, 1);
+                        std::this_thread::sleep_for(std::chrono::microseconds(15));
+                        if(std::chrono::steady_clock::now()-t > std::chrono::microseconds(45)) slow = true;
+                    }
+                    // (the first until the last is through, 10 ms at most)
+                    else while(!(i ? false : through.load()) && std::chrono::steady_clock::now()-t < std::chrono::microseconds(i ? i < 17 ? 2 : 100 : 10000)){}
+                    if(i == 17) through = true;
+                }, Pool::Data);
+                if(slow) continue;
+                judged++;
+                taken10 += !s.narrow(Pool::Data);
+            }
+            if(judged < 20) std::printf("NOT JUDGED  P10 an item that computes behind short ones that slept: this machine sleeps too long (%d of 160 runs left)\n", judged);
+            else check(!unsettled && 8*taken10 <= judged, "P10 an item that computes behind short ones that slept: taken for one that waits in "+std::to_string(taken10)+" of "+std::to_string(judged)+" runs"+(unsettled ? ", BUT not begun with few threads" : ""));
+        }
+    #endif
     }
     // T1
     {

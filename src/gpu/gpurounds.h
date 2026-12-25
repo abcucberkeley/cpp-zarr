@@ -488,6 +488,12 @@ constexpr uint64_t DearStream = 64 << 10;
 // With room for the whole part again, but not yet for the second time in a row: the most rounds in the buffers that are there
 constexpr size_t MostWaiting = 4;
 
+// With less than Little bytes of values a decompression, and Many of those or more, the GPU takes longer than the CPU does with one thread: each costs the same
+// 1 to 2.5 ms, however little is in it. times: what decompresses something (none for uncompressed chunks and those that blosc stored as they are)
+constexpr uint64_t Little = 512 << 10;
+constexpr size_t Many = 8;
+inline bool dribbles(const uint64_t values, const size_t times){ return times >= Many && values/times < Little; }
+
 // The part in so many rounds of about the same need (rounds <= chunks)
 inline std::vector<size_t> split(const Needs &n, const size_t rounds){
     std::vector<size_t> e;
@@ -636,6 +642,7 @@ struct Plan {
     bool counted = false;                              // (nvCOMP's memory by the count: need holds for the part whole too)
     bool roomy = false;                                // (the part has room whole: the read is not short of memory)
     size_t cuts = 0;                                   // (the smaller parts it would come to, where that can be told; else 0)
+    size_t parts = 0;                                  // (the same, as it was found for the ways that could be told: cuts is the number of chunks where one cannot)
     bool untold = false;                               // (what smaller parts would hold cannot be told: as ever)
     bool close = false;                                // (the driver may refuse it whole: planPart again then)
     std::vector<size_t> ends;                          // (the chunk each round ends before)
@@ -754,6 +761,7 @@ inline Plan planPart(Needs &n, const Holds &h, const uint64_t least, std::unique
         n.byCount(true);
         const Four &mine = n.now();
         // (smaller parts whose smallest one had no room: no number of theirs to go by)
+        p.parts = cuts;
         if(l->beyond()) cuts = n.size();
         if(h.last) p.asIf = l->ends();
         p.cuts = cuts;
@@ -788,6 +796,12 @@ inline Plan planPart(Needs &n, const Holds &h, const uint64_t least, std::unique
         p.need = b;
         p.larger = true;
         break;
+    }
+    // (some of the buffers there grown, into the last page of the device's: the driver may refuse that. New ones, which leave a page, have room then)
+    if(!roomy && !later && tried < 2 && p.grown && p.ends.size() == 1){
+        uint64_t all = Page;
+        for(int k = 0; k < 4; k++) all += pages(std::max(p.need[k], h.have[k]));
+        p.close = all > room;
     }
     p.counted = n.byCount();
     p.way = p.ends.size() > 1 ? Plan::Rounds : Plan::Whole;

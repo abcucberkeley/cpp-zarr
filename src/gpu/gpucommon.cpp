@@ -28,9 +28,13 @@ namespace czcuda {
 // seems to have waited, as the asking takes longer than a small file's copy, and so counts from when the thread last asked:
 // after a time of files in memory each thread's first item from the storage may be missed (not where take asked as the item
 // began). Where the kernel does not say, 0.
+// An item that took 50 us or less cannot have waited longer: the wall clock alone, which is read without a system call, says so, and
+// the rest is asked of longer items only (all of it after each item took 3 us, on 512 files of a few hundred bytes a tenth of the read). It then
+// counts from the last item it was asked of, so what the thread waited since is taken for this item's as far as it is no longer than the item,
+// less 50 us for each of the items between that may have slept: a wait behind many of those may be missed, once, as the next item counts from this one
 // Not Linux: always, so that no run has few threads.
 namespace {
-struct ThreadTimes { int64_t wall = 0, cpu = 0, sleeps = 0; };
+struct ThreadTimes { int64_t wall = 0, cpu = 0, sleeps = 0, began = 0, brief = 0; };   // (began: the item; brief: the items of 50 us or less since; the others: as last asked)
 #ifdef __linux__
 // The time the calling thread waited for a CPU so far, in ns
 int64_t queuedNs(){
@@ -44,18 +48,23 @@ int64_t queuedNs(){
     return std::sscanf(t, "%lld %lld", &ran, &queued) == 2 ? queued : 0;
 }
 thread_local int64_t queuedBefore = 0;   // (as last asked)
+int64_t wallNs(){
+    timespec w{};
+    clock_gettime(CLOCK_MONOTONIC, &w);
+    return (int64_t)w.tv_sec*1000000000+w.tv_nsec;
+}
 #endif
 void take(ThreadTimes &t, const bool queued = false){
 #ifdef __linux__
     if(queued) queuedBefore = queuedNs();
-    timespec w{}, c{};
+    timespec c{};
     rusage u{};
-    clock_gettime(CLOCK_MONOTONIC, &w);
+    t.wall = t.began = wallNs();
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c);
     getrusage(RUSAGE_THREAD, &u);
-    t.wall = (int64_t)w.tv_sec*1000000000+w.tv_nsec;
     t.cpu = (int64_t)c.tv_sec*1000000000+c.tv_nsec;
     t.sleeps = u.ru_nvcsw;
+    t.brief = 0;
 #else
     (void)t;
     (void)queued;
@@ -63,13 +72,20 @@ void take(ThreadTimes &t, const bool queued = false){
 }
 bool storageWait(ThreadTimes &at){
 #ifdef __linux__
+    const int64_t now = wallNs(), took = now-at.began;
+    at.began = now;
+    if(took <= 50000){
+        at.brief++;
+        return false;
+    }
     const ThreadTimes was = at;
     take(at);
-    const int64_t cpu = at.cpu-was.cpu, least = std::max<int64_t>(cpu, 50000), waited = at.wall-was.wall-cpu;
+    // (each of the short items may have slept for as long as it took, and those sleeps are not this item's)
+    const int64_t idle = at.wall-was.wall-(at.cpu-was.cpu)-50000*std::min(was.brief, at.sleeps-was.sleeps), waited = std::min(took, idle), least = std::max<int64_t>(took-waited, 50000);
     if(at.sleeps == was.sleeps || waited <= least) return false;
     const int64_t queued = queuedNs(), since = queued-queuedBefore;
     queuedBefore = queued;
-    return waited-since > least;
+    return std::min(took, idle-since) > least;
 #else
     (void)at;
     return true;
@@ -229,6 +245,21 @@ std::vector<std::vector<HostPiece>> shareChunks(const std::vector<HostChunk> &ch
         if(!run.empty()) share.push_back(std::move(run));
     }
     return share;
+}
+
+HostCrew hostPieces(const std::vector<HostChunk> &chunks, const int threads, const int cpus, const uint64_t least){
+    const uint64_t n = chunks.size();
+    if(threads <= 1 || n >= (uint64_t)threads) return {threads, 0};
+    uint64_t whole = 0, blocks = 0, work = 0;
+    for(const HostChunk &c : chunks){
+        const uint64_t bs = chunkBlockBytes(*c.compressor, c.src, c.srcLen, c.dstLen);
+        if(!bs){ whole++; continue; }
+        blocks += (c.dstLen+bs-1)/bs;
+        work += hostWork(c.dstLen, c.srcLen);
+    }
+    const uint64_t at = hostThreads((uint64_t)std::min(threads, cpus > 0 ? cpus : processCpus()), whole, n-whole, blocks, work, least);
+    if(at <= n) return {threads, 0};
+    return {(int)at, whole+blocks};
 }
 
 namespace {
@@ -413,6 +444,9 @@ Ctx& context(const Api* a, CUcontext c){
     CUdevice dev = 0;
     ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
     a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
+    // (the clock it names, in kHz, asked for here alone: any question to the driver can take long beside other programs' work)
+    int khz = 0;
+    if(!a->cuDeviceGetAttribute(&khz, 13 /* CU_DEVICE_ATTRIBUTE_CLOCK_RATE */, dev)) x->ghz = khz/1e6;
     x->device = dev;
     // (how the driver loads modules, for nvCOMP's start: see nvStartNeed. One that cannot say: as eager)
     int mode = 0;
@@ -422,6 +456,11 @@ Ctx& context(const Api* a, CUcontext c){
     queryApi.compare_exchange_strong(none, a);
     ctxs.push_back(std::move(x));
     return *ctxs.back();
+}
+
+bool &insideQuestion(){
+    static thread_local bool in = false;
+    return in;
 }
 
 bool growForStart(const Api* a, Ctx &c, CUstream s){

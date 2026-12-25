@@ -22,6 +22,7 @@
 #include "cudaapi.h"
 #include "hostthreads.h"
 #include "../gpureadzarr.h"
+#include "lender_form.h"
 
 namespace czcuda {
 
@@ -104,6 +105,12 @@ struct HostPiece {
 // that is decoded whole (chunkBlockBytes) is one thread's; the blosc blocks of the others, one chunk's after another's, are cut
 // into runs of about the same work, so that a thread can end one chunk and begin the next. Empty: every chunk is one thread's
 std::vector<std::vector<HostPiece>> shareChunks(const std::vector<HostChunk> &chunks, int threads, uint64_t least = HostRunLeast);
+// Who decodes the chunks of one decodeOnHost with `threads` threads when no other call decodes, for a forecast (gpucrew.h's threadsFor):
+// the threads it takes, fewer than `threads` where its work or the CPUs (0: processCpus) are for fewer, and the pieces they share: the
+// blosc blocks of the chunks that several decode, and each other chunk. No pieces: every chunk is one thread's, of all `threads`.
+// Reads the chunks' headers only
+struct HostCrew { int threads; uint64_t pieces; };
+HostCrew hostPieces(const std::vector<HostChunk> &chunks, int threads, int cpus = 0, uint64_t least = HostRunLeast);
 // The threads that a decodeOnHost takes, counted for all of the process's calls while it holds them, so that several reads at
 // once don't each take every CPU: up to `most`, no more than the others left of `cpus`, nor than an even part of them for each
 // call that shares chunks (most > least; else the first call takes them all, and the next waits longer than with a thread a
@@ -174,6 +181,8 @@ struct Ctx {
     CUfunction scatter32 = nullptr, scatter64 = nullptr, resolve = nullptr, fill = nullptr, check = nullptr;
     CUfunction gather32 = nullptr, gather64 = nullptr, pack = nullptr;
     int sms = 1;
+    // (the clock the device names, in GHz; 0: unknown)
+    double ghz = 0;
     int cc = 0;                      // (its device's compute capability, major * 10 + minor)
     CUdevice device = -1;            // (its device, as cuCtxGetDevice gives it)
     // ("cannot tell": a call here ended saying its work may still run with no slot of it set aside, or an exception
@@ -189,6 +198,10 @@ struct Ctx {
     std::atomic<bool> cannotTell{false};
     // (the reads that only what smaller parts do before they fail could serve, or rounds, since gpuReleaseBuffers)
     std::atomic<unsigned> pastSmallest{0};
+    // (of its reads short of GPU memory: how long the program's work went on after the last three began, and what they
+    // learnt for the question whether to borrow, a gpuaskwhen::Memory (gpuaskwhen.h), made with the first that puts it)
+    std::atomic<uint64_t> busyTimes{0};
+    std::shared_ptr<void> learnt;
     CUstream copyStream = nullptr;   // (GDS reads: the stored bytes' copies to the host, on their own)
     std::mutex m;
     // (its slots set aside, the only count of them: changed under m alone, and read without it by its own calls' check
@@ -214,6 +227,8 @@ struct Ctx {
     std::mutex roomTurn;
     // (how many waits for a turn calls made here: RoomTurn::wait. For the tests and CPPZARR_GPU_PROFILE's line)
     std::atomic<int64_t> turnWaits{0};
+    // (the CUDA context current where the last call here that was given a lender entered the library: CallerFacts. For the tests)
+    std::atomic<void*> callerContext{nullptr};
     // nvCOMP's start in this context, per codec: its decompressor's (nvDec) and its compressor's (nvComp) (NvNotUsed: not
     // used here yet; NvStarted; NvCannotStart). At a context's first decompression or compression the driver enlarges
     // the context's kernel memory (measured with nvCOMP 5.1, 5.3 and 6.1 on an A100, 6.1 on a B200, and by the sibling
@@ -310,10 +325,24 @@ static inline void markCannotTell(const Api* a, Ctx &c){
     if(!c.cannotTell.compare_exchange_strong(was, true)) a->cannotTellCtxs--;
 }
 
+// Whether this thread is inside a read's question: set on the thread that asks (LenderThread) while the caller's lend runs. A GPU read
+// or write begun there would wait for the read that waits for it: it waits neither for its turn nor at the entry gate (RoomTurn::wait,
+// roomGate). One flag for the library, a read's lend can write
+bool &insideQuestion();
+
 // What a GPU read or write leaves for its end (see gpuReadZarr): its context once known, and how many slots it set aside
 struct CallEnd {
     Ctx* cx = nullptr;
     int setAside = 0;
+    // (of a read, for its profile: whether it looked at the free GPU memory for a part, and the first look that found it short of it, else the first
+    // of all: what the part takes whole, by nvCOMP's own figure and (0: not planned so) with its memory by the count, the driver's figure, and what the
+    // library's own idle buffers held, which it may use too. borrowed: whether it used lent memory; batches: of decompression on the GPU)
+    bool looked = false, isShort = false, borrowed = false;
+    uint64_t wants = 0, counted = 0, freeB = 0, own = 0, batches = 0;
+    void look(const bool shortOf, const uint64_t wantsB, const uint64_t freeNow, const uint64_t countedB = 0, const uint64_t ownB = 0){
+        if(looked && (isShort || !shortOf)) return;
+        looked = true; isShort = shortOf; wants = wantsB; counted = countedB; freeB = freeNow; own = ownB;
+    }
 };
 
 // Frees the buffers of every context's slots that no read or write is using, and those calls outgrew
@@ -489,24 +518,34 @@ static inline std::string gpuCallError(std::string err, const std::string &lostW
     return gpu ? gpuText(err) : err;
 }
 
+// When an event was last found not completed, and when completed (over)
+struct EventSeen {
+    std::chrono::steady_clock::time_point busy, ended;
+    bool over = false;
+    explicit EventSeen(const std::chrono::steady_clock::time_point began) : busy(began), ended(began) {}
+    void look(const bool done){ if(!over){ (done ? ended : busy) = std::chrono::steady_clock::now(); over = done; } }
+};
+
 // Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit) with timeoutText, and with
 // unconfirmedText if a query of an event fails; with after, the clock starts once after has completed (the caller's
 // work queued before the call: only the call's own work is timed). what: "read" or "write". (Polled: yielding for
 // the first 5 ms, as a short wait, such as a write's of one chunk, ends sooner so; then 50 us apart.) work: whether the
 // call has queued work of its own before ev (see timeoutText).
+// seen: notes when after was last found not completed, and when completed.
 static inline void waitFor(const Api* a, CUevent ev, const double timeout, const char* what, CUevent after = nullptr,
-                           const bool work = true){
+                           const bool work = true, EventSeen* const seen = nullptr){
     auto t0 = std::chrono::steady_clock::now();
     const auto first = t0;
     bool started = after == nullptr;
     for(;;){
         const CUresult r = a->cuEventQuery(ev);
-        if(r == 0) return;
+        if(r == 0){ if(seen) seen->look(true); return; }
         // (a CUDA error, not the clock: whether the work has ended is not known)
         if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, r, errorText(a, r), work));
         // (the clock starts once the caller's work before the call is done: only the call's own work is timed)
         if(!started){
             const CUresult q = a->cuEventQuery(after);
+            if(q == 0 || q == 600){ if(seen) seen->look(q == 0); }
             if(q == 0){ started = true; t0 = std::chrono::steady_clock::now(); }
             else if(q != 600) throw Fail(unconfirmedText(what, q, errorText(a, q), work));
         }
@@ -533,7 +572,7 @@ static inline void waitFor(const Api* a, CUevent ev, const double timeout, const
 // queued work of its own on them, which may touch the caller's memory; without, only their waits for the caller's
 // event are there, and the reason says so (see timeoutText).
 CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream* s, const size_t n, const double timeout,
-                                         const char* what, CUevent after, const bool work = true){
+                                         const char* what, CUevent after, const bool work = true, EventSeen* const seen = nullptr){
     CUevent ev[4] = {nullptr, nullptr, nullptr, nullptr};
     CUstream first = nullptr;
     std::string why;
@@ -550,7 +589,7 @@ CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream*
     if(first && !r) r = a->cuEventRecord(end, first);
     if(r) why = unconfirmedText(what, r, errorText(a, r), work);
     else if(first){
-        try{ waitFor(a, end, timeout, what, after, work); }
+        try{ waitFor(a, end, timeout, what, after, work, seen); }
         catch(const std::exception &e){ why = e.what(); }
     }
     if(end) a->cuEventDestroy(end);
@@ -591,6 +630,14 @@ CPPZARR_NOINLINE static void checkCallerStream(const Api* a, CUstream stream, co
     const CUresult r = a->cuStreamIsCapturing(stream, &status);
     if(r == 906 /* CUDA_ERROR_STREAM_CAPTURE_IMPLICIT */) throw Fail(gpuText(legacyCaptureText(what)));
     if(!r && status != 0 /* CU_STREAM_CAPTURE_STATUS_NONE */) throw Fail(gpuText(capturingStreamText(what, status == 2)));
+}
+
+// Whether an event recorded on the caller's stream now would go into a capture, or be refused beside one (see checkCallerStream)
+static inline bool streamCaptured(const Api* a, CUstream stream){
+    int status = 0;
+    if(!a->cuStreamIsCapturing) return false;
+    const CUresult r = a->cuStreamIsCapturing(stream, &status);
+    return r == 906 /* CUDA_ERROR_STREAM_CAPTURE_IMPLICIT */ || (!r && status != 0);
 }
 
 // A slot's stream (made the first time: non-blocking, so that it and the legacy default stream do not synchronize with
@@ -1565,7 +1612,10 @@ struct RoomTurn {
     // Waits for the other calls in context cx, until all of the call's waits (waits, this one among them) come to seconds
     // (0: no limit); false when the others were still under way then. It looks first and gives up after: with nothing
     // to wait for it succeeds also when no time is left. (Polled, 1 ms apart.)
+    // Inside another read's question (insideQuestion) false at once, nothing counted and the gate left as it is: that read is
+    // under way until this call returns
     bool wait(Ctx &cx, const double seconds){
+        if(insideQuestion()) return false;
         const auto t0 = std::chrono::steady_clock::now();
         auto took = [&](){ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
         const double before = waits.turn+waits.lock;
@@ -1614,14 +1664,34 @@ struct RoomTurn {
 // The entry gate of context c: a GPU read or write that starts there while another call waits for its turn for want of
 // GPU memory (RoomTurn) waits, before it counts as under way, until that call has made a part's buffers after its turn,
 // or for seconds at most (gateSeconds: always a limit; then it goes on as it would have: the gate never fails a call). One
-// atomic load when no call waits. (Polled, 1 ms apart.)
+// atomic load when no call waits. Passed at once inside another read's question (insideQuestion), which the waiting call waits
+// for. (Polled, 1 ms apart.)
 static inline void roomGate(const Ctx &c, const double seconds){
-    if(c.roomWanted.load() <= 0) return;
+    if(c.roomWanted.load() <= 0 || insideQuestion()) return;
     const auto t0 = std::chrono::steady_clock::now();
     while(c.roomWanted.load() > 0){
         if(seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > seconds) return;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+}
+
+// The lender a call was given: null without one, and for one that counts as none (GpuZarrScratch::Lender)
+static inline GpuZarrScratch::Lender* lenderOf(const GpuZarrScratch* scratch){
+    // (size first: a smaller one may not have the others)
+    GpuZarrScratch::Lender* const l = scratch ? scratch->lender : nullptr;
+    return l && l->size >= GpuZarrScratch::LenderLeast && l->lend && l->back && l->kind <= 3 ? l : nullptr;
+}
+
+// What a call given a lender notes of its caller's thread, before it makes a context of its own current and before it is handed to
+// another thread (see ForkSafety); nothing, and no driver call, for the other calls. (a: as api gave it to this call, as each asking
+// of that takes a system call)
+static inline CallerFacts callerFacts(const Api* a, const GpuZarrScratch* scratch){
+    if(!a || !lenderOf(scratch)) return CallerFacts();
+    return CallerFacts::here([a](){
+        CUcontext c = nullptr;
+        a->cuCtxGetCurrent(&c);
+        return (void*)c;
+    });
 }
 }  // namespace
 

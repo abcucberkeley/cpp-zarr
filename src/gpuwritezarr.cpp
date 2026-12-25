@@ -444,12 +444,14 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
 static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
                                 const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
                                 const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
-                                const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch, CallEnd &end);
+                                const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch,
+                                const CallerFacts* handed, CallEnd &end);
 
-uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
-                     const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
-                     const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
-                     const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch){
+// (handed: those of the thread that called gpuWriteZarr, where a forked child hands the write to its helper thread; else null)
+static uint8_t gpuWriteZarrFor(const CallerFacts* handed, zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
+                               const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
+                               const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
+                               const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch){
     // (as gpuReadZarr: a write whose error says its work may still run but set no slot aside, or from which an exception
     // escaped once its context was known, marks that context "cannot tell"; a safety net, as there: the write's work is
     // queued only on the streams of slots it then marks used (streamOf), which are set aside when that work may still
@@ -458,7 +460,7 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     CallEnd end;
     try{
         const uint8_t r = gpuWriteZarrCall(Zarr, data, startCoords, endCoords, writeShape, inStrides, bits, useUuid, crop, sparse,
-                                           stream, scratch, end);
+                                           stream, scratch, handed, end);
         if(r && end.cx && !end.setAside && saysWorkMayRun(Zarr.get_errString())){
             std::string why;
             if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
@@ -474,15 +476,25 @@ uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &
     }
 }
 
+uint8_t gpuWriteZarr(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
+                     const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
+                     const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
+                     const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch){
+    return gpuWriteZarrFor(nullptr, Zarr, data, startCoords, endCoords, writeShape, inStrides, bits, useUuid, crop, sparse, stream, scratch);
+}
+
 static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<uint64_t> &startCoords,
                                 const std::vector<uint64_t> &endCoords, const std::vector<uint64_t> &writeShape,
                                 const std::vector<uint64_t> &inStrides, const uint64_t bits, const bool useUuid,
-                                const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch, CallEnd &end){
+                                const bool crop, const bool sparse, void* stream, GpuZarrScratch* scratch,
+                                const CallerFacts* handed, CallEnd &end){
     // (in a child made by fork(), on the thread that forked: see ForkSafety)
     if(ForkSafety::get().needRegionThread()){
         uint8_t r = 1;
+        std::string no;
+        const CallerFacts mine = callerFacts(lenderOf(scratch) ? api(&no) : nullptr, scratch);
         ForkSafety::get().onRegionThread([&]{
-            r = gpuWriteZarr(Zarr, data, startCoords, endCoords, writeShape, inStrides, bits, useUuid, crop, sparse, stream, scratch);
+            r = gpuWriteZarrFor(&mine, Zarr, data, startCoords, endCoords, writeShape, inStrides, bits, useUuid, crop, sparse, stream, scratch);
         });
         return r;
     }
@@ -493,6 +505,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
         Zarr.set_errString(gpuText("GPU writes are not available: "+why)+"\n");
         return 1;
     }
+    const CallerFacts facts = handed ? *handed : callerFacts(a, scratch);
     const CallInFlight inFlight(a);
     // (counted as under way in its context once that is known, after its entry gate: see CtxCall)
     CtxCall ctxCall;
@@ -730,6 +743,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             cx = &context(a, ctx);
         }
         ctxCall.enter(*cx);
+        if(lenderOf(scratch)) cx->callerContext = facts.context;
         // (before anything else on the caller's stream, the only thing the write queues there: its slots' streams wait
         // for it, see timeout)
         // (made as setup, short of GPU memory as a part is: see setupWithRoom)

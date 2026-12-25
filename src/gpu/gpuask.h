@@ -58,14 +58,10 @@ inline bool fitted(const bool blosc, const uint64_t chunkBytes, const uint64_t l
     return chunkBytes >= LeastFitted && chunkBytes <= MostFittedBlosc && largestFrame >= LeastFittedBlock && largestFrame <= MostFittedBlock;
 }
 
-// What a borrowing read alone takes (lentMs), by reads of this library that borrowed: with compute capability 8 at 1.41 GHz nothing beside the rest of it, for a
-// read whose chunks decode to so much at the most (that much included); no larger read was timed. Else as pricesFor has it
-constexpr uint64_t MostLentFitted = uint64_t(128) << 20;
-inline double lentMsFor(const Constants &c, const uint64_t wholeBytes){ return c.measured && c.ghz > 1.37 && wholeBytes <= MostLentFitted ? 0 : c.lentMs; }
-
 // The prices of zstd on a card (its compute capability's major number, its clock in GHz) for this library's reads, fitted to times of its
 // own on two cards and their hosts, without what the read waits for its files before the question (so the forecast has no reading, and a
-// time told to it has none either); but lentMs, since no read of the fit borrowed: that is borrowforecast.h's own. ghz: pricedClock's
+// time told to it has none either). lentMs is 0 on every card: reads that borrowed took nothing on these two that shows beside the rest of
+// their forecast, and loops of them lost nothing with 0. ghz: pricedClock's
 // (gpucrew.h), as a card may name another clock than the one its prices were taken at. Any other card, those among them that
 // borrowforecast.h was fitted to (8 at 2.715 GHz, 10 at 1.965): nvCOMP's prices as it has them for the nearest it knows, the caller's side
 // and the CPU's from the nearer of these two, and not counted as measured, since this library's reads were timed on the two only. There no
@@ -75,7 +71,6 @@ inline Constants pricesFor(const int computeMajor, const double ghz){
     const double card = computeMajor+c.ghz/10;
     const bool seven = std::fabs(card-7.1335) < std::fabs(card-8.141);
     c.measured = computeMajor == (seven ? 7 : 8) && std::fabs(card-(seven ? 7.1335 : 8.141)) < 0.002*c.ghz;
-    if(!c.measured) c.retry = 32;
     // (2.3: the first borrowed read of a kind of data that was never measured can take far longer than told, so a process borrows for its first read
     // only where the CPU is told to take more than 2.3 times as long. Beside a deep queue of other kernels a borrowed read slowed down up to 3.4
     // times as much as one that the CPU decodes (not counted: reads that lasted until that queue had ended): such a first read then costs a loop of
@@ -83,13 +78,14 @@ inline Constants pricesFor(const int computeMajor, const double ghz){
     c.firstMargin = 2.3;
     c.firstMarginGpu = 1.5;
     c.cpuCopied = c.readFrameUs = 0;
+    c.lentMs = 0;   // (in place of the nearest card's, which constantsFor has set above)
     if(seven){
         c.cpuByte = 0.52252; c.cpuLiteral = 0.11265; c.cpuSequence = 9.5766; c.cpuFrameUs = 3.3173; c.cpuPower = 0.89942;
-        c.readGBs = 1e6; c.readPower = 1; c.uploadGBs = 6.3303; c.eachMs = 0; c.fixedMs = 0.16133; c.lentMs = 2.099; c.afterGBs = 2000;
+        c.readGBs = 1e6; c.readPower = 1; c.uploadGBs = 6.3303; c.eachMs = 0; c.fixedMs = 0.16133; c.afterGBs = 2000;
     }
     else{
         c.cpuByte = 0.43098; c.cpuLiteral = 0.092915; c.cpuSequence = 7.899; c.cpuFrameUs = 2.7361; c.cpuPower = 0.76266;
-        c.readGBs = 1e6; c.readPower = 1; c.uploadGBs = 11.957; c.eachMs = 0.41671; c.fixedMs = 0.15452; c.lentMs = 2.898; c.afterGBs = 2000;
+        c.readGBs = 1e6; c.readPower = 1; c.uploadGBs = 11.957; c.eachMs = 0.41671; c.fixedMs = 0.15452; c.afterGBs = 2000;
     }
     if(!c.measured) return c;
     // (7's further is from calls of nvCOMP alone: no read of its fit had frames with many sequences)

@@ -32,6 +32,7 @@
 #include "blosc.h"
 #include "blosczctx.h"
 #include "gpu/gpucommon.h"
+#include "gpu/gpucrew.h"
 #include "helperfunctions.h"
 #ifdef __linux__
 #include <sys/resource.h>
@@ -383,7 +384,7 @@ int main(int argc, char** argv){
         std::vector<czcuda::HostChunk> todo;
         for (size_t i = 0; i < in.size(); i++){
             out[i].assign(in[i]->data.size()+128, 0xEE);
-            todo.push_back({&in[i]->codec, &chunkName, in[i]->bytes.data(), in[i]->bytes.size(), out[i].data()+64, in[i]->data.size()});
+            todo.push_back({&in[i]->codec, &chunkName, in[i]->bytes.data(), in[i]->bytes.size(), out[i].data()+64, in[i]->data.size(), nullptr});
         }
         const std::string got = czcuda::decodeOnHost(todo, threads, cpus, least);
         bool ok = got == want && czcuda::HostThreads::inUse() == 0;
@@ -452,7 +453,7 @@ int main(int argc, char** argv){
         }
         // (other calls use 14 of 16 CPUs; then more than all, and this one still has a thread)
         std::vector<uint8_t> out(s.data.size());
-        const std::vector<czcuda::HostChunk> todo{{&s.codec, &chunkName, s.bytes.data(), s.bytes.size(), out.data(), out.size()}};
+        const std::vector<czcuda::HostChunk> todo{{&s.codec, &chunkName, s.bytes.data(), s.bytes.size(), out.data(), out.size(), nullptr}};
         {
             const czcuda::HostThreads others(1, 14, 16);
             ok = others.count() == 14 && czcuda::HostThreads::inUse() == 14 && ok;
@@ -513,7 +514,7 @@ int main(int argc, char** argv){
         bool ok = true;
         auto shared = [&](const std::vector<const Stored*>& in, const int threads){
             std::vector<czcuda::HostChunk> todo;
-            for (const Stored* s : in) todo.push_back({&s->codec, &chunkName, s->bytes.data(), s->bytes.size(), place.data(), s->data.size()});
+            for (const Stored* s : in) todo.push_back({&s->codec, &chunkName, s->bytes.data(), s->bytes.size(), place.data(), s->data.size(), nullptr});
             return czcuda::shareChunks(todo, threads);
         };
         // (a chunk's bytes count up to 8 times, those of one that is mostly zeros once; lz4's chunk and one stored as it is are one thread's)
@@ -567,6 +568,52 @@ int main(int argc, char** argv){
         // (too little for a second thread to be a gain)
         return shared({&tiny}, 8).empty() && shared({&tiny, &tiny}, 8).empty() && shared({&quick}, 8).empty() && shared({&flat}, 8).empty() && shared({&zeros}, 8).empty() &&
                shared({&big}, 8).size() == std::min<uint64_t>(std::min(8, blocksOf(big.bytes)), data.size()*slow(&big) >> 22) && slow(&big) >= 4 && ok;
+    });
+
+    check("chunks decompressed for the GPU: a forecast counts as many threads at work as the reader has, whichever chunks they can share", [&](){
+        const Bytes data = makeData(3000000, 2, 0, 1), small = makeData(100000, 2, 0, 1), none(6 << 20, 0);
+        const Bytes empty = made("zstd", none, 2, 1, 1, 1 << 17);
+        Bytes little(none.size()/12), less(none.size()/12-1);
+        std::copy(empty.begin(), empty.end(), little.begin());
+        std::copy(empty.begin(), empty.end(), less.begin());
+        // (3,000,000 bytes: the last block is a short one. Shared: zstd, zlib, and a chunk stored in a twelfth of its size. One thread's: the
+        // quick codecs', one stored as it is, a byte less than a twelfth, a small one, and another codec's)
+        const std::vector<Stored> kinds{{bloscName, made("zstd", data, 2, 1, 1, 1 << 17), data}, {bloscName, made("zlib", data, 2, 1, 1, 1 << 15), data}, {bloscName, little, none},
+                                        {bloscName, made("lz4", data, 2, 5, 1, 1 << 15), data}, {bloscName, made("blosclz", data, 2, 5, 1, 1 << 15), data}, {bloscName, made("zstd", data, 2, 0, 1, 1 << 17), data},
+                                        {bloscName, less, none}, {bloscName, made("zstd", small, 2, 1, 1, 1 << 12), small}, {"gzip", Bytes(100), data}};
+        std::vector<uint8_t> place(1);
+        auto chunksOf = [&](const std::vector<int>& which){
+            std::vector<czcuda::HostChunk> todo;
+            for (const int k : which) todo.push_back({&kinds[k].codec, &chunkName, kinds[k].bytes.data(), kinds[k].bytes.size(), place.data(), kinds[k].data.size(), nullptr});
+            return todo;
+        };
+        bool ok = true;
+        int shares = 0, wrong = 0;
+        for (const int threads : {1, 2, 3, 4, 7, 8, 16, 24}) for (const int cpus : {2, 5, 64}) for (int a = 0; a < (int)kinds.size(); a++) for (int b = -1; b < (int)kinds.size(); b++) for (const int n : {1, 2, 5}){
+            if (b >= 0 && n == 1) continue;
+            std::vector<int> which;
+            for (int i = 0; i < n; i++) which.push_back(b >= 0 && i%2 ? b : a);
+            const auto todo = chunksOf(which);
+            const auto share = czcuda::shareChunks(todo, std::min(threads, cpus));
+            // (a thread a chunk is what a read has always had, whatever the CPUs)
+            const int reader = share.empty() ? std::min(threads, n) : (int)share.size();
+            const czcuda::HostCrew h = czcuda::hostPieces(todo, threads, cpus);
+            const gpuask::Crew crew = gpuask::threadsFor(h.threads, (uint64_t)n, h.pieces);
+            ok = h.threads == (share.empty() ? threads : reader) && share.empty() == !h.pieces && ok;
+            const double told = std::min((double)crew.cpus, crew.units);
+            shares += !share.empty();
+            if (told != reader && wrong++ < 5) std::fprintf(stderr, "    %d chunks of kinds %d and %d, %d threads, %d CPUs: %g threads told, the reader has %d\n", n, a, b, threads, cpus, told, reader);
+        }
+        // (each block is a piece, the short last one too. The size of the blocks is in the chunk's header: blosc need not take the one asked for)
+        auto blocksIn = [&](const int k){
+            const int64_t size = int32At(kinds[k].bytes, 8), n = (int64_t)kinds[k].data.size();
+            ok = size > 0 && n%size != 0 && ok;
+            return (int)(n/size)+1;
+        };
+        const int one = (int)czcuda::hostPieces(chunksOf({0}), 4, 64).pieces, two = (int)czcuda::hostPieces(chunksOf({1, 3}), 4, 64).pieces, zstd = blocksIn(0), zlib = blocksIn(1);
+        ok = one == zstd && two == zlib+1 && ok;
+        if (!ok) std::fprintf(stderr, "    %d and %d pieces, %d and %d blocks\n", one, two, zstd, zlib);
+        return ok && !wrong && shares > 100;
     });
 
     check("chunks decompressed for the GPU: every codec, shuffle and item size, a shorter last block, blocks in any order, 1 to 16 threads, more and fewer than chunks", [&](){

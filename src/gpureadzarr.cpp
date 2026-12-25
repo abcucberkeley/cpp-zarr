@@ -22,6 +22,7 @@
 // (hidden: its functions are inline, and the library would export some of them and their tables, on Linux as symbols of which a
 // process has only one. On Windows there is no such setting, and the names, in a namespace of this library, are harmless)
 #define ZSTDWORK_NAMESPACE cppzarr_zstdwork
+#define BORROWFORECAST_NAMESPACE cppzarr_zstdwork
 #ifndef _WIN32
 #pragma GCC visibility push(hidden)
 #endif
@@ -33,6 +34,8 @@
 #ifndef _WIN32
 #pragma GCC visibility pop
 #endif
+#include "gpu/gpuaskwhen.h"
+#include "gpu/lender_form.h"
 #include "helperfunctions.h"
 #include "parallelreadzarr.h"
 #include "pathutil.h"
@@ -53,6 +56,9 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -144,14 +150,23 @@ public:
 
 // ---------------------------------------------------------------- GPU buffers
 // What CPPZARR_GPU_PROFILE says of a call's lent memory (GpuZarrScratch): its bytes, the most of it used, what the call
-// needed, and the buffers the call made for itself alone
+// needed, and the buffers the call made for itself alone; where none was lent to a caller that gave a lender, one word that says why
+// (GpuZarrScratch::Reason) instead
 std::string lentProfile(const GpuZarrScratch* scratch, const Lent &lent, const uint64_t own){
     if(!scratch) return "";
+    const GpuZarrScratch::Lender* const l = lenderOf(scratch);
+    if(!lent.room() && l){
+        static const char* const why[] = {"nothing", "context", "memory", "size", "room", "capture", "aside", "thread", "threw", "off", "unread", "busy", "back", "not now", "ending"};
+        return std::string(" | not lent: ")+(l->reason < sizeof(why)/sizeof(*why) && (l->reason || l->state != GpuZarrScratch::NotAsked) ? why[l->reason] : "unasked");
+    }
     char t[200];
     std::snprintf(t, sizeof t, " | lent %.0f MiB%s: used %.0f, needed %.0f, made its own %.0f MiB", (double)lent.room()/1048576.0,
                   scratch->keep ? " (keep)" : "", (double)lent.used/1048576.0, (double)lent.needed/1048576.0, (double)own/1048576.0);
     return t;
 }
+
+// Where two parts lie in it at once, the second begins so many bytes at least behind the first one's decoded blocks
+const size_t LentApart = size_t(1) << 20;
 
 // A slot's buffer for stored bytes of at least need bytes, keeping its first keep bytes (copied on
 // stream s, the GDS reads' own, which then finishes); registered with cuFile when cf is given, so
@@ -1157,46 +1172,260 @@ uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* 
     return gpuReadZarr(regionsIn, cOrder, stream, threadsIn, errString, float16AsFloat32, nullptr);
 }
 
+// With CPPZARR_GPU_PROFILE=1, one line for every call, failed ones too, as it ends: whether the GPU was short of memory for it (for a part whole by
+// nvCOMP's own figure: one that fits by the count alone, too), whether it used lent memory, its batches of decompression, and the thread that called:
+// "short: yes (wants 1225 MiB, 361 counted, 400 MiB free), borrowed: no, batches: 4, thread 12345"; "not asked" in the brackets: it did not look
+namespace {
+struct SayShort {
+    const CallEnd &e;
+    ~SayShort(){
+        if(!profileOn()) return;
+        const auto up = [](const uint64_t b){ return (unsigned long long)std::max<uint64_t>(1, (b+(1 << 20)-1) >> 20); };
+        char look[200] = "not asked)", counted[40] = "";
+        if(e.counted) std::snprintf(counted, sizeof(counted), ", %llu counted", up(e.counted));
+        if(e.looked) std::snprintf(look, sizeof(look), "wants %llu MiB%s, %llu MiB free), %llu MiB in idle buffers", up(e.wants), counted,
+                                   (unsigned long long)(e.freeB >> 20), (unsigned long long)(e.own >> 20));
+        long thread = 0;
+    #ifdef __linux__
+        thread = syscall(SYS_gettid);
+    #endif
+        std::fprintf(stderr, "cppzarr GPU read: short: %s (%s, borrowed: %s, batches: %llu, thread %ld\n", e.isShort ? "yes" : "no", look, e.borrowed ? "yes" : "no",
+                     (unsigned long long)e.batches, thread);
+    }
+};
+}  // namespace
+
+namespace {
+// Whether a read that is short of GPU memory asks for idle memory of the program's, and what it tells at its end (gpuaskwhen.h)
+struct Asking {
+    gpuaskwhen::Facts facts;
+    gpuaskwhen::Read read;
+    gpuaskwhen::Decision decision;
+    gpuask::Work work;                       // (read.work)
+    std::shared_ptr<gpuask::Offers> offers;  // (what read.offers were made from: the rounds of each)
+    std::shared_ptr<gpuaskwhen::Memory> memory;
+    gpuaskwhen::Time from, at;               // (when the look at whom to ask began, and when the question was put)
+    bool isShort = false, buffersWait = false;
+    double units = 0;                        // (what the CPU's threads share of the first part: gpuask::Crew)
+    bool busyThen = false;                   // (the program's earlier work still ran then)
+};
+
+// The memory that a read's caller lends in the middle of the call (GpuZarrScratch's lender), and what outlives gpuReadZarrCall for it: the
+// pieces go back once the read's slots are let go, on the thread that they came from
+struct Borrow {
+    std::unique_ptr<LenderThread<GpuZarrScratch, insideQuestion>> asker;
+    // (over: asks no more, as with CPPZARR_GPU_ASK=never: the read made once more without them. out: pieces are out; touched: the read's work may
+    // have used them; through: its parts are done in them, and that work has ended)
+    bool over = false, asked = false, out = false, touched = false, through = false;
+    // (nvFailed: see the read's; it is made once more then with onHost, nothing decoded on the GPU, but where that ends it: ended)
+    bool nvFailed = false, ended = false, onHost = false;
+    // (refused: the read's first part was, before the question: a read that then fails in what it was lent lets go its buffers, as one refused does)
+    bool refused = false;
+    uint64_t reason = GpuZarrScratch::NoReason;  // (why pieces go back unused, where the read stops before its first use of them)
+    gpuaskwhen::Time from;                   // (the question)
+    uint64_t block = 0;                      // (the bytes of the offer that was lent)
+    double waitMs = 0;                       // (its wait for the program's work before it)
+    double costMs = 0;                       // (all that the read did only because it asked, without that wait)
+    double goneMs = 0, askingMs = 0;         // (what the lender was not told of an offer's time: what the read had done since the decision, and what a question takes)
+    // (for the forecast: the read's clock, when the program's work ended, and whether it waited or went another way than the one asked about)
+    gpuaskwhen::Time began;
+    gpuaskwhen::Clock clock{std::chrono::steady_clock::now()};
+    EventSeen callerSeen{std::chrono::steady_clock::now()};
+    Asking ask;
+    bool waited = false, otherwise = false;
+    bool noMemory = false;                   // (the read failed for want of GPU memory)
+    std::string line;                        // (the profile's, of a read whose pieces are still out as it is made)
+};
+
+// Gives back what is out. No lock of the library's may be held here, nor where the lender is asked (not a context's, its growth's, the contexts'
+// table's, nor the turn): the lender may call the library, or wait for a thread that does
+void giveBack(Borrow &b, GpuZarrScratch::Lender &l, const uint64_t state, const uint64_t reason){
+    b.out = false;
+    const gpuaskwhen::Clock::Stop stop(b.clock, gpuaskwhen::Clock::Look);
+    const gpuaskwhen::Time t = std::chrono::steady_clock::now();
+    l.state = state;
+    l.reason = reason;
+    b.asker->back(state, reason);
+    l.backMs = gpuaskwhen::msBetween(t, std::chrono::steady_clock::now());
+}
+
+// The clock the forecasts' prices go by (gpucrew.h's pricedClock)
+double priceClock(const Ctx &cx){
+    return gpuask::pricedClock(cx.cc/10, cx.ghz, cx.sms);
+}
+// The profile's line on the prices of the forecasts, once a device
+void sayPrices(const Ctx &cx){
+    static std::atomic<uint64_t> said{0};
+    const uint64_t bit = uint64_t(1) << ((unsigned)cx.device%64);
+    if(said.load(std::memory_order_relaxed) & bit || said.fetch_or(bit) & bit) return;
+    const double priced = priceClock(cx);
+    const bool measured = gpuask::pricesFor(cx.cc/10, priced).measured;
+    char to[48] = "";
+    if(measured) std::snprintf(to, sizeof(to), "; prices for %.3f GHz", priced);
+    std::fprintf(stderr, "cppzarr GPU: forecast prices: %s for this card (compute capability %d.%d, %d multiprocessors, clock %.3f GHz%s)\n", measured ? "measured" : "not measured", cx.cc/10, cx.cc%10, cx.sms, cx.ghz, to);
+}
+// What a read that was short of GPU memory leaves for the next ones: the time it took, and what came of the question. Returns the profile's words.
+// lostMs: of a read that failed in lent memory and is made once more, from the question on (what the first run took before it, and the second takes again, is left out: little, without the files)
+std::string tellAsked(Borrow &b, const GpuZarrScratch::Lender* const l, const double lostMs = 0){
+    using namespace gpuaskwhen;
+    Asking &ask = b.ask;
+    if(ask.facts.ask == Switch::Never) return "";
+    if(!ask.memory) return ask.buffersWait ? std::string(" | asks nobody: ")+words(Why::BuffersWait) : "";
+    Outcome o;
+    const Time t = std::chrono::steady_clock::now();
+    if(b.asked && l){
+        o = outcomeOf<GpuZarrScratch>(l->state, l->reason);
+        o.block = b.block;
+        o.lookMs = l->askMs+l->backMs+lostWaitMs(ask.read, ask.decision, b.waitMs);
+        // (nothing was lent: the thread that asked ends here, which takes its time too)
+        if(o.came == Came::Nothing) b.asker.reset();
+        const Time now = std::chrono::steady_clock::now();
+        notePause(*ask.memory, ask.facts, ask.read, o, b.costMs+msBetween(t, now), b.waitMs, now);
+    }
+    // (failed before the block's first use, and made once more: that time isn't the own way's, it is lost)
+    if(lostMs > 0 && o.came == Came::Unused) o.came = Came::Again;
+    const bool borrowed = o.came == Came::Borrowed;
+    const double ms = ownMs(*ask.memory, ask.read, ask.decision, b.clock.at(t, borrowed), b.clock.took(Clock::Reading));
+    // (busyMs: on the read's clock; seen to end somewhere between two looks, it held up nothing where both came before the question, as all until then is
+    // the host's work, and else what it held up is not known)
+    const CallerWork c = CallerWork::of(b.clock.at(b.callerSeen.busy, borrowed), b.clock.at(b.callerSeen.ended, borrowed)),
+                     wall = CallerWork::of(msBetween(b.began, b.callerSeen.busy), msBetween(b.began, b.callerSeen.ended));
+    const double busyMs = b.callerSeen.over && (c.exact || (ask.isShort && b.callerSeen.ended <= ask.at)) ? c.ms : -1;
+    o.waited = b.waited;
+    o.otherwise = b.otherwise;
+    o.lostMs = lostMs;
+    afterRead(*ask.memory, ask.decision, o, ms, busyMs, b.clock.whole(t));
+    std::string w = profileWords(ask.read, ask.decision);
+    if(ask.decision.why != Why::NoPrice && ask.read.fitted) w += ask.memory->constants[ask.read.codec].measured ? ", prices of this card" : ", prices not measured for this card";
+    char s[240];
+    if(b.asked && l){
+        static const char* const came[] = {"not asked", "nothing", "not used", "borrowed", "failed in it", "work may run in it"};
+        std::snprintf(s, sizeof(s), " | asked: %s (reason %llu), %.3f ms, back in %.3f ms; told %.3f ms, its own way %.3f, after a wait of %.3f ms (%.3f forecast), %.3f of it lost", came[std::min<uint64_t>(l->state, 5)], (unsigned long long)l->reason, l->askMs, l->backMs,
+                      ask.decision.ms.empty() ? 0 : ask.decision.ms[0], ask.decision.zeroMs, b.waitMs, ask.decision.answer.busyMs, o.lookMs-l->askMs-l->backMs);
+        w += s;
+        // (the forecast's account of what borrowing cost, this read's in it)
+        if(ask.decision.codec >= 0){
+            std::snprintf(s, sizeof(s), "; %.3f ms lost by it so far", (double)ask.memory->state[ask.decision.codec].lostUs.load(std::memory_order_relaxed)/1e3);
+            w += s;
+        }
+        std::snprintf(s, sizeof(s), "; to the lender without %.3f ms since that and %.3f of asking", b.goneMs, b.askingMs);
+        w += s;
+    }
+    static const char* const own[] = {"whole", "in rounds", "in smaller parts", "on the CPU", "failing"};
+    if(ask.read.work){
+        std::snprintf(s, sizeof(s), " | without lent memory %s, by %d threads, %.0f pieces at once%s", own[(int)ask.read.own], ask.read.cpus, ask.units, b.otherwise ? "; it went another way" : "");
+        w += s;
+    }
+    if(whatToTell(ask.decision, o).tells){
+        std::snprintf(s, sizeof(s), " | told %.3f ms of its own (%.3f before the question), the program's work %.3f ms, %.3f on that clock; forecast %.3f ms", ms, ask.read.before, wall.exact ? wall.ms : -1, busyMs,
+                      borrowed ? ask.decision.answer.lentMs : ask.decision.answer.zeroMs);
+        w += s;
+        std::snprintf(s, sizeof(s), " for %.0f bytes decoded in %.0f frames, %.0f of them unshuffled, %.0f decoded before a wait", ask.read.decoded, ask.read.frames, ask.read.afterBytes, ask.read.cpuAheadBytes);
+        w += s;
+        long long batches = 0;
+        for(const forecast::Batch &x : ask.read.ownBatches.batch) batches += x.times;
+        std::snprintf(s, sizeof(s), "; without lent memory %s, %lld batches; %.3f ms of asking for the free memory left out", own[(int)ask.read.own], batches, b.clock.took(Clock::Free));
+        w += s;
+    }
+    // (both forecasts, wherever there was one, whatever came of it: at the end of what was said last)
+    const auto &a = ask.decision.answer;
+    if(a.lentMs > 0 || a.zeroMs > 0){
+        std::snprintf(s, sizeof(s), "; lent %.3f, own %.3f", a.lentMs, a.zeroMs);
+        w += s;
+    }
+    return w;
+}
+}  // namespace
+
 // The read itself (gpuReadZarr, below, around it): end, its context once known and how many slots it set aside
 static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
-                               std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end);
+                               std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end, Borrow &borrow);
 
 uint8_t gpuReadZarr(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
                     std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch){
+    // (a lender that counts as none, and no block: a read with no scratch, for all that follows. The scratch says that nothing was lent or needed)
+    if(scratch && scratch->lender && !lenderOf(scratch) && !(scratch->base && scratch->bytes)){
+        scratch->needed = scratch->used = scratch->least = 0;
+        scratch->startShort = scratch->tight = false;
+        scratch = nullptr;
+    }
     // (a read whose error says its work may still run but set no slot aside, or from which an exception escaped once its
     // context was known: its context marked "cannot tell", for setAsideOnDevice: the work it may have left is on no slot
     // the library can ask. A safety net: every part of a read takes a slot (takePart), and a wait with no slot's stream
     // waits for nothing and says nothing (waitForStreams), so no error the read builds itself is known to say its work
     // may still run with none set aside; what remains is an exception escaping the read's own error handling, and paths
     // not foreseen)
+    GpuZarrScratch::Lender* const lender = lenderOf(scratch);
+    bool mayRun = false;
     CallEnd end;
-    try{
-        const uint8_t r = gpuReadZarrCall(regionsIn, cOrder, stream, threadsIn, errString, float16AsFloat32, scratch, end);
-        if(r && end.cx && !end.setAside && saysWorkMayRun(errString)){
-            std::string why;
-            if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
+    const SayShort say{end};
+    auto once = [&](Borrow &b) -> uint8_t {
+        // (of a read made once more, the profile tells the second)
+        end = CallEnd();
+        try{
+            const uint8_t r = gpuReadZarrCall(regionsIn, cOrder, stream, threadsIn, errString, float16AsFloat32, scratch, end, b);
+            mayRun = r && (end.setAside || saysWorkMayRun(errString));
+            if(end.cx && mayRun && !end.setAside){
+                std::string why;
+                if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
+            }
+            return r;
         }
-        return r;
-    }
-    catch(...){
-        if(end.cx){
-            std::string why;
-            if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
+        catch(...){
+            if(end.cx){
+                std::string why;
+                if(const Api* a = api(&why)) markCannotTell(a, *end.cx);
+            }
+            throw;
         }
-        throw;
-    }
+    };
+    // (an exception that leaves the read: b's end gives the pieces back, as ones that work may still use once the read had claimed them)
+    Borrow b;
+    const uint8_t r = once(b);
+    // (without lent memory: whether the next ones like it ask whatever is told. One that was known to fail beforehand always asks)
+    if(b.ask.memory && b.ask.read.wholeBytes != UINT64_MAX && !b.out && (r ? b.noMemory && b.ask.read.own != gpuaskwhen::Own::Fails : !b.through)) b.ask.memory->pauses.failed((uint64_t)b.ask.read.wholeBytes, r != 0);
+    if(!b.out) return r;
+    // The read's slots are let go, its context popped, no lock held: the pieces go back. Work that may still run in them says so. A read that failed
+    // otherwise is made once more without them: its result is that one's (but where nvCOMP's failure ends it)
+    const bool used = !r || b.touched;
+    giveBack(b, *lender, !r ? GpuZarrScratch::Used : !used ? GpuZarrScratch::Unused : mayRun ? GpuZarrScratch::MayRun : GpuZarrScratch::Again, used ? (uint64_t)GpuZarrScratch::NoReason : b.reason);
+    const std::string told = tellAsked(b, lender, r ? gpuaskwhen::msBetween(b.from, std::chrono::steady_clock::now()) : 0);
+    if(profileOn()) fprintf(stderr, "%s%s\n", r ? "cppzarr GPU read: failed after it was lent memory" : b.line.c_str(), told.c_str());
+    if(!r || mayRun || b.ended) return r;
+    b.asker.reset();
+    errString.clear();
+    Borrow again;
+    again.over = true;
+    again.onHost = b.nvFailed;
+    return once(again);
 }
 
 static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOrder, void* stream, const int threadsIn,
-                               std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end){
+                               std::string &errString, const bool float16AsFloat32, GpuZarrScratch* scratch, CallEnd &end, Borrow &borrow){
     if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; scratch->startShort = false; scratch->tight = false; }
+    GpuZarrScratch::Lender* const lender = lenderOf(scratch);
+    if(lender && !borrow.over){ lender->state = GpuZarrScratch::NotAsked; lender->reason = GpuZarrScratch::NoReason; lender->ownBatches = lender->batches = 0; lender->askMs = lender->backMs = 0; }
     std::string why;
     const Api* a = api(&why);
     if(!a){
         errString = gpuText("GPU reads are not available: "+why);
         return 1;
     }
+    const CallerFacts facts = callerFacts(a, scratch);
     if(regionsIn.empty()) return 0;
+    // (what the read itself takes, for the forecast that tells whether borrowing is worth it: see gpuaskwhen.h. timed: for making and freeing buffers.
+    // callerSeen: until when the program's earlier work went on)
+    const gpuaskwhen::Time began = std::chrono::steady_clock::now();
+    gpuaskwhen::Clock &clock = borrow.clock;
+    EventSeen &callerSeen = borrow.callerSeen;
+    Asking &ask = borrow.ask;
+    borrow.began = began;
+    clock = gpuaskwhen::Clock(began);
+    callerSeen = EventSeen(began);
+    auto timed = [&](const std::function<bool()> &f){ const gpuaskwhen::Clock::Stop stop(clock, gpuaskwhen::Clock::Buffers); return f(); };
+    // (freeThen: what the first part's look found before the question)
+    auto deviceFree = [&](const Api* const a){ const gpuaskwhen::Clock::Stop stop(clock, gpuaskwhen::Clock::Free); return freeGpuMemory(a); };
+    uint64_t freeThen = 0;
     const CallInFlight inFlight(a);
     // (counted as under way in its context once that is known, after its entry gate: see CtxCall)
     CtxCall ctxCall;
@@ -1260,7 +1489,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // GPU memory, and gives back its slots' GPU buffers as it ends; freedIdle: whether the library's idle buffers were
     // freed for it the last time it made room; turn: its waits for the other calls under way (after pending in
     // this scope, so that it ends before the call stops counting as under way)
-    bool tight = false, noMemory = false, freedIdle = false, waited = false;
+    // (onHost: a read made once more after nvCOMP's failure in lent memory, which was short of it before)
+    bool &noMemory = borrow.noMemory = false;
+    bool tight = borrow.onHost, freedIdle = false, waited = false;
     // (for the profile: what the read has decompressed on the CPU for the way below, and how much of it before it first waited for work on the GPU, -1: it has not)
     uint64_t cpuDecoded = 0;
     int64_t cpuAtWait = -1;
@@ -1286,12 +1517,30 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // alone, by the slot the part that uses them took (freed at its end, never put in a slot); partIds: the parts'
     // numbers.
     Lent lent;
-    const bool lending = scratch && !scratch->keep;
+    // (byItself: GpuZarrScratch's item 13: a lender to be asked by the forecast, and no block: a call with no scratch, whose own
+    // buffers are kept. AskAlways is a call that was lent nothing)
+    const bool byItself = lender && lender->when != GpuZarrScratch::AskAlways && !(scratch->base && scratch->bytes);
+    const bool lending = scratch && !scratch->keep && !byItself;
     // (asked: a call that passed lent memory, keep or not, and may be asked or answered as one for nvCOMP's start or a
     // setup: not one whose caller says its allocators cache nothing, which is treated there as a call with no scratch
     // (GpuZarrScratch's item 10); lending still decides the block and its layout. startShortCpu: chunks decoded on
     // the CPU for want of nvCOMP's start, within the short second too (the scratch's startShort, item 11))
-    const bool asked = scratch && !scratch->nothingCached;
+    const bool asked = scratch && !scratch->nothingCached && !byItself;
+    // (nowhere: a call that is to run in lent memory, got none, and says that no allocator caches any. Short of GPU memory its parts are done as
+    // those of a call with no scratch, rounds and all (planOf), in its slots' buffers (inSlots), which it doesn't keep: letGoSlots. Not on the CPU:
+    // with no room for its smallest part it gets the error, see mayCpu)
+    const bool nowhere = lending && scratch->nothingCached && !(scratch->base && scratch->bytes);
+    bool inSlots = false;
+    // (such a call whose lender, always asked otherwise, was not: see planOf)
+    bool unasked = false;
+    // (what the part in its slots and the one before it take of their planned size, laid out)
+    uint64_t thisNeed = 0, beforeNeed = 0;
+    size_t atPart = 0;
+    // (the read turned to another way: what it needs counts from here on, without the part before)
+    auto needAnew = [&](){
+        lent.restart();
+        thisNeed = beforeNeed = 0;
+    };
     bool startShortCpu = false;
     std::vector<std::pair<Slot*, PartBufs>> mine;
     uint64_t partIds = 0, ownMade = 0;
@@ -1314,13 +1563,22 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
         }
     };
+    // (inSlots: the buffers of the slots that the read used, into laterDev likewise; not in a context that frees nothing. Under the context's lock)
+    std::vector<Slot*> usedSlots;
+    auto letGoSlots = [&](){
+        if(!inSlots || !cx || keepsBuffers(*cx)) return;
+        for(Slot* sl : usedSlots) if(!sl->busy && !sl->lost && !sl->dead){
+            ownMade += sl->compBytes+sl->decBytes+sl->workBytes+sl->tempBytes;
+            dropDevice(*sl, laterDev);
+        }
+    };
     auto report = [&](){
         if(!scratch) return;
         scratch->needed = lent.needed;
         scratch->used = lent.used;
         scratch->least = lent.part;
         scratch->startShort = startShortCpu;
-        scratch->tight = tight;
+        scratch->tight = tight && !borrow.through;
     };
     // A part's end: waits for its GPU work, with a time limit (timeout, from the end of the caller's work before
     // the call: nvCOMP never finished on some damaged data, and a call that waited for it would never return),
@@ -1329,9 +1587,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // out.
     // (nvCOMP failed on a stream: once the parts in flight have ended the whole read is made again with every chunk decoded on the
     // host, onHostNow from then on)
-    bool nvFailed = false, onHostNow = false;
+    bool &nvFailed = borrow.nvFailed;
+    bool onHostNow = borrow.onHost;
+    nvFailed = onHostNow;
     // (a chunk the host cannot decode: the read's error)
     auto refused = [&](const Chunk &c, const std::string &why){
+        borrow.ended = nvFailed;
         return Fail("The chunk "+*c.path+" "+why+(nvFailed ? AfterDamage : ""));
     };
     // nvCOMP reported an error for streams of codec k in part q, or nothing at all: the whole read is made again on the host. All of
@@ -1375,6 +1636,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         const std::string what = "nvCOMP "+std::string(a->nv.version)+" could not decompress "+std::to_string(bad)+" of "+std::to_string(n)+" "+names[k]+
                                  " streams that the CPU does decompress (the first in "+*c.path+", "+
                                  (status[first] == NoStatus ? "no status" : "status "+std::to_string(status[first]))+")";
+        borrow.ended = strict;
         if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and "+what);
         noteNvcompFailed(what);
     };
@@ -1382,6 +1644,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     auto guardChanged = [&](const Pending &q, const bool last){
         const std::string what = "a check of nvCOMP "+std::string(a->nv.version)+"'s output failed";
         nvFailed = true;
+        borrow.ended = last || strict;
         if(last) throw Fail(CPPZARR_GPU_ERROR_PREFIX+what+AfterDamage);
         const std::string where = " in a read of "+std::to_string(P.chunks.size())+" chunks (the first "+*P.chunks[q.firstChunk].path+")";
         if(strict) throw Fail(CPPZARR_GPU_ERROR_PREFIX "CPPZARR_GPU_STRICT is set, and "+what+where);
@@ -1390,7 +1653,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // (keep: its slot stays the read's, for the next part)
     auto finishPart = [&](Pending &q, const bool keep = false){
         if(cpuDecoded && cpuAtWait < 0 && a->cuEventQuery(q.done)) cpuAtWait = (int64_t)cpuDecoded;
-        try{ waitFor(a, q.done, timeout, "read", callerDone); }
+        try{ waitFor(a, q.done, timeout, "read", callerDone, true, &callerSeen); }
         catch(const std::exception &e){
             lostWhy = e.what();
             throw;
@@ -1449,10 +1712,11 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     // (a read that failed for want of GPU memory keeps none: its slots' GPU buffers go with the ones
                     // it outgrew; but in a context marked "cannot tell", which frees nothing, its slots keep them, see
                     // keepsBuffers)
-                    if((noMemory || dropsAfter >= 0) && !keepsBuffers(*cx)) dropDevice(*q.slot, laterDev);
+                    if((noMemory || borrow.refused || dropsAfter >= 0) && !keepsBuffers(*cx)) dropDevice(*q.slot, laterDev);
                     q.slot->busy = false;
                 }
             }
+            letGoSlots();
         }
         for(auto &q : pending){
             for(CUevent e : q.ev) if(e) a->cuEventDestroy(e);
@@ -1501,6 +1765,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             cx = &context(a, ctx);
         }
         ctxCall.enter(*cx);
+        if(lender) cx->callerContext = facts.context;
+        if(prof) sayPrices(*cx);
         // (before anything else on the caller's stream, the only thing the read queues there: its slots' streams wait
         // for it, see timeout)
         // (made as setup, short of GPU memory as a part is: see setupWithRoom)
@@ -1521,9 +1787,13 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         auto now = [&](){ return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-t0).count(); };
         planRegions(regionsIn, cOrder, float16AsFloat32, P);
         planFiles(P);
-        std::string err = pool().run((int64_t)P.files.size(), readers, [&](int64_t i){
-            findChunks(*P.files[i], P.regions[P.files[i]->region]);
-        }, indexes);
+        std::string err;
+        {
+            const gpuaskwhen::Clock::Stop stop(clock, gpuaskwhen::Clock::Reading);
+            err = pool().run((int64_t)P.files.size(), readers, [&](int64_t i){
+                findChunks(*P.files[i], P.regions[P.files[i]->region]);
+            }, indexes);
+        }
         if(!err.empty()) throw Fail(err);
         for(const auto &f : P.files) if(!f->error.empty()) throw Fail("The shard "+f->path+" "+f->error+" (it may be damaged, or not match the array's metadata)");
         // (in file and offset order)
@@ -1531,7 +1801,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             typedef std::tuple<std::vector<uint64_t>, uint64_t, uint64_t> Found;
             std::sort(f->found.begin(), f->found.end(), [](const Found &x, const Found &y){ return std::get<1>(x) < std::get<1>(y); });
             for(const auto &e : f->found){
-                P.chunks.push_back({f->region, std::get<0>(e), &f->path, std::get<1>(e), std::get<2>(e), false, false});
+                P.chunks.push_back({f->region, std::get<0>(e), &f->path, std::get<1>(e), std::get<2>(e), onHostNow && P.regions[f->region].compressor != "none", false});
                 P.regions[f->region].present++;
                 stats.stored += std::get<2>(e);
             }
@@ -1705,7 +1975,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // (a read that may still ask its caller to give its allocator's cache back for the start (giveBackOpen) is
                 // planned for nvCOMP within the second too, so that it reaches that question)
                 else if(st == NvNotUsed && nvShortNow(*cx) && !giveBackOpen(a, *cx, asked, codec, -1)){
-                    const uint64_t need = nvStartNeed(*cx, codec[Zstd] && cx->nvDec[Zstd].load() == NvNotUsed), freeB = freeGpuMemory(a);
+                    const uint64_t need = nvStartNeed(*cx, codec[Zstd] && cx->nvDec[Zstd].load() == NvNotUsed), freeB = deviceFree(a);
                     if(!freeB || freeB >= need) continue;
                     why = nvStartShortWhy(need, need, freeB);
                     startShort = true;
@@ -1797,7 +2067,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // on. They live as long as the read
         std::unique_ptr<gpurounds::Ladder> ladder;
         Slot* roundsSlot = nullptr;
-        bool noRounds = false;
+        bool noRounds = onHostNow;
         // (past: served only by what smaller parts do before they fail, see again; lastSlot: the last part's)
         bool past = false;
         Slot* lastSlot = nullptr;
@@ -1822,11 +2092,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         std::vector<std::pair<uint64_t, uint64_t>> heldFile;
         // (not for a caller that can lend memory, which gets the error first, nor for one that is to run in lent memory and got none, nothing cached or
         // not: called again with no scratch it goes the way of any other; with CPPZARR_GPU_STRICT only where nothing is compressed)
-        auto mayCpu = [&](){
+        auto cpuWay = [&](){
             bool codecs = false;
             for(const Region &r : P.regions) codecs = codecs || r.compressor != "none";
-            return !asked && !lending && !(strict && codecs) && limitTest;
+            return !(strict && codecs) && limitTest;
         };
+        auto mayCpu = [&](){ return !asked && !lending && cpuWay(); };
         // (the most decoded bytes behind bytes held, of chunks of at most largest: in what is pinned already, or as much as the first such read pins)
         auto roomBehind = [&](const uint64_t bytes, const uint64_t largest, const size_t pinned){
             const uint64_t most = std::max<uint64_t>(1, envBytes(partMaxMB, 1e6)), room = std::max<uint64_t>(most, pinned), other = bytes+(2 << 20);
@@ -1867,6 +2138,39 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 s0 = e;
             }
         };
+        // A read whose caller lends it memory (borrowFor, below) runs in that, one part after the other (inBlock), and then once more dry: every part's
+        // buffers are made, refused, kept and let go as by a read that was lent nothing, with nothing read, copied or decoded, so that the
+        // library holds the same GPU memory afterwards. (Not for one asked always, whose own buffers go at its end. Pinned memory is not made for it:
+        // at most what such a read would have.) onceRead: what each chunk was found to hold; planned, inFile: the parts and the chunks' places as they were
+        struct Once { std::vector<Block> blocks; std::vector<Stream> streams; cppzarr_zstdwork::Work work; uint8_t onHost; uint64_t at, bytes; };
+        std::vector<Once> onceRead;
+        std::vector<std::pair<size_t, size_t>> planned;
+        std::vector<std::pair<uint64_t, uint64_t>> inFile;
+        ReadStats statsLent;
+        std::string lentSays;
+        bool inBlock = false, dry = false;
+        // (where the first part was refused whole before its caller was asked: that refusal, from which the dry pass goes on, as the read would have)
+        struct Refused { NoGpuMemory e; int tried; gpurounds::Holds asked; };
+        std::unique_ptr<Refused> refusal;
+        const bool mayLend = lender && !borrow.over;
+        const bool askAlways = mayLend && lender->when == GpuZarrScratch::AskAlways && !lent.room();
+        auto secondPass = [&](size_t &pi){
+            if(!inBlock) return false;
+            while(!pending.empty()){ finishPart(pending.front()); pending.pop_front(); }
+            inBlock = false;
+            borrow.through = true;
+            borrow.waited = gateWaited > 0 || turn.waits.turn > 0 || turn.waits.lock > 0;
+            statsLent = stats;
+            statsLent.parts = parts.size();
+            lentSays = lentProfile(scratch, lent, ownMade);
+            lent.hi = lent.lo;
+            if(askAlways) return false;
+            dry = true;
+            for(size_t i = 0; i < P.chunks.size(); i++){ P.chunks[i].at = inFile[i].first; P.chunks[i].bytes = inFile[i].second; }
+            parts = planned;
+            pi = 0;
+            return true;
+        };
         // Whether there is a part pi. Where nvCOMP failed (nvFailed) the parts in flight end, and the read starts again, once, from its
         // fills and its first part, with every chunk decoded on the host
         auto more = [&](size_t &pi){
@@ -1877,6 +2181,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 pending.pop_front();
             }
             if(!nvFailed || onHostNow) return false;
+            // (in memory lent for the read: that goes back first, and the read is made once more, with nothing decoded on the GPU: see gpuReadZarr)
+            if(inBlock) throw Fail(CPPZARR_GPU_ERROR_PREFIX "nvCOMP failed in a read in lent memory");
             onHostNow = true;
             for(Chunk &c : P.chunks) c.host = P.regions[c.region].compressor != "none";
             if(fillsDone) a->cuEventDestroy(fillsDone);
@@ -1896,7 +2202,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             ladder.reset();
             return true;
         };
-        for(size_t pi = 0; more(pi); ){
+        for(size_t pi = 0; more(pi) || secondPass(pi); ){
+            // (from here on without GPU buffers: nothing more to make)
+            if(dry && fromHost) break;
             if(tight && partCap) cutPart(pi, partCap);
             const std::pair<size_t, size_t> part = parts[pi];
             // (the first part takes the fills' slot, when they took one)
@@ -1913,12 +2221,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             if(pending.empty() || pending.back().done){
                 // (tight: the slot the part before it used)
                 Slot* last = nullptr;
-                while(pending.size() >= (tight ? 1u : 2u)){
+                while(pending.size() >= (tight || inBlock ? 1u : 2u)){
                     last = pending.front().slot;
                     finishPart(pending.front());
                     pending.pop_front();
                 }
-                takePart(tight ? last : nullptr);
+                takePart(tight || inBlock ? last : nullptr);
+                // (its slot waits for the caller's work before the lent memory was had, as the first part's: see borrowFor)
+                if(inBlock && pending.back().slot->stream) ck(a, a->cuStreamWaitEvent(pending.back().slot->stream, callerDone, 0), "cuStreamWaitEvent");
                 if(!pending.back().slot->stream){
                     // (its slot's stream could not be made for want of GPU memory, beside a part in flight: as after a
                     // part's first shortfall, the part before it ends and this one goes on in its slot, which has its
@@ -1965,14 +2275,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 const CUstream st = pending.back().slot->stream;
                 if(!st || !a->cuStreamQuery(st)) return;
                 if(cpuAtWait < 0) cpuAtWait = (int64_t)cpuDecoded;
-                lostWhy = waitForStreams(a, &st, 1, timeout, "read", callerDone, ownWork);
+                lostWhy = waitForStreams(a, &st, 1, timeout, "read", callerDone, ownWork, &callerSeen);
                 if(!lostWhy.empty()) throw Fail(lostWhy);
             };
             const auto letGo = [&](){
                 dropsAfter = -1;
                 kernelDone();
                 dropDevice(slot, laterDev);
-                freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                freedIdle = timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
             };
             if(dropsAfter >= 0 && (int64_t)pi > dropsAfter) letGo();
             // (which of the part's chunks nvCOMP decompresses: all, until their streams are known)
@@ -1998,7 +2308,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     pending.pop_front();
                 }
                 if(fillsDone && !fillsWaited){
-                    try{ waitFor(a, fillsDone, timeout, "read", callerDone); }
+                    try{ waitFor(a, fillsDone, timeout, "read", callerDone, true, &callerSeen); }
                     catch(const std::exception &x){
                         lostWhy = x.what();
                         throw;
@@ -2044,8 +2354,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         dropMine(pending.back().slot);
                         droppedOwn = true;
                     }
-                    freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
-                    freeB = freeGpuMemory(a);
+                    freedIdle = timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
+                    freeB = deviceFree(a);
                     if(!freeB || need <= freeB) return;
                     // (lent memory, with the other part's work done: the part tried again may fit it now)
                     if(!startOnly && pending.back().lentNeed && pending.back().lentNeed <= lent.room()) return;
@@ -2066,9 +2376,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         room = true;
                     }
                     if(room || !freedIdle){
-                        freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                        freedIdle = timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
                         if(freedIdle){
-                            freeB = freeGpuMemory(a);
+                            freeB = deviceFree(a);
                             // (the frees are "made now" also with nothing to free, and other calls coming and going in
                             // the context make them so again at every try: the same part once more at most; a part that
                             // fits then, its once spent, is declined: cut, or given the part's one wait for its turn)
@@ -2106,7 +2416,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     dropDevice(own, laterDev);
                     dropMine(&own);
                     droppedOwn = true;
-                    freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                    freedIdle = timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
                     return;
                 }
                 // (whether it is nvCOMP's start that lacks room, the part's buffers alone fitting the free memory: then the
@@ -2114,7 +2424,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 uint64_t nowFree = 0;
                 bool startShortOnly = false;
                 auto judge = [&](){
-                    nowFree = e.extra ? freeGpuMemory(a) : 0;
+                    nowFree = e.extra ? deviceFree(a) : 0;
                     startShortOnly = e.extra && !startShort && nowFree && need-std::min(need, e.extra) <= nowFree;
                 };
                 judge();
@@ -2123,6 +2433,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // and when it was declined above, the others having come and gone: alone, its turn comes at once, and the part
                 // is tried again in it). True: its turn had, and the read planned again from this part on
                 auto waitTurn = [&](){
+                    // (not while lent memory is out)
+                    if(dry) return false;
                     if(!turn.mayWait(waited, (int64_t)c0) || (freedIdle && !declined && cx->inFlight.load()-cx->waiting.load() <= 1)) return false;
                     waited = true;
                     turn.waitedAt = (int64_t)c0;
@@ -2134,7 +2446,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         droppedOwn = true;
                     }
                     dropMine(pending.back().slot);
-                    freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                    freedIdle = timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
                     if(!turn.wait(*cx, timeout)) return false;
                     // (its turn: the rest of the read in parts of their planned size again, one in flight)
                     replan(pi);
@@ -2185,7 +2497,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     // part that found the start short wanted: no block gives nvCOMP's start its memory, and a caller told
                     // of the GPU route's need asked its allocator, about once a second while the start stayed short, for a
                     // block the device could not give (GpuZarrScratch's item 10; the sibling library cpp-tiff's toHostDecode))
-                    lent.restart();
+                    needAnew();
                     partCap = 0;
                     return;
                 }
@@ -2193,7 +2505,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // two questions: the wait passed over above, still once a part)
                 if(skipped && !startShortOnly && waitTurn()) return;
                 // (its smallest part has no room, and waiting does not help. Of several chunks: halved. Down to one, but down to two where the read may
-                // go to the CPU: one chunk a decompression is slower there than the CPU. Not for a caller that can lend memory: the error asks it first)
+                // go to the CPU: one chunk a decompression is slower there than the CPU. Not for a caller that can lend memory: the error asks it first; but
+                // one that said that nothing is cached, in its slots' buffers, where the CPU wouldn't take the part anyway)
                 const bool buffers = !e.setup && !e.area && !e.host, toHost = buffers && mayCpu();
                 // (before that, the chunks with more room than they decode to: decoded on the host instead, and the part tried again)
                 bool roomy = false;
@@ -2212,7 +2525,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     parts.insert(parts.begin()+(std::ptrdiff_t)pi+1, {mid, c0+nc});
                     return true;
                 };
-                if(more && !e.setup && !e.area && !startOnly && !lending && halved()){
+                if(more && !e.setup && !e.area && !startOnly && (!lending || (inSlots && !cpuWay())) && halved()){
                     leftAt = ~size_t(0);
                     past = true;
                     return;
@@ -2226,7 +2539,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     if(e.extra){
                         a->noteNoNvcomp(nvStartShortWhy(need, e.extra, nowFree));
                         startShortCpu = true;
-                        lent.restart();
+                        needAnew();
                     }
                     toCpu(pi, 0, 0, pending.back().slot->hostBytes);
                     return;
@@ -2263,14 +2576,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // (where its chunks are decoded there too, with their room at once: made larger later, it would be pinned twice)
             uint64_t alsoDecoded = 0;
             for(size_t i = 0; i < nc && fromHost; i++) alsoDecoded += decodedOf(c0+i);
-            growHost(a, slot, stored+alsoDecoded+(1 << 20), here ? stored : 0, laterHost);
+            if(!dry) timed([&](){ growHost(a, slot, stored+alsoDecoded+(1 << 20), here ? stored : 0, laterHost); return true; });
             // the reads, in pieces of at most 4 MiB (so that every thread shares big runs), and of
             // 1 MiB (the NFS client's largest read) in runs under 8 MiB, so that small runs keep
             // more reads going: single time points of 128^3 x 2 hypercubes (5 MB runs) read cold
             // over NFS up to 1.14 times as fast in 1 MiB pieces, but 4 processes reading 42 MB
             // runs at once were 1.36 times as slow in them
             std::vector<Piece> pieces;
-            for(size_t i = 0; i < runs.size(); i++){
+            for(size_t i = 0; i < runs.size() && !dry; i++){
                 // (with cuFile: from the run's first whole block to past its end)
                 const uint64_t from = cf ? runs[i].off & ~uint64_t(4095) : runs[i].off;
                 const uint64_t span = cf ? ((runs[i].off+runs[i].bytes+4095) & ~uint64_t(4095))-from : runs[i].bytes;
@@ -2278,10 +2591,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 for(uint64_t o = 0; o < span; o += pieceBytes) pieces.push_back({i, o, std::min(pieceBytes, span-o)});
             }
             const double r0 = now();
+            clock.stop(gpuaskwhen::Clock::Reading, std::chrono::steady_clock::now());
             if(cf){
                 // (its GPU buffer for the stored bytes is made first: when the GPU lacks the memory, the part again)
                 try{ readGds(a, cf, ctx, cx->copyStream, slot, runs, pieces, stored, readers, laterDev, tight, cx); }
                 catch(const NoGpuMemory &e){
+                    clock.go(std::chrono::steady_clock::now());
                     again(e);
                     continue;
                 }
@@ -2291,6 +2606,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // closed after its last: on network storage an open waits on the server, and a single
                 // time point's 5 MB run read in 1 MiB pieces opened its shard five times. On Windows
                 // each piece opens its own, as reads at once through one handle may take turns)
+                if(dry) runs.clear();
                 std::vector<int64_t> piecesOf(runs.size(), 0);
                 for(const auto &p : pieces) piecesOf[p.run]++;
             #ifndef _WIN32
@@ -2318,6 +2634,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 }, chunksData);
             }
             stats.read += now()-r0;
+            clock.go(std::chrono::steady_clock::now());
             if(!err.empty()) throw Fail(err);
             const ReadStats statsRead = stats;
 
@@ -2327,7 +2644,24 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             std::vector<std::vector<Stream>> cs(nc);
             std::vector<cppzarr_zstdwork::Work> cw(nc);   // (what each chunk's zstd streams hold; for one decoded on the host it means nothing)
             std::vector<uint8_t> onHost(nc, 0);
-            err = pool().run((int64_t)nc, threads, [&](int64_t i){
+            for(size_t i = 0; i < nc && dry; i++){
+                // (as they were found, from where the chunk lies in this part; one that this pass has sent to the host since has no streams)
+                const Once &o = onceRead[c0+i];
+                Chunk &c = P.chunks[c0+i];
+                onHost[i] = o.onHost || c.host;
+                c.bytes = o.bytes;
+                if(!onHost[i]){
+                    cs[i] = o.streams;
+                    cw[i] = o.work;
+                    cb[i] = o.blocks;
+                }
+                for(Block &b : cb[i]){
+                    b.chunk = (uint32_t)i;
+                    if(b.storedAt >= 0) b.storedAt += (int64_t)c.at-(int64_t)o.at;
+                }
+                for(Stream &t : cs[i]) t.at += c.at-o.at;
+            }
+            if(!dry) err = pool().run((int64_t)nc, threads, [&](int64_t i){
                 Chunk &c = P.chunks[c0+i];
                 const Region &r = P.regions[c.region];
                 const uint8_t* p = slot.host+c.at;
@@ -2434,17 +2768,24 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 stats.onHost++;
             }
             if(hostAt > stored){
-                growHost(a, slot, hostAt+(1 << 20), stored, laterHost);
+                if(!dry) timed([&](){ growHost(a, slot, hostAt+(1 << 20), stored, laterHost); return true; });
                 std::vector<HostChunk> todo;
-                for(size_t i = 0; i < nc; i++){
+                for(size_t i = 0; i < nc && !dry; i++){
                     if(!onHost[i]) continue;
                     const Chunk &c = P.chunks[c0+i];
                     const Region &r = P.regions[c.region];
                     todo.push_back({&r.compressor, c.path, slot.host+c.at, c.bytes, slot.host+hostPlace[i], r.chunkBytes, nvFailed ? AfterDamage : nullptr});
                 }
-                err = decodeOnHost(todo, threads);
-                if(!err.empty()) throw Fail(err);
-                for(size_t i = 0; i < nc && fromHost; i++) if(onHost[i]) cpuDecoded += P.regions[P.chunks[c0+i].region].chunkBytes;
+                if(!todo.empty()) err = decodeOnHost(todo, threads);
+                if(!err.empty()){
+                    // (as refused says it: only a chunk that cannot be decoded has that end, not host memory that ran out)
+                    const size_t end = std::strlen(AfterDamage);
+                    if(err.size() > end && !err.compare(err.size()-end, end, AfterDamage)) borrow.ended = true;
+                    throw Fail(err);
+                }
+                for(size_t i = 0; i < nc && fromHost && !dry; i++) if(onHost[i]) cpuDecoded += P.regions[P.chunks[c0+i].region].chunkBytes;
+                // (up to here the way on the CPU needed nothing of the GPU: work of the program's that ended meanwhile held nothing up)
+                if(!pi && !dry && fromHost && ask.isShort){ callerSeen.look(!a->cuEventQuery(callerDone)); ask.at = std::chrono::steady_clock::now(); }
                 for(size_t i = 0; i < nc; i++){
                     if(!onHost[i]) continue;
                     const Region &r = P.regions[P.chunks[c0+i].region];
@@ -2470,6 +2811,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 for(const Block &b : cb[i]) if(b.storedAt < 0) n += al16(roomOf(b));
                 return n ? n+GuardBytes : 0;
             };
+            bool askedAgain = false;
         layOutPart:
             const size_t nRounds = ends.size();
             // one list of the part's blocks, round by round and group by group, and of its streams
@@ -2606,8 +2948,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 q.streamChunk[st.codec].push_back((uint32_t)(c0+blocks[st.block].chunk));
             }
             roundsTo(nRounds);
-            if(!moves.empty()){
-                growHost(a, slot, dataEnd, hostAt, laterHost);
+            if(!moves.empty() && !dry){
+                timed([&](){ growHost(a, slot, dataEnd, hostAt, laterHost); return true; });
                 for(const auto &m : moves) memcpy(slot.host+m.to, slot.host+m.from, m.bytes);
             }
             uint64_t tab = al16(dataEnd);
@@ -2628,8 +2970,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             for(int k = 0; k < NCodecs; k++) q.guarded = q.guarded || !sin[k].empty();
             put("guard", guard.data(), 8*guard.size());
             const uint64_t total = tab;
-            growHost(a, slot, total, dataEnd, laterHost);
-            {
+            if(!dry){
+                timed([&](){ growHost(a, slot, total, dataEnd, laterHost); return true; });
                 uint64_t t = al16(dataEnd);
                 for(const auto &p : tables){ if(p.second) memcpy(slot.host+t, p.first, p.second); t = al16(t+p.second); }
             }
@@ -2645,14 +2987,19 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // up to 6.4 times in a writer's ordinary output: its kernel then stops with an error that ends the process's CUDA context. So never
             // less than the frames' headers say)
             // workMemory: for any run of its streams, the whole part's or a round's
+            // (nvCOMP says the same for the same streams: asked once for each)
+            gpuask::SizeCalls sizesSaid;
             auto workMemory = [&](const int k, const gpurounds::Run &r, const bool exact, uint64_t &bytes){
                 NvcompOpts o{};
                 size_t tb = 0;
                 auto size = [&](){ return a->nv.tempSize6[k] ? a->nv.tempSize6[k](r.n, r.most, o, &tb, r.sum, s) : a->nv.tempSize5[k](r.n, r.most, o, &tb, r.sum); };
-                int tr = size();
-                // (a 1000 right after a start failed in the process may be that start's error, handed on: once more)
-                if(nvStaleRetry(a, tr)) tr = size();
-                bytes = tb;
+                const int tr = sizesSaid.ask(k, r, bytes, [&](uint64_t &b){
+                    int t = size();
+                    // (a 1000 right after a start failed in the process may be that start's error, handed on: once more)
+                    if(nvStaleRetry(a, t)) t = size();
+                    b = tb;
+                    return t;
+                });
                 if(k == Zstd){
                     cppzarr_zstdwork::Work w;
                     w.frames = r.n; w.decoded = r.sum;
@@ -2686,11 +3033,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             const GrowPlan grow{decNeed, -1, s, timeout, timeoutDflt, turn.waits, startGuard};
             const size_t workB = perCodec*NCodecs+16*NCodecs+64;
             // The part's needs, whole and for any run of its chunks (null: they do not add up as counted there). Changes nothing
+            // (partFacts, fixed: what they were made from)
+            std::vector<gpurounds::Fact> partFacts;
+            gpurounds::Tables fixed;
             auto needsOf = [&](const gpurounds::Four &whole){
-                std::vector<gpurounds::Fact> facts(nc);
+                partFacts.assign(nc, gpurounds::Fact());
                 for(size_t i = 0; i < nc; i++){
                     const Chunk &c = P.chunks[c0+i];
-                    gpurounds::Fact &f = facts[i];
+                    gpurounds::Fact &f = partFacts[i];
                     f.path = c.path;
                     f.at = asWas[i].first;
                     f.bytes = asWas[i].second;
@@ -2702,12 +3052,11 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     if(f.runs[Zstd].n) holds(f.runs[Zstd], cw[i]);
                     for(const Stream &t : cs[i]) f.dear = f.dear || ((t.codec == Zstd || t.codec == Deflate || t.codec == Gzip) && t.outBytes > gpurounds::DearStream);
                 }
-                gpurounds::Tables fixed;
                 fixed.chunk = 8*ndim+16;     // (the guards' table: two a chunk)
                 fixed.spare = DecodedSpare;
                 for(int k = 0; k < NCodecs; k++) fixed.streams[k] = roomy[k] ? 5 : 4;
                 fixed.fixed = al16(8*nr)+2*al16(8*nr*ndim)+al16(8*gdims.size())+al16(4*gaxes.size());
-                std::unique_ptr<gpurounds::Needs> needs(new gpurounds::Needs(facts, fixed, workMemory, whole, workVersion(a) != 0));
+                std::unique_ptr<gpurounds::Needs> needs(new gpurounds::Needs(partFacts, fixed, workMemory, whole, workVersion(a) != 0));
                 gpurounds::Four same{};
                 if(!needs->ascending() || !needs->part(0, nc, same) || same != whole) needs.reset();
                 return needs;
@@ -2729,7 +3078,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // the ladder after it; follows: a later part, in smaller parts after rounds: what those alone would hold is followed on, in steps.
             // onCpu: the limit's answer: the part, and the read from there on, is decompressed on the
             // CPU; keeps: the GPU buffers there stay as they are. fails: the GPU has no room for one of the chunks, even alone; mayFail: or
-            // the driver may refuse one of its buffers
+            // the driver may refuse one of its buffers;
+            // smaller: the smaller parts it would come to (0: cannot be told)
             struct Look {
                 bool asked = false, planned = false, follows = false;
                 std::unique_ptr<gpurounds::Needs> needs;
@@ -2737,8 +3087,253 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 std::unique_ptr<gpurounds::Ladder> steps;
                 gpurounds::Plan way;
                 bool onCpu = false, keeps = false, fails = false, mayFail = false;
+                std::vector<size_t> roomy;      // chunks whose frames get more room than they decode to and the GPU has: on the host, and the part tried again
+                size_t smaller = 0;
+                bool buffersWait = false;
+                bool room = false;      // (askAlways: the part has room whole)
             };
             const gpurounds::Four whole{{total, decB, workB, tempBytes}};
+            // Buffers of these sizes in lent memory against what the part as it is laid out now puts there, whoever reckoned them: every byte the read
+            // writes, the last guard's too, the room behind the decoded blocks, and nvCOMP's own memory. Empty: all of it lies in them. Looked at
+            // before any of the part's work is queued
+            auto beyond = [&](const gpurounds::Four &room) -> std::string {
+                const auto more = [](const char* const what, const uint64_t needs, const uint64_t has){
+                    return std::string(what)+", "+std::to_string(needs)+" bytes in "+std::to_string(has);
+                };
+                const uint64_t tablesB = nRounds > 1 ? total-al16(dataEnd) : total, front = nRounds > 1 ? al16(tablesB)+workB : tablesB;
+                if(front > room[0]) return more("tables", front, room[0]);
+                if(nRounds == 1 && workB > room[2]) return more("pointers and results", workB, room[2]);
+                for(size_t rd = 0, b = 0; rd < nRounds; rd++){
+                    const size_t i0 = rd ? ends[rd-1] : 0;
+                    if(nRounds > 1){
+                        const Chunk &from = P.chunks[c0+i0], &to = P.chunks[c0+ends[rd]-1];
+                        if(shift[rd]+from.at/16*16 != front) return more("a round's stored bytes, at", shift[rd]+from.at/16*16, front);
+                        if(shift[rd]+to.at+to.bytes > room[0]) return more("stored bytes", shift[rd]+to.at+to.bytes, room[0]);
+                    }
+                    uint64_t end = 0;
+                    bool zstd = false;
+                    for(; b < groupStart[(rd+1)*groups.size()]; b++) if(blocks[b].storedAt < 0) end = std::max(end, decAt[b]+roomOf(blocks[b]));
+                    const uint64_t blocksEnd = end;
+                    for(uint64_t v = guardFrom[rd]; v < guardFrom[rd+1]; v++) end = std::max(end, guard[v]+GuardBytes);
+                    for(int k = 0; k < NCodecs; k++){
+                        gpurounds::Run run;
+                        for(uint64_t v = firstOf[rd][k]; v < firstOf[rd+1][k]; v++) run.add(swant[k][v]);
+                        if(!run.n) continue;
+                        if(k == Zstd){
+                            cppzarr_zstdwork::Work w;
+                            for(size_t i = i0; i < ends[rd]; i++) if(!cs[i].empty()) addWork(w, cw[i]);
+                            holds(run, w);
+                        }
+                        zstd = zstd || k == Zstd;
+                        uint64_t least = 0;
+                        if(workMemory(k, run, true, least)) return "nvCOMP's memory, of a size it does not say";
+                        if(least > room[3]) return more("nvCOMP's memory", least, room[3]);
+                    }
+                    // (with the room behind them)
+                    if(blocksEnd) end = std::max(end, gpurounds::withRoom(blocksEnd, zstd, DecodedSpare, 0));
+                    if(end > room[1]) return more("decoded blocks", end, room[1]);
+                }
+                return "";
+            };
+            // (CPPZARR_GPU_ROUNDS=2, for the tests: such a read fails, and is not made once more)
+            auto sizesFail = [](){
+                const char* const set = std::getenv("CPPZARR_GPU_ROUNDS");
+                return set && std::atoi(set) == 2;
+            };
+            // Whether to ask the caller for idle memory for the part, once it is known how it is done without (l): the Decision in ask.
+            // The read's first part alone, until somebody was asked. It changes nothing of the read
+            auto askWhen = [&](const Look &l){
+                using namespace gpuaskwhen;
+                if(dry || borrow.asked || unasked) return;
+                ask = Asking();
+                ask.from = std::chrono::steady_clock::now();
+                if(l.buffersWait){ ask.buffersWait = true; return; }
+                const gpurounds::Needs* const needs = l.needs.get();
+                const gpurounds::Plan* const p = l.planned ? &l.way : nullptr;
+                ask.facts.ask = borrow.over ? Switch::Never : switchOf(std::getenv("CPPZARR_GPU_ASK"), mayLend);
+                ask.facts.pauses = ask.facts.ask != Switch::Always;
+                if(askAlways && ask.facts.ask != Switch::Never) ask.facts.ask = Switch::Always;
+                const bool room = p && !p->untold && p->ends.size() < 2 && (p->way == gpurounds::Plan::Whole || p->roomy);
+                Read &r = ask.read;
+                r.own = l.onCpu ? Own::Cpu : l.fails ? Own::Fails : l.room ? Own::Whole : !p ? Own::SmallerParts : room ? Own::Whole : p->way == gpurounds::Plan::Rounds ? Own::Rounds : Own::SmallerParts;
+                r.noRoom = l.fails || l.mayFail;
+                ask.isShort = l.onCpu || l.fails || (p && !room);
+                if(ask.isShort) callerSeen.look(!a->cuEventQuery(callerDone));
+                ask.busyThen = ask.isShort && !callerSeen.over;
+                ask.at = std::chrono::steady_clock::now();
+                Facts &f = ask.facts;
+                if(f.ask == Switch::Never){
+                    if(mayLend && (ask.isShort || askAlways)) lender->reason = GpuZarrScratch::Off;
+                    return;
+                }
+                const Time t = ask.at;
+                f.lender = true;                                   // (a call without one says what it would ask for)
+                f.onlyElseFails = mayLend && lender->when == GpuZarrScratch::ElseFails;
+                f.kind = mayLend ? (int)lender->kind : 0;
+                f.inside = insideQuestion();
+                f.otherContext = facts.context && facts.context != (void*)ctx;
+                f.capture = streamCaptured(a, (CUstream)stream);
+                f.setAside = a->cannotTellCtxs.load() > 0 || setAsideWhere(a, nullptr) != 0;
+                f.gds = cf != nullptr;
+                f.nvcomp = !hostRoute;
+                f.otherCalls = !freesNow(a, *cx);
+                f.started = !nvStartExtra(*cx, decNeed, -1);
+                f.turn = turn.held || turn.wanted;
+                f.waited = gateWaited > 0 || turn.waits.turn > 0 || turn.waits.lock > 0;
+                int codecs = 0;
+                gpuask::Streams streamsOf{};
+                for(int k = 0; k < NCodecs; k++){
+                    streamsOf[k] = sin[k].size();
+                    if(decNeed[k]){ r.codec = k; codecs++; }
+                }
+                r.twoCodecs = codecs > 1;
+                for(const Region &g : P.regions) r.chunkBytes = std::max<uint64_t>(r.chunkBytes, g.chunkBytes);
+                {
+                    std::lock_guard<std::mutex> g(cx->m);
+                    if(!cx->learnt){
+                        ask.memory = std::make_shared<Memory>();
+                        for(auto &c : ask.memory->constants) c = gpuask::pricesFor(cx->cc/10, priceClock(*cx));
+                        cx->learnt = ask.memory;
+                    }
+                    ask.memory = std::static_pointer_cast<Memory>(cx->learnt);
+                }
+                r.wholeBytes = 0;
+                for(const Chunk &q : P.chunks) r.wholeBytes += P.regions[q.region].chunkBytes;
+                if(r.own != Own::Whole && ask.memory->pauses.fails((uint64_t)r.wholeBytes)) r.own = Own::Fails;
+                Decision &d = ask.decision;
+                d.why = mayAsk(f, r);
+                if(d.why != Why::NoOffer || !needs) return;
+                // (the whole read, its later parts like this one: their files are not read yet)
+                ask.work = gpuask::workOf(cw, [&](const size_t i){ for(const Stream &x : cs[i]) if(x.codec == Zstd) return true; return false; }, streamsOf);
+                // (where the prices are for other data, nobody is asked, and nothing is counted as if somebody had been)
+                bool blosc = false;
+                std::vector<HostChunk> stays;
+                for(size_t i = 0; i < nc; i++){
+                    const Chunk &c = P.chunks[c0+i];
+                    const Region &g = P.regions[c.region];
+                    blosc = blosc || g.compressor == "blosc";
+                    stays.push_back({&g.compressor, c.path, slot.host+c.at, c.bytes, nullptr, g.chunkBytes, nullptr});
+                }
+                r.fitted = ask.work.known && gpuask::fitted(blosc, r.chunkBytes, ask.work.mostDecoded);
+                d.why = mayAsk(f, r);
+                if(d.why != Why::NoOffer) return;
+                // (the parts as they are cut, of which this one is the first)
+                std::vector<PartOf> cut;
+                double after = 0, k = 0;
+                for(size_t i = pi; i < parts.size(); i++){
+                    PartOf q;
+                    q.chunks = parts[i].second-parts[i].first;
+                    for(size_t c = parts[i].first; c < parts[i].second; c++){ q.stored += (double)P.chunks[c].bytes; q.decoded += (double)P.regions[P.chunks[c].region].chunkBytes; }
+                    r.stored += q.stored;
+                    k += q.decoded/(cut.empty() ? q.decoded : cut[0].decoded);
+                    cut.push_back(q);
+                }
+                for(const auto &v : cb) for(const Block &b : v) if(b.shuffled) after += (double)b.bytes;
+                // (the CPU decodes a part in turns, and which chunks its threads share is settled for each turn: asked the same way here)
+                uint64_t whole = 0, ahead = 0, pieces = 0;
+                int crewThreads = 0;
+                bool shared = false;
+                if(l.onCpu){
+                    uint64_t largest = 0;
+                    for(size_t i = 0; i < nc; i++){ largest = std::max(largest, decodedOf(c0+i)); whole += decodedOf(c0+i); }
+                    const uint64_t behind = roomBehind(stored, largest, slot.hostBytes);
+                    for(size_t s0 = c0; s0 < c0+nc; ){
+                        const size_t e = cpuTurn(s0, c0+nc, behind);
+                        if(s0 == c0) for(size_t i = s0; i < e; i++) ahead += decodedOf(i);
+                        const HostCrew h = hostPieces(std::vector<HostChunk>(stays.begin()+(s0-c0), stays.begin()+(e-c0)), threads);
+                        shared = shared || h.pieces;
+                        crewThreads = std::max(crewThreads, h.pieces ? h.threads : (int)std::min<uint64_t>(threads, e-s0));
+                        pieces += h.pieces ? h.pieces : e-s0;
+                        s0 = e;
+                    }
+                }
+                const gpuask::Crew crew = gpuask::threadsFor(shared ? crewThreads : threads, nc, shared ? pieces : 0);
+                r.decoded = k*(double)ask.work.decoded; r.frames = k*(double)ask.work.frames; r.afterBytes = k*after;
+                r.work = &ask.work;
+                r.cpus = crew.cpus;
+                ask.units = crew.units;
+                auto batches = [&](const size_t n, const bool lent){ return byParts(cut, (double)ask.work.decoded, (double)ask.work.frames, crew.units, n, lent); };
+                const size_t own = r.own == Own::Rounds ? p->ends.size() : r.own == Own::SmallerParts ? l.smaller : 0;
+                // (smaller parts: the later ones are cut to what the first one's came down to, as cutPart does)
+                if(const uint64_t cap = r.own == Own::SmallerParts && p ? p->cap : 0) for(size_t i = pi+1; i < parts.size(); i++){
+                    uint64_t acc = 0;
+                    size_t times = 1;
+                    for(size_t c = parts[i].first; c < parts[i].second; c++){
+                        const uint64_t v = staged(P.chunks[c]);
+                        if(acc && acc+v > cap){ times++; acc = 0; }
+                        acc += v;
+                    }
+                    cut[i-pi].times = times;
+                }
+                if(own) r.ownBatches = batches(own, false);
+                gpuask::Asked with;
+                // (none for a read that the driver may refuse: it goes to the CPU then. Else a read of one chunk is offered nothing)
+                with.ownBatches = l.mayFail ? 0 : own;
+                with.rounds = hostAt == stored && moves.empty();
+                with.canCount = workVersion(a) != 0;
+                for(size_t i = pi+1; i < parts.size(); i++){
+                    gpuask::LaterPart q;
+                    q.chunks = parts[i].second-parts[i].first;
+                    for(size_t c = parts[i].first; c < parts[i].second; c++){
+                        q.mostStored = std::max<uint64_t>(q.mostStored, P.chunks[c].bytes);
+                        q.mostDecoded = std::max<uint64_t>(q.mostDecoded, P.regions[P.chunks[c].region].chunkBytes);
+                    }
+                    with.later.push_back(q);
+                }
+                ask.offers = std::make_shared<gpuask::Offers>(partFacts, fixed, workMemory, *needs, with);
+                const gpuask::Offers &offers = *ask.offers;
+                for(size_t i = 0; i < offers.size(); i++){
+                    Offer o;
+                    o.bytes = offers[i].bytes;
+                    o.rounds = offers[i].batches;
+                    o.lent = batches(o.rounds, true);
+                    r.offers.push_back(std::move(o));
+                }
+                r.before = clock.at(t);
+                r.readMs = clock.took(Clock::Reading);
+                // (as long as lately, on this read's clock, and until now at the least)
+                const double lately = lastBusy(cx->busyTimes);
+                r.busyMs = callerSeen.over ? CallerWork::of(clock.at(callerSeen.busy), clock.at(callerSeen.ended)).ms : lately < 0 ? -1 : std::max(r.before, lately-(msBetween(began, t)-r.before));
+                // (the CPU's parts take turns in one slot: the second waits for the first one's work on the GPU, which waits for the program's)
+                // (of the bytes that r.decoded counts: chunks and blocks stored as they are have no frame, and take the CPU next to nothing)
+                if(l.onCpu) r.cpuAheadBytes = whole ? (double)ahead/(double)whole*(double)ask.work.decoded : 0;
+                d = decide(f, r, *ask.memory);
+                lookAtPause(d, f, r, *ask.memory, std::chrono::steady_clock::now());
+                if(mayLend && (d.why == Why::InVain || d.why == Why::OthersRan)) lender->reason = reasonOf<GpuZarrScratch>(d.why);
+                // (one asked always teaches the forecast nothing)
+                if(askAlways) d.counts = false;
+                if(mayLend) lender->ownBatches = own;
+            };
+            const auto hasStreams = [&](const size_t i){ return std::any_of(cs[i].begin(), cs[i].end(), [](const Stream &t){ return t.codec >= 0; }); };
+            // Rounds of one of nvCOMP's chunks each, which is slower than the CPU
+            const auto singly = [&](const Look &l){
+                size_t i = 0, most = 0, sum = 0, runs = 0;
+                for(const size_t end : l.way.ends){
+                    size_t n = 0;
+                    for(; i < end; i++) n += hasStreams(i);
+                    most = std::max(most, n);
+                    sum += n;
+                    runs += n > 0;
+                }
+                // (where stored chunks take part of the room: also where hardly any round has more than one)
+                return sum > 1 && (most < 2 || (sum < nc && 2*sum <= 3*runs));
+            };
+            // Next to nothing decompressed at a time, in rounds or in smaller parts (gpurounds::dribbles). How many smaller parts, the plan says; 0 where it cannot tell
+            const auto littleAtATime = [&](const Look &l){
+                if(!l.planned) return false;
+                const bool inRounds = l.way.way == gpurounds::Plan::Rounds;
+                // (what is counted is the times something is decompressed: of the smaller parts, at most as many as there are such chunks. And all values, for what it takes
+                // the CPU to place many that need no decompression was never measured)
+                uint64_t values = 0;
+                size_t compressed = 0, filled = 0, i = 0;
+                for(size_t k = 0; k < nc; k++){ values += decodedOf(c0+k); compressed += hasStreams(k); }
+                if(inRounds) for(const size_t end : l.way.ends){
+                    bool some = false;
+                    for(; i < end; i++) some = some || hasStreams(i);
+                    filled += some;
+                }
+                return gpurounds::dribbles(values, inRounds ? filled : std::min(compressed, l.way.parts));
+            };
             auto planOf = [&](){
                 Look l;
                 if(fromHost) return l;
@@ -2761,7 +3356,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(noRounds || (!tried && !ladder && (pi || tight || (gpurounds::fits(whole, holds.have) && !theirs)))) return l;
                 l.asked = true;
                 const char* const set = std::getenv("CPPZARR_GPU_ROUNDS");
-                if((set && !std::atoi(set)) || cf || hostRoute || lending || lent.room() || pending.size() != 1 || hostAt > stored || !moves.empty() ||
+                const bool always = askAlways && !pi && !dry && !borrow.asked && !unasked && gpuaskwhen::switchOf(std::getenv("CPPZARR_GPU_ASK"), true) != gpuaskwhen::Switch::Never;
+                if((set && !std::atoi(set)) || cf || hostRoute || (lending && !nowhere && !always) || lent.room() || pending.size() != 1 || hostAt > stored || !moves.empty() ||
                    nvStartExtra(*cx, decNeed, -1) || !freesNow(a, *cx)) return l;
                 l.needs = needsOf(whole);
                 if(!l.needs) return l;
@@ -2772,26 +3368,43 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     try{ growBegin(a, *cx, grow); }
                     catch(const NoGpuMemory&){ startGuard.release(); return l; }
                     catch(const StartBusy&){ return l; }
-                    holds.freeB = freeGpuMemory(a);
+                    // (dry: by what there was before the question, as the read's own way would have gone. One look a read, whichever way it takes)
+                    holds.freeB = dry && freeThen ? freeThen : deviceFree(a);
+                    if(!dry) freeThen = holds.freeB;
                     startGuard.release();
                     if(!holds.freeB) return l;
                 }
                 {
                     std::lock_guard<std::mutex> g(cx->m);
-                    if(!cx->laterDev.empty() || !cx->laterHost.empty()) return l;
+                    if(!cx->laterDev.empty() || !cx->laterHost.empty()) { l.buffersWait = true; return l; }
                     if(!tried) idleBuffers(*cx, holds);
+                }
+                if(always){
+                    // (its own way is smaller parts, planned as they come: only whether it has room, or no chunk has)
+                    const uint64_t room = holds.letGo().freeB;
+                    l.room = gpurounds::held(whole) <= room;
+                    for(size_t i = 0; i < nc && !l.room && !l.fails; i++){
+                        gpurounds::Four one{};
+                        l.fails = !l.needs->part(i, i+1, one) || gpurounds::held(one) > room;
+                    }
+                    return l;
                 }
                 holds.waits = slot.waits;
                 holds.last = pi+1 == parts.size();
                 if(ladder && !tried) l.steps.reset(new gpurounds::Ladder(*ladder));
                 l.way = gpurounds::planPart(*l.needs, holds, minPart, l.steps, tried);
                 l.planned = true;
+                l.smaller = l.way.cuts;
+                // (the CPU would take it, see limitOf: its caller, who has nothing to lend, gets the error and calls it as a read that borrows nothing)
+                if(nowhere && !pi && cpuWay() &&
+                   ((l.way.way == gpurounds::Plan::Rounds && l.steps && l.steps->beyond() && singly(l)) || littleAtATime(l))) l.planned = false;
                 // (2, for the tests: such a read says so)
                 if(set && l.way.untold && std::atoi(set) == 2) throw Fail(CPPZARR_GPU_ERROR_PREFIX "What smaller parts would hold cannot be told");
                 return l;
             };
             // The limit: a read short of GPU memory, alone in its context, goes to the CPU at its first part where the GPU has no room for one of its
-            // chunks, or in rounds for one of nvCOMP's at a time only. No read goes there for its speed. With room for the whole part, nothing is asked.
+            // chunks, or in rounds for one of nvCOMP's at a time only; or where it would decompress next to nothing at a time, in rounds or in smaller parts
+            // (gpurounds::dribbles). No other read goes there for its speed. With room for the whole part, nothing is asked.
             // A caller that passes a scratch and may hold idle memory gets the error first, or lends: its read is never moved (mayCpu, lending)
             auto limitOf = [&](Look &l){
                 if(!l.asked || pi || cf || hostRoute || lending || lent.room() || pending.size() != 1 || !freesNow(a, *cx)) return;
@@ -2804,12 +3417,15 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     // (parts that rounds don't take. The device is asked for its free memory only where the read may go to the CPU)
                     if(!mayCpu()) return;
                     gpurounds::Holds h = l.holds;
-                    if(!h.freeB) h.freeB = freeGpuMemory(a);
+                    if(!h.freeB) h.freeB = deviceFree(a);
                     if(!h.freeB) return;
                     uint64_t grown = nvStartExtra(*cx, decNeed, -1);
                     const uint64_t start = grown;
                     for(int k = 0; k < 4; k++) if(whole[k] > h.have[k]) grown += std::max<uint64_t>(whole[k], gpurounds::Page/2);
-                    if(grown <= h.freeB) return;
+                    if(grown <= h.freeB){
+                        end.look(false, gpurounds::held(whole)+start, h.freeB);
+                        return;
+                    }
                     {
                         std::lock_guard<std::mutex> g(cx->m);
                         if(!cx->laterDev.empty() || !cx->laterHost.empty()) return;
@@ -2825,16 +3441,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // serve the read and no round has room for two of nvCOMP's chunks, it goes to the CPU. Large chunks, one to a part, are served by those)
                 const bool inRounds = l.planned && l.way.way == gpurounds::Plan::Rounds;
                 if(inRounds && l.steps && l.steps->beyond() && mayCpu()){
-                    size_t i = 0, most = 0, sum = 0, runs = 0;
-                    for(const size_t end : l.way.ends){
-                        size_t n = 0;
-                        for(; i < end; i++) n += std::any_of(cs[i].begin(), cs[i].end(), [](const Stream &t){ return t.codec >= 0; });
-                        most = std::max(most, n);
-                        sum += n;
-                        runs += n > 0;
-                    }
-                    // (where stored chunks take part of the room: also where hardly any round has more than one)
-                    l.fails = sum > 1 && (most < 2 || (sum < nc && 2*sum <= 3*runs));
+                    l.fails = singly(l);
+                    if(l.fails) for(size_t i = 0; i < nc; i++) if(P.chunks[c0+i].roomy && !P.chunks[c0+i].host) l.roomy.push_back(c0+i);
+                    if(!l.roomy.empty()) l.fails = false;
                 }
                 // (sure: without the small buffers, which may find room on pages that are there. Where only a page of their own has none, the driver is
                 // asked, and the read goes to the CPU if it refuses, see again)
@@ -2850,17 +3459,31 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     gpurounds::Four one{};
                     // (as the smallest part, whose nvCOMP memory never goes by the count: the plan found no rounds, and it wants a page more for them
                     // than they hold where smaller parts cannot serve the read. So a chunk that has room as a round, but not that page, has none)
-                    l.fails = !l.needs->part(i, i+1, one) || noRoom(one);
+                    if(l.needs->part(i, i+1, one) && !noRoom(one)) continue;
+                    if(mayCpu() && P.chunks[c0+i].roomy && !P.chunks[c0+i].host) l.roomy.push_back(c0+i);
+                    else l.fails = true;
                 }
                 if(!mayCpu()) return;
+                // (chunks whose frames get more room than they decode to go to the CPU by themselves, as in again, where the GPU still has two others to
+                // decompress at the least)
+                if(!l.roomy.empty()){
+                    size_t others = 0;
+                    for(size_t i = 0, k = 0; i < nc; i++){
+                        if(k < l.roomy.size() && l.roomy[k] == c0+i) k++;
+                        else others += hasStreams(i);
+                    }
+                    l.fails = l.fails || others < 2;
+                    if(l.fails) l.roomy.clear();
+                }
                 // (what the driver may refuse: without prices, or for a lender asked by the forecast, the question comes first)
-                l.mayFail = l.fails;
+                l.mayFail = l.fails || !l.roomy.empty();
                 perhaps = true;
                 for(size_t i = 0; l.needs && !inRounds && i < nc && !l.mayFail; i++){
                     gpurounds::Four one{};
                     l.mayFail = !l.needs->part(i, i+1, one) || noRoom(one);
                 }
-                l.onCpu = l.fails || limitTest == 2;
+                // (littleAtATime: a choice for its speed, not for want of room: fails stays as it is. dry: as it was told before the question)
+                l.onCpu = l.fails || littleAtATime(l) || limitTest == 2 || (dry && !pi && ask.read.own == gpuaskwhen::Own::Cpu);
                 // (the GPU buffers there stay, but where smaller parts would leave less, or cannot serve the read and leave none)
                 l.keeps = !l.fails && !l.holds.others && !l.holds.smalls && !(l.steps && l.steps->beyond()) && (l.way.there || (l.steps && l.steps->allows(l.holds.have)));
             };
@@ -2868,6 +3491,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 Look l = planOf();
                 if(limitTest == 3 && !pi && !fromHost && mayCpu()) l.asked = l.onCpu = l.keeps = true;
                 else limitOf(l);
+                if(l.asked && !tried && l.holds.freeB){
+                    // (for the profile. nvCOMP's start is among what the read wants, where it would make it)
+                    const uint64_t wants = gpurounds::held(whole)+(l.planned ? 0 : nvStartExtra(*cx, decNeed, -1)), room = l.holds.letGo().freeB;
+                    const bool counted = l.planned && l.way.counted;
+                    end.look(l.planned ? !l.way.roomy : wants > room, wants, l.holds.freeB, counted ? gpurounds::held(l.needs->now()) : 0, room-l.holds.freeB);
+                }
+                // (where the read would ask its caller for memory: after the limit's choice, before anything is done)
+                if(l.asked && !pi) askWhen(l);
                 return l;
             };
             // (the buffers of rounds go, before smaller parts make theirs)
@@ -2902,6 +3533,15 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     return;
                 }
                 if(!l.planned) return;
+                if(nowhere && !inSlots && !p.roomy){
+                    // (from here on in its slots' buffers. Those made for itself before this part was refused go first)
+                    if(!mine.empty()){
+                        kernelDone();
+                        dropMine(nullptr);
+                        droppedOwn = true;
+                    }
+                    inSlots = true;
+                }
                 tried = !p.close ? 0 : p.way == gpurounds::Plan::AsEver ? 1 : 2;
                 if(tried) asked = holds.letGo();
                 // (a free waits for the kernel that starts nvCOMP's memory, without the read's time limit: waited for here)
@@ -2910,7 +3550,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     // (every buffer let go first, as where smaller parts are tried)
                     dropDevice(slot, laterDev);
                     droppedOwn = true;
-                    freedIdle = freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+                    freedIdle = timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
                 }
                 slot.waits = p.waits;
                 for(int k = 0; k < 4; k++) slot.asIf[k] = p.asIf[k];
@@ -2941,8 +3581,148 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 shift.clear();
                 for(size_t rd = 0; rd < ends.size(); rd++) shift.push_back(l.needs->dataAt()-l.needs->from(rd ? ends[rd-1] : 0));
             };
+            // The first part, short of GPU memory: asks the caller for idle memory, on a thread of its own (lender_form.h), and has the read run in what
+            // it gets, in the rounds that the offer was made for. False: nobody is asked, or the read goes on as if nobody could lend anything
+            auto borrowFor = [&](const Look &l){
+                typedef GpuZarrScratch Z;
+                gpuaskwhen::Decision &d = ask.decision;
+                if(dry || pi || !mayLend || borrow.asked || !ask.offers || d.offers.empty() || d.why != gpuaskwhen::Why::Asks || pending.size() != 1) return false;
+                // (no lock of the context's growth held: see giveBack)
+                startGuard.release();
+                borrow.from = std::chrono::steady_clock::now();
+                std::vector<Z::Offer> offers;
+                Z::Piece pieces[8] = {};
+                uint64_t k = 0, reason = Z::NoReason;
+                {
+                    const gpuaskwhen::Clock::Stop stop(clock, gpuaskwhen::Clock::Look);
+                    // (the program's own work on the stream first: what waits for it would hold the memory all that time)
+                    try{ waitFor(a, callerDone, timeout, "read", callerDone, ownWork, &callerSeen); }
+                    catch(const std::exception &e){ lostWhy = e.what(); throw; }
+                    borrow.waitMs = gpuaskwhen::msBetween(borrow.from, std::chrono::steady_clock::now());
+                    // (that wait is over, for both ways)
+                    if(callerSeen.over) gpuaskwhen::afterWait(d, ask.read, gpuaskwhen::CallerWork::of(clock.at(callerSeen.busy, true), clock.at(callerSeen.ended, true)).ms);
+                    // (from here on, without what the read did since the decision and what the question takes: the lender takes both off the own way)
+                    const gpuaskwhen::Time now = std::chrono::steady_clock::now();
+                    borrow.goneMs = clock.at(now, true)-ask.read.before-borrow.waitMs;
+                    borrow.askingMs = ask.memory->costs.last(now);
+                    for(size_t i = 0; i < d.offers.size(); i++) offers.push_back({ask.read.offers[d.offers[i]].bytes, 1, gpuaskwhen::fromQuestion(d.ms[i], borrow.goneMs, borrow.askingMs)});
+                    if(streamCaptured(a, (CUstream)stream)){
+                        ask.decision.why = gpuaskwhen::Why::Capture;
+                        ask.decision.offers.clear();
+                        lender->reason = Z::Capture;
+                        return false;
+                    }
+                    borrow.asker.reset(new LenderThread<Z, insideQuestion>(*lender, [a, ctx](){
+                        ck(a, a->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                        int mode = 2 /* CU_STREAM_CAPTURE_MODE_RELAXED */;
+                        if(a->cuThreadExchangeStreamCaptureMode) a->cuThreadExchangeStreamCaptureMode(&mode);
+                    }));
+                    Z::Need n{};
+                    n.size = sizeof(n);
+                    n.stream = stream;
+                    n.context = (void*)ctx;
+                    n.callerContext = facts.context;
+                    n.offers = offers.data();
+                    n.count = offers.size();
+                    n.part = pi;
+                    n.restReads = parts.size()-1;
+                    // (from the read's beginning by the lender's clock, which takes all the time gone by off it. So with what asking for the free memory and making buffers
+                    // took until now, however long the driver held them up: none of that brought the read's own way any further. askAlways: whatever
+                    // it takes, the caller wants it to borrow)
+                    n.zeroMs = d.zeroMs > 0 && !askAlways ? d.zeroMs+clock.took(gpuaskwhen::Clock::Free)+clock.took(gpuaskwhen::Clock::Buffers) : 0;
+                    borrow.asked = true;
+                    const gpuaskwhen::Time t = std::chrono::steady_clock::now();
+                    k = borrow.asker->lend(n, pieces);
+                    lender->askMs = gpuaskwhen::msBetween(t, std::chrono::steady_clock::now());
+                    // (one that the lender turned down itself was none)
+                    if(k || lender->reason != Z::OthersRun) ask.memory->costs.took(lender->askMs, std::chrono::steady_clock::now());
+                    lender->backMs = 0;
+                    borrow.costMs = gpuaskwhen::msBetween(ask.from, std::chrono::steady_clock::now())-borrow.waitMs;
+                }
+                if(!k){ lender->state = Z::Nothing; return false; }
+                borrow.out = true;
+                const size_t at = d.offers[(size_t)k-1];
+                const uint64_t bytes = borrow.block = ask.read.offers[at].bytes;
+                // Time has passed, and other threads ran: what was looked at before the question is looked at again. The pieces are claimed first, and
+                // nothing is recorded on a stream that is being captured, nor queued in memory that will not do
+                std::string w;
+                // (by an event: what cuStreamQuery says of a stream leaves out work on the default stream that an event there waits for)
+                auto quiet = [&](){
+                    ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
+                    const gpuaskwhen::Time from = std::chrono::steady_clock::now();
+                    while(a->cuEventQuery(callerDone)) if(gpuaskwhen::msBetween(from, std::chrono::steady_clock::now()) > 0.1) return false;
+                    return true;
+                };
+                if(!borrow.asker->claim()) reason = Z::TakenBack;
+                else if(a->cannotTellCtxs.load() > 0 || setAsideWhere(a, nullptr) != 0) reason = Z::SetAside;
+                else if(streamCaptured(a, (CUstream)stream)) reason = Z::Capture;
+                else if(parts.size() == 1 && !quiet()) reason = Z::Busy;
+                else if(!pieces[0].base || pieces[0].bytes < bytes) reason = Z::TooSmall;
+                else if(!lentMemoryOk(a, pieces[0].base, bytes, ctx, w)) reason = w.find("another CUDA context") != std::string::npos ? Z::OtherContext : Z::NotGpuMemory;
+                else{
+                    // (the kernels' own memory, where the driver has dropped it, is the device's, not lent)
+                    try{ growBegin(a, *cx, grow); }
+                    catch(const NoGpuMemory&){ reason = Z::NoRoom; }
+                    catch(const StartBusy&){ reason = Z::NoRoom; }
+                    startGuard.release();
+                }
+                if(reason != Z::NoReason){
+                    giveBack(borrow, *lender, Z::Unused, reason);
+                    return false;
+                }
+                // (memory freed since the call's first event, with work queued after that which still uses it: the read's work waits for it too, and
+                // the time limit counts from there)
+                ck(a, a->cuEventRecord(callerDone, (CUstream)stream), "cuEventRecord");
+                ck(a, a->cuStreamWaitEvent(slot.stream, callerDone, 0), "cuStreamWaitEvent");
+                lent.set(pieces[0].base, bytes);
+                inBlock = true;
+                planned = parts;
+                onceRead.resize(P.chunks.size());
+                for(const Chunk &c : P.chunks) inFile.push_back({c.at, c.bytes});
+                for(size_t i = 0; i < nc; i++) inFile[c0+i] = asWas[i];
+                ends = ask.offers->ends(at);
+                roundNeed = (*ask.offers)[at].need;
+                ask.decision.answer = d.answers[(size_t)k-1];
+                partNeed = whole;
+                shift.assign(1, 0);
+                if(ends.size() > 1){
+                    shift.clear();
+                    for(size_t rd = 0; rd < ends.size(); rd++) shift.push_back(l.needs->dataAt()-l.needs->from(rd ? ends[rd-1] : 0));
+                }
+                lender->batches = ends.size();
+                return true;
+            };
+            const auto laidOut = [&](const gpurounds::Four &own){
+                const gpurounds::Four n = gpurounds::inBlock(own, front);
+                const size_t b[4] = {(size_t)n[0], (size_t)n[1], (size_t)n[2], (size_t)n[3]};
+                return lentBytes(b, 4);
+            };
+            // A later part, in the memory that the read was lent: whole, or in as few rounds as fit there (else it is refused below)
+            auto fitLent = [&](){
+                std::unique_ptr<gpurounds::Needs> needs;
+                if(hostAt == stored && moves.empty()) needs = needsOf(whole);
+                partNeed = whole;
+                if(needs) needs->byCount(true);
+                if(needs){
+                    const auto in = [&](const gpurounds::Four &n){ return laidOut(n) <= lent.room(); };
+                    ends = gpurounds::fewest(*needs, nc, in, in, roundNeed);
+                    if(const size_t r = ends.size()){
+                        shift.assign(1, 0);
+                        if(r > 1){
+                            shift.clear();
+                            for(size_t rd = 0; rd < r; rd++) shift.push_back(needs->dataAt()-needs->from(rd ? ends[rd-1] : 0));
+                        }
+                        lender->batches += r;
+                        return;
+                    }
+                }
+                ends.assign(1, nc);
+                roundNeed = whole;
+                lender->batches++;
+            };
             // (CPPZARR_GPU_ROUNDS=3, for the tests: looks twice, and fails where the first look changed anything)
-            // True: the part goes on on the CPU, from its bytes in the staging buffer (planned again, the read's other chunks too)
+            // True: the part goes on on the CPU, from its bytes in the staging buffer (planned again, the read's other chunks too), or is tried
+            // again with the chunks of l.roomy on the host
             auto plan = [&](){
                 const char* const set = std::getenv("CPPZARR_GPU_ROUNDS");
                 const bool twice = set && std::atoi(set) == 3;
@@ -2960,8 +3740,28 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(twice){
                     const Look o = lookAt();
                     if(state() != was || o.asked != l.asked || o.planned != l.planned || o.way.way != l.way.way || o.way.ends != l.way.ends || o.way.need != l.way.need || o.way.waits != l.way.waits ||
-                       o.way.there != l.way.there || o.way.grown != l.way.grown || o.way.close != l.way.close || o.way.cap != l.way.cap || o.way.asIf != l.way.asIf || o.way.anew != l.way.anew || o.follows != l.follows || o.onCpu != l.onCpu || o.keeps != l.keeps || !o.steps != !l.steps || (o.steps && !o.steps->same(*l.steps)))
+                       o.way.there != l.way.there || o.way.grown != l.way.grown || o.way.close != l.way.close || o.way.cap != l.way.cap || o.way.asIf != l.way.asIf || o.way.anew != l.way.anew || o.follows != l.follows || o.onCpu != l.onCpu || o.roomy != l.roomy || o.keeps != l.keeps || !o.steps != !l.steps || (o.steps && !o.steps->same(*l.steps)))
                         throw Fail(CPPZARR_GPU_ERROR_PREFIX "Looking at how a part is done changed it");
+                }
+                if(borrowFor(l)) return false;
+                // (asked in vain: the device's free memory may be another by now. Or nobody was asked, as during a pause, and what a lender that is always asked
+                // would be asked for was all that was looked at: how the read does it by itself is planned now, as after a question in vain)
+                if((borrow.asked || (askAlways && scratch->nothingCached && l.asked && !l.planned && !l.room)) && !dry && !pi && !askedAgain){
+                    askedAgain = true;
+                    unasked = !borrow.asked;
+                    const gpuaskwhen::Time t = std::chrono::steady_clock::now();
+                    l = lookAt();
+                    borrow.costMs += gpuaskwhen::msBetween(t, std::chrono::steady_clock::now());
+                }
+                if(!l.roomy.empty() && !l.onCpu){
+                    for(const size_t i : l.roomy) P.chunks[i].host = true;
+                    lent.give(q.id);
+                    for(size_t i = 0; i < nc; i++){
+                        P.chunks[c0+i].at = asWas[i].first;
+                        P.chunks[c0+i].bytes = asWas[i].second;
+                    }
+                    stats = statsWas;
+                    return true;
                 }
                 carryOut(l);
                 if(!l.onCpu) return false;
@@ -2973,7 +3773,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             };
             if(!chosen){
                 chosen = true;
-                if(plan()) continue;
+                if(inBlock) fitLent();
+                else if(!refusal && plan()) continue;
                 if(asCut){
                     partCap = asCut;
                     if(cutPart(pi, asCut)){
@@ -3017,7 +3818,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 stats = statsWas;
                 replan(pi);
                 // (what the read reports as needed is this route's from here on, as where the ladder turns to the CPU)
-                lent.restart();
+                needAnew();
                 partCap = 0;
             };
             if(fromHost){
@@ -3026,8 +3827,15 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 q.bufs.p[0] = (CUdeviceptr)(uintptr_t)slot.host;
             }
             else try{
+                if(dry && refusal){
+                    const std::unique_ptr<Refused> before = std::move(refusal);
+                    tried = before->tried;
+                    asked = before->asked;
+                    throw before->e;
+                }
                 // (the slot's pinned buffer for the part's checks, made the first time as setup: see ckSetup)
                 if(!slot.small){
+                    const gpuaskwhen::Clock::Stop stop(clock, gpuaskwhen::Clock::Buffers);
                     void* p = nullptr;
                     ckSetupHost(a, a->cuMemHostAlloc(&p, 4096, 0), "cuMemHostAlloc");
                     slot.small = static_cast<uint8_t*>(p);
@@ -3035,12 +3843,30 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 // (with GPUDirect Storage the stored bytes and tables stay in the slot's buffer, registered with cuFile)
                 const size_t lendNeed[4] = {cf ? 0 : (size_t)total, decB, workB, tempBytes};
                 size_t blockNeed[4] = {lendNeed[0], lendNeed[1], lendNeed[2], lendNeed[3]};
-                if(nRounds > 1) for(int k = 0; k < 4; k++) blockNeed[k] = (size_t)partNeed[k];
+                // (inBlock: what the read tells its caller that it needs: whole, whatever it was lent)
+                if(nRounds > 1 || inBlock) for(int k = 0; k < 4; k++) blockNeed[k] = (size_t)(inBlock ? whole : partNeed)[k];
+                if(parts.size() > 1) blockNeed[3] = std::max(blockNeed[3], LentApart);
                 // (what of the room in front of the decoded blocks the buffers before them are)
-                const size_t before = (size_t)gpurounds::frontThere({{blockNeed[0], blockNeed[1], blockNeed[2], blockNeed[3]}}, front);
+                const auto there = [&](const size_t* n){ return (size_t)gpurounds::frontThere({{n[0], n[1], n[2], n[3]}}, front); };
+                const auto layInBlock = [&](PartBufs &v, const CUdeviceptr from, const size_t* n, const size_t before){
+                    layOut(v, from, n, 4, LentOrder);
+                    v.p[1] -= before;
+                    v.b[1] += before;
+                };
+                const size_t before = there(blockNeed);
                 blockNeed[1] -= before;
                 q.lentNeed = lentBytes(blockNeed, 4);
-                lent.want(q.id, q.lentNeed, !partCap);
+                if(!dry) lent.want(q.id, q.lentNeed, !partCap);
+                // (one part at a time, for want of memory: at ease this one and the one before it would be in flight, and a block for both is what its caller is told of)
+                if(inSlots && !dry){
+                    // (part by part: one that is tried again is not beside itself)
+                    if(pi != atPart){
+                        beforeNeed = thisNeed;
+                        atPart = pi;
+                    }
+                    thisNeed = partCap ? 0 : q.lentNeed;
+                    if(beforeNeed && thisNeed) lent.needed = std::max<uint64_t>(lent.needed, beforeNeed+thisNeed+8192);
+                }
                 PartBufs &v = q.bufs;
                 auto slotView = [&](){
                     const CUdeviceptr p[4] = {slot.comp, slot.dec, slot.work, slot.temp};
@@ -3049,18 +3875,44 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     v.from = 0;
                 };
                 CUdeviceptr at = 0;
-                if(scratch && cf) growComp(a, cf, slot, total, stored, cx->copyStream, laterDev, tight, cx);
-                if(scratch) at = lent.take(q.id, q.lentNeed);
-                if(at){
-                    layOut(v, at, blockNeed, 4, LentOrder);
-                    v.p[1] -= before;
-                    v.b[1] += before;
+                if(scratch && !byItself && cf) growComp(a, cf, slot, total, stored, cx->copyStream, laterDev, tight, cx);
+                if(inBlock){
+                    // (as the offer was reckoned)
+                    size_t need[4] = {(size_t)roundNeed[0], (size_t)roundNeed[1], (size_t)roundNeed[2], (size_t)roundNeed[3]};
+                    at = lent.take(q.id, laidOut(roundNeed));
+                    if(!at) throw Fail(CPPZARR_GPU_ERROR_PREFIX "A part of the read does not fit the GPU memory lent to it");
+                    end.borrowed = true;
+                    const std::string over = beyond(roundNeed);
+                    if(!over.empty()){
+                        // (its first part: the memory goes back unused, and the read goes on as one that was lent nothing)
+                        borrow.reason = GpuZarrScratch::TooSmall;
+                        borrow.ended = sizesFail();
+                        throw Fail(CPPZARR_GPU_ERROR_PREFIX "A part of the read does not lie in the buffers reckoned for it in lent memory: "+over);
+                    }
+                    const size_t inIt = there(need);
+                    need[1] -= inIt;
+                    layInBlock(v, at, need, inIt);
+                    startReady(a, *cx, grow);
+                }
+                else if(scratch) at = lent.take(q.id, q.lentNeed);
+                if(at && !inBlock){
+                    const std::string over = beyond({{cf ? total : blockNeed[0], blockNeed[1]+before, blockNeed[2], blockNeed[3]}});
+                    if(!over.empty() && sizesFail()) throw Fail(CPPZARR_GPU_ERROR_PREFIX "A part of the read does not lie in the buffers reckoned for it in lent memory: "+over);
+                    // (as where the block has no room for the part)
+                    if(!over.empty()){ lent.leave(q.id); at = 0; }
+                }
+                if(inBlock){}
+                else if(at){
+                    end.borrowed = true;
+                    layInBlock(v, at, blockNeed, before);
                     if(cf){ v.p[0] = slot.comp; v.b[0] = slot.compBytes; }
                     startReady(a, *cx, grow);
                 }
                 // (in a context marked "cannot tell", which frees nothing, a call lent no room uses and grows the slot's own
                 // buffers as with keep: buffers of its own would stay in the context's list for the context's life, call after call)
-                else if(!scratch || scratch->keep || cx->cannotTell.load()){
+                else if(!lending || inSlots || cx->cannotTell.load()){
+                    const gpuaskwhen::Clock::Stop stop(clock, gpuaskwhen::Clock::Buffers);
+                    if(inSlots && std::find(usedSlots.begin(), usedSlots.end(), &slot) == usedSlots.end()) usedSlots.push_back(&slot);
                     {
                         const gpurounds::Four need = roundNeed[0] ? roundNeed : gpurounds::Four{{total, decB, workB, tempBytes}};
                         size_t i = 0;
@@ -3095,11 +3947,20 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             catch(const NoGpuMemory &e){
                 startGuard.release();
+                // (in lent memory: the read is made once more without it)
+                if(inBlock){
+                    borrow.reason = GpuZarrScratch::NoRoom;
+                    throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory beside what the read was lent");
+                }
+                if(!e.setup) end.look(true, gpurounds::held({{total, decB, workB, tempBytes}})+e.extra, e.freeB);
                 // (refused whole where it seemed to fit, by less than a page: planned again, whole in new buffers or in rounds)
                 if(tried && !e.setup && !e.area && !e.extra){
+                    std::unique_ptr<Refused> met(new Refused{e, tried, asked});
                     noRounds = false;
+                    roundNeed = gpurounds::Four{};
                     stats.rounds--;
                     if(plan()) continue;
+                    if(inBlock){ refusal = std::move(met); borrow.refused = true; }
                     stats.rounds += ends.size();
                     if(!noRounds){
                         stats.streams -= streams.size();
@@ -3114,7 +3975,15 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     std::vector<std::pair<uint64_t, uint64_t>> placed(nc);
                     for(size_t i = 0; i < nc; i++) placed[i] = {P.chunks[c0+i].at, P.chunks[c0+i].bytes};
                     const bool inHost = cf == nullptr;
-                    again(e, decNeed);
+                    try{ again(e, decNeed); }
+                    catch(const std::exception&){
+                        // (the read would have failed without the lent memory, and leaves no buffers then)
+                        if(!dry || !noMemory) throw;
+                        noMemory = false;
+                        if(!keepsBuffers(*cx)) for(auto &x : pending) if(x.slot) dropDevice(*x.slot, laterDev);
+                        break;
+                    }
+                    if(dry) continue;
                     if(fromHost && inHost && pending.back().slot == &slot){
                         for(size_t i = 0; i < nc; i++){ P.chunks[c0+i].at = placed[i].first; P.chunks[c0+i].bytes = placed[i].second; }
                         stats = statsRead;
@@ -3127,6 +3996,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // (a decompressor to start here, and the lock that needs not had within the read's time limit: this read does without
             // the decompressors that have not started; the context keeps no mark of it, and the next call tries again)
             catch(const StartBusy &e){
+                if(inBlock) throw Fail(e.what());
+                if(dry) break;
                 toHost(e.what(), [](const int st){ return st != NvStarted; });
                 continue;
             }
@@ -3134,6 +4005,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // read planned its chunks for the GPU: on the host. Relaxed loads while the part's decompressors have started)
             bool unstarted = false;
             for(int k = 0; k < NCodecs; k++) unstarted = unstarted || (decNeed[k] && cx->nvDec[k].load(std::memory_order_relaxed) != NvStarted);
+            if(unstarted && dry) break;
             if(unstarted){
                 const int cannot = nvCannotNow(*cx, decNeed, -1);
                 if(cannot >= 0){
@@ -3146,6 +4018,17 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             // (after a wait for its turn: its frees made and its part tried again, the gate let down)
             turn.lowerGate();
+            if(dry){
+                // (its buffers are there, and nothing uses them. Its end is that of growBegin's kernel; no decompression to check)
+                for(auto &v : q.streamChunk) v.clear();
+                q.guarded = false;
+                ck(a, a->cuEventCreate(&q.done, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+                ck(a, a->cuEventRecord(q.done, s), "cuEventRecord");
+                pi++;
+                continue;
+            }
+            // (from here on the read's work may use what it was lent)
+            if(inBlock) borrow.touched = true;
             queued = true;
             // (in rounds the buffer of the stored bytes starts with the tables, which go up once, before the first round's bytes and apart
             // from them, and the streams' pointers and results; tabs: where the tables would start if the whole staging buffer were on the GPU)
@@ -3197,6 +4080,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 fillMemory(a, *cx, grow, got, 0xff, (st-got)+4*n);
                 q.results[k] = {got, st, where["in"+kn], where["bytes"+kn], where[(roomy[k] ? "want" : "cap")+kn]};
             }
+            const uint64_t batchesWas = end.batches;
+            if(!streams.empty()) end.batches += nRounds;
             // (one round after the other: decompressed, checked after the last one, and placed)
             bool startFailed = false;
             for(size_t rd = 0; rd < nRounds && !startFailed; rd++){
@@ -3263,6 +4148,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 for(CUevent &e : q.ev) if(e){ a->cuEventDestroy(e); e = nullptr; }
                 toHost(nvCannotStartWhy(nvPartName(std::max(nvCannotNow(*cx, decNeed, -1), 0), true)), [](const int st){ return st == NvCannotStart; });
                 startFailed = true;
+                end.batches = batchesWas;
                 break;
             }
             // (the part's decompressors have started)
@@ -3307,9 +4193,19 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             q.firstChunk = c0;
             q.inFile = std::move(asWas);
             stats.host += now()-h0;
+            for(size_t i = 0; i < nc && inBlock; i++) onceRead[c0+i] = {std::move(cb[i]), std::move(cs[i]), cw[i], onHost[i], P.chunks[c0+i].at, P.chunks[c0+i].bytes};
             pi++;
         }
         stats.parts = parts.size();
+        if(borrow.through){
+            stats = statsLent;
+            // (the slot of a part that the dry pass did not end)
+            if(!pending.empty() && !pending.back().done){
+                std::lock_guard<std::mutex> g(cx->m);
+                if(pending.back().slot) pending.back().slot->busy = false;
+                pending.pop_back();
+            }
+        }
         // (a read with no chunks at all: only the fills, which the call also waits for)
         if(parts.empty() && !pending.empty()){
             ck(a, a->cuEventCreate(&pending.back().done, 0x2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
@@ -3324,7 +4220,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 std::lock_guard<std::mutex> g(cx->m);
                 if(!lastSlot->busy && !lastSlot->lost && !lastSlot->dead) dropDevice(*lastSlot, laterDev);
             }
-            freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true);
+            timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
         }
         // Without nvCOMP its codecs' chunks were decoded into the slots' pinned buffers: once the read is done, a
         // slot's buffer is kept for the next call only when it is at most half of CPPZARR_KEEP_MB's cap
@@ -3335,8 +4231,25 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // a new one, each read.
         // (and the buffers the read made for itself alone)
         dropMine(nullptr);
+        // What a read short of GPU memory that went well leaves for the next ones: how long the program's work went on after it began, the time
+        // it took, and, where the forecast was asked, what it says of that (one in lent memory once that is back: gpuReadZarr). Returns the profile's words
+        auto tellAfter = [&]() -> std::string {
+            using namespace gpuaskwhen;
+            if(!ask.isShort && !tight && !borrow.asked) return "";
+            const CallerWork wall = CallerWork::of(msBetween(began, callerSeen.busy), msBetween(began, callerSeen.ended));
+            // (where its end is not known closely, but it outlasted the question: until when it was seen. Else no read would ever ask beside work
+            // that always ends while the host is busy)
+            if(callerSeen.over && (wall.exact || ask.busyThen)) noteBusy(cx->busyTimes, wall.ms);
+            if(borrow.through) return "";
+            // (borrowforecast.h takes a wait for room on the GPU for the own way's time. Not here: it lasts as long as the other calls' reads, up to 30 s, and would be learnt as what this one takes. It never
+            // concerns a loan: a read that waited before the question isn't asked about, and one in lent memory waits for no turn. What went without is compared again instead)
+            borrow.waited = gateWaited > 0 || turn.waits.turn > 0 || turn.waits.lock > 0;
+            // (on the CPU after all: by its last try, or for want of nvCOMP)
+            borrow.otherwise = (noRounds && ask.read.own == Own::Rounds) || (stats.rounds > stats.parts && ask.read.own == Own::SmallerParts) || (fromHost || hostRoute || onHostNow) != (ask.read.own == Own::Cpu);
+            return tellAsked(borrow, lender);
+        };
         // (after rounds: no more held than by smaller parts, the later parts' too)
-        if(roundsSlot || (hadRounds && ladder && lastSlot)){
+        if(roundsSlot || (((borrow.onHost && !keepsBuffers(*cx)) || (hadRounds && ladder)) && lastSlot)){
             std::lock_guard<std::mutex> g(cx->m);
             Slot &r = roundsSlot ? *roundsSlot : *lastSlot;
             if(!r.busy && !r.lost && !r.dead && (!ladder || !ladder->allows({r.compBytes, r.decBytes, r.workBytes, r.tempBytes}))) dropDevice(r, laterDev);
@@ -3349,7 +4262,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // (after rounds all parts have gone through one slot, which holds the most that any needs: the next read that goes through
         // two leaves in each what its own parts need, as smaller parts would)
         const char* const roundsSet = std::getenv("CPPZARR_GPU_ROUNDS");
-        if(tookSlot && !scratch && (!roundsSet || std::atoi(roundsSet)) && freesNow(a, *cx)){
+        if(tookSlot && !lending && (!roundsSet || std::atoi(roundsSet)) && freesNow(a, *cx)){
             std::lock_guard<std::mutex> g(cx->m);
             for(auto &q : cx->slots){
                 Slot &r = *q;
@@ -3363,7 +4276,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(gpurounds::held(have) > gpurounds::held(need)+2*gpurounds::Page) dropLarger(r, need.data(), gpurounds::Page, laterDev);
             }
         }
-        if(tookSlot) freeOrKeep(a, *cx, laterDev, laterHost, hostRoute || onHostNow || (nvAsked && !nvHave) ? trimSlots : nullptr, cx, false, &ctxCall);
+        if(inSlots){
+            std::lock_guard<std::mutex> g(cx->m);
+            letGoSlots();
+        }
+        if(tookSlot) timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, hostRoute || onHostNow || (nvAsked && !nvHave) ? trimSlots : nullptr, cx, false, &ctxCall); });
+        const std::string told = tellAfter();
         report();
         if(prof){
             uint64_t outBytes = 0;
@@ -3382,21 +4300,26 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     held[2] += (double)sl->tempBytes;
                 }
             }
-            fprintf(stderr, "cppzarr GPU read: %zu regions, %zu chunks (%llu decoded on the host), %llu streams in %zu parts, %.1f MB "
+            std::vector<char> text(2048);
+            std::snprintf(text.data(), text.size(), "cppzarr GPU read: %zu regions, %zu chunks (%llu decoded on the host), %llu streams in %zu parts, %.1f MB "
                     "read, %.1f MB out | find %.1f ms, then reading %.1f ms%s and setting up %.1f ms | on the GPU: copy %.1f, decompress "
-                    "%.1f, place %.1f ms | done at %.1f ms | GPU buffers kept: %.0f MiB (stored %.0f, decoded %.0f, nvCOMP's %.0f)%s%s%s%s\n",
+                    "%.1f, place %.1f ms | done at %.1f ms | GPU buffers kept: %.0f MiB (stored %.0f, decoded %.0f, nvCOMP's %.0f)%s%s%s%s",
                     P.regions.size(), P.chunks.size(), (unsigned long long)stats.onHost,
                     (unsigned long long)stats.streams, stats.parts, stats.stored/1e6, outBytes/1e6, stats.find, stats.read,
                     stats.gds == 2 ? " (GPUDirect Storage)" : stats.gds == 1 ? " (cuFile, compatibility mode)" : "",
                     stats.host-stats.read, stats.gpu[0], stats.gpu[1], stats.gpu[2], now(),
                     (held[0]+held[1]+held[2])/1048576.0, held[0]/1048576.0, held[1]/1048576.0, held[2]/1048576.0,
+                    borrow.through ? " | short of GPU memory: in idle memory of the program's" :
                     fromHost ? (" | short of GPU memory: decompressed on the CPU, placed from pinned host memory ("+
                                 (cpuAtWait < 0 ? "no wait" : std::to_string(cpuAtWait)+" bytes decompressed at its first wait")+")").c_str() :
                     tight ? " | short of GPU memory: one part at a time, in smaller parts where needed" : "",
                     stats.rounds > stats.parts ? (" | "+std::to_string(stats.rounds)+" rounds (all but the first one's copy and the last one's placing under decompress)").c_str() : "",
                     nvAsked && !nvHave ? " | no nvCOMP: its codecs' chunks decoded on the host" :
                     startShort ? " | nvCOMP's start short of GPU memory: its codecs' chunks decoded on the host" : "",
-                    lentProfile(scratch, lent, ownMade).c_str());
+                    (borrow.through ? lentSays : lentProfile(scratch, lent, ownMade)+told).c_str());
+            // (one in lent memory says so once that is back)
+            if(borrow.through) borrow.line = text.data();
+            else fprintf(stderr, "%s\n", text.data());
             if(gateWaited > 0) fprintf(stderr, "cppzarr GPU read: waited %.3f s at entry for a call short of GPU memory\n", gateWaited);
             if(turn.waits.turn > 0) fprintf(stderr, "cppzarr GPU read: short of GPU memory, waited %.3f s for other calls (%lld such waits on this GPU so far)\n",
                                             turn.waits.turn, (long long)cx->turnWaits.load());
@@ -3406,6 +4329,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // (GPU memory for something other than a part's buffers, which smaller parts do not help; or the kernels' own memory,
         // lost while the part's work was being queued: fail waits for what is queued, and the read keeps no GPU buffer)
         noMemory = true;
+        end.look(true, e.need, e.setup && prof ? freeGpuMemory(a) : e.freeB);
         errString = noMemoryText(a, cx, "read", e, freedIdle, false, regionsIn.size() > 1, lending, lent.room(), asked);
         fail();
         errString = gpuCallError(errString, lostWhy);
