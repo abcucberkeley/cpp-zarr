@@ -40,6 +40,7 @@ void standinReset();
 void standinList(char*, size_t);
 void standinFrames(long*, long*);
 void standinLinger(long);
+void standinBusy(double);
 void standinNoAnswer(long);
 void standinGuard(int);
 void standinRoomRefuse(long);
@@ -47,7 +48,9 @@ long standinRoomCalls();
 long standinRoomsMade();
 long standinRoomsGone();
 long standinRoomLeft();
-long standinTryLeft();
+const char* standinRoomRefused();
+void standinCheck(int, void (*)());
+long standinChecks();
 long standinQueued();
 int cuMemAlloc_v2(Ptr*, size_t);
 int cuMemFree_v2(Ptr);
@@ -154,10 +157,11 @@ void start(){
 }
 void room(const char* const v){ if(v) setenv("CPPZARR_GPU_ROOM", v, 1); else unsetenv("CPPZARR_GPU_ROOM"); }
 
-// Not made for one read, only once following frames has taken 20 ms by their headers, and nothing asked of the driver before; not had for want of memory,
-// asked for again after twice as much
+// Not made for one read, only once following frames has taken 6 ms by their headers, the threads' work side by side, and nothing asked of the driver before;
+// not had for want of memory, asked for again after twice as much
 void pays(const std::string &p){
     room(nullptr);
+    threads = 4;
     std::string e = whole(p);
     standinPlace(0);
     check(e.empty() && !standinRoomCalls(), "a first read asks for no room: "+std::to_string(standinRoomCalls())+" calls "+e);
@@ -186,7 +190,7 @@ void pays(const std::string &p){
     standinPlace(0);
     check(e.empty() && standinRoomsMade() <= 2, "and stays for the reads after it: "+std::to_string(standinRoomsMade())+" made in 100 more "+e);
     clean("reads of the same");
-    // (not had three times: 160 ms from then on)
+    // (not had three times: 48 ms from then on)
     int again = 0;
     for(const long made = standinRoomsMade(); again < 4000 && standinRoomsMade() == made && e.empty(); again++) e = read(p);
     check(e.empty() && std::abs(again-8*first) <= 8+first, "after gpuReleaseBuffers it is made again, eight times as long after as at first: "+std::to_string(again)+" reads, "+std::to_string(first)+" "+e);
@@ -297,7 +301,7 @@ uint64_t takes(const std::string &path){
     }
     return ns;
 }
-// Small reads, whose buffers hold less than three times the room's memory: it is made once following frames has taken 10 ms by
+// Small reads, whose buffers hold less than three times the room's memory: it is made once following frames has taken 6 ms by
 // their headers, once for all sizes up to the largest; with less free asked for again after twice as much
 void small(const std::string &p){
     room(nullptr);
@@ -321,9 +325,9 @@ void small(const std::string &p){
     for(int i = 0; i < 100 && e.empty(); i++) e = i%10 ? read(p, n) : whole(p, n);
     // (the box is one chunk)
     const uint64_t ns = takes(p+"/0.0.0");
-    const int asks = ns ? (int)(10000000/ns)+1 : 0;
+    const int asks = ns ? (int)(6000000/ns)+1 : 0;
     check(e.empty() && !before && at[0] > 3 && std::abs(at[0]-asks) <= 1 && std::abs(at[1]-2*at[0]) <= 2+at[0]/8 && std::abs(at[2]-4*at[0]) <= 2+at[0]/4 && most <= 1 && !none && standinRoomsMade() == 1 && holds < 64*MiB,
-          "small reads: with 126 MiB free asked for with read "+std::to_string(at[0])+", 10 ms of following with read "+std::to_string(asks)+", and after "+std::to_string(at[1])+" more, made with 136 after "+std::to_string(at[2])+", "+std::to_string(standinRoomsMade())+" in all, "+
+          "small reads: with 126 MiB free asked for with read "+std::to_string(at[0])+", 6 ms of following with read "+std::to_string(asks)+", and after "+std::to_string(at[1])+" more, made with 136 after "+std::to_string(at[2])+", "+std::to_string(standinRoomsMade())+" in all, "+
           std::to_string(holds/MiB)+" MiB held "+e);
     clean("small reads");
     standinFree(size_t(16) << 30);
@@ -370,6 +374,7 @@ void several(const std::string &p){
 // 200 of them as without
 void besideLent(const std::string &p, const uint64_t n){
     room(nullptr);
+    threads = 4;
     standinPlace(0);
     Ptr block = 0;
     standinProgram(1);
@@ -544,28 +549,37 @@ void shortNone(const std::string &p){
     clean("short with nobody to lend any");
 }
 // Programs that are short of memory at every read, or now and then: how often the room is made and let go.
-// How many reads of so large a box take 20 ms by their headers
-int reads20(const std::string &p, const uint64_t n, std::string &e){
+// How many reads of so large a box take 6 ms by their headers
+int reads6(const std::string &p, const uint64_t n, std::string &e){
     const long made = standinRoomsMade();
     int k = 0;
     for(; k < 4000 && standinRoomsMade() == made && e.empty(); k++) e = read(p, n);
     gpuReleaseBuffers();
     return k;
 }
-// (as many as the marks allow that double each time, from 20 ms on, or 10 for small parts, and the one before)
-long allowed(const double ms, const double first = 20){ long k = 1; for(double mark = first, sum = first; sum <= ms; k++){ mark = std::min(2*mark, 1280.); sum += mark; } return k; }
+// (as many as the marks allow that double each time, from 6 ms on, and the one before)
+long allowed(const double ms){ long k = 1; for(double mark = 6, sum = 6; sum <= ms; k++){ mark = std::min(2*mark, 384.); sum += mark; } return k; }
 void often(const std::string &p){
     std::string e;
     room(nullptr);
     standinPlace(0);
-    const double each = 20./reads20(p, N, e), less = 20./reads20(p, 192, e);
-    // (what following takes is reckoned for one thread, whatever the read's number)
+    threads = 4;
+    const double each = 6./reads6(p, N, e), less = 6./reads6(p, 192, e);
+    // (the time that passes: 27 frames shared by the read's threads, of which the others come 0.75 ms after the first: more than 3 ms and at most 6 with one, 1.1 to 1.5 with 8)
     {
         int n[2] = {0, 0};
-        for(const int k : {0, 1}){ standinReset(); threads = k ? 8 : 1; n[k] = reads20(p, 192, e); }
-        threads = 2;
+        for(const int k : {0, 1}){ standinReset(); threads = k ? 8 : 1; n[k] = reads6(p, 192, e); }
+        threads = 4;
         standinReset();
-        check(e.empty() && n[0] > 3 && n[0] == n[1], "20 ms by the headers with 1 and 8 threads: "+std::to_string(n[0])+" and "+std::to_string(n[1])+" reads "+e);
+        check(e.empty() && n[0] == 2 && n[1] >= 5 && n[1] <= 6, "6 ms by the headers with 1 and 8 threads: "+std::to_string(n[0])+" and "+std::to_string(n[1])+" reads "+e);
+    }
+    // (one frame a read takes as long with many threads as with one)
+    {
+        int n[3] = {0, 0, 0};
+        for(const int k : {0, 1, 2}){ standinReset(); threads = k == 2 ? 16 : k ? 4 : 1; n[k] = reads6(p, 2*C, e); }
+        threads = 4;
+        standinReset();
+        check(e.empty() && n[0] > 8 && n[1] == n[0] && n[2] == n[0], "6 ms by the headers, one frame a read, with 1, 4 and 16 threads: "+std::to_string(n[0])+", "+std::to_string(n[1])+" and "+std::to_string(n[2])+" reads "+e);
     }
     // (the memory stays as it is: reads of one part and of several)
     long most = 0, mostGone = 0, over = 0;
@@ -576,7 +590,7 @@ void often(const std::string &p){
         const long made = standinRoomsMade(), gone = standinRoomsGone();
         for(int i = 0; i < 40 && e.empty(); i++) e = read(p);
         most = std::max(most, standinRoomsMade()-made);
-        over += standinRoomsMade()-made > allowed(40*each, several ? 10 : 20)+1;
+        over += standinRoomsMade()-made > allowed(40*each)+1;
         mostGone = std::max(mostGone, standinRoomsGone()-gone);
         gpuReleaseBuffers();
         unsetenv("CPPZARR_GPU_PART_MB");
@@ -584,9 +598,9 @@ void often(const std::string &p){
     }
     check(e.empty() && !over, "40 reads with the same memory free each time, 8 MiB to 2 GiB, "+std::to_string(each)+" ms each by their headers: at most "+std::to_string(most)+" made and "+
           std::to_string(mostGone)+" let go "+e);
-    // (another program takes all of it now and then, before a read that needs larger buffers, and gives it back: 40 times 10 ms of reads by their headers,
+    // (another program takes all of it now and then, before a read that needs larger buffers, and gives it back: 40 times 3 ms of reads by their headers,
     // and that read behind each `every`-th)
-    const int some = std::max(1, (int)(10/less+0.5));
+    const int some = std::max(1, (int)(3/less+0.5));
     for(const int every : {0, 5, 2, 1}){
         // (the marks begin anew with the context)
         standinReset();
@@ -612,24 +626,98 @@ void often(const std::string &p){
     standinReset();
     clean("short again and again");
 }
-// A program that gives the buffers back after each read is not short of memory: made anew with each 20 ms of following, never after longer
+// A program that gives the buffers back after each read is not short of memory: made anew with each 6 ms of following, never after longer
 void released(const std::string &p){
     room(nullptr);
+    threads = 4;
     standinPlace(0);
     std::string e;
     int first = 0, n = 0;
     for(; first < 4000 && !standinRoomsMade() && e.empty(); first++){ e = read(p); gpuReleaseBuffers(); }
     for(; n < 9*first && e.empty(); n++){ e = read(p); gpuReleaseBuffers(); }
     const long made = standinRoomsMade(), gone = standinRoomsGone();
-    check(e.empty() && made >= 9 && made <= 11 && gone == made, "gpuReleaseBuffers after each of "+std::to_string(first+n)+" reads, "+std::to_string(first)+" of them for 20 ms: "+std::to_string(made)+" made, "+
+    check(e.empty() && made >= 9 && made <= 11 && gone == made, "gpuReleaseBuffers after each of "+std::to_string(first+n)+" reads, "+std::to_string(first)+" of them for 6 ms: "+std::to_string(made)+" made, "+
           std::to_string(gone)+" let go "+e);
     clean("released after each read");
+}
+// The first buffer with room is checked, once a process, with no lock held: other reads go on beside it, without room, and gpuReleaseBuffers too. Where the check fails, or
+// its work has not ended within the read's own time limit, the read goes on without room, and so do those after it. (how: standinCheck's; limit: CPPZARR_GPU_TIMEOUT; before: so many ms of
+// work the program queued before the read, from whose end on the limit counts)
+std::thread beside3;
+std::string beside3Said;
+std::atomic<bool> beside3Done{false}, beside3Late{false};
+void checkedOnce(const std::string &p, const int how, const char* const limit, const int before = 0){
+    room("256");
+    boxPath = p;
+    beside3Said = "NOT READ";
+    standinCheck(how, how > 1 ? nullptr : (void (*)())[]{
+        beside3 = std::thread([]{
+            cuCtxSetCurrent((void*)(uintptr_t)0xC0);
+            beside3Said = read(boxPath, 96, 2);
+            gpuReleaseBuffers();
+            beside3Said += read(boxPath, 100, 2);
+            beside3Done = true;
+        });
+        for(int i = 0; i < 3000 && !beside3Done; i++) usleep(1000);
+        beside3Late = !beside3Done;
+    });
+    if(limit) setenv("CPPZARR_GPU_TIMEOUT", limit, 1);
+    if(before) standinBusy(before);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string e = whole(p);
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+    unsetenv("CPPZARR_GPU_TIMEOUT");
+    if(beside3.joinable()) beside3.join();
+    const bool other = how > 1 || (beside3Said.empty() && !beside3Late && right(100, 2));
+    const long made = standinRoomsMade(), gone = standinRoomsGone(), left = standinRoomLeft(), checks = standinChecks();
+    // (more buffers: two parts take turns)
+    for(int i = 0; i < 3 && e.empty(); i++){
+        setenv("CPPZARR_GPU_PART_MB", "8", 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", "16", 1);
+        e = whole(p);
+        unsetenv("CPPZARR_GPU_PART_MB");
+        unsetenv("CPPZARR_GPU_PART_MAX_MB");
+        if(e.empty()) e = whole(p);
+    }
+    const long more = standinRoomsMade()-made;
+    gpuReleaseBuffers();
+    const StandinState s = state();
+    const long stays = standinRoomLeft();
+    const double most = limit ? std::atof(limit) : 30;
+    const bool ends = how != 1 && (how < 2 || !most || how < before+1000*most);
+    const bool ok = ends ? more > 0 && !gone && !stays : !more && gone == (how == 1) && stays == (how == 1 ? 0 : left) && (how == 1 || left);
+    check(e.empty() && other && !s.bad && made == 1 && checks == 1 && standinChecks() == 1 && ok && (how < 2 || (took >= (ends ? how/1000. : most) && took < 2+how/1000.)),
+          std::string(!how ? "the first buffer with room is the one that is checked" : how == 1 ? "a check that fails" : "a check that takes "+std::to_string(how)+" ms, with "+(!limit ? "the read's own limit" : most ? "a limit of "+std::string(limit)+" s" : "no limit")+(before ? ", behind "+std::to_string(before)+" ms of the program's work" : ""))+": "+
+          std::to_string(made)+" made, "+std::to_string(gone)+" let go, "+std::to_string(more)+" made by the reads after it, "+std::to_string(stays)+" parts of room there at the end, "+std::to_string(standinChecks())+" check; "+
+          (how > 1 ? "the read took "+std::to_string(took)+" s" : beside3Late ? "reads and gpuReleaseBuffers beside it WAITED for it" : "reads and gpuReleaseBuffers beside it went on")+" "+e+(how > 1 ? "" : beside3Said)+(s.bad ? standinBadWhat() : ""));
+    if(ends || how == 1) clean("checked");
+}
+// Reads beside the check, with frames enough to follow for a room of their own, go on without, and that does not count as one not had: the next one is due as soon as the first was
+void checkedBeside(const std::string &p){
+    room(nullptr);
+    boxPath = p;
+    beside3Said = "NOT READ";
+    standinCheck(0, []{
+        std::thread([]{
+            cuCtxSetCurrent((void*)(uintptr_t)0xC0);
+            beside3Said = "";
+            for(int i = 0; i < 40 && beside3Said.empty(); i++) beside3Said = read(boxPath, 192, 2);
+        }).join();
+    });
+    std::string e;
+    int first = 0, again = 0;
+    for(; first < 4000 && !standinRoomsMade() && e.empty(); first++) e = read(p, 192);
+    gpuReleaseBuffers();
+    for(const long made = standinRoomsMade(); again < 4000 && standinRoomsMade() == made && e.empty(); again++) e = read(p, 192);
+    check(e.empty() && beside3Said.empty() && standinChecks() == 1 && first > 1 && std::abs(again-first) <= 1, "40 reads beside the check: a room after "+std::to_string(first)+" reads, the next after "+std::to_string(again)+" "+e+beside3Said);
+    clean("reads beside the check");
 }
 // Each of the driver's calls for it refused once, in a process of its own
 bool refused(const std::string &p, const long k){
     room("256");
     standinRoomRefuse(k);
     const std::string e = whole(p), again = whole(p);
+    const long made = standinRoomsMade();
     gpuReleaseBuffers();
     const bool there = standinRoomCalls() >= k;
     standinRoomRefuse(0);
@@ -637,9 +725,11 @@ bool refused(const std::string &p, const long k){
     gpuReleaseBuffers();
     gpuReleaseBuffers();
     const StandinState s = state();
-    // (what the driver would not unmap of the first try's two pages stays)
-    const bool ok = e.empty() && again.empty() && after.empty() && !s.bad && (standinTryLeft() ? standinRoomLeft() < 12 : !standinRoomLeft() && s.libBuffers <= 1);
-    if(!ok) check(false, "call "+std::to_string(k)+" refused: "+e+"|"+again+"|"+after+"| left "+std::to_string(standinRoomLeft())+" and "+std::to_string(s.libBuffers)+" buffers "+(s.bad ? standinBadWhat() : ""));
+    // (as the first buffer is made: short of memory, the next read makes it; where the driver refuses anything else, none does)
+    const std::string what = there ? standinRoomRefused() : "";
+    const bool never = !standinRoomsMade(), asked = !there || (what == "create" || what == "unmap" ? made == 1 : what == "reserve" || what == "map" || what == "access" ? never : made == 1 || never);
+    const bool ok = e.empty() && again.empty() && after.empty() && !s.bad && !standinRoomLeft() && s.libBuffers <= 1 && asked;
+    if(!ok) check(false, "call "+std::to_string(k)+" refused: "+e+"|"+again+"|"+after+"| "+what+", "+std::to_string(made)+" made, left "+std::to_string(standinRoomLeft())+" and "+std::to_string(s.libBuffers)+" buffers "+(s.bad ? standinBadWhat() : ""));
     return there;
 }
 // A read that ends at its time limit: its buffers stay while its work may run
@@ -980,11 +1070,31 @@ bool apart(const std::function<void()> &f){
     failed += !ok;
     return ok;
 }
+// Reads short of GPU memory
+void shortRows(const std::string &p, const std::string &few){
+    make(Data::Few);
+    write(few, {});
+    make();
+    write(p, {});
+    apart([&]{ shortOf(p, false); });
+    apart([&]{ shortOf(p, true); });
+    apart([&]{ shortOf(p, false, 96); });
+    apart([&]{ shortAfter(p); });
+    apart([&]{ shortNone(p); });
+    apart([&]{ shortAfter(p, few); });
+}
 }  // namespace
 
+// gpuRoomReadTest [--short] <folder>: with --short the reads short of GPU memory, else all the others
 int main(int argc, char** argv){
-    if(argc < 2){ std::printf("gpuRoomReadTest <folder>\n"); return 2; }
-    const std::string p = std::string(argv[1])+"/room.zarr", ends = std::string(argv[1])+"/roomends.zarr";
+    const bool shorts = argc > 2 && !std::strcmp(argv[1], "--short");
+    if(argc < 2+shorts){ std::printf("gpuRoomReadTest [--short] <folder>\n"); return 2; }
+    const std::string in = argv[1+shorts], p = in+"/room.zarr", few = in+"/roomfew.zarr", ends = in+"/roomends.zarr";
+    if(shorts){
+        shortRows(p, few);
+        std::printf("%s\n", failed ? "GPU ROOM TESTS FAILED" : "GPU room tests passed");
+        return failed ? 1 : 0;
+    }
     {
         // (what is free with every buffer let go: the room's block once)
         gpurounds::Holds h;
@@ -1009,11 +1119,8 @@ int main(int argc, char** argv){
     write(ends+"back", {}, 1, 2*C);
     const std::string last = std::to_string(N/C/2-1);
     if(!goesBack(ends+"back/"+last+"."+last+"."+last, 16*C*C*C)) check(false, "no frame found with an offset before its start");
-    make(Data::Few);
-    const std::string few = std::string(argv[1])+"/roomfew.zarr";
-    write(few, {});
     make(Data::Words);
-    const std::string many = std::string(argv[1])+"/roommany.zarr";
+    const std::string many = in+"/roommany.zarr";
     write(many, {}, 1, 2*C);
     apart([&]{ pays(many); });
     apart([&]{ often(many); });
@@ -1025,12 +1132,13 @@ int main(int argc, char** argv){
     apart([&]{ sizes(p); });
     apart([&]{ second(p); });
     apart([&]{ several(p); });
-    apart([&]{ shortOf(p, false); });
-    apart([&]{ shortOf(p, true); });
-    apart([&]{ shortOf(p, false, 96); });
-    apart([&]{ shortAfter(p); });
-    apart([&]{ shortNone(p); });
-    apart([&]{ shortAfter(p, few); });
+    apart([&]{ checkedOnce(p, 0, nullptr); });
+    apart([&]{ checkedOnce(p, 1, nullptr); });
+    apart([&]{ checkedOnce(p, 1300, nullptr); });
+    apart([&]{ checkedOnce(p, 1300, "0"); });
+    apart([&]{ checkedOnce(p, 3000, "1"); });
+    apart([&]{ checkedOnce(p, 2000, "1", 1500); });
+    apart([&]{ checkedBeside(many); });
     apart([&]{ late(p); });
     apart([&]{ aside(p); });
     apart([&]{ asideReset(p); });
@@ -1055,7 +1163,7 @@ int main(int argc, char** argv){
         calls++;
         failed += st != 0;
     }
-    check(failed == before && calls > 40, "each of the driver's "+std::to_string(calls)+" calls for it refused once: right values and nothing left");
+    check(failed == before && calls > 25, "each of the driver's "+std::to_string(calls)+" calls for it refused once: right values and nothing left");
     std::printf("%s\n", failed ? "GPU ROOM TESTS FAILED" : "GPU room tests passed");
     return failed ? 1 : 0;
 }

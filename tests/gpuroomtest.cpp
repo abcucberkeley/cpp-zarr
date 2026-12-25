@@ -1,6 +1,6 @@
 // The room around GPU buffers (gpuroom.h), on a stand-in for the driver, or on the first GPU: gpuroomtest [gpu]
 #define GPUROOM_NAMESPACE gpuroom
-#include "gpu/gpuroom.h"
+#include "gpuroom.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -29,13 +29,16 @@ namespace standin {
     std::map<Ptr, Piece> maps;
     std::map<int, std::pair<int, size_t>> files;        // users, bytes
     Ptr next = 1;
-    bool wrong = false;                                 // (planted: the room lies on the buffer's own memory)
+    int onBlock = -1;                                   // (planted: the buffer's first page, 0, or its last, 1, is the block's last page)
+    bool wrong = false;                                 // (planted: the room and the buffer are not apart)
     int own = -1;
     enum Unit { None, Unknown, There, Refuses, Unfit } unit = None;   // for decompression: none, a driver that does not know the question, there; there, but the
                                                                       // driver refuses memory for it, or makes some that the unit cannot use
     std::map<int, bool> fits;                           // (of each file: made for the unit)
     bool stuck = false;                                 // (the stream's work does not end)
     std::atomic<int> copies{0};
+    std::map<Ptr, size_t> written;                      // (what was set, by address)
+    std::atomic<bool> hold{false}, waiting{false};      // (the wait for the stream's work: held up, and that somebody waits)
     void drop(const int f){ auto x = files.find(f); if(!--x->second.first){ bytes -= x->second.second; close(f); files.erase(x); } }
     int reserve(Ptr* p, size_t n, size_t, Ptr, unsigned long long){
         void* q = mmap(nullptr, n+Page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -88,7 +91,11 @@ namespace standin {
         if(mmap((void*)(uintptr_t)p, n, PROT_NONE, MAP_SHARED | MAP_FIXED, f, 0) == MAP_FAILED) return 999;
         files[f].first++;
         maps[p] = {n, f};
-        if(wrong && own < 0 && maps.size() == 2) own = f;   // (usable's try: one piece in front, then the buffer's own)
+        if(onBlock >= 0 && maps.size() == 2){
+            const int block = maps.begin()->first == p ? std::next(maps.begin())->second.file : maps.begin()->second.file;
+            if(mmap((void*)(uintptr_t)(onBlock ? p+n-Page : p), Page, PROT_NONE, MAP_SHARED | MAP_FIXED, block, (off_t)(files[block].second-Page)) == MAP_FAILED) return 999;
+        }
+        if(wrong && own < 0 && maps.size() == 2) own = f;   // (the first buffer: one piece in front, then its own memory)
         return 0;
     }
     int unmap(Ptr p, size_t n){
@@ -109,9 +116,9 @@ namespace standin {
     }
     int access(Ptr p, size_t n, const Access* a, size_t k){ return k == 1 && a->flags == 3 && !mprotect((void*)(uintptr_t)p, n, PROT_READ | PROT_WRITE) ? 0 : 1; }
     int granularity(size_t* n, const Prop*, int){ *n = Page; return 0; }
-    int set(Ptr p, unsigned char v, size_t n, void*){ std::memset((void*)(uintptr_t)p, v, n); return 0; }
+    int set(Ptr p, unsigned char v, size_t n, void*){ { std::lock_guard<std::mutex> g(m); written[p] = n; } std::memset((void*)(uintptr_t)p, v, n); return 0; }
     int back(void* to, Ptr p, size_t n, void*){ copies++; std::memcpy(to, (void*)(uintptr_t)p, n); return 0; }
-    int wait(void*){ return stuck ? 600 : 0; }
+    int wait(void*){ while(hold){ waiting = true; std::this_thread::sleep_for(std::chrono::milliseconds(1)); } return stuck ? 600 : 0; }
     int attribute(int* v, int what, int){
         if(what != 136 || unit == Unknown) return 1;
         *v = unit == None ? 0 : 7;
@@ -193,26 +200,41 @@ int main(int n, char**){
         if(init(0) || retain(&context, 0) || setCurrent(context) || newStream(&stream, 1)){ std::printf("no GPU: skipped\n"); return 77; }
     }
     else real = {standin::reserve, standin::unreserve, standin::create, standin::release, standin::map, standin::unmap, standin::access, standin::granularity, standin::attribute, standin::pointer, standin::set, standin::back, standin::wait};
+    // (the stand-in knows no streams, but a check without one is none)
+    if(!stream) stream = &one;
     const Calls c = counted();
     char t[300];
 
-    // The try, once a process
+    // The first buffer, checked once a process
     Rooms r;
     const size_t none = taken();
-    double t0 = ms();
-    const bool yes = r.usable(c, 0, stream);
-    const double tried = ms()-t0;
-    const long after = calls;
-    t0 = ms();
-    const bool again = r.usable(c, 0, stream);
-    std::snprintf(t, sizeof t, "the device takes it: tried in %.2f ms, known after that without a call of the driver's; nothing left of the try", tried);
-    check(yes && again && calls == after && nothing() && taken() == none && !r.held(), t);
+    Ptr a = 0, b = 0, d = 0;
+    int e = 0;
+    // (6 MiB, with a piece of 4 MiB in front and 16 of them behind)
+    const auto makes = [&](Rooms &q, Ptr &p, const Owner who = &one){ return q.make(c, 0, who, 6*M, 4*M, 64*M, 16, p); };
+    {
+        double at[2];
+        long took[2];
+        bool fine = true;
+        for(int k = 0; k < 2; k++){
+            const double t0 = ms();
+            fine = fine && !makes(r, a);
+            calls = 0;
+            const long before = calls;
+            fine = fine && r.fit(c, 0, &one, a, stream) && r.of(a, &one).behind == 64*M && r.of(a, &one).own == 6*M;
+            took[k] = calls-before;
+            at[k] = ms()-t0;
+            fine = fine && r.fit(c, 0, &one, a, stream) && calls == before+took[k] && r.letGo(c, a, &one, ended) == Let::Gone && nothing() && taken() == none && !r.held();
+        }
+        std::snprintf(t, sizeof t, "the first buffer made and checked in %.2f ms, the check %ld calls; the next in %.2f ms, its check %ld; nothing left of either", at[0], took[0], at[1], took[1]);
+        check(fine && took[0] >= 6 && !took[1], t);
+        check(!r.fit(c, 0, &one, a, stream), "a buffer that is gone does not fit");
+    }
 
     // One buffer, then a second that shares its block, then one that wants a longer block
-    Ptr a = 0, b = 0, d = 0;
     const size_t own = 20*M+5;
     check(r.takes(c, 0, 0, 256*M, 16) == 16*M, "what the room takes beyond the buffer, told before");
-    int e = r.make(c, 0, &one, own, 16*M, 256*M, 16, a);
+    e = r.make(c, 0, &one, own, 16*M, 256*M, 16, a);
     check(!e && r.of(a, &one).front == 16*M && r.of(a, &one).behind == 256*M && r.of(a, &one).own == 22*M && r.held() == 16*M && taken() == none+22*M+16*M, "a buffer of 20 MiB and some bytes with 16 MiB of addresses in front and 256 behind: 22 and 16 MiB taken");
     put(a, 22*M, 1);
     put(a-16*M, 16*M, 2);
@@ -266,64 +288,119 @@ int main(int n, char**){
     Calls less = c;
     less.map = nullptr;
     a = 77;
-    { Rooms q; check(q.make(less, 0, &one, own, 0, 64*M, 16, a) == -1 && a == 77 && !q.usable(less, 0, stream), "a call missing: not used"); }
+    { Rooms q; check(q.make(less, 0, &one, own, 0, 64*M, 16, a) == -1 && a == 77, "a call missing: not used"); }
 
-    // The try where something is refused: no, but for want of memory asked again
+    // The first buffer where something is refused, in making or checking it: none, then and later, but for want of memory asked again
     {
-        int tries = 0, yesses = 0, left = 0, kept = 0;
-        for(long k = 1; k < 60; k++){
+        int tries = 0, given = 0, later = 0, left = 0, kept = 0, short_ = 0;
+        for(long k = 1; k < 80; k++){
             Rooms q;
             calls = 0;
             refuse = k;
-            const bool ok = q.usable(c, 0, stream);
-            const bool hit = calls >= k;
+            a = 77;
+            e = makes(q, a);
+            const bool ok = !e && q.fit(c, 0, &one, a, stream), hit = calls >= k;
             refuse = -1;
-            if(!hit) break;
+            if(!hit){ left += !ok || q.letGo(c, a, &one, ended) != Let::Gone; break; }
             tries++;
-            yesses += ok;
-            // (one of the two waits failed: what was queued may still run, and the small buffer stays)
-            if(q.buffers()){ kept++; left += ok || q.letGo(c, lastRange+Page, &q, ended) != Let::Gone; }
+            given += ok || (e && a != 77);
+            // (one of the two waits failed: what was queued may still run, and the buffer stays, nobody's)
+            if(q.buffers()){ kept++; left += q.letGo(c, a, &one, ended) != Let::NotOurs || q.held() != 10*M || q.letGo(c, a, &q, ended) != Let::Gone; }
             left += !nothing() || taken() != none;
+            short_ += e == 2;
+            const long before = calls;
+            Ptr x = 77;
+            const int again = makes(q, x);
+            later += e == 2 ? again != 0 || !q.fit(c, 0, &one, x, stream) : again != -1 || x != 77 || calls != before;
+            if(!again) q.letGo(c, x, &one, ended);
         }
-        // (the last call gives the block back, once the answer is there)
-        std::snprintf(t, sizeof t, "the try with each of its %d calls refused in turn: no, but for the last one's; nothing left but where a wait failed", tries);
-        check(yesses == 1 && kept == 2 && !left && tries >= 15, t);
-        // (its 3rd call makes the block: out of memory)
+        std::snprintf(t, sizeof t, "the first buffer with each of its %d calls refused in turn: none to be used; later ones only after a want of memory (%d); nothing left but where a wait failed", tries, short_);
+        check(!given && !later && kept == 2 && short_ == 2 && !left && tries >= 26, t);
+        // No stream to check it on
         Rooms q;
-        calls = 0;
-        refuse = 3;
-        const bool first = q.usable(c, 0, stream);
-        refuse = -1;
-        check(!first && q.usable(c, 0, stream), "no memory for the try: no, and tried again the next time");
+        check(!makes(q, a) && !q.fit(c, 0, &one, a, nullptr) && !q.buffers() && nothing() && !makes(q, a) && q.fit(c, 0, &one, a, stream) && q.letGo(c, a, &one, ended) == Let::Gone, "no stream: none, nothing left, and the next one is checked");
+        // Let go before it was checked, as by a caller that fails in between; and neither checked nor let go
+        check(!makes(q, a) && q.letGo(c, a, &one, ended) == Let::Gone, "(a device that was checked)");
+        Rooms w;
+        check(!makes(w, a) && makes(w, b) == -1 && w.letGo(c, a, &one, []{ return false; }) == Let::Kept && makes(w, b) == -1 && w.letGo(c, a, &one, ended) == Let::Gone && !makes(w, a) && w.fit(c, 0, &one, a, stream) &&
+              !makes(w, b) && w.letGo(c, a, &one, ended) == Let::Gone && w.letGo(c, b, &one, ended) == Let::Gone && nothing(), "let go before it was checked: gone, and the next one is made and checked");
+        Rooms v;
+        std::thread([&]{ if(setCurrent) setCurrent(context); e = makes(v, a); }).join();
+        const long before = calls;
+        b = 77;
+        check(!e && makes(v, b) == -1 && makes(v, b, &two) == -1 && b == 77 && calls == before && v.buffers() == 1 && v.held() == 4*M, "neither checked nor let go, its thread gone: no other is made, without a call of the driver's");
+        check(v.letGo(c, a, &one, ended) == Let::Gone && nothing(), "(let go here)");
     }
     if(n == 1){
         standin::wrong = true;
+        standin::own = -1;
         Rooms q;
-        const bool ok = q.usable(c, 0, stream);
+        const bool made0 = !makes(q, a), fits = q.fit(c, 0, &one, a, stream);
         standin::wrong = false;
-        check(!ok && !q.usable(c, 0, stream) && nothing(), "a driver whose room lies on the buffer's own memory: not used, now and later");
+        b = 77;
+        check(made0 && !fits && !q.of(a, &one).own && !q.buffers() && !q.held() && nothing() && taken() == none && makes(q, b) == -1 && b == 77, "a buffer that is not apart from its room: not used, now and later; let go, and nothing held");
+        for(const int which : {0, 1}){
+            Rooms w;
+            standin::onBlock = which;
+            const bool made1 = !makes(w, a);
+            standin::onBlock = -1;
+            check(made1 && !w.fit(c, 0, &one, a, stream) && !w.buffers() && nothing() && makes(w, b) == -1, std::string("a buffer whose ") + (which ? "last" : "first") + " page alone is not apart from its room: not used, now and later");
+        }
         // A stream whose work does not end
         standin::stuck = true;
         standin::copies = 0;
         {
             Rooms w;
-            const bool first = w.usable(c, 0, stream);
+            const bool ok = !makes(w, a) && w.fit(c, 0, &one, a, stream);
             const int copied = standin::copies;
             standin::stuck = false;
-            check(!first && !copied && w.buffers() == 1 && !w.usable(c, 0, stream), "the try on a stream whose work does not end: no, for good; no copy asked for, and its memory kept");
-            check(w.letGo(c, lastRange+Page, &w, ended) == Let::Gone && nothing(), "(let go here)");
+            check(!ok && !copied && w.buffers() == 1 && w.held() == 10*M && !w.of(a, &one).own && w.letGo(c, a, &one, ended) == Let::NotOurs && makes(w, b) == -1 && w.buffers() == 1 && taken() == none+10*M,
+                  "a check whose work does not end: not used, for good; no copy asked for, and all its memory, its own too, stays and counts as held, nobody's");
+            check(w.letGo(c, a, &w, ended) == Let::Gone && nothing(), "(let go here)");
+        }
+        // While the first one is checked: no other thread gets it, its block or one of its own, and its memory counts
+        {
+            Rooms w;
+            standin::hold = true;
+            standin::waiting = false;
+            Ptr first = 0;
+            std::atomic<bool> ok{false}, over{false};
+            std::thread x([&]{ ok = !makes(w, first) && w.fit(c, 0, &one, first, stream); over = true; });
+            while(!standin::waiting && !over) std::this_thread::yield();
+            a = 77;
+            const long before = calls;
+            const bool alone = makes(w, a) == -1 && makes(w, a, &two) == -1 && a == 77 && calls == before && w.buffers() == 1 && !w.of(first, &two).own;
+            bool asked = false;
+            const bool kept = w.letGo(c, first, &one, [&]{ asked = true; return true; }) == Let::Kept && !asked && !w.fit(c, 0, &one, first, stream) && calls == before && w.buffers() == 1;
+            const bool counts = w.held() == 4*M && taken() == none+10*M;
+            standin::hold = false;
+            x.join();
+            check(alone && counts && ok && w.of(first, &one).own == 6*M && !makes(w, a, &two) && w.fit(c, 0, &two, a, stream) && w.held() == 4*M,
+                  "while the first is checked nobody else gets a buffer, that one or its block, and its memory counts as held; then it is its caller's, and others are made");
+            check(kept, "let go or asked for again while it is checked: kept, and no call of the driver's");
+            check(w.letGo(c, first, &one, ended) == Let::Gone && w.letGo(c, a, &two, ended) == Let::Gone && nothing(), "(both let go)");
+        }
+        // What the check sets
+        for(const size_t bytes : {2*M, 20*M}) for(const size_t front : {(size_t)0, 16*M}){
+            Rooms w;
+            standin::written.clear();
+            const bool ok = !w.make(c, 0, &one, bytes, front, 256*M, 16, a) && w.fit(c, 0, &one, a, stream);
+            std::map<Ptr, size_t> want{{a, 65536}, {a+bytes-65536, 65536}, {a+bytes, 16*M}};
+            if(front) want[a-16*M] = 16*M;
+            std::snprintf(t, sizeof t, "the check of a buffer of %zu MiB with %zu in front sets its first and last 64 KiB and a piece of the room on each side, and nothing else", bytes/M, front/M);
+            check(ok && standin::written == want, t);
+            w.letGo(c, a, &one, ended);
         }
         // A device that decompresses with a unit of its own
         for(const auto u : {standin::None, standin::Unknown, standin::There, standin::Refuses, standin::Unfit}){
             standin::unit = u;
             Rooms w;
-            const bool ok = w.usable(c, 0, stream);
+            const bool ok = !w.make(c, 0, &one, 4*M, 4*M, 64*M, 16, a) && w.fit(c, 0, &one, a, stream);
             const char* const what = u == standin::None ? "no unit for decompression: used, its memory as ever" : u == standin::Unknown ? "a driver that does not know of such units: the same" :
                                      u == standin::There ? "a unit: used, its memory and the block made for it" : u == standin::Refuses ? "a unit, but the driver refuses such memory: not used" :
                                      "a unit that cannot use such memory: not used";
-            if(u == standin::Refuses || u == standin::Unfit){ check(!ok && !w.usable(c, 0, stream) && nothing(), what); continue; }
-            a = 0;
-            const bool made1 = ok && !w.make(c, 0, &one, 4*M, 4*M, 64*M, 16, a), alike = standin::alike(u == standin::There);
+            if(u == standin::Refuses || u == standin::Unfit){ check(!ok && makes(w, a) == -1 && nothing(), what); continue; }
+            const bool made1 = ok, alike = standin::alike(u == standin::There);
             check(made1 && alike && w.letGo(c, a, &one, ended) == Let::Gone && nothing(), what);
         }
         standin::unit = standin::None;

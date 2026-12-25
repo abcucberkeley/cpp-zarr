@@ -4,7 +4,7 @@
 // the buffer as ever.
 //
 // Who uses it holds to four rules:
-// - make: only on a device where usable() has said yes in this process;
+// - after make comes fit, before anything else is done with the buffer: a device's first one is checked there;
 // - whatever is needed again lies in the buffer's own bytes, never in the room;
 // - letGo is told whether the work that used the buffer has ended: unlike a free, the driver's unmapping waits for no work;
 // - the memory belongs to the device, not to a context: it outlives one that is reset or destroyed, and is let go then too, with letGo.
@@ -46,11 +46,11 @@ struct Calls {
     int (*access)(Ptr, size_t, const Access*, size_t) = nullptr;                         // cuMemSetAccess
     int (*granularity)(size_t*, const Prop*, int) = nullptr;                             // cuMemGetAllocationGranularity
     int (*attribute)(int*, int, int) = nullptr;                                          // cuDeviceGetAttribute
-    // (these for usable's try alone)
+    // (these for fit's check alone)
     int (*pointer)(void*, int, Ptr) = nullptr;                                           // cuPointerGetAttribute
     int (*set)(Ptr, unsigned char, size_t, void*) = nullptr;                             // cuMemsetD8Async
     int (*back)(void*, Ptr, size_t, void*) = nullptr;                                    // cuMemcpyDtoHAsync_v2
-    int (*wait)(void*) = nullptr;        // the caller's own: 0 once the stream's work has ended; else an error, also after a short time limit
+    int (*wait)(void*) = nullptr;        // the caller's own: 0 once the stream's work has ended; else an error, for want of time only where the caller would give up a read as well
     bool all() const { return reserve && unreserve && create && release && map && unmap && access && granularity && attribute && pointer && set && back && wait; }
 };
 
@@ -63,13 +63,13 @@ enum class Let { NotOurs, Kept, Gone };      // (NotOurs: the caller frees it as
 
 class Rooms {
     struct Block { int device; Ptr handle; size_t bytes, users; };
-    struct Buffer { Ptr start, p; Owner owner; size_t all, own, front, behind; std::list<Block>::iterator block; bool leaving; };
-    struct Device { int device, state; };    // (1: being tried, 2: works, 3: does not)
+    struct Buffer { Ptr start, p; Owner owner; size_t all, own, front, behind; std::list<Block>::iterator block; bool leaving, unchecked; };
+    struct Device { int device, state; };    // (0: not checked yet, 1: being checked, from its first buffer's make until that one's fit, 2: works, 3: does not)
     std::mutex m;                            // (held for the lists alone, never through a call of the driver's)
     std::list<Block> blocks;
     std::list<Buffer> there;
     std::vector<Device> devices;
-    std::list<std::vector<unsigned char>> late;   // (host memory of a copy of usable's that was not seen to end)
+    std::list<std::vector<unsigned char>> late;   // (host memory of a copy that was not seen to end)
 
     static size_t up(const size_t n, const size_t to){ return (n+to-1)/to*to; }
     // All memory here is made alike; on a device with a unit for decompression fit for that unit too, as cuMemAlloc's is
@@ -110,19 +110,19 @@ class Rooms {
         devices.push_back({device, 0});
         return devices.back().state;
     }
+    void answer(const int device, const int state){
+        std::lock_guard<std::mutex> g(m);
+        stateOf(device) = state;
+    }
     // (under the lock) The buffer of owner's whose first byte is p, or the list's end
     std::list<Buffer>::iterator find(const Ptr p, const Owner owner){
         auto b = there.begin();
         while(b != there.end() && !(b->p == p && b->owner == owner)) ++b;
         return b;
     }
-public:
-    // A buffer of owner's of `bytes` at least on `device` with room of `front` and `behind` bytes at least; p: its first own byte. The block repeated in the
-    // room is the device's one for every buffer (its bytes: a power of two of pages, so that `pieces` of it make the longer room; a larger one that is there
-    // serves too), made with the first buffer and gone with the last. 0, or the driver's error, or -1 where a call is missing: then nothing is left of
-    // the try and p is as it was. May throw std::bad_alloc before anything is made
-    int make(const Calls &c, const int device, const Owner owner, const size_t bytes, const size_t front, const size_t behind, const size_t pieces, Ptr &p){
-        if(!c.all() || !bytes || !pieces) return -1;
+    // make's work, on a device whose state allows it
+    int build(const Calls &c, const int device, const Owner owner, const size_t bytes, const size_t front, const size_t behind, const size_t pieces, const bool unchecked, Ptr &p){
+        if(!bytes || !pieces) return -1;
         const Prop prop = onDevice(c, device);
         size_t page = 0;
         if(const int e = c.granularity(&page, &prop, 0)) return e;
@@ -158,6 +158,7 @@ public:
         b.behind = up(behind, step);
         b.all = b.front+b.own+b.behind;
         b.leaving = false;
+        b.unchecked = unchecked;
         size_t mapped = 0;
         Ptr own = 0;
         int e = c.reserve(&b.start, b.all, page, 0, 0);
@@ -188,6 +189,46 @@ public:
         there.splice(there.end(), made);
         return 0;
     }
+    // Whether a buffer does what is expected: its first and its last bytes, 64 KiB each, are its own, apart from the room in front of it and behind it, and a device with
+    // a unit for decompression can use the buffer with it. Of the buffer nothing else is set. 0: yes, 1: no, 2: no, and the work queued on stream was not seen to end. May throw std::bad_alloc before anything is queued
+    int look(const Calls &c, const int device, const Ptr p, const Owner owner, void* const stream){
+        const Prop prop = onDevice(c, device);
+        size_t step = 0;
+        const Room r = of(p, owner);
+        {
+            std::lock_guard<std::mutex> g(m);
+            step = find(p, owner)->block->bytes;
+        }
+        // (enough: memory is mapped in whole pages, of 64 KiB at the least, and the room's block is set whole, after these: a page of the buffer that lay on it would show it
+        // anywhere)
+        const size_t part = r.own < 65536 ? r.own : 65536;
+        const Ptr last = p+r.own-part;
+        std::list<std::vector<unsigned char>> own(1);
+        own.front().resize(2*part);
+        unsigned long long fit = 0;
+        const bool able = !prop.usage || (!c.pointer(&fit, 21 /* CU_POINTER_ATTRIBUTE_IS_HW_DECOMPRESS_CAPABLE */, p) && fit);
+        int e = c.set(p, 0x5a, part, stream);
+        if(!e) e = c.set(last, 0x5a, part, stream);
+        if(!e && r.front) e = c.set(p-step, 0xa5, step, stream);
+        if(!e && r.behind) e = c.set(p+r.own, 0xa5, step, stream);
+        // (waited for after an error too: what was queued may still run. The copies, which may themselves wait for as long as it takes, only after that)
+        int w = c.wait(stream);
+        if(!e && !w){
+            e = c.back(own.front().data(), p, part, stream);
+            if(!e) e = c.back(own.front().data()+part, last, part, stream);
+            w = c.wait(stream);
+        }
+        if(w){
+            // (not seen to end: both memories stay for good)
+            std::lock_guard<std::mutex> g(m);
+            late.splice(late.end(), own);
+            return 2;
+        }
+        bool same = able && !e;
+        for(size_t i = 0; same && i < 2*part; i++) same = own.front()[i] == 0x5a;
+        return same ? 0 : 1;
+    }
+public:
     // The room around the buffer of owner's whose first byte is p; all 0: not one of these. To be asked of the address in use, just before the use
     Room of(const Ptr p, const Owner owner){
         std::lock_guard<std::mutex> g(m);
@@ -195,7 +236,8 @@ public:
         return b == there.end() ? Room{0, 0, 0} : Room{b->front, b->behind, b->own};
     }
     // Lets the buffer of owner's whose first byte is p go, its memory free at once. ended(): whether all work that used it has ended; asked with no lock held
-    // here, and only for a buffer of these; it only looks, without waiting, and must not throw. The block goes with the device's last buffer
+    // here, and only for a buffer of these; it only looks, without waiting, and must not throw. The block goes with the device's last buffer. Kept while fit checks it.
+    // One that fit has not checked, as where the caller fails between make and fit: the next one made on the device is checked instead
     template <class Ended>
     Let letGo(const Calls &c, const Ptr p, const Owner owner, Ended &&ended){
         std::list<Buffer>::iterator b;
@@ -218,8 +260,10 @@ public:
             std::lock_guard<std::mutex> g(m);
             gone.splice(gone.end(), there, b);
         }
+        const int device = block->device;
         c.unreserve(gone.front().start, gone.front().all);
         leave(c, block);
+        if(gone.front().unchecked) answer(device, 0);
         return Let::Gone;
     }
     // The memory that a buffer with this room takes beyond its own: the block, where the device has none that serves
@@ -244,57 +288,76 @@ public:
         }
         return n;
     }
-    // Whether the device takes it, found once a process with a small buffer (two pages of memory): its own bytes are its own, apart from the
-    // room, and a device with a unit for decompression can use them with it. stream: one of the caller's, in the current context, that waits for
-    // nobody else's work. No for a thread that asks while another tries, and where memory is short (tried again then). The first answer can take
-    // long: to be asked where a room is about to be made, not before. May throw std::bad_alloc before anything is made
-    bool usable(const Calls &c, const int device, void* const stream){
-        if(!c.all()) return false;
-        std::list<std::vector<unsigned char>> own(1);
+    // A buffer of owner's of `bytes` at least on `device` with room of `front` and `behind` bytes at least; p: its first own byte. The block repeated in the
+    // room is the device's one for every buffer (its bytes: a power of two of pages, so that `pieces` of it make the longer room; a larger one that is there
+    // serves too), made with the first buffer and gone with the last. 0, or the driver's error, or -1 where a call is missing: then nothing is left of
+    // the try and p is as it was. May throw std::bad_alloc before anything is made.
+    // On a device not checked yet the buffer is the one that fit checks. Until that is done every other make on the device answers -1 without a call of the driver's.
+    // It stays so where the caller neither calls fit nor lets the buffer go, as when its thread ends: then no more are made in this process, on purpose. An error in
+    // making that first one: the device is not used again in this process, but for want of memory (2), where the next one is the first
+    int make(const Calls &c, const int device, const Owner owner, const size_t bytes, const size_t front, const size_t behind, const size_t pieces, Ptr &p){
+        if(!c.all() || !bytes || !pieces) return -1;
+        bool first;
         {
             std::lock_guard<std::mutex> g(m);
             int &s = stateOf(device);
-            if(s) return s == 2;
-            s = 1;
+            if(s == 1 || s == 3) return -1;
+            first = s == 0;
+            if(first) s = 1;
         }
-        int now = 3;
-        try{
-            const Prop prop = onDevice(c, device);
-            size_t page = 0;
-            Ptr p = 0;
-            int e = c.granularity(&page, &prop, 0);
-            if(!e && page) own.front().resize(page);
-            if(!e && page && !(e = make(c, device, this, page, page, 3*page, 3, p))){
-                const Room r = of(p, this);
-                unsigned long long fit = 0;
-                const bool able = !prop.usage || (!c.pointer(&fit, 21 /* CU_POINTER_ATTRIBUTE_IS_HW_DECOMPRESS_CAPABLE */, p) && fit);
-                e = c.set(p, 0x5a, page, stream);
-                if(!e) e = c.set(p-r.front, 0xa5, r.front, stream);
-                if(!e) e = c.set(p+page, 0xa5, r.behind, stream);
-                // (waited for after an error too: what was queued may still run. The copy, which may itself wait for as long as it takes, only after that)
-                int w = c.wait(stream);
-                if(!e && !w){
-                    e = c.back(own.front().data(), p, page, stream);
-                    w = c.wait(stream);
-                }
-                bool same = able && !e && !w;
-                for(size_t i = 0; same && i < page; i++) same = own.front()[i] == 0x5a;
-                if(w){
-                    // (not seen to end: both memories stay for good)
-                    std::lock_guard<std::mutex> g(m);
-                    late.splice(late.end(), own);
-                }
-                if(letGo(c, p, this, [&]{ return !w; }) == Let::Gone && same) now = 2;
+        int e;
+        try{ e = build(c, device, owner, bytes, front, behind, pieces, first, p); }
+        catch(...){
+            if(first) answer(device, 0);
+            throw;
+        }
+        if(first && e) answer(device, e == 2 /* CUDA_ERROR_OUT_OF_MEMORY */ ? 0 : 3);
+        return e;
+    }
+    // Whether the buffer that make has just made can be used. True without a call of the driver's on a device that was checked; else this buffer is checked, once a
+    // process: its own bytes against the room, and that a device with a unit for decompression can use it. False: it is the caller's no longer, and the device is not
+    // used again in this process. The buffer is let go; where its work is not seen to end it stays here for good, held, and the copy's host memory with it.
+    // stream: one of the caller's, in the current context, that waits for nobody else's work. No stream, or no host memory for the copy: false, the buffer let go, and
+    // the next one is checked. Waits through c.wait, no lock held here. Never throws
+    bool fit(const Calls &c, const int device, const Owner owner, const Ptr p, void* const stream){
+        std::list<Buffer>::iterator b;
+        {
+            std::lock_guard<std::mutex> g(m);
+            b = find(p, owner);
+            if(b == there.end()) return false;
+            if(!b->unchecked) return true;
+            if(b->leaving) return false;
+            // (there while it is checked)
+            b->leaving = true;
+        }
+        int l = 1, state = 3;
+        if(!stream) state = 0;
+        else try{ l = look(c, device, p, owner, stream); }
+        catch(const std::bad_alloc&){ state = 0; }
+        if(l){
+            {
+                std::lock_guard<std::mutex> g(m);
+                b->owner = this;
+                b->unchecked = b->leaving = false;
             }
-            if(e == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) now = 0;
+            letGo(c, p, this, [&]{ return l != 2; });
+            answer(device, state);
+            return false;
         }
-        catch(const std::bad_alloc&){ now = 0; }
         std::lock_guard<std::mutex> g(m);
-        stateOf(device) = now;
-        return now == 2;
+        b->unchecked = b->leaving = false;
+        stateOf(device) = 2;
+        return true;
     }
     size_t buffers(){ std::lock_guard<std::mutex> g(m); return there.size(); }
-    size_t held(){ std::lock_guard<std::mutex> g(m); size_t n = 0; for(const Block &b : blocks) n += b.bytes; return n; }
+    // The memory held that is no caller's buffer: the blocks, and what stays for good after a check that was not seen to end
+    size_t held(){
+        std::lock_guard<std::mutex> g(m);
+        size_t n = 0;
+        for(const Block &b : blocks) n += b.bytes;
+        for(const Buffer &b : there) if(b.owner == this) n += b.own;
+        return n;
+    }
 };
 
 }

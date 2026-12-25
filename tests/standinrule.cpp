@@ -82,9 +82,13 @@ void isBad(const char* what, const uint64_t p){
 }
 // (memory a piece of GPU work uses: n bytes at p, GPU memory or (host) pinned)
 struct Use { uint64_t p; size_t n; };
-bool (*smallRange)(Ptr p, size_t n) = nullptr;       // (whether they are of a small range of addresses, see STANDIN_ROOM)
+// (whether they lie in one range of addresses with room, and that work other than the check of a new one uses them, see STANDIN_ROOM)
+bool (*inRoom)(Ptr p, size_t n) = nullptr;
+void (*useRoom)(Ptr p) = nullptr;
+std::function<bool()> (*fillsRoom)(Ptr d, unsigned char v, size_t n) = nullptr;   // (what a fill of that check is to do)
 void good(const Use &u, const char* what){
-    if(!u.n || (smallRange && smallRange(u.p, u.n))) return;
+    if(!u.n || (!std::strcmp(what, "check") && inRoom && inRoom(u.p, u.n))) return;
+    if(useRoom) useRoom(u.p);
     auto b = blocks.upper_bound(u.p);
     if(b != blocks.begin() && (--b, u.p < b->first+b->second.bytes)){
         if(u.p+u.n > b->first+b->second.bytes) return isBad((std::string(what)+": past its buffer's end").c_str(), u.p);
@@ -479,6 +483,8 @@ int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads,
     else if(k == Check){ if(a[3]) for(int i = 0; i < 3; i++) uses.push_back({a[i], (size_t)a[3]*(i ? 8 : 4)}); if(a[3]) uses.push_back({a[4], 16});
                           if(a[7]){ uses.push_back({a[6], (size_t)a[7]*8}); uses.push_back({a[8], 16}); } }
     else uses.push_back({a[0], (size_t)(a[1]*(uint64_t)(int)a[2])});
+    // (the decode buffer: nvCOMP writes into it from here on, the tables alone name where)
+    if(k == Resolve && useRoom){ Lock g; useRoom(a[5]); }
     static const char* const what[NKernels] = {"scatter", "scatter", "resolve", "check", "fill"};
     return push(st, what[k], uses, [=]{
         if(!place) return true;
@@ -555,22 +561,60 @@ static std::map<Ptr, Handle> handles;
 static std::map<Ptr, size_t> ranges;
 static std::map<Ptr, Piece> maps;
 static std::map<int, File> files;
-static long roomRefuse = 0, roomCalls = 0, roomsMade = 0, roomsGone = 0, tryLeft = 0;
-static bool refusedNow(){ return !program && ++roomCalls == roomRefuse; }
+static long roomRefuse = 0, roomCalls = 0, roomsMade = 0, roomsGone = 0;
+static const char* refusedWhat = "";
+static bool refusedNow(const char* const what){ if(program || ++roomCalls != roomRefuse) return false; refusedWhat = what; return true; }
 static void shareAnew(){ sharedBytes = 0; for(const auto &f : files) if(f.second.named) sharedBytes += f.second.bytes; }
 static void letFile(const int f){ if(--files[f].users) return; bigBytes -= files[f].bytes; files.erase(f); close(f); }
-// (the library's first try, in addresses of a few pages: all that is mapped of them is there for it)
-static const bool smallSet = (smallRange = [](const Ptr p, const size_t n){ auto r = ranges.upper_bound(p); return r != ranges.begin() && (--r, r->second <= size_t(16) << 20 && p+n <= r->first+r->second); }) != nullptr;
+static std::set<Ptr> usedRanges;                        // (those that work other than the check used)
+static std::map<Ptr, size_t>::iterator rangeOf(const Ptr p){ auto r = ranges.upper_bound(p); return r == ranges.begin() || (--r, p >= r->first+r->second) ? ranges.end() : r; }
+static const bool roomSet = (inRoom = [](const Ptr p, const size_t n){ const auto r = rangeOf(p); return r != ranges.end() && p+n <= r->first+r->second; }) != nullptr &&
+                            (useRoom = [](const Ptr p){ const auto r = rangeOf(p); if(r != ranges.end()) usedRanges.insert(r->first); }) != nullptr;
+// (the check of a new buffer with room, which fills and copies in it: 0 as the driver does it, 1 the room lies on the buffer's own memory, more: its work ends only after
+// so many milliseconds; f is called before its first fill. How many buffers were checked)
+static int checkHow = 0;
+static long checks = 0;
+static void (*atCheck)() = nullptr;
+static std::set<Ptr> checked;
+void standinCheck(const int how, void (*f)()){ Lock g; checkHow = how; atCheck = f; }
+long standinChecks(){ Lock g; return checks; }
+static std::function<bool()> checkFill(const Ptr d, const unsigned char v, const size_t n){
+    void (*f)() = nullptr;
+    int64_t until = 0;
+    Ptr own = 0;
+    size_t bytes = 0;
+    {
+        Lock g;
+        const Ptr from = rangeOf(d)->first;
+        if(checked.insert(from).second){
+            checks++;
+            std::swap(f, atCheck);
+            if(checkHow > 1) busyUntil = std::max(busyUntil, clockNow()+1000000*(int64_t)checkHow);
+        }
+        if(checkHow > 1) until = busyUntil;
+        const auto b = blocks.lower_bound(from);
+        if(checkHow == 1 && !(d >= b->first && d < b->first+b->second.bytes)){ own = b->first; bytes = std::min(n, b->second.bytes); }
+    }
+    if(f) f();
+    return [=]{
+        if(clockNow() < until) return false;
+        std::memset((void*)(uintptr_t)d, v, n);
+        if(own) std::memset((void*)(uintptr_t)own, v, bytes);
+        return true;
+    };
+}
+static const bool fillSet = (fillsRoom = checkFill) != nullptr;
+// (which call it was that was refused last)
+const char* standinRoomRefused(){ Lock g; return refusedWhat; }
 // (the k-th of these calls from now fails, 0: none; how many there were since then, how many buffers were made with room, what of it all is there)
 void standinRoomRefuse(const long k){ Lock g; roomRefuse = k; roomCalls = 0; }
 long standinRoomCalls(){ Lock g; return roomCalls; }
 long standinRoomsMade(){ Lock g; return roomsMade; }
 long standinRoomsGone(){ Lock g; return roomsGone; }
-long standinTryLeft(){ Lock g; return tryLeft; }   // (how often it was the first try's that the driver would not unmap)
 long standinRoomLeft(){ Lock g; return (long)(handles.size()+ranges.size()+maps.size()+files.size()); }
 int cuMemAddressReserve(Ptr* p, size_t n, size_t, Ptr, unsigned long long){
     Lock g;
-    if(refusedNow()) return 801;
+    if(refusedNow("reserve")) return 801;
     void* const q = mmap(nullptr, n+page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if(q == MAP_FAILED) return 2;
     const Ptr from = (Ptr)(uintptr_t)q, a = (from+page-1)/page*page;
@@ -585,14 +629,16 @@ int cuMemAddressFree(Ptr p, size_t n){
     auto x = maps.lower_bound(p);
     if(r == ranges.end() || r->second != n || (x != maps.end() && x->first < p+n)){ isBad("cuMemAddressFree of what is not there, or is mapped", p); return 1; }
     ranges.erase(r);
-    roomsGone += n > size_t(16) << 20;
+    usedRanges.erase(p);
+    checked.erase(p);
+    roomsGone++;
     munmap((void*)(uintptr_t)p, n);
     return 0;
 }
 int cuMemCreate(Ptr* h, size_t n, const void*, unsigned long long){
     Lock g;
     if(n % page){ isBad("cuMemCreate of no whole pages", n); return 1; }
-    if(refusedNow() || held()+n+(lastPage ? 0 : page)+reserveBytes > deviceBytes){ counts[1]++; return 2; }
+    if(refusedNow("create") || held()+n+(lastPage ? 0 : page)+reserveBytes > deviceBytes){ counts[1]++; return 2; }
     const int f = memfd_create("room", 0);
     if(f < 0 || ftruncate(f, (off_t)n)) return 999;
     bigBytes += n;
@@ -611,11 +657,11 @@ int cuMemRelease(Ptr h){
     files[f].named = false;
     letFile(f);
     shareAnew();
-    return refusedNow() ? 1 : 0;
+    return refusedNow("release") ? 1 : 0;
 }
 int cuMemMap(Ptr p, size_t n, size_t, Ptr h, unsigned long long){
     Lock g;
-    if(refusedNow()) return 1;
+    if(refusedNow("map")) return 1;
     auto x = handles.find(h);
     if(x == handles.end() || n > x->second.bytes || n % page || p % page) return 1;
     if(mmap((void*)(uintptr_t)p, n, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, x->second.file, 0) == MAP_FAILED) return 999;
@@ -625,20 +671,23 @@ int cuMemMap(Ptr p, size_t n, size_t, Ptr h, unsigned long long){
 }
 int cuMemSetAccess(Ptr p, size_t n, const void*, size_t){
     Lock g;
-    if(refusedNow()) return 801;
+    if(refusedNow("access")) return 801;
     if(mprotect((void*)(uintptr_t)p, n, PROT_READ | PROT_WRITE)) return 1;
     for(auto x = maps.lower_bound(p); x != maps.end() && x->first < p+n; ++x) if(!files[x->second.file].named) blocks[x->first] = {x->second.bytes, true, false, true};
-    if(n > 16*M){ roomsMade++; counts[0]++; }
+    roomsMade++;
+    counts[0]++;
     return 0;
 }
 int cuMemUnmap(Ptr p, size_t n){
     Lock g;
-    // (it waits for no work: none of the library's may be queued, but beside the small try's)
-    if(n > 16*M) for(const auto &q : queues) for(const Op &o : q.second)
-        if((uintptr_t)q.first > 2 && std::strcmp(o.what, "wait") && std::strcmp(o.what, "event")){ isBad("cuMemUnmap beside work that is queued", p); break; }
+    // (it waits for no work: none of the library's may be queued; beside a buffer that nothing but its check used, none of that)
+    const auto uses = [&](const Op &o){ for(const Use &u : o.uses) if(u.p < p+n && u.p+u.n > p) return true; return false; };
+    const bool any = usedRanges.count(p) > 0;
+    for(const auto &q : queues) for(const Op &o : q.second)
+        if((uintptr_t)q.first > 2 && std::strcmp(o.what, "wait") && std::strcmp(o.what, "event") && (any || uses(o))){ isBad("cuMemUnmap beside work that is queued", p); break; }
     for(const Op &o : orphans) for(const Use &u : o.uses) if(u.p < p+n && u.p+u.n > p){ isBad("cuMemUnmap of memory that work of a context found reset uses", p); break; }
-    if(refusedNow()){ tryLeft += n <= 16*M; return 1; }
-    if(n > 16*M) counts[2]++;
+    if(refusedNow("unmap")) return 1;
+    counts[2]++;
     for(auto x = maps.lower_bound(p); x != maps.end() && x->first < p+n; ){
         blocks.erase(x->first);
         letFile(x->second.file);
@@ -647,7 +696,7 @@ int cuMemUnmap(Ptr p, size_t n){
     mmap((void*)(uintptr_t)p, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     return 0;
 }
-int cuMemGetAllocationGranularity(size_t* n, const void*, int){ *n = page; Lock g; return refusedNow() ? 801 : 0; }
+int cuMemGetAllocationGranularity(size_t* n, const void*, int){ *n = page; Lock g; return refusedNow("granularity") ? 801 : 0; }
 #endif
 
 static std::multimap<size_t, void*> spare;              // (freed pinned memory, handed out again: making it takes time)
@@ -687,14 +736,16 @@ int cuMemcpyHtoDAsync_v2(Ptr d, const void* s, size_t n, void* st){
     return push(st, "copy to the GPU", {{d, n}, {(uint64_t)(uintptr_t)s, n}}, [=]{ if(place) std::memcpy((void*)(uintptr_t)d, s, n); return true; });
 }
 int cuMemcpyDtoHAsync_v2(void* d, Ptr s, size_t n, void* st){
-    // (the library's first try reads its small range back into memory of its own that is not pinned)
-    return push(st, "copy to the host", {{(uint64_t)(uintptr_t)d, smallRange && smallRange(s, n) ? 0 : n}, {s, n}}, [=]{ std::memcpy(d, (void*)(uintptr_t)s, n); return true; });
+    // (the check of a new buffer with room reads some of it back into memory of its own that is not pinned)
+    const bool check = inRoom && inRoom(s, n);
+    return push(st, check ? "check" : "copy to the host", {{(uint64_t)(uintptr_t)d, check ? 0 : n}, {s, n}}, [=]{ std::memcpy(d, (void*)(uintptr_t)s, n); return true; });
 }
 int cuMemcpyDtoDAsync_v2(Ptr d, Ptr s, size_t n, void* st){
     return push(st, "copy on the GPU", {{d, n}, {s, n}}, [=]{ if(place) std::memmove((void*)(uintptr_t)d, (void*)(uintptr_t)s, n); return true; });
 }
 int cuMemsetD8Async(Ptr d, unsigned char v, size_t n, void* st){
-    return push(st, "fill", {{d, n}}, [=]{ if(place || n < M || (smallRange && smallRange(d, n))) std::memset((void*)(uintptr_t)d, v, n); return true; });
+    if(inRoom && inRoom(d, n)) return push(st, "check", {{d, n}}, fillsRoom(d, v, n));
+    return push(st, "fill", {{d, n}}, [=]{ if(place || n < M) std::memset((void*)(uintptr_t)d, v, n); return true; });
 }
 int cuStreamCreate(void** o, unsigned){ Lock g; counts[6]++; takeForStreams(); *o = handle(); queues[*o]; return 0; }
 // (the next so many looks at a stream say that its work goes on, and to wait for it meanwhile is reported)

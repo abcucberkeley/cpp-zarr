@@ -234,6 +234,13 @@ uint64_t grownTo(const Slot &s, const size_t (&need)[4]){
 // Else, or where the driver refuses, all stays as it is, as while another call makes buffers: never an error for want of memory. onePart: whether the read has no other
 void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const RoomShape &room, const bool onePart, std::vector<uint64_t> &dev, const GrowPlan &g){
     if(g.g.holds()) return;
+    struct UnderWay {
+        std::atomic<bool> &on;
+        const bool mine;
+        explicit UnderWay(std::atomic<bool> &o) : on(o), mine(!o.exchange(true)) {}
+        ~UnderWay(){ if(mine) on = false; }
+    } way(cx.roomUnderWay);
+    if(!way.mine) return;
     const cppzarr_gpuroom::Calls calls = roomCalls(a);
     const size_t n = need[1] > slot.decBytes ? grownBytes(need[1], false) : slot.decBytes;
     const uint64_t makes = n+(need[0] > slot.compBytes ? grownBytes(need[0], false) : 0)+(need[2] > slot.workBytes ? grownBytes(need[2], false) : 0)+
@@ -242,20 +249,25 @@ void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const 
         const uint64_t left = freeGpuMemory(a);
         return left && left >= roomNeeds(onePart, room, rooms().takes(calls, cx.device, room.front, room.behind, room.pieces), grownTo(slot, need), makes)+nvStartExtra(cx, g.dec, g.comp);
     };
-    CUstream copy = nullptr;
-    if(plenty()){
-        // (for the driver's first try: not the slot's stream, which may wait for the caller's work)
+    // (for the check of the device's first one: not the slot's stream, which may wait for the caller's work. Made where there is memory for the room, before the
+    // growth lock is held, which is never while the context's is taken)
+    const auto copyStream = [&](const bool make){
         std::lock_guard<std::mutex> l(cx.m);
-        if(!cx.copyStream && a->cuStreamCreate(&cx.copyStream, 1 /* CU_STREAM_NON_BLOCKING */)) cx.copyStream = nullptr;
-        copy = cx.copyStream;
-    }
-    bool made = copy && rooms().usable(calls, cx.device, copy);
-    // (only now: the growth lock is held across no wait, nor while the context's is taken)
-    std::unique_lock<std::mutex> grows(cx.growM, std::defer_lock);
-    if(made && !grows.try_lock()) return;
+        if(make && !cx.copyStream && a->cuStreamCreate(&cx.copyStream, 1 /* CU_STREAM_NON_BLOCKING */)) cx.copyStream = nullptr;
+        return cx.copyStream;
+    };
+    CUstream copy = copyStream(false);
+    if(!copy && plenty()) copy = copyStream(true);
     cppzarr_gpuroom::Ptr p = 0;
     roomForOne(dev);
-    made = made && plenty() && !rooms().make(calls, cx.device, &cx, n, room.front, room.behind, room.pieces, p);
+    bool made = false;
+    if(copy){
+        std::unique_lock<std::mutex> grows(cx.growM, std::try_to_lock);
+        if(!grows.owns_lock()) return;
+        made = plenty() && !rooms().make(calls, cx.device, &cx, n, room.front, room.behind, room.pieces, p);
+    }
+    // (the growth lock is held across no wait: the check comes after it. Nothing in between can throw, so that the buffer is either the slot's or gone)
+    made = made && roomTaken(a, cx, p, copy, g.own, g.after);
     roomAsked(cx, made);
     if(!made) return;
     if(slot.dec) dev.push_back((uint64_t)slot.dec);
@@ -2000,7 +2012,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 const CUstream s = pending.back().slot->stream;
                 ownWork = true;
                 NvStartGuard guard;
-                const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard};
+                const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard, callerDone};
                 if(same) fillMemory(a, *cx, grow, (CUdeviceptr)rout[i], r.fill[0], elems*r.outTs);
                 else{
                     uint64_t lo = 0, hi = 0;
@@ -3152,7 +3164,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // (one call at a time grows GPU memory or starts nvCOMP in the context: the guard, taken where a buffer must grow or
             // a decompressor has not started, and held through the decompression that starts the last of them; see growBegin)
             NvStartGuard startGuard;
-            const GrowPlan grow{decNeed, -1, s, timeout, timeoutDflt, turn.waits, startGuard};
+            const GrowPlan grow{decNeed, -1, s, timeout, timeoutDflt, turn.waits, startGuard, callerDone};
             const size_t workB = perCodec*NCodecs+16*NCodecs+64;
             // The part's needs, whole and for any run of its chunks (null: they do not add up as counted there). Changes nothing
             // (partFacts, fixed: what they were made from)
@@ -3965,9 +3977,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 const bool grows = decB > slot.decBytes;
                 const uint64_t bytes = grows ? grownBytes(decB, false) : slot.decBytes, holds = grownTo(slot, need);
                 const cppzarr_gpuroom::Room had = rooms().of(slot.dec, cx), r = grows ? cppzarr_gpuroom::Room{0, 0, 0} : had;
-                uint64_t front = 0, behind = 0, ns = 0;
+                uint64_t front = 0, behind = 0, ns = 0, frames = 0;
                 for(const Stream &st : streams)
-                    if(roomHelps(st, bytes, holds, front, behind) && !st.allows.staysIn(r.front+decAt[st.block]+st.outOffset, r.front+bytes+r.behind)) ns += st.allows.followNs();
+                    if(roomHelps(st, bytes, holds, front, behind) && !st.allows.staysIn(r.front+decAt[st.block]+st.outOffset, r.front+bytes+r.behind)) { ns += st.allows.followNs(); frames++; }
                 // (one that grows keeps the room it had, as far as the buffers allow it)
                 if(grows && had.behind){
                     for(uint64_t b = std::max<uint64_t>(behind, had.behind); ; b /= 2){
@@ -3976,7 +3988,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     }
                 }
                 const RoomShape s = roomShape(front, behind, roomMost, holds);
-                if(!ns || !s.behind || (!roomSet && cx->followedNs+(int64_t)ns <= cx->roomAtNs/(roomFits(s, holds) ? 1 : 2))) return RoomShape();
+                if(!ns || !s.behind || (!roomSet && cx->followedNs+followedIn(ns, frames, threads) <= cx->roomAtNs)) return RoomShape();
                 return s;
             };
             if(fromHost){
@@ -4207,7 +4219,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     }, [&](const int64_t i, const bool ok, const cppzarr_zstdcheck::Followed &){ bad[i] = !ok; }, *tables);
                 });
                 if(!err.empty()) throw Fail(err);
-                cx->followedNs += (int64_t)spared;
+                cx->followedNs += followedIn(spared, look.size(), threads);
                 bool some = false;
                 // (into lent memory, or where the read failed in it and is made again: the trees that the look at the headers left)
                 std::vector<const Stream*> trees;

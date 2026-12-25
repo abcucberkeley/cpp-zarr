@@ -990,7 +990,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             uint64_t vNeed = 0;
             const uint64_t per0 = per;
             NvStartGuard guard;
-            const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard};
+            const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard, nullptr};
             while(!direct){
                 const size_t need[3] = {(size_t)tabBytes, (size_t)(per*plane*ts), 16};
                 CUdeviceptr* const ptr[3] = {&sl.din, &sl.unc, &sl.work};
@@ -1363,7 +1363,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             // them, held through the compression below; the reserve is checked each time; see growBegin and Ctx's nvComp)
             size_t tb = 0;
             NvStartGuard startGuard;
-            const GrowPlan grow{nullptr, nst ? L.codec : -1, s, timeout, timeoutDflt, turn.waits, startGuard};
+            const GrowPlan grow{nullptr, nst ? L.codec : -1, s, timeout, timeoutDflt, turn.waits, startGuard, nullptr};
             // The write goes through host memory for want of the compressor (why), when none of its parts is begun yet (else
             // it fails with late); with CPPZARR_GPU_STRICT it fails
             auto toHost = [&](const std::string &why, const std::string &late){
@@ -1648,7 +1648,7 @@ static uint8_t gpuWriteZarrCall(zarr &Zarr, const void* data, const std::vector<
             }
             const CUdeviceptr din = p.bufs.p[0], dops = p.bufs.p[6], packed = p.bufs.p[5];
             NvStartGuard guard;
-            const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard};
+            const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard, nullptr};
             growPinnedLater(a, sl.hout, sl.houtBytes, std::max<uint64_t>(total, 16), 0, laterHost);
             ck(a, a->cuMemcpyHtoDAsync(dops, sl.hops, opsBytes, s), "cuMemcpyHtoDAsync");
             if(np){

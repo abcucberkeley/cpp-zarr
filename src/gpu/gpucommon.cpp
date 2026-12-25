@@ -349,14 +349,20 @@ cppzarr_gpuroom::Rooms& rooms(){
     return all;
 }
 
-// (for Rooms::usable, which waits for its own small work, maybe with the growth lock held: 1 s at the most)
+// (Rooms::fit's wait for its own small work: roomTaken's, with its limit)
 static std::atomic<const Api*> waitApi{nullptr};
-static int waitShort(void* const s){
+static thread_local double waitSeconds = 0;
+static thread_local CUevent waitAfter = nullptr;
+static int waitCheck(void* const s){
     const Api* const a = waitApi.load();
-    const auto t0 = std::chrono::steady_clock::now();
+    const double most = waitSeconds;
+    auto t0 = std::chrono::steady_clock::now();
+    bool started = waitAfter == nullptr;
     while(true){
         const CUresult r = a->cuStreamQuery(s);
-        if(r != 600 /* CUDA_ERROR_NOT_READY */ || std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > 1) return r;
+        // (as in waitFor: the clock starts once the caller's work before the call is done)
+        if(!started && a->cuEventQuery(waitAfter) != 600){ started = true; t0 = std::chrono::steady_clock::now(); }
+        if(r != 600 /* CUDA_ERROR_NOT_READY */ || (started && most > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > most)) return r;
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 }
@@ -377,8 +383,13 @@ cppzarr_gpuroom::Calls roomCalls(const Api* a){
     c.back = a->cuMemcpyDtoHAsync;
     c.attribute = a->cuDeviceGetAttribute;
     c.pointer = a->cuPointerGetAttribute;
-    c.wait = waitShort;
+    c.wait = waitCheck;
     return c;
+}
+bool roomTaken(const Api* a, const Ctx &c, const uint64_t p, CUstream s, const double seconds, CUevent after){
+    waitSeconds = seconds;
+    waitAfter = after;
+    return rooms().fit(roomCalls(a), c.device, &c, p, s);
 }
 
 // Whether the context's kernels and buffers are still its own: not after it was reset or

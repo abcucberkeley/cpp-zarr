@@ -313,7 +313,7 @@ struct Plan {
     CallWaits w;
     GrowPlan p;
     explicit Plan(const bool* dec = nullptr, const int comp = -1, const double own = 10, const double dflt = 10)
-        : p{dec, comp, (CUstream)(uintptr_t)0x61, own, dflt, w, g} {}
+        : p{dec, comp, (CUstream)(uintptr_t)0x61, own, dflt, w, g, nullptr} {}
 };
 CUresult launchOk(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream,
                   void**, void**){ return 0; }
@@ -1755,7 +1755,11 @@ static void zstdPlaces(){
         std::vector<int64_t> at{c.roomAtNs};
         for(const bool made : {false, false, false, false, false, false, false, false, true}){ c.followedNs = 5; roomAsked(c, made); at.push_back(c.followedNs ? -1 : (int64_t)c.roomAtNs); }
         const int64_t ms = 1000000;
-        check(at == std::vector<int64_t>{20*ms, 40*ms, 80*ms, 160*ms, 320*ms, 640*ms, 1280*ms, 1280*ms, 1280*ms, 1280*ms}, "H4 when room behind the decoded blocks is asked for: after 20 ms, twice as many each time it is not had or let go for want of memory");
+        check(at == std::vector<int64_t>{6*ms, 12*ms, 24*ms, 48*ms, 96*ms, 192*ms, 384*ms, 384*ms, 384*ms, 384*ms}, "H4 when room behind the decoded blocks is asked for: after 6 ms, twice as many each time it is not had or let go for want of memory");
+        const int64_t late = FollowAloneNs;
+        check(followedIn(80*ms, 10, 8) == 10*ms+late && followedIn(80*ms, 2, 8) == 40*ms+late && followedIn(80*ms, 10, 1) == 80*ms && followedIn(80*ms, 1, 8) == 80*ms && followedIn(80*ms, 0, 8) == 80*ms && followedIn(80*ms, 3, 0) == 80*ms,
+              "H4 the time that passes while frames are followed: shared by the threads, one a frame at most, the first alone until the others are awake");
+        check(followedIn(80, 10, 8) == 80 && followedIn(late, 10, 8) == late && followedIn(late*8/7, 10, 8) == late*8/7 && followedIn(ms, 10, 8) == ms/8+late, "H4 which no thread shares where the first is done by then");
     }
     // Room behind the decoded blocks: the shortest that serves, its block at most a quarter of the buffers with it
     const uint64_t all = ~(uint64_t)0, MB = (uint64_t)1 << 20;

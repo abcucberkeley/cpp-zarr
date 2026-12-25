@@ -211,10 +211,12 @@ struct Ctx {
     // learnt for the question whether to borrow, a gpuaskwhen::Memory (gpuaskwhen.h), made with the first that puts it)
     std::atomic<uint64_t> busyTimes{0};
     // (what following zstd frames that room behind the decoded blocks would have spared took here since such room was made, or asked for in vain,
-    // last, in ns as Reach::followNs reckons it; and from how much on it is made: see RoomWorthNs)
-    std::atomic<int64_t> followedNs{0}, roomAtNs{20000000 /* RoomWorthNs */};
+    // last, in ns that passed meanwhile: from Reach::followNs, as followedIn reckons it for the threads that followed; and from how much on it is made: see RoomWorthNs)
+    std::atomic<int64_t> followedNs{0}, roomAtNs{6000000 /* RoomWorthNs */};
     // (made since it was last let go for want of memory: see roomShort)
     std::atomic<bool> roomMade{false};
+    // (a call makes a buffer with room here, or checks it: another one goes on without meanwhile, which counts for nothing)
+    std::atomic<bool> roomUnderWay{false};
     // (found reset or destroyed for certain, not just unable to say)
     bool gone = false;
     // (found so while marked "cannot tell": its buffers with room are never let go)
@@ -952,6 +954,10 @@ static inline void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
 cppzarr_gpuroom::Rooms& rooms();
 // The driver's calls for it
 cppzarr_gpuroom::Calls roomCalls(const Api* a);
+// Whether the buffer p that rooms().make has just made for c can be used (Rooms::fit). A device's first one is checked, on the stream s, once a process: that waits for its
+// own small work, as a part waits for its own: up to `seconds`, CPPZARR_GPU_TIMEOUT or the read's own limit (0: as long as it takes), once
+// `after` has completed (as waitFor). No lock may be held here
+bool roomTaken(const Api* a, const Ctx &c, uint64_t p, CUstream s, double seconds, CUevent after);
 // The room a buffer is made with: bytes in front and behind, and how often the block lies in the longer of the two. behind 0: none
 struct RoomShape {
     size_t front, behind, pieces;
@@ -979,11 +985,18 @@ static inline RoomShape roomShape(const uint64_t front, const uint64_t behind, c
 static inline uint64_t roomNeeds(const bool onePart, const RoomShape &s, const uint64_t takes, const uint64_t holds, const uint64_t makes){
     return onePart ? 8*std::max<uint64_t>(takes, s.behind/s.pieces)+makes : 4*takes+3*holds;
 }
-// The room is worth making once following frames that it would have spared took more than RoomWorthNs in the context (Ctx's followedNs, and this part's),
-// or half of that for buffers that it does not fit (roomFits), whose reads are short.
+// The room is worth making once following frames that it would have spared took more than RoomWorthNs in the context (Ctx's followedNs, and this part's):
+// a room of 16 pieces takes about a third of that to make and to let go again, one of 64 about as long.
 // Each time it is not had, for want of memory or because the driver refused, or is let go as a read is short of memory, the count starts again and twice
 // as much is asked for, up to RoomMostNs: a program that is short again and again has it made ever more seldom
-constexpr int64_t RoomWorthNs = 20000000, RoomMostNs = 1280000000;
+constexpr int64_t RoomWorthNs = 6000000, RoomMostNs = 64*RoomWorthNs;
+// (of the time that following n frames takes one thread, what passes where so many threads share them: the others sleep between reads, and the first has
+// followed for up to FollowAloneNs before they are there; one that is done by then has shared nothing)
+constexpr uint64_t FollowAloneNs = 750000;
+static inline int64_t followedIn(const uint64_t ns, const uint64_t n, const int threads){
+    const uint64_t share = std::min<uint64_t>(n, (uint64_t)std::max(1, threads));
+    return (int64_t)(share < 2 ? ns : std::min(ns, ns/share+FollowAloneNs));
+}
 static inline void roomAsked(Ctx &c, const bool made){
     c.followedNs = 0;
     if(made) c.roomMade = true;
@@ -1331,6 +1344,7 @@ struct GrowPlan {
     double own, dflt;
     CallWaits &w;
     NvStartGuard &g;
+    CUevent after;      // (a read's: when its caller's work before it is done, from when on its time limit counts; null: at once)
 };
 // Thrown where a part needs nvCOMP's start and the growth lock was not had in time (seconds: how long the call waited for
 // it): nothing of the part is queued. Not NoGpuMemory: the memory may well be there, and the call's ladder would wait anew
