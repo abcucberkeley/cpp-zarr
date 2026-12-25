@@ -96,7 +96,7 @@ int main(){
 | `CPPZARR_NVCOMP_LIBRARY`, `CPPZARR_NVCOMP` | the libnvcomp file to load (else the `gpu` extra's); `0`: never load nvCOMP |
 | `CPPZARR_GPU_STRICT` | `1`: GPU calls fail rather than use the CPU for want of nvCOMP or GPU memory, or where nvCOMP fails |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its work, but not inside nvCOMP (default 30 + 1 per 50 MB; `0`: none, turn waits too; other waits keep the default) |
-| `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | GPU read parts: at least 32 MB, about 64; write parts 256; smaller when memory is short |
+| `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | GPU read parts: at least 32 MB, about 64 (big zstd and gzip reads where there is room: up to 256); write parts 256; smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU file readers (cold: 128+); GPUDirect Storage (`src/gpureadzarr.h`) |
 | `CPPZARR_GPU_LEND` | not set: short reads borrow from PyTorch or CuPy; `1`: all calls; `0`: none (see GPU; read at first call) |
 | `CPPZARR_GPU_PROFILE` | `1`: each GPU call's times and buffer sizes (stderr) |
@@ -188,7 +188,7 @@ matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'ins
 
 - CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `lenderform`, `steptimes`, `gpuask*`, `gpuslots*`, on Linux `nothrow`, `firstfork`, `gpuagain`, `gpurounds*`, `gpulimit`, `gpuroom*`, `gpulent*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
   `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
-  Before a release also with `CPPZARR_TEST_LONG=1` (`gpurounds`, `gpulimit`, `gpuaskread`: every case; `gpulent*`: every size, block, room and row, 200 reads
+  Before a release also with `CPPZARR_TEST_LONG=1` (`gpurounds*`, `gpulimit`, `gpuaskread`: every case; `gpulent*`: every size, block, room and row, 200 reads
   in a row for 24), and with `CPPZARR_TEST_TIMES=1` on a quiet machine: then `gpuaskread` and `gpulent` also fail on times.
 - No linter/formatter. Before a commit: C++ and Python tests pass, MATLAB's for changes under `mexSrc/`.
 

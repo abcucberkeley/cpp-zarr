@@ -814,6 +814,42 @@ int main(int argc, char** argv){
         }
         check(got[0].empty() && !got[1].empty(), "A5 a write whose compressor says nothing about its streams fails: \""+got[1].substr(0, 90)+"\""+(got[0].empty() ? "" : "; AND ONE THAT WORKS FAILS: "+got[0]));
         A->cuMemFree(in);
+        // Pinned memory refused with what is asked beyond the need, given without: the same files as where nothing is refused, of a whole write and of one that cuts chunks
+        auto twice = reinterpret_cast<long (*)(int)>(dlsym(lib, "standinPinTwice"));
+        const uint64_t n = 160;
+        const std::vector<uint64_t> whole{n, n, n}, from{5, 6, 7}, to{n-4, n-3, n-2};
+        A->cuMemAlloc(&in, 2*n*n*n);
+        for(uint64_t i = 0; i < n*n*n; i++) ((uint16_t*)(uintptr_t)in)[i] = data[i%data.size()];
+        for(const char* const cname : {"none", "zstd"}){
+            std::string files[2], said;
+            long refused = 0;
+            for(const int on : {0, 1}){
+                const std::string path = dir+"/again_pinned.zarr";
+                fs::remove_all(path);
+                gpuReleaseBuffers();
+                zarr z(path, {side, side, side}, 0, 1, cname, "blosc", 1, ".", "<u2", "0", {}, "F", whole, 2, zero, false, {1, 1, 1});
+                z.write_zarray();
+                twice(on);
+                for(const bool cut : {false, true}){
+                    const std::vector<uint64_t> &s = cut ? from : zero, &e = cut ? to : whole, size{e[0]-s[0], e[1]-s[1], e[2]-s[2]};
+                    z.set_chunkInfo(s, e);
+                    if(gpuWriteZarr(z, (const void*)(uintptr_t)in, s, e, size, {1, size[0], size[0]*size[1]}, 16, false, false, true, nullptr)) said += " "+z.get_errString();
+                }
+                const long times = twice(0);
+                if(on) refused = times;
+                std::vector<std::string> names;
+                for(const auto &f : fs::directory_iterator(path)) names.push_back(f.path().string());
+                std::sort(names.begin(), names.end());
+                for(const std::string &f : names){
+                    std::ifstream file(f, std::ios::binary);
+                    files[on] += f+std::string(std::istreambuf_iterator<char>(file), {});
+                }
+                fs::remove_all(path);
+            }
+            check(said.empty() && refused > 1 && !files[0].empty() && files[0] == files[1], std::string("A19 writes (")+cname+") whose pinned memory is refused "+std::to_string(refused)+" times with more than they need, and given without: "+(said.empty() ? "the same files" : "FAIL,"+said));
+        }
+        gpuReleaseBuffers();
+        A->cuMemFree(in);
         real(1);
     }
     {

@@ -655,8 +655,10 @@ void releaseGpuBuffers(const Api* a){
             s->hostBytes = s->compBytes = s->decBytes = s->workBytes = s->tempBytes = 0;
             s->waits = 0;
             for(uint64_t &v : s->asIf) v = 0;
-            s->single = false;
+            s->single = s->large = false;
         }
+        x->largeParts = Ctx::Undecided;
+        x->largeSince = 0;
         for(auto &s : x->writeSlots){
             if(s->busy || s->lost || s->dead) continue;
             for(CUdeviceptr* p : {&s->din, &s->unc, &s->comp, &s->work, &s->temp, &s->dops, &s->packed}) if(*p){ a->cuMemFree(*p); *p = 0; }

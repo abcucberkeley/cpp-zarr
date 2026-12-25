@@ -489,7 +489,10 @@ left on that GPU, other GPU memory for the life of the process).
 
 The library keeps the GPU buffers (and pinned host memory) of GPU reads and writes for the next call, where PyTorch's
 and CuPy's allocators cannot use them: on an A100 with nvCOMP 6.1, uint16 data in blosc zstd chunks of 128^3, 1.1 GiB of
-GPU memory after a read of 1 GiB and 3.1 GiB after such a write (two thirds of it nvCOMP's own work memory, which grows
+GPU memory after a read of 1 GiB (2.3 GiB where it went in larger parts: a read of more than 256 MB of zstd, blosc zstd or
+gzip chunks goes in parts of up to 256 MB instead of 64, which is faster, where the GPU has room for the buffers of two such
+parts and about a quarter more, pinned host memory for them, and no other GPU read or write of the program is under way;
+not in borrowed memory, nor with GPUDirect Storage) and 3.1 GiB after such a write (two thirds of it nvCOMP's own work memory, which grows
 with the number of compressed blocks in a part); a lower CPPZARR_GPU_PART_MAX_MB or CPPZARR_GPU_WRITE_PART_MB makes it
 smaller. To decompress zstd, nvCOMP needs about 3 times a part's decoded bytes for most data, for data of high levels up to 6.4
 times in a writer's ordinary output. An nvCOMP that cpp-zarr was not compared with, such as one newer than 6.1, gets 1.5 times

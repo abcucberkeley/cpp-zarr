@@ -3,6 +3,7 @@
 // On a stand-in for the driver and nvCOMP (tests/standinrule.cpp; Linux, no GPU). gpuRoundsTest <folder> [seed] [sequences] [processes]
 // (the short form: of each part the cases that the faults it was tried with need; CPPZARR_TEST_LONG=1: every case)
 // --limit <folder>: which of them are decompressed on the CPU for want of room on the GPU
+// --large <folder>: which reads go in large parts, and that all others make the calls that they made without those
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,12 +38,17 @@ long standinTake(Ptr);
 void standinPlace(int);
 void standinLastPage(int);
 void standinLie(size_t);
+void standinPinMost(size_t);
+void standinPinSum(size_t);
+void standinArea(size_t);
+void standinBefore(int, void (*)());
 void standinLag(int);
 void standinTemp(double);
 void standinList(char*, size_t);
 uint64_t standinPlaced();
 void standinNoStart(long);
 void standinStall(long);
+uint64_t standinCalls();
 const char* standinBadWhat();
 int cuMemAlloc_v2(Ptr*, size_t);
 int cuMemFree_v2(Ptr);
@@ -55,7 +62,7 @@ void check(const bool ok, const std::string &what){
     if(ok) return;
     if(failed++ < 12) std::printf("FAIL %s\n", what.c_str());
 }
-// cname: blosc's, none, or plain: a zstd frame a chunk. content: a letter a chunk, in turn: r noise (blosc stores it raw), h half noise, q a quarter, d 6 bits of it, n 9, z hardly anything, - no file
+// cname: blosc's, none, or plain: a zstd frame a chunk. content: a letter a chunk, in turn: r noise (blosc stores it raw), h half noise, q a quarter, d 6 bits of it, n 9, z hardly anything, g noise of a range that grows a little from chunk to chunk, - no file
 struct Array { std::string name, cname, content; uint64_t chunk, shard; Vec shape; std::vector<uint16_t> v; std::string path; };
 void fill(Array &a, const std::string &dir){
     a.path = dir+"/rounds_"+a.name+".zarr";
@@ -70,7 +77,8 @@ void fill(Array &a, const std::string &dir){
         const char e = a.content == "C" ? (2*p < n0 && 2*q < n1 && 2*r < n2 ? 'h' : 'z') : a.content == "S" ? "zhzzr"[(q+2*r)%5] : a.content[(p+n0*(q+n1*r))%a.content.size()];
         a.v[i] = (uint16_t)(e == '-' ? 0 : e == 'r' ? x : e == 'h' ? x >> 24 : e == 'q' ? x >> 28 : e == 'd' ? 100+(i/a.shape[0]%a.shape[1]+128+512*(i/(a.shape[0]*a.shape[1])))%200+(x&63) : e == 'n' ? 100+(i >> 9)%200+(x&511) :
                             // (chunks whose stored sizes differ, by the chunk)
-                            e == 'u' ? 100+(i >> 9)%200+x%(240+(p*7+q*13+r*29)*37%12) : e == 'v' ? 100+(i >> 9)%200+x%(180+(p*7+q*13+r*29)*37%90) : e == 'w' ? x%(3000+(p*7+q*13+r*29)*37%90*40) : 1+(i >> 12));
+                            e == 'u' ? 100+(i >> 9)%200+x%(240+(p*7+q*13+r*29)*37%12) : e == 'v' ? 100+(i >> 9)%200+x%(180+(p*7+q*13+r*29)*37%90) : e == 'w' ? x%(3000+(p*7+q*13+r*29)*37%90*40) :
+                            e == 'g' ? x%(uint32_t)(3000+(p+n0*(q+n1*r))*6) : 1+(i >> 12));
     }
 }
 void write(Array &a){
@@ -85,6 +93,8 @@ void write(Array &a){
         std::vector<char> z(ZSTD_compressBound(2*v.size()));
         for(uint64_t k = 0; k < n[2]; k += c) for(uint64_t j = 0; j < n[1]; j += c) for(uint64_t i = 0; i < n[0]; i += c){
             for(uint64_t q = 0; q < c*c; q++) std::memcpy(&v[q*c], &a.v[i+n[0]*(j+q%c+n[1]*(k+q/c))], 2*c);
+            // (a chunk of zeros is left out)
+            if(std::all_of(v.begin(), v.end(), [](const uint16_t x){ return !x; })) continue;
             const size_t got = ZSTD_compress(z.data(), z.size(), v.data(), 2*v.size(), 1);
             std::ofstream o(a.path+"/"+std::to_string(i/c)+"."+std::to_string(j/c)+"."+std::to_string(k/c), std::ios::binary);
             if(!o.write(z.data(), (std::streamsize)got)){ std::printf("could not write %s\n", a.path.c_str()); std::exit(9); }
@@ -1504,10 +1514,666 @@ int choices(const std::vector<Array> &all){
     std::printf("single choices: %zu sequences, %.1f s of CPU time\n", cases.size(), (double)(std::clock()-began)/CLOCKS_PER_SEC);
     return failed;
 }
+// Large parts (roomForLarge in gpureadzarr.cpp): reads of many bytes, which go in parts of up to 256 MB where the GPU has plenty of memory and in parts of 64 as ever
+// where it has not. Both are made 64 times smaller here (CPPZARR_GPU_PART_SCALE). As ever: with CPPZARR_GPU_PART_MAX_MB set to what the 64 is then
+struct Loop { int parts[48]; long made[48], asked[48]; uint64_t calls[48]; size_t held[48], pinned[48]; long pins[48]; long placed; int lends, wrong; char what[240]; };
+struct Lends { GpuZarrScratch s; GpuZarrScratch::Lender l; int lends = 0; };
+// A sequence of reads in a process of its own. most: CPPZARR_GPU_PART_MAX_MB, null: not set; before: called before read i, says which box it reads and sets the memory beside it
+// (begun: nvCOMP has started before the first of them, whose memory is asked for once)
+const Box* begun = nullptr;
+Loop inProcess(const char* const most, const int reads, const bool lender, const std::function<Box(int)> &before){
+    Loop* const f = static_cast<Loop*>(mmap(nullptr, sizeof(Loop), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0));
+    if(f == MAP_FAILED) return Loop{};
+    std::fflush(stdout);
+    const pid_t p = fork();
+    if(!p){
+        start(320);
+        setTo("CPPZARR_GPU_PART_MB", "0.5");
+        setTo("CPPZARR_GPU_PART_SCALE", "0.015625");
+        setTo("CPPZARR_GPU_PART_MAX_MB", most);
+        Lends lent;
+        lent.s.lender = &lent.l;
+        lent.l.arg = &lent;
+        lent.l.lend = [](void* const me, const GpuZarrScratch::Need*, GpuZarrScratch::Piece*) -> uint64_t { static_cast<Lends*>(me)->lends++; return 0; };
+        lent.l.back = [](void*, uint64_t, uint64_t){};
+        if(begun){
+            standinFree(size_t(8) << 30);
+            if(!step(*begun).values) f->wrong++;
+            gpuReleaseBuffers();
+        }
+        if(lender) passed = &lent.s;
+        for(int i = 0; i < reads; i++){
+            const Box b = before(i);
+            const uint64_t was = standinPlaced();
+            const Step s = step(b);
+            f->parts[i] = (int)s.s.counts[4];
+            f->made[i] = s.s.counts[0];
+            f->asked[i] = s.s.counts[3];
+            f->calls[i] = standinCalls();
+            f->held[i] = s.s.libBytes;
+            f->pinned[i] = s.s.libPinned;
+            f->pins[i] = s.s.counts[5];
+            f->placed += standinPlaced() > was;
+            if((!s.err.empty() || !s.values || s.s.bad) && !f->wrong++) std::snprintf(f->what, sizeof(f->what), "read %d: %s", i, !s.err.empty() ? s.err.c_str() : s.s.bad ? standinBadWhat() : "other values");
+        }
+        f->lends = lent.lends;
+        _exit(0);
+    }
+    int st = 0;
+    const bool ended = p > 0 && waitpid(p, &st, 0) == p && !st;
+    Loop r = *f;
+    munmap(f, sizeof(Loop));
+    if(!ended){ r.wrong++; std::snprintf(r.what, sizeof(r.what), "the process ended by itself"); }
+    return r;
+}
+int large(const std::string &dir){
+    std::vector<Array> all{{"z64", "zstd", "q", 64, 0, {256, 256, 256}, {}, ""}, {"deep", "plain", "n", 64, 0, {256, 256, 256}, {}, ""}, {"gz", "gzip", "h", 64, 0, {256, 256, 256}, {}, ""},
+                           {"lz", "lz4", "h", 64, 0, {256, 256, 256}, {}, ""}, {"zl", "zlib", "h", 64, 0, {256, 256, 256}, {}, ""}, {"none", "none", "h", 64, 0, {256, 256, 256}, {}, ""},
+                           {"mix", "zstd", "rrzqzhr", 64, 0, {256, 256, 256}, {}, ""}, {"gaps", "plain", "nnnn-nn", 64, 0, {256, 256, 256}, {}, ""},
+                           {"climb", "plain", "g", 64, 0, {256, 256, 256}, {}, ""}};
+    // (written by a process of its own: this one never calls the library)
+    for(Array &a : all) fill(a, dir);
+    std::fflush(stdout);
+    const pid_t w = fork();
+    if(!w){ for(Array &a : all) write(a); _exit(0); }
+    int st = 0;
+    if(w < 0 || waitpid(w, &st, 0) != w || st){ std::printf("could not write the arrays\n"); return 1; }
+    const char* const asEver = "1";
+    const auto well = [](const Loop &l, const std::string &what){ check(!l.wrong, what+": "+std::to_string(l.wrong)+" reads wrong, "+l.what); };
+    const auto told = [](const Loop &l, const int n){
+        std::string s;
+        for(int i = 0; i < n; i++) s += " "+std::to_string(l.parts[i])+"/"+std::to_string(l.made[i])+"/"+std::to_string(l.asked[i]);
+        return s;
+    };
+    const auto sum = [](const long* const v, const int from, const int to){ long n = 0; for(int i = from; i < to; i++) n += v[i]; return n; };
+    const size_t plenty = size_t(8) << 30;
+    const bool full = longForm();
+    // (each array in a process of its own)
+    const auto one = [&](const size_t k){
+        size_t limitOf = 0;
+        const Box b{&all[k], {0, 0, 0}, 256};
+        const std::string name = "large parts, "+all[k].name;
+        std::fflush(stdout);
+        const auto with = [&](const size_t beside){ return [=](int){ standinFree(beside); return b; }; };
+        // (for comparisons call by call: a read that found nvCOMP's start short spares those of the next second the question)
+        const auto apart = [&](const size_t beside){ return [=](const int i){ if(i && beside < 120*MiB) std::this_thread::sleep_for(std::chrono::milliseconds(1100)); standinFree(beside); return b; }; };
+        // 0. Chunks missing: the fills take a slot before the read looks at the idle ones
+        if(all[k].name == "gaps"){
+            const int n = full ? 40 : 20;
+            const Loop l = inProcess(nullptr, n, false, with(plenty)), e = inProcess(asEver, 3, false, with(plenty));
+            well(l, name); well(e, name+", as ever");
+            std::printf("%s:%s; as ever:%s\n", name.c_str(), told(l, 6).c_str(), told(e, 3).c_str());
+            int others = 0;
+            for(int i = 2; i < n; i++) others += l.parts[i] != l.parts[2];
+            check(2*l.parts[2] < e.parts[2] && !others && !sum(l.made, 2, n) && !sum(l.asked, 2, n), name+": not large from the third read on, from the same buffers");
+            return;
+        }
+        // 1. With room: large from the second part of the first read on, and from the first one of the later ones, whose kept buffers answer for it: no question, nothing made
+        const Loop now = inProcess(nullptr, 6, false, with(plenty)), ever = inProcess(asEver, 6, false, with(plenty)), all4 = inProcess("4", 6, false, with(plenty));
+        well(now, name); well(ever, name+", as ever"); well(all4, name+", 4 MB set");
+        std::printf("%s: parts, buffers made, questions:%s; as ever:%s; all large:%s; %zu, %zu and %zu MiB held\n", name.c_str(), told(now, 6).c_str(), told(ever, 6).c_str(), told(all4, 6).c_str(), now.held[5]/MiB, ever.held[5]/MiB, all4.held[5]/MiB);
+        // (parts of nothing compressed run no decompression: told by what is held)
+        // (little pinned memory in all, and no nvCOMP: a part's chunks are decompressed behind its stored bytes, which stay where some of them are placed as they are stored)
+        if(all[k].name == "mix"){
+            const auto without = [&](const size_t room){ return [=](int){ setTo("CPPZARR_NVCOMP", "0"); standinFree(plenty); standinPinSum(room); return b; }; };
+            const Loop free = inProcess(nullptr, 2, false, without(0));
+            well(free, name+", without nvCOMP");
+            std::string served;
+            for(int i = 1; i <= 24; i++){
+                const Loop l = inProcess(nullptr, 2, false, without(free.pinned[1]*i/20));
+                served += l.wrong ? l.wrong > 1 ? 'x' : '-' : '+';
+                check(std::string(l.what) != "other values", name+", without nvCOMP, "+std::to_string(5*i)+" % of its pinned memory: other values");
+                if(l.wrong && std::string(l.what).find("cuMemHostAlloc") == std::string::npos) check(false, name+", without nvCOMP, "+std::to_string(5*i)+" % of its pinned memory: "+l.what);
+            }
+            std::printf("%s, without nvCOMP, pinned memory from 5 to 120 %% of the %zu KiB: %s\n", name.c_str(), free.pinned[1] >> 10, served.c_str());
+            // (with nine tenths of it, less than its two slots pin at ease: what is let go is enough)
+            check(served.find_first_not_of('+', 17) == std::string::npos, name+", without nvCOMP, little pinned memory in all: "+served);
+        }
+        // (each part a little larger than the one before: the buffers of the first large ones hold the others)
+        if(all[k].name == "climb"){
+            check(now.parts[1] == all4.parts[1] && now.made[0] <= 12 && !sum(now.made, 1, 6), name+": buffers made anew for parts a little larger:"+told(now, 6));
+            return;
+        }
+        // (chunks of anything but zstd and the gzip codec: as ever, call by call, also with less and less memory)
+        if(k > 2){
+            const std::vector<size_t> sizes = full ? std::vector<size_t>{plenty, 4*all4.held[5], all4.held[5], ever.held[5], ever.held[5]/2} : std::vector<size_t>{plenty, all4.held[5], ever.held[5]/2};
+            size_t same = 0;
+            for(const size_t m : sizes){
+                const Loop l = inProcess(nullptr, 3, false, apart(m)), e = inProcess(asEver, 3, false, apart(m));
+                const bool equal = !l.wrong && !e.wrong && l.calls[0] == e.calls[0] && l.calls[2] == e.calls[2];
+                if(!equal) std::printf("%s, %zu MiB beside each read:%s; as ever:%s\n", name.c_str(), m/MiB, told(l, 3).c_str(), told(e, 3).c_str());
+                same += equal;
+            }
+            check(same == sizes.size() && now.calls[5] == ever.calls[5], name+": the same calls as ever at "+std::to_string(same)+" sizes of "+std::to_string(sizes.size()));
+            // (after large parts of zstd chunks: its first part in their buffers, the others as ever)
+            const Loop l = inProcess(nullptr, 6, false, [&](const int i){ standinFree(plenty); return i < 2 ? Box{&all[0], {0, 0, 0}, 256} : b; });
+            well(l, name+", after zstd chunks");
+            if(all[k].name == "mix") check(3*l.parts[5] > 2*ever.parts[5], name+", after zstd chunks: in "+std::to_string(l.parts[5])+" parts, as ever in "+std::to_string(ever.parts[5]));
+            return;
+        }
+        check(now.parts[0] < ever.parts[0] && now.parts[0] >= all4.parts[0] && now.parts[1] == all4.parts[1] && now.parts[5] == all4.parts[1] && ever.parts[5] == ever.parts[0], name+": not large where there is room");
+        check(now.asked[0] <= ever.asked[0]+1, name+": the first read asks more");
+        check(now.made[0] <= ever.made[0]+4, name+": the first read makes more than one more set of buffers");
+        check(!sum(now.made, 1, 6) && !sum(now.asked, 1, 6), name+": later reads make buffers or ask");
+        // 2. The variable set: as set, whatever there is
+        check(all4.parts[0] == all4.parts[5] && ever.parts[0] == ever.parts[5], name+": not as the variable says");
+        // 3. With less and less memory: as ever from some size on, call by call, and that is where the buffers of two large parts and a quarter more are not there
+        size_t least = 0, below = 0;
+        int same = 0, others = 0;
+        const size_t two = all4.held[5];
+        for(size_t m = 4*two/MiB+128; m >= two/MiB/8; m = full ? m*17/20 : k ? m/2 : m*7/10){
+            const Loop l = inProcess(nullptr, 3, false, apart(m*MiB)), e = inProcess(asEver, 3, false, apart(m*MiB));
+            const std::string t = name+", "+std::to_string(m)+" MiB beside each read";
+            well(l, t); well(e, t+", as ever");
+            if(l.parts[0] < e.parts[0]){
+                check(!below, t+": large again below a size that was not");
+                least = m*MiB;
+                others++;
+            }
+            else{
+                if(!below) below = m*MiB;
+                const bool equal = l.calls[0] == e.calls[0] && l.calls[1] == e.calls[1] && l.calls[2] == e.calls[2];
+                check(equal, t+": as ever, but with other calls:"+told(l, 3)+"; as ever:"+told(e, 3));
+                same += equal;
+            }
+        }
+        std::printf("%s: large with %zu MiB, as ever with %zu; two parts hold %zu MiB; %d sizes with the same calls\n", name.c_str(), least/MiB, below/MiB, two/MiB, same);
+        check(least && below >= two && same > 2 && others > 0, name+": another limit");
+        limitOf = least;
+        if(!least) return;
+        const bool every = full || !k;
+        const int turned = full ? 40 : 20;
+        const auto turns = [&](const char* const what, const int from, const bool isLarge, const std::function<Box(int)> &f){
+            const Loop l = inProcess(nullptr, turned, false, f);
+            const std::string t = name+", "+std::to_string(turned)+" reads, "+what;
+            well(l, t);
+            std::printf("%s:%s\n", t.c_str(), told(l, 6).c_str());
+            // (those in small parts: the 16th asks)
+            check(!sum(l.made, from, turned) && sum(l.asked, from, turned) <= (isLarge ? 0 : 3), t+": "+std::to_string(sum(l.made, from, turned))+" buffers made and "+std::to_string(sum(l.asked, from, turned))+" questions after the first two");
+            for(int i = from; i < turned; i++) if((l.parts[i] == all4.parts[1]) != isLarge){ check(false, t+": read "+std::to_string(i)+" in "+std::to_string(l.parts[i])+" parts"); break; }
+        };
+        // (from here on with nvCOMP started. Its limit, to a 50th: more than the buffers of two large parts hold, and at most twice that)
+        const Box one{&all[k ? 0 : 1], {0, 0, 0}, 128};
+        const Box own{b.a, {0, 0, 0}, 128};
+        begun = &own;
+        least = 2*two;
+        below = two;
+        while(least-below > least/50){
+            const size_t m = below+(least-below)/2;
+            const Loop l = inProcess(nullptr, 1, false, with(m));
+            (l.parts[0] < ever.parts[0] ? least : below) = m;
+        }
+        const int sides[2] = {inProcess(nullptr, 1, false, with(two)).parts[0], inProcess(nullptr, 1, false, with(2*two)).parts[0]};
+        std::printf("%s: with nvCOMP started, large with %zu MiB, as ever with %zu\n", name.c_str(), least/MiB, below/MiB);
+        check(sides[0] == ever.parts[0] && sides[1] < ever.parts[0], name+": another limit with nvCOMP started");
+        // 4. The memory of a device of one size: a little above the limit, a little below; and what the program holds changing between the reads by a tenth
+        // (total: with what the library holds)
+        const size_t total = below+(least-below)/2;
+        if(every) turns("a little above the limit", 2, true, [&](int){ roomOf(total*21/20); return b; });
+        if(full) turns("a little below the limit", 2, false, [&](int){ roomOf(total*19/20); return b; });
+        if(every) turns("a tenth above and below in turn", 2, true, [&](const int i){ roomOf(total*(i%2 ? 9 : 11)/10); return b; });
+        turns("a tenth below and above in turn", 2, false, [&](const int i){ roomOf(total*(i%2 ? 11 : 9)/10); return b; });
+        // 5. Kept buffers with nothing free beside them
+        if(every) turns("nothing free beside its buffers", 2, true, [&](const int i){ standinFree(i > 1 ? 0 : plenty); return b; });
+        // 6. The room gone between the question and the buffers: as ever from there on, on the GPU and nobody asked
+        int gone = 0;
+        for(size_t m = ever.held[5]/MiB+8; m < two/MiB; m += std::max<size_t>(8, two/MiB/6)) for(const bool lender : {false, true}){
+            const Loop l = inProcess(nullptr, 6, lender, [&](const int i){ roomOf(m*MiB); standinLie(i ? 0 : 4*two); return b; });
+            const std::string t = name+", "+std::to_string(m)+" MiB where more is said"+(lender ? ", with a lender" : "");
+            well(l, t);
+            std::printf("%s:%s\n", t.c_str(), told(l, 6).c_str());
+            check(!l.placed && !l.lends, t+": "+std::to_string(l.placed)+" reads on the CPU, "+std::to_string(l.lends)+" questions to the lender");
+            check(l.parts[1] == ever.parts[1] && l.parts[5] == ever.parts[1] && !sum(l.made, 3, 6), t+": not as ever afterwards");
+            gone += l.parts[0] > all4.parts[1];
+        }
+        check(gone > 1, name+": the room gone "+std::to_string(gone)+" times");
+        // (and with the memory of the kernels still to come, which the driver gives up for a buffer that has no room else: taken by the program while the first
+        // part runs, or there from the start. No read fails that is served in parts as ever)
+        static size_t leaves = 0;
+        for(const bool midway : {true, false}) if(midway || full){
+            int kept = 0, dips = 0;
+            for(size_t m = 0; m < 3*two; m += full ? MiB : 3*two/(k ? 9 : 18)){
+                leaves = m;
+                const auto taken = [&](int){ standinFree(midway ? plenty : m); standinArea(6*MiB); standinBefore(4, midway ? +[]{ standinFree(leaves); } : nullptr); return b; };
+                const Loop l = inProcess(nullptr, 2, false, taken), e = inProcess(asEver, 2, false, taken);
+                check(!l.wrong || e.wrong, name+", "+std::to_string(m/MiB)+" MiB left "+(midway ? "while the first part runs: " : "from the start: ")+l.what);
+                kept += !l.wrong && !e.wrong;
+                dips += !l.wrong && l.parts[0] > all4.parts[1]+1;
+            }
+            std::printf("%s, the kernels' memory, %s: %d sizes served, %d of them not in large parts\n", name.c_str(), midway ? "midway" : "from the start", kept, dips);
+            check(kept > 4 && dips, name+", the kernels' memory: "+std::to_string(kept)+" sizes served, "+std::to_string(dips)+" not in large parts");
+        }
+        // (pinned memory refused to a large part: as ever from there on)
+        int refused = 0;
+        // (2.5 MiB: what a part as ever needs, but not a quarter more)
+        std::vector<size_t> most{5*MiB, 3*MiB, 2560 << 10, 2304 << 10};
+        if(full) for(size_t m = 8*MiB; m >= MiB/2; m = m*19/20) most.push_back(m);
+        for(const size_t m : most){
+            const auto pins = [&](int){ standinFree(plenty); standinPinMost(m); return b; };
+            const Loop l = inProcess(nullptr, 4, false, pins), e = inProcess(asEver, 4, false, pins);
+            const std::string t = name+", at most "+std::to_string(m >> 10)+" KiB pinned at once";
+            check(!l.wrong || (e.wrong && m < 2560 << 10), t+": "+l.what);
+            if(e.wrong || l.parts[3] == all4.parts[1]) continue;
+            refused++;
+            std::printf("%s:%s; %zu KiB pinned, as ever %zu\n", t.c_str(), told(l, 4).c_str(), l.pinned[3] >> 10, e.pinned[3] >> 10);
+            check(l.parts[1] == e.parts[1] && l.parts[3] == e.parts[3] && !l.placed, t+": not as ever afterwards");
+        }
+        check(refused > 0, name+": pinned memory refused "+std::to_string(refused)+" times");
+        // (what the slots have pinned already serves the smaller parts, nothing new: a read before leaves enough for one of those and too little for a large one)
+        if(k == 2){
+            const Loop l = inProcess(nullptr, 2, false, [&](const int i){ standinFree(plenty); standinPinMost(i ? 1792 << 10 : 0); return i ? b : Box{&all[1], {0, 0, 0}, 153}; });
+            well(l, name+", pinned memory refused from the second read on");
+            std::printf("%s, pinned memory refused from the second read on:%s; %ld and %ld pieces pinned\n", name.c_str(), told(l, 2).c_str(), l.pins[0], l.pins[1]);
+            check(!l.pins[1] && l.parts[1] == ever.parts[1], name+", pinned memory refused from the second read on: "+std::to_string(l.pins[1])+" pieces pinned, "+std::to_string(l.parts[1])+" parts");
+        }
+        // (no room for what the parts need beside what a smaller read has left pinned: that goes)
+        {
+            // (64 KiB beside, for a slot's few results)
+            const size_t room = ever.pinned[5]*9/10+(64 << 10);
+            const Loop l = inProcess(nullptr, 3, false, [&](const int i){ standinFree(plenty); standinPinSum(room); return i ? b : Box{b.a, {0, 0, 0}, 64}; });
+            well(l, name+", little pinned memory in all");
+            std::printf("%s, %zu KiB pinned at most in all:%s; %zu, %zu and %zu KiB pinned\n", name.c_str(), room >> 10, told(l, 3).c_str(), l.pinned[0] >> 10, l.pinned[1] >> 10, l.pinned[2] >> 10);
+        }
+        // 7. The buffers let go by a short read: as ever, until the 16th of such reads finds half as much again as the limit, or the buffers are released
+        if(full || k == 1){
+            const Loop back = inProcess(nullptr, 48, false, [&](const int i){
+                if(i == 46) gpuReleaseBuffers();
+                // (short: in one part, for which there is no room beside the buffers kept)
+                const bool shorter = i%2 && i < 46;
+                setTo("CPPZARR_GPU_PART_MB", shorter ? "64" : "0.5");
+                setTo("CPPZARR_GPU_PART_MAX_MB", shorter ? "64" : nullptr);
+                roomOf(shorter ? two : 3*total);
+                return b;
+            });
+            well(back, name+", short reads between");
+            std::printf("%s, short reads between:%s\n", name.c_str(), told(back, 48).c_str());
+            int sets = 0;
+            for(int i = 0; i < 46; i += 2) sets += back.parts[i] < ever.parts[1];
+            // (z64's go in rounds in the short read's buffers, as ever)
+            check(back.parts[0] < ever.parts[0] && back.parts[2] == ever.parts[1] && back.parts[30] == ever.parts[1] && sets == (k ? 2 : 1), name+": large "+std::to_string(sets)+" times between 23 short reads");
+            check(back.parts[47] == all4.parts[1], name+": not large again once the buffers were released");
+        }
+        // (refused at the first read, then with memory free: the 17th at the latest. And again after 16 where there is not half as much again)
+        for(const bool enough : {true, false}) if(full || (enough ? k == 2 : !k)){
+            const int n = full ? 40 : 18;
+            const Loop l = inProcess(nullptr, n, false, [&](const int i){ roomOf(!i ? total*8/10 : enough ? 2*total : total*27/20); return b; });
+            const std::string t = name+", refused at the first read, then "+(enough ? "twice" : "1.35 times")+" the limit";
+            well(l, t);
+            std::printf("%s:%s\n", t.c_str(), told(l, n).c_str());
+            check(l.parts[15] == ever.parts[1] && (l.parts[17] == all4.parts[1]) == enough && (l.parts[n-1] == all4.parts[1]) == enough && sum(l.asked, 1, n) <= (enough ? 4 : 3) && (enough || !sum(l.made, 1, n)),
+                  t+": "+std::to_string(sum(l.asked, 1, n))+" questions and "+std::to_string(sum(l.made, 1, n))+" buffers");
+        }
+        // 8. Large reads in turn with small and with short ones: no more buffers and questions than as ever but for a set at the first and one at the 17th
+        for(const bool isShort : {false, true}) if(full || (isShort ? k == 1 : !k)){
+            const int n = full ? 40 : 20;
+            const auto f = [&](const int i){ roomOf(isShort && i%2 ? 24*MiB : plenty); return i%2 ? one : b; };
+            const Loop l = inProcess(nullptr, n, false, f), e = inProcess(asEver, n, false, f);
+            const std::string t = name+", in turn with "+(isShort ? "short" : "small")+" reads";
+            well(l, t); well(e, t+", as ever");
+            std::printf("%s: %ld buffers made, %ld questions; as ever %ld and %ld\n", t.c_str(), sum(l.made, 0, n), sum(l.asked, 0, n), sum(e.made, 0, n), sum(e.asked, 0, n));
+            check(sum(l.made, 0, n) <= sum(e.made, 0, n)+16 && sum(l.asked, 0, n) <= sum(e.asked, 0, n)+8, t+": more buffers or questions");
+        }
+        if(!every) return;
+        // 9. Smaller reads first: their buffers hold the first part, so the device is asked, once
+        const Loop later = inProcess(nullptr, 12, false, [&](const int i){ standinFree(plenty); return i < 3 ? Box{b.a, {0, 0, 0}, 192} : b; });
+        well(later, name+", after smaller reads");
+        check(later.parts[4] == all4.parts[1] && !sum(later.asked, 5, 12) && !sum(later.made, 6, 12), name+", after smaller reads:"+told(later, 12));
+        // (and those of another array's large parts, which do not hold this one's first part: with too little free as ever, the CPU not asked)
+        const Box other{&all[1], {0, 0, 0}, 256};
+        if(!k) for(const size_t m : {plenty, ever.held[5]+8*MiB}){
+            const Loop l = inProcess(nullptr, 10, true, [&](const int i){ standinFree(i < 3 ? plenty : m); return i < 3 ? other : b; });
+            const std::string t = name+", after another array's large parts, "+std::to_string(m/MiB)+" MiB free";
+            well(l, t);
+            std::printf("%s:%s; %zu MiB held\n", t.c_str(), told(l, 10).c_str(), l.held[9]/MiB);
+            check(!l.placed && !l.lends, t+": on the CPU, or the lender asked");
+            check(l.parts[4] == (m == plenty ? all4 : ever).parts[1] && !sum(l.made, 6, 10) && !sum(l.asked, 6, 10), t+": not in the parts it has room for, or not from the same buffers");
+        }
+        // 10. In memory of the program's: as ever
+        const auto inLent = [&](const char* const most){
+            return inProcess(most, 2, false, [&](int){
+                static GpuZarrScratch s;
+                static Ptr p = 0;
+                if(!p){ standinProgram(1); cuMemAlloc_v2(&p, 4*two); standinProgram(0); standinLend(p, 4*two); }
+                s.base = (void*)(uintptr_t)p;
+                s.bytes = 4*two;
+                s.keep = false;
+                passed = &s;
+                standinFree(plenty);
+                return b;
+            });
+        };
+        const Loop lent = inLent(nullptr), was = inLent(asEver);
+        well(lent, name+", in lent memory");
+        check(lent.parts[0] == was.parts[0] && lent.calls[1] == was.calls[1], name+", in lent memory: not as ever");
+        // 11. Two at once
+        std::fflush(stdout);
+        const pid_t p = fork();
+        if(!p){
+            start(320);
+            setTo("CPPZARR_GPU_PART_MB", "0.5");
+            setTo("CPPZARR_GPU_PART_SCALE", "0.015625");
+            const size_t bytes = 2*b.n*b.n*b.n;
+            Ptr second = 0;
+            standinProgram(1);
+            cuMemAlloc_v2(&second, bytes);
+            standinProgram(0);
+            standinLend(second, bytes);
+            int bad = 0;
+            for(const size_t m : {plenty, 3*two, 2*two, two}){
+                roomOf(m);
+                std::atomic<int> wrong{0};
+                std::vector<std::thread> at;
+                for(const Ptr to : {out, second}) at.emplace_back([&, to]{
+                    cuCtxSetCurrent((void*)(uintptr_t)0xC0);
+                    for(int i = 0; i < 4; i++){
+                        const std::string e = read(b, to);
+                        if(!e.empty() || !right(b, to)){ if(!wrong++) std::printf("two at once: %s\n", e.empty() ? "other values" : e.c_str()); }
+                    }
+                });
+                for(std::thread &t : at) t.join();
+                StandinState s;
+                standinState(&s, 1);
+                std::printf("%s, two at once, %zu MiB: %ld parts, %ld buffers made, %ld questions, %zu MiB held\n", name.c_str(), m/MiB, s.counts[4], s.counts[0], s.counts[3], s.libBytes/MiB);
+                bad += wrong+(s.bad != 0);
+            }
+            std::fflush(stdout);
+            _exit(bad != 0);
+        }
+        int end = 0;
+        check(p > 0 && waitpid(p, &end, 0) == p && !end, name+": two at once");
+        // 12. Reads side by side, turn after turn, after one alone in large parts: from the second turn on as with today's parts. Then alone again: large by the 17th
+        struct Turns { long parts[40], made[40], asked[40]; int wrong; size_t held; char what[200]; };
+        // (equal: reads of the whole array at once, small: a thread of small reads beside one of them; then alone reads of the whole one after the other)
+        const auto sideBySide = [&](const char* const most, const int equal, const bool small, const size_t total, const int n, const int alone){
+            Turns* const f = static_cast<Turns*>(mmap(nullptr, sizeof(Turns), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0));
+            if(f == MAP_FAILED){ Turns none{}; none.wrong = 1; return none; }
+            std::fflush(stdout);
+            const pid_t p = fork();
+            if(!p){
+                start(320);
+                setTo("CPPZARR_GPU_PART_MB", "0.5");
+                setTo("CPPZARR_GPU_PART_SCALE", "0.015625");
+                setTo("CPPZARR_GPU_PART_MAX_MB", most);
+                std::vector<Ptr> to{out};
+                standinProgram(1);
+                while((int)to.size() < equal+small){
+                    Ptr q = 0;
+                    cuMemAlloc_v2(&q, 2*b.n*b.n*b.n);
+                    standinLend(q, 2*b.n*b.n*b.n);
+                    to.push_back(q);
+                }
+                standinProgram(0);
+                std::mutex says;
+                const auto one = [&](const Box &x, const Ptr at){
+                    const std::string e = read(x, at);
+                    if(e.empty() && right(x, at)) return;
+                    std::lock_guard<std::mutex> g(says);
+                    if(!f->wrong++) std::snprintf(f->what, sizeof(f->what), "%s", e.empty() ? "other values" : e.c_str());
+                };
+                // (nvCOMP started before, as in the rows above)
+                standinFree(plenty);
+                one(b, out);
+                gpuReleaseBuffers();
+                standinFree(total);
+                one(b, out);
+                StandinState s;
+                standinState(&s, 1);
+                for(int turn = 0; turn < n+alone; turn++){
+                    const int now = turn < n ? equal : 1;
+                    std::atomic<int> ready{0};
+                    std::atomic<bool> over{false};
+                    std::vector<std::thread> at;
+                    for(int t = 0; t < now; t++) at.emplace_back([&, t]{
+                        cuCtxSetCurrent((void*)(uintptr_t)0xC0);
+                        ready++;
+                        while(ready < now) std::this_thread::yield();
+                        one(b, to[(size_t)t]);
+                    });
+                    std::thread beside;
+                    if(small && turn < n) beside = std::thread([&]{
+                        cuCtxSetCurrent((void*)(uintptr_t)0xC0);
+                        while(!over) one(Box{b.a, {0, 0, 0}, 64}, to.back());
+                    });
+                    for(std::thread &t : at) t.join();
+                    over = true;
+                    if(beside.joinable()) beside.join();
+                    standinState(&s, 1);
+                    f->wrong += s.bad != 0;
+                    f->parts[turn] = s.counts[4];
+                    f->made[turn] = s.counts[0];
+                    f->asked[turn] = s.counts[3];
+                    f->held = s.libBytes;
+                }
+                _exit(0);
+            }
+            int end = 0;
+            const bool ended = p > 0 && waitpid(p, &end, 0) == p && !end;
+            Turns got = *f;
+            munmap(f, sizeof(Turns));
+            if(!ended && !got.wrong++) std::snprintf(got.what, sizeof(got.what), "the process ended by itself");
+            return got;
+        };
+        const auto row = [](const Turns &t, const int n){
+            std::string s;
+            for(int i = 0; i < n; i++) s += " "+std::to_string(t.parts[i])+"/"+std::to_string(t.made[i])+"/"+std::to_string(t.asked[i]);
+            return s+"; "+std::to_string(t.held/MiB)+" MiB held";
+        };
+        struct Way { const char* what; int equal; bool small; size_t total; };
+        for(const Way &w : {Way{"three at once, 1.3 times the limit", 3, false, least*13/10}, Way{"two at once, hardly room", 2, false, least+8*MiB}, Way{"two at once, room for all", 2, false, plenty}, Way{"beside a thread of small reads", 1, true, plenty}}){
+            const Turns l = sideBySide(nullptr, w.equal, w.small, w.total, 12, 0), e = sideBySide(asEver, w.equal, w.small, w.total, 12, 0);
+            const std::string t = name+", "+w.what;
+            std::printf("%s:%s; as ever:%s\n", t.c_str(), row(l, 12).c_str(), row(e, 12).c_str());
+            check(!l.wrong && !e.wrong, t+": "+(l.wrong ? l.what : e.what));
+            if(w.small) continue;
+            // (the first turn is not compared: where the others join a large read in it, its buffers cannot be freed beside their GPU work, and memory may run short once)
+            bool same = true;
+            for(int i = 1; i < 12; i++) same = same && l.parts[i] == e.parts[i];
+            check(same, t+": not in the parts as ever from the second turn on");
+            // (which slot a part comes to is up to the threads, as ever: each slot's buffer of stored bytes may grow once more)
+            for(const Turns* const x : {&l, &e}) check(sum(x->asked, 2, 12) <= 2*w.equal && sum(x->made, 2, 12) <= 2*w.equal, t+": questions or buffers from the third turn on"+(x == &e ? ", as ever" : ""));
+        }
+        {
+            const Turns l = sideBySide(nullptr, 2, false, plenty, 4, 18);
+            std::printf("%s, two at once, then alone:%s\n", name.c_str(), row(l, 22).c_str());
+            check(!l.wrong && l.parts[4] == ever.parts[1] && l.parts[4+16] == all4.parts[1] && !l.made[21] && !l.asked[21], name+", two at once, then alone: not large by the 17th read "+l.what);
+        }
+        // 13. A large read that others join. After its first part (go), by two like it: the memory is short for all three in that turn, and from the next one on they go as with
+        // today's parts, with no more held. By a small one that ends before it: the next read goes as ever, and the 16th after looks again
+        static std::atomic<int> go, back;
+        const auto joined = [&](const char* const most, const bool small, const size_t total, const int n){
+            Turns* const f = static_cast<Turns*>(mmap(nullptr, sizeof(Turns), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0));
+            if(f == MAP_FAILED){ Turns none{}; none.wrong = 1; return none; }
+            std::fflush(stdout);
+            const pid_t p = fork();
+            if(!p){
+                start(320);
+                setTo("CPPZARR_GPU_PART_MB", "0.5");
+                setTo("CPPZARR_GPU_PART_SCALE", "0.015625");
+                setTo("CPPZARR_GPU_PART_MAX_MB", most);
+                std::vector<Ptr> to{out, 0, 0};
+                standinProgram(1);
+                for(size_t t = 1; t < 3; t++){ cuMemAlloc_v2(&to[t], 2*b.n*b.n*b.n); standinLend(to[t], 2*b.n*b.n*b.n); }
+                standinProgram(0);
+                std::mutex says;
+                const auto one = [&](const Box &x, const Ptr at){
+                    const std::string e = read(x, at);
+                    if(e.empty() && right(x, at)) return;
+                    std::lock_guard<std::mutex> g(says);
+                    if(!f->wrong++) std::snprintf(f->what, sizeof(f->what), "%s", e.empty() ? "other values" : e.c_str());
+                };
+                standinFree(plenty);
+                one(b, out);
+                gpuReleaseBuffers();
+                standinFree(total);
+                one(b, out);
+                StandinState s;
+                standinState(&s, 1);
+                for(int turn = 0; turn < n; turn++){
+                    go = back = 0;
+                    std::vector<std::thread> at;
+                    // (the small one only in the first turn, the others in each)
+                    const int others = small ? !turn : 2;
+                    for(int t = 0; t < others; t++) at.emplace_back([&, t]{
+                        cuCtxSetCurrent((void*)(uintptr_t)0xC0);
+                        while(!go) std::this_thread::yield();
+                        one(small ? Box{b.a, {0, 0, 0}, 64} : b, to[(size_t)t+1]);
+                        back++;
+                    });
+                    if(small && !turn) standinBefore(4, []{ go = 1; for(int i = 0; i < 5000 && !back; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1)); });
+                    else standinBefore(4, []{ go = 1; std::this_thread::sleep_for(std::chrono::milliseconds(5)); });
+                    one(b, out);
+                    f->wrong += small && !turn && !back;
+                    go = 1;
+                    for(std::thread &t : at) t.join();
+                    standinBefore(0, nullptr);
+                    standinState(&s, 1);
+                    f->wrong += s.bad != 0;
+                    f->parts[turn] = s.counts[4];
+                    f->made[turn] = s.counts[0];
+                    f->asked[turn] = s.counts[3];
+                    f->held = s.libBytes;
+                }
+                _exit(0);
+            }
+            int end = 0;
+            const bool ended = p > 0 && waitpid(p, &end, 0) == p && !end;
+            Turns got = *f;
+            munmap(f, sizeof(Turns));
+            if(!ended && !got.wrong++) std::snprintf(got.what, sizeof(got.what), "the process ended by itself");
+            return got;
+        };
+        {
+            const Turns l = joined(nullptr, false, least*13/10, 6), e = joined(asEver, false, least*13/10, 6), one1 = joined(nullptr, false, least*13/10, 1), room = joined(nullptr, false, plenty, 1);
+            const std::string t = name+", joined by two after its first part";
+            std::printf("%s:%s; as ever:%s; one turn alone:%s; with room for all:%s\n", t.c_str(), row(l, 6).c_str(), row(e, 6).c_str(), row(one1, 1).c_str(), row(room, 1).c_str());
+            check(!l.wrong && !e.wrong && !one1.wrong && !room.wrong, t+": "+(l.wrong ? l.what : e.wrong ? e.what : one1.wrong ? one1.what : room.what));
+            // (the first part large, the others as ever)
+            check(room.parts[0] > 2*ever.parts[1]+all4.parts[1]+1, t+": it went on in large parts");
+            check(one1.held <= e.held && l.held <= e.held && room.held <= e.held, t+": more held than as ever afterwards");
+            bool same = true;
+            for(int i = 1; i < 6; i++) same = same && l.parts[i] == e.parts[i];
+            check(same && sum(l.asked, 2, 6) <= 6 && sum(l.made, 2, 6) <= 6, t+": not as ever from the next turn on");
+        }
+        {
+            const Turns l = joined(nullptr, true, plenty, 20);
+            const std::string t = name+", joined by a small one that ends before it";
+            std::printf("%s:%s\n", t.c_str(), row(l, 20).c_str());
+            check(!l.wrong, t+": "+l.what);
+            check(l.parts[1] == ever.parts[1] && l.parts[15] == ever.parts[1] && l.parts[17] == all4.parts[1], t+": the next reads not as ever, or not large by the 17th");
+        }
+        // 14. In the second part of a large read a smaller one joins that finds no room and waits for its turn: the large one goes on as ever, and its large buffers are freed while the other
+        // still waits (looked at with each kernel that the large one launches from then on)
+        {
+            struct Seen { std::atomic<int> parts, looks; std::atomic<size_t> low, before; int wrong; long atWait; char what[200]; };
+            static Seen* f;
+            f = static_cast<Seen*>(mmap(nullptr, sizeof(Seen), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0));
+            const std::string t = name+", joined by one that waits for memory";
+            std::fflush(stdout);
+            const pid_t p = f == MAP_FAILED ? -1 : fork();
+            if(!p){
+                start(320);
+                setTo("CPPZARR_GPU_PART_MB", "0.5");
+                setTo("CPPZARR_GPU_PART_SCALE", "0.015625");
+                Ptr second = 0;
+                standinProgram(1);
+                cuMemAlloc_v2(&second, 2*b.n*b.n*b.n);
+                standinLend(second, 2*b.n*b.n*b.n);
+                standinProgram(0);
+                std::mutex says;
+                const auto one = [&](const Box &x, const Ptr at){
+                    const std::string e = read(x, at);
+                    if(e.empty() && right(x, at)) return;
+                    std::lock_guard<std::mutex> g(says);
+                    if(!f->wrong++) std::snprintf(f->what, sizeof(f->what), "%s", e.empty() ? "other values" : e.c_str());
+                };
+                standinFree(plenty);
+                one(b, out);
+                one(b, out);
+                StandinState s;
+                standinState(&s, 1);
+                const uint64_t placed = standinPlaced();
+                go = back = 0;
+                std::thread other([&]{
+                    cuCtxSetCurrent((void*)(uintptr_t)0xC0);
+                    while(!go) std::this_thread::yield();
+                    one(Box{b.a, {0, 0, 0}, 128}, second);
+                    back = 1;
+                });
+                static void (*look)();
+                static std::thread::id reader;
+                reader = std::this_thread::get_id();
+                look = []{
+                    // (the other's first kernel: its wait is over, and the large read has ended)
+                    if(std::this_thread::get_id() != reader) return;
+                    StandinState n;
+                    standinState(&n, 0);
+                    f->parts = (int)n.counts[4];
+                    f->looks++;
+                    if(n.libBytes < f->low) f->low = n.libBytes;
+                    standinBefore(0, look);
+                };
+                // (the kernel that checks runs once a part)
+                standinBefore(4, []{ standinBefore(4, []{
+                    StandinState n;
+                    standinState(&n, 0);
+                    f->low = f->before = n.libBytes;
+                    const long asked = n.counts[3];
+                    standinFree(MiB/4);
+                    go = 1;
+                    // (until it has asked for room, and calls the driver no more: it waits, for as long as this read is under way)
+                    uint64_t was = 0;
+                    for(int quiet = 0, i = 0; quiet < 50 && i < 5000; i++){
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        standinState(&n, 0);
+                        const uint64_t now = standinCalls();
+                        quiet = n.counts[3] > asked && now == was ? quiet+1 : 0;
+                        was = now;
+                    }
+                    f->atWait = n.counts[3]-asked;
+                    standinBefore(0, look);
+                }); });
+                one(b, out);
+                go = 1;
+                other.join();
+                standinBefore(0, nullptr);
+                standinState(&s, 1);
+                if((s.bad || standinPlaced() != placed) && !f->wrong++) std::snprintf(f->what, sizeof(f->what), "%s", s.bad ? standinBadWhat() : "on the CPU");
+                _exit(0);
+            }
+            int end = 0;
+            const bool ended = p > 0 && waitpid(p, &end, 0) == p && !end;
+            check(ended && !f->wrong, t+": "+(ended ? f->what : "the process ended by itself"));
+            if(ended){
+                std::printf("%s: %d parts, %zu MiB held in the second, %zu at the least while the other waited, %d looks, %ld questions of the other\n", t.c_str(), f->parts.load(), f->before.load()/MiB, f->low.load()/MiB, f->looks.load(), f->atWait);
+                check(f->atWait > 0 && f->looks > 0, t+": it did not wait");
+                check(f->parts > all4.parts[1]+1, t+": the large one went on in large parts");
+                check(f->before >= all4.held[1] && f->low <= ever.held[5], t+": the large buffers were not freed while the other waited");
+            }
+            if(f != MAP_FAILED) munmap(f, sizeof(Seen));
+        }
+        check(limitOf > 0, name+": no limit found");
+    };
+    std::vector<pid_t> pids;
+    for(size_t k = 0; k < all.size(); k++){
+        std::fflush(stdout);
+        const pid_t p = fork();
+        if(!p){
+            one(k);
+            std::printf("large parts, %s: %d checks, %d failed\n", all[k].name.c_str(), checks, failed);
+            std::fflush(stdout);
+            _exit(failed != 0);
+        }
+        pids.push_back(p);
+    }
+    for(const pid_t p : pids) if(p < 0 || waitpid(p, &st, 0) != p || st) failed++;
+    std::printf("%s\n", failed ? "GPU LARGE PART TESTS FAILED" : "GPU large part tests passed");
+    return failed ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv){
     if(argc < 2) return 2;
+    if(argc > 2 && std::string(argv[1]) == "--large") return large(argv[2]);
     // (--limit: which reads go to the CPU, a choice of the cases, or in the long form every case)
     const bool full = longForm(), limits = argc > 2 && std::string(argv[1]) == "--limit";
     if(limits){ argc--; argv++; }

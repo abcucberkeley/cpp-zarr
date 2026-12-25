@@ -187,6 +187,7 @@ struct Slot {
     uint64_t asIf[4] = {0, 0, 0, 0};   // (gpurounds::Holds, too)
     bool single = false;               // (there when a read ended whose parts, some in rounds, all went through one slot)
     PartsServed served;                // (see laterNeeds)
+    bool large = false;                // (its buffers were made for one of a read's large parts: see Ctx's largeParts)
 };
 // A GPU write's part's reusable buffers: pinned host memory for what goes to the GPU (tables and
 // the current contents of chunks the write cuts) and what comes back (the compressed sizes, then
@@ -237,6 +238,13 @@ struct Ctx {
     std::atomic<unsigned> pastSmallest{0};
     // (its last read of several parts had one in flight at a time, for want of GPU memory: see oneOnly in gpureadzarr.cpp)
     std::atomic<bool> oneByOne{false};
+    // (whether its large GPU reads go in large parts, see roomForLarge in gpureadzarr.cpp: undecided; Large: a read did, whose buffers two slots
+    // keep (Slot's large); Refused: there was no room for them, they were let go since, or such a read met another call: what the
+    // slots keep of them then goes with the last call to end (dropLarge). largeSince: the reads since then that
+    // might have gone so. Under m)
+    enum : int { Undecided = 0, Large = 1, Refused = 2 };
+    int largeParts = Undecided;
+    int largeSince = 0;
     // (of its reads short of GPU memory: how long the program's work went on after the last three began, and what they
     // learnt for the question whether to borrow, a gpuaskwhen::Memory (gpuaskwhen.h), made with the first that puts it)
     std::atomic<uint64_t> busyTimes{0};
@@ -278,6 +286,8 @@ struct Ctx {
     // a context holds up that context alone for the same reason (see context in gpucommon.cpp): on two A100s with driver
     // 580.95 no call of a read or write waited in another context, of that GPU or another, for a kernel that did not end)
     std::atomic<int> inFlight{0}, waiting{0}, roomWanted{0};
+    // (all that ever entered: whether another one came since a call did, see CtxCall)
+    std::atomic<uint64_t> entered{0};
     std::mutex roomTurn;
     // (how many waits for a turn calls made here: RoomTurn::wait. For the tests and CPPZARR_GPU_PROFILE's line)
     std::atomic<int64_t> turnWaits{0};
@@ -922,10 +932,14 @@ static inline uint64_t checkGpuMemory(const Api* a, const size_t* need, const si
 static inline void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, const size_t keep,
                                    std::vector<uint64_t> &host, const size_t least = 1 << 20){
     if(need <= have) return;
-    const size_t n = std::max<size_t>(need+need/4, least);
+    if(keep && !p) throw Fail(CPPZARR_GPU_ERROR_PREFIX "An internal error: pinned host memory whose bytes are to be kept is gone");
+    size_t n = std::max<size_t>(need+need/4, least);
     if(p) roomForOne(host);
     void* q = nullptr;
-    ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
+    int r = a->cuMemHostAlloc(&q, n, 0);
+    // (refused with the quarter more: once more for what is needed alone)
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */ && n > need) r = a->cuMemHostAlloc(&q, n = need, 0);
+    ck(a, r, "Could not allocate pinned host memory (cuMemHostAlloc)");
     if(keep && p) memcpy(q, p, keep);
     if(p){
         const uint64_t old = (uint64_t)(uintptr_t)p;
@@ -948,7 +962,7 @@ struct CallInFlight {
 static inline void dropDevice(Slot &s, std::vector<uint64_t> &dev){
     s.waits = 0;
     for(uint64_t &v : s.asIf) v = 0;
-    s.single = false;
+    s.single = s.large = false;
     if(s.compRegistered){
         if(const Cufile* cf = cufile(nullptr)) cf->bufDeregister((const void*)(uintptr_t)s.comp);
         s.compRegistered = false;
@@ -967,6 +981,7 @@ static inline void dropLarger(Slot &s, const uint64_t* need, const uint64_t over
     size_t* const b[4] = {&s.compBytes, &s.decBytes, &s.workBytes, &s.tempBytes};
     for(int k = 0; k < 4; k++){
         if(!*p[k] || *b[k] <= need[k]+over) continue;
+        s.large = false;
         if(!k && s.compRegistered){
             if(const Cufile* cf = cufile(nullptr)) cf->bufDeregister((const void*)(uintptr_t)s.comp);
             s.compRegistered = false;
@@ -1118,13 +1133,17 @@ namespace {
 // are done.
 struct CtxCall {
     Ctx* c = nullptr;
+    uint64_t mine = 0;
     CtxCall(){}
     CtxCall(const CtxCall&) = delete;
     CtxCall& operator=(const CtxCall&) = delete;
     void enter(Ctx &cx){
         c = &cx;
         c->inFlight++;
+        mine = ++c->entered;
     }
+    // (whether another call has entered since, under way or not)
+    bool joined(const Ctx &cx) const { return cx.entered.load() != mine; }
     // (counted out now, once: at its end-of-call freeOrKeep in c, under c's lock)
     void out(const Ctx &cx){
         if(c == &cx){ c->inFlight--; c = nullptr; }
@@ -1140,6 +1159,12 @@ struct CtxCall {
 // context, for the same reason). (Only a hint, unless made under ctxMutex.)
 static inline bool freesNow(const Api*, const Ctx &c){
     return !setAsideIn(c) && !c.cannotTell.load() && c.inFlight.load()-c.waiting.load() <= 1;
+}
+
+// The buffers of large parts that c's slots still keep after such a read met another call (Ctx's largeParts): calls side by side need that memory (c's lock held)
+static inline void dropLarge(Ctx &c, std::vector<uint64_t> &dev){
+    if(c.largeParts != Ctx::Refused || c.stale) return;
+    for(auto &s : c.slots) if(s->large && !s->busy && !s->lost && !s->dead) dropDevice(*s, dev);
 }
 
 // At a call's end, once its GPU work has ended or its slots are set aside: the buffers it let go (dev, host) freed,
@@ -1202,6 +1227,7 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
         if(setAsideIn(c) || c.cannotTell.load() || c.inFlight.load()-c.waiting.load() > self){ ending->out(c); return false; }
         moveAll(c.laterDev, dev);
         moveAll(c.laterHost, host);
+        dropLarge(c, dev);
         const bool all = freeAll(a, c, dev, goes);
         for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
         host.clear();
@@ -1217,6 +1243,7 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
     moveAll(c.laterDev, dev);
     moveAll(c.laterHost, host);
     if(more) more(arg, host);
+    if(ending) dropLarge(c, dev);
     if(idle && !c.stale){
         for(auto &s : c.slots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);
         for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);

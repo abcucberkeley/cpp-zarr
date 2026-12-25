@@ -50,6 +50,8 @@ thread_local void* current = nullptr;
 void* const theCtx = (void*)(uintptr_t)0xC0;
 bool taken = false;
 int noEvents = 0;     // (see standinTaken, standinNoEvents)
+size_t pinRefused = 0;
+long pinTwice = -1;                             // (see standinPinTwice)
 bool noPageable = false;                        // (see standinNoPageable)
 long pageable = 0;                              // (copies to host memory that is not pinned)
 typedef std::lock_guard<std::recursive_mutex> Lock;
@@ -265,6 +267,8 @@ API void standinNoEvents(int on){ Lock g(m); noEvents = on; }
 API long standinPageable(){ Lock g(m); return pageable; }
 // Whether they fail
 API void standinNoPageable(int on){ Lock g(m); noPageable = on != 0; }
+// Pinned memory of 1 MiB and more is refused, but for a request that follows a larger one that was (on; the refusals so far, -1: off)
+API long standinPinTwice(int on){ Lock g(m); const long was = pinTwice; pinTwice = on ? 0 : -1; pinRefused = 0; return was; }
 API size_t standinNowFree(){ Lock g(m); return device > held() ? device-held() : 0; }
 // The context as after a reset: its buffers gone, those made later with other IDs
 API void standinReset(){
@@ -357,8 +361,10 @@ API int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned, uns
     return push(s, [](){ return true; });
 }
 API int cuMemHostAlloc(void** p, size_t n, unsigned){
-    if(!(*p = std::calloc(1, n))) return 2;
     Lock g(m);
+    if(pinTwice >= 0 && n >= (1 << 20) && n >= pinRefused){ pinRefused = n; pinTwice++; return 2; }
+    pinRefused = 0;
+    if(!(*p = std::calloc(1, n))) return 2;
     pinned[(uint64_t)(uintptr_t)*p] = n;
     return 0;
 }

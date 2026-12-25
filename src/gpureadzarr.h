@@ -63,12 +63,17 @@
 // work on the one before; a read short of GPU memory cuts its parts down to a quarter of it); CPPZARR_GPU_READS (the files are read with at least this many threads
 // at once, 128 by default: reading mostly waits on the storage; unset, on Linux, 7 beside the
 // calling ones for files in memory, except on NFS; see Pool in gpu/gpucommon.h); CPPZARR_GPU_PART_MAX_MB (bigger
-// reads go in parts of about this many MB (up to a chunk more), 64 by default, so that a read's own GPU buffers stay
-// small next to its outputs).
+// reads go in parts of about this many MB (up to a chunk more), so that a read's own GPU buffers stay small next to its
+// outputs). Not set: 64, but a read of more than 256 MB of zstd, blosc zstd or gzip chunks goes in parts of about a quarter
+// of it, at most 256 MB, where the GPU has room for the buffers of two such parts and about a quarter more, and no other GPU
+// read or write of the program is under way in its context (one that comes later: from its next part on in 64 MB). Where such a read met another call or found the room
+// gone, also for its pinned host memory, or a read short of GPU memory let those buffers go, the next 15 such reads in that
+// context go in parts of 64 MB, and the one after them looks again (or the first one after gpuReleaseBuffers). Reads in borrowed or lent
+// memory and with GPUDirect Storage always go in parts of 64 MB.
 //
 // GPU memory: a read keeps the GPU buffers of its two parts in flight for the next call (the stored bytes, the
 // decoded blocks and nvCOMP's own work memory, which is most of it: 1.1 GiB after a read of 1 GiB of uint16 in
-// blosc zstd chunks on an A100; gpuReleaseBuffers frees them; with room behind the decoded blocks, gpu/gpuroom.h, 16 MiB more, or 4 MiB where little is free, or 64 MiB beside 192 MiB of them and more, 84 with every kind), unless the caller lends it GPU memory for them
+// blosc zstd chunks on an A100, 2.3 GiB in large parts; gpuReleaseBuffers frees them; with room behind the decoded blocks, gpu/gpuroom.h, 16 MiB more, or 4 MiB where little is free, or 64 MiB beside 192 MiB of them and more, 84 with every kind), unless the caller lends it GPU memory for them
 // (GpuZarrScratch, below: with CPPZARR_GPU_LEND=1 the Python wrapper lends PyTorch's and CuPy's memory). A read whose next part the GPU lacks the memory for
 // lets its GPU work so far end, and goes on with one part in flight, the
 // library's own idle buffers freed (when no other GPU read or write is under way in its CUDA context) and parts cut

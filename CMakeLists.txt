@@ -874,6 +874,10 @@ if(CPPZARR_BUILD_TESTS)
         # and those that the GPU has no room for, which go to the CPU
         add_test(NAME gpulimit COMMAND ${ROUNDS_ENV} $<TARGET_FILE:gpuRoundsTest> --limit ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(gpulimit PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+        # and those in large parts, where the GPU has room for them
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/largeparts)
+        add_test(NAME gpurounds_large COMMAND ${ROUNDS_ENV} --unset=CPPZARR_GPU_PART_SCALE $<TARGET_FILE:gpuRoundsTest> --large ${CMAKE_CURRENT_BINARY_DIR}/largeparts)
+        set_tests_properties(gpurounds_large PROPERTIES RUN_SERIAL ON TIMEOUT 1200)
         # The room around GPU buffers itself (src/gpu/gpuroom.h; a stand-in of its own; "gpu": the first GPU)
         add_executable(gpuRoomTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuroomtest.cpp)
         set_target_properties(gpuRoomTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

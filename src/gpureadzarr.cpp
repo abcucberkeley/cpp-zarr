@@ -217,11 +217,6 @@ void growComp(const Api* a, const Cufile* cf, Slot &sl, const size_t need, const
     sl.compRegistered = cf && cf->bufRegister((const void*)(uintptr_t)p, n, 0).err == 0;
 }
 
-// Pinned host memory of at least need bytes, keeping the first keep bytes (the buffer it outgrew goes to host)
-void growHost(const Api* a, Slot &s, const size_t need, const size_t keep, std::vector<uint64_t> &host){
-    growPinnedLater(a, s.pinned, s.hostBytes, need, keep, host, 64 << 20);
-}
-
 // What the four GPU buffers of a part's slot hold once they are grown to need (reservePart)
 uint64_t grownTo(const Slot &s, const size_t (&need)[4]){
     const size_t has[4] = {s.compBytes, s.decBytes, s.workBytes, s.tempBytes};
@@ -233,7 +228,9 @@ uint64_t grownTo(const Slot &s, const size_t (&need)[4]){
 // A slot's decode buffer, of need[1] bytes at least, made anew with room around it (gpuroom.h). Only with plenty of GPU memory free (roomNeeds), and what nvCOMP's
 // start needs beside it.
 // Else, or where the driver refuses, all stays as it is, as while another call makes buffers: never an error for want of memory
-void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const RoomWish &wish, std::vector<uint64_t> &dev, const GrowPlan &g){
+void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const RoomWish &wish, std::vector<uint64_t> &dev, const GrowPlan &g,
+              uint64_t &spare){
+    // (spare: what is free beside the part's buffers with the room chosen; 0 where none is made)
     if(g.g.holds()) return;
     struct UnderWay {
         std::atomic<bool> &on;
@@ -249,8 +246,12 @@ void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const 
     // (the room asked for, else the least one, which leaves the read's later parts what they may still need: behind 0, not enough is free for either)
     const auto allowed = [&](){
         const uint64_t left = freeGpuMemory(a), beside = nvStartExtra(cx, g.dec, g.comp), holds = grownTo(slot, need);
+        spare = 0;
         const auto plenty = [&](const RoomShape &s, const bool onePart, const uint64_t later){
-            return left && left >= roomNeeds(onePart, s, rooms().takes(calls, cx.device, s.front, s.behind, s.pieces), holds, makes)+later+beside;
+            const uint64_t takes = rooms().takes(calls, cx.device, s.front, s.behind, s.pieces);
+            const bool enough = left && left >= roomNeeds(onePart, s, takes, holds, makes)+later+beside;
+            if(enough) spare = left > takes+makes ? left-takes-makes : 0;
+            return enough;
         };
         const bool little = wish.least.behind && plenty(wish.least, true, wish.later);
         // (a read of one part with too little for the least one has too little for the other)
@@ -284,6 +285,7 @@ void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const 
         cx.unseen = p;
     }
     roomAsked(cx, made);
+    if(!made) spare = 0;
     if(!made) return;
     if(slot.dec) dev.push_back((uint64_t)slot.dec);
     slot.dec = p;
@@ -300,11 +302,16 @@ void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const 
 // buffer is big enough, as for every part of a read after the first of its size, and nothing of nvCOMP is left to start.
 // g: as reserveDevice's (the start's reserve checked with the buffers, its guard taken after the tight frees and left held).
 // wish: what the decode buffer is to have around it (makeRoom; not of a read short of GPU memory)
+// left: what the driver said is free, less what the part takes, nvCOMP's start not counted (0: nothing asked, or it does not say).
+// pages: refused too where less than a page for each of the four would stay free, as the driver gives whole pages: a large part, which can still go in
+// smaller ones, and those, which can go on as any part short of memory
 void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size_t total, const size_t keep, const size_t dec,
                  const size_t work, const size_t temp, const bool tight, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
-                 bool &freed, const GrowPlan &g, const RoomWish &wish = RoomWish()){
+                 bool &freed, const GrowPlan &g, const RoomWish &wish = RoomWish(), uint64_t* const left = nullptr, const bool pages = false){
+    uint64_t spare = 0;
     const size_t need[4] = {total, dec, work, temp};
-    if(wish.room.behind && !tight && !keepsBuffers(cx)) makeRoom(a, cx, slot, need, wish, dev, g);
+    if(wish.room.behind && !tight && !keepsBuffers(cx)) makeRoom(a, cx, slot, need, wish, dev, g, spare);
+    if(left) *left = spare;
     if(total <= slot.compBytes && dec <= slot.decBytes && work <= slot.workBytes && temp <= slot.tempBytes){
         startReady(a, cx, g);
         return;
@@ -331,8 +338,9 @@ void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size
     }
     const uint64_t extra = growBegin(a, cx, g);
     const size_t have[4] = {slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes};
-    uint64_t spare = 0;
     const uint64_t least = checkGpuMemory(a, need, have, 4, tight, extra, &cx, &spare);
+    if(pages && least && spare < 4*gpurounds::Page) throw NoGpuMemory(least+extra+4*gpurounds::Page, least+extra+spare, false, false, extra);
+    if(left && spare) *left = spare+extra;
     growModule(a, cx, g, least, extra, spare);
     growComp(a, cf, slot, total, keep, cx.copyStream, dev, tight, &cx);
     growDeviceLater(a, slot.dec, slot.decBytes, dec, dev, tight, &cx);
@@ -373,6 +381,20 @@ Slot& takeSlotAgain(Ctx &c, Slot* prefer){
         }
     }
     return takeSlot(c);
+}
+
+// A slot for a large part (Slot's large): prefer or another idle one that keeps the buffers of one, else as for any part
+Slot& takeLargeSlot(Ctx &c, Slot* const prefer){
+    {
+        std::lock_guard<std::mutex> g(c.m);
+        Slot* one = nullptr;
+        for(const auto &s : c.slots) if(s->large && !s->busy && !s->lost && !s->dead && (!one || s.get() == prefer)) one = s.get();
+        if(one){
+            one->busy = true;
+            return *one;
+        }
+    }
+    return takeSlotAgain(c, prefer);
 }
 
 // ---------------------------------------------------------------- host phase
@@ -2052,11 +2074,14 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // is made the first time, as setup: short of GPU memory with no part of the read in flight, room is made for it
         // (setupWithRoom); with one in flight, the stream is left unmade and the read goes on tight in that part's slot
         // (see the parts below)
-        auto takePart = [&](Slot* prefer = nullptr){
+        // (large: the read's parts are large ones, see mayLarge)
+        bool large = false;
+        // (kept: one that keeps a large part's buffers, if any is idle)
+        auto takePart = [&](Slot* prefer = nullptr, const bool kept = false){
             pending.emplace_back();
             Pending &q = pending.back();
             q.id = ++partIds;
-            q.slot = prefer ? &takeSlotAgain(*cx, prefer) : &takeSlot(*cx);
+            q.slot = large || kept ? &takeLargeSlot(*cx, prefer) : prefer ? &takeSlotAgain(*cx, prefer) : &takeSlot(*cx);
             tookSlot = true;
             queued = true;
             if(pending.size() > 1){
@@ -2078,7 +2103,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 for(auto v : r.rshape) elems *= v;
                 bool same = true;
                 for(uint64_t j = 1; j < r.outTs; j++) same = same && r.fill[j] == r.fill[0];
-                if(pending.empty()) takePart();
+                if(pending.empty()) takePart(nullptr, true);
                 const CUstream s = pending.back().slot->stream;
                 ownWork = true;
                 NvStartGuard guard;
@@ -2115,8 +2140,11 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // hypercubes of 128 MiB, two calls at once on a B200, read as fast in 256 MB parts as in
         // 1024 MB ones with half the GPU memory (51 GiB against 102), and batches of 512 ran out of
         // memory in 1024 MB parts. 64 MB by default (256 through 1.9.0): a 1 GiB read of uint16
-        // in blosc zstd chunks of 128^3 kept 1.1 GiB of GPU memory against 2.4, and was as fast or
-        // faster, warm and cold, on an A100 and an RTX 6000 Ada.
+        // in blosc zstd chunks of 128^3 kept 1.1 GiB of GPU memory against 2.4. Uncompressed chunks, blosc lz4 and
+        // blosc zlib are as fast or faster in 64 MB parts; zstd, blosc zstd and gzip are slower, reads of several GiB most
+        // (zstd up to 1.2 times 1.9.0's time, gzip twice): nvCOMP takes nearly as long for a small part of those as for
+        // a large one, for gzip as long as for the part's longest stream. So a read of more than 256 MB of them goes in parts
+        // of a quarter of it, at most 256 MB, where the GPU has room for them: see mayLarge and roomForLarge.
         // GPUDirect Storage: each part's stored bytes read with cuFile straight into its GPU buffer
         // (then copied to the host, where its chunks are set up as for other reads) where nvidia-fs
         // is loaded, or wherever CPPZARR_GDS=1 asks for it (without nvidia-fs cuFile reads through
@@ -2193,8 +2221,54 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         uint64_t stagedAll = 0;
         if(hostRoute) for(const Chunk &c : P.chunks) stagedAll += staged(c);
         else stagedAll = stats.stored;
-        const uint64_t partBytes = std::max<uint64_t>({1, envBytes(partMB, 1e6),
-                                                       std::min<uint64_t>((stagedAll+3)/4, envBytes(partMaxMB, 1e6))});
+        // (CPPZARR_GPU_PART_SCALE, for the tests alone: the 64 and the 256 MB times so much)
+        const char* const scaleSet = std::getenv("CPPZARR_GPU_PART_SCALE");
+        const double partScale = scaleSet && *scaleSet ? std::atof(scaleSet) : 1;
+        if(!std::getenv("CPPZARR_GPU_PART_MAX_MB")) partMaxMB *= partScale;
+        const uint64_t largeMost = envBytes(256*partScale, 1e6);
+        auto partOf = [&](const uint64_t most){ return std::max<uint64_t>({1, envBytes(partMB, 1e6), std::min<uint64_t>((stagedAll+3)/4, most)}); };
+        const uint64_t smallBytes = partOf(envBytes(partMaxMB, 1e6)), largeBytes = partOf(largeMost);
+        uint64_t partBytes = smallBytes;
+        // Whether the read may go in large parts at all: of more than 256 MB of chunks for nvCOMP that are all zstd's or blosc zstd's, or all the gzip codec's, whose parts take
+        // nearly as long whatever they hold (its first part says whether they are: mostly; others are as fast or faster in parts of 64), in buffers of the library's own that are kept, not after a borrowed or a failed read, and
+        // alone in its context (below). Not with GPUDirect Storage, for which there are no times
+        const bool gzips = !P.regions.empty() && P.regions[0].compressor == "gzip";
+        const bool largeKind = !std::getenv("CPPZARR_GPU_PART_MAX_MB") && stagedAll > largeMost && largeBytes > smallBytes && !cf && !hostRoute && !onHostNow && !tight &&
+                              (!scratch || byItself) && !borrow.over &&
+                              std::all_of(P.regions.begin(), P.regions.end(), [&](const Region &r){
+                                  bool codec[NCodecs] = {};
+                                  regionCodecs(r, codec);
+                                  return gzips ? r.compressor == "gzip" : codec[Zstd];
+                              });
+        // (beside another GPU read or write, also one that waits for memory, its parts are as ever, and so are those of the next reads: calls side by side keep no more
+        // than they did. One that others join goes on so from its next part on, see smaller)
+        auto beside = [&](){ return cx->inFlight.load() != 1 || cx->roomWanted.load() > 0 || !freesNow(a, *cx); };
+        bool mayLarge = largeKind;
+        if(largeKind && beside()){
+            std::lock_guard<std::mutex> g(cx->m);
+            cx->largeParts = Ctx::Refused;
+            cx->largeSince = 0;
+            mayLarge = false;
+        }
+        // (large: the read's parts are large ones, from part largeFrom on. The first of them at once where two idle slots keep the buffers of such parts:
+        // the driver is not asked, whatever is free beside them. Those let go since they were chosen: Refused)
+        // (tooLarge: a large part of this read found no room: none is planned any more; looked: whether there is room was asked)
+        bool tooLarge = false, looked = false;
+        size_t largeFrom = 0;
+        if(mayLarge){
+            std::lock_guard<std::mutex> g(cx->m);
+            // (the fills' slot, which the read has already, will be its first part's)
+            const Slot* const own = pending.empty() ? nullptr : pending.back().slot;
+            int idle = 0, all = 0;
+            for(const auto &s : cx->slots) if(s->large && !s->lost && !s->dead){ all++; idle += !s->busy || s.get() == own; }
+            if(cx->largeParts == Ctx::Large && all < 2){
+                cx->largeParts = Ctx::Refused;
+                cx->largeSince = 0;
+                for(const auto &s : cx->slots) s->large = false;
+            }
+            large = cx->largeParts == Ctx::Large && idle >= 2 && (!own || own->large);
+        }
+        if(large) partBytes = largeBytes;
         std::vector<std::pair<size_t, size_t>> parts;
         {
             size_t c0 = 0;
@@ -2244,6 +2318,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // cut down before it would keep the read slow; see RoomTurn)
         auto replan = [&](const size_t from){
             const size_t c0 = parts[from].first;
+            if(hostRoute || onHostNow){ large = false; partBytes = smallBytes; }
             halves = false;
             parts.resize(from);
             size_t s0 = c0;
@@ -2442,7 +2517,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // Pinned memory for n bytes of part q, the first keep of them there already (in the first slot, of two parts at once)
         auto hostRoom = [&](Pending &q, Slot &slot, const uint64_t n, const uint64_t keep){
             Slot &h = pair.slot[0] ? *pair.slot[0] : slot;
-            growHost(a, h, n, keep, laterHost);
+            growPinnedLater(a, h.pinned, h.hostBytes, n, keep, laterHost, (size_t)((64 << 20)*std::min(1.0, partScale)));
             q.host = h.pinned;
         };
         // Whether there is a part pi. Where nvCOMP failed (nvFailed) the parts in flight end, and the read starts again, once, from its
@@ -2830,6 +2905,83 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                                         !e.setup && !e.area && !startOnly, nr > 1, lending, lent.room(), asked)+
                            (buffers && strict && !asked ? " (CPPZARR_GPU_STRICT=1 keeps this read from going on, decompressed on the CPU)" : ""));
             };
+            // Nothing of the read's is queued any more: its parts in flight and the fills have ended
+            auto endOthers = [&](){
+                while(pending.size() > 1){
+                    finishPart(pending.front());
+                    pending.pop_front();
+                }
+                if(fillsDone && !fillsWaited){
+                    try{ waitFor(a, fillsDone, timeout, "read", callerDone, true, &callerSeen, &spent); }
+                    catch(const std::exception &x){
+                        lostWhy = x.what();
+                        throw;
+                    }
+                    fillsWaited = true;
+                }
+                kernelDone();
+            };
+            // The rest of the read in parts as ever, before anything else that a read short of memory does: a large part has no room after all. The parts in flight
+            // end first, what this one was given goes, and the idle slots' buffers with it, and its files are read again. Pinned memory stays, for the smaller parts.
+            // Beside another call nothing can be freed: the slots stay marked, and their buffers go with the last of the calls (dropLarge)
+            auto smaller = [&](){
+                lent.give(pending.back().id);
+                for(size_t i = 0; i < nc; i++){
+                    P.chunks[c0+i].at = asWas[i].first;
+                    P.chunks[c0+i].bytes = asWas[i].second;
+                }
+                stats = statsWas;
+                endOthers();
+                large = false;
+                tooLarge = true;
+                partBytes = smallBytes;
+                {
+                    std::lock_guard<std::mutex> g(cx->m);
+                    cx->largeParts = Ctx::Refused;
+                    cx->largeSince = 0;
+                }
+                if(nvFailed && !onHostNow) return;
+                // (beside other calls nothing is freed: the slot's buffers serve the smaller parts)
+                if(!keepsBuffers(*cx) && freesNow(a, *cx)) dropDevice(*pending.back().slot, laterDev);
+                timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
+                // (its first part: looked at anew, as a read's first)
+                if(!pi){
+                    noRounds = onHostNow;
+                    ladder.reset();
+                    freeThen = 0;
+                }
+                replan(pi);
+            };
+            // The part's pinned memory (hostRoom). false: refused to a large part, and the read goes on in smaller ones. Refused to another: once more without what the
+            // idle slots have pinned, and the part's own unless its first keep bytes stay, where no other call is under way
+            auto hostHas = [&](const uint64_t n, const uint64_t keep){
+                try{
+                    timed([&](){ hostRoom(q, slot, n, keep); return true; });
+                    return true;
+                }
+                catch(const Fail&){ if(!large && (keepsBuffers(*cx) || !freesNow(a, *cx))) throw; }
+                if(large){
+                    smaller();
+                    return false;
+                }
+                endOthers();
+                {
+                    std::lock_guard<std::mutex> g(cx->m);
+                    for(auto &s : cx->slots){
+                        if((s.get() == &slot ? keep > 0 || pair.slot[0] : s->busy) || s->lost || s->dead || !s->pinned) continue;
+                        roomForOne(laterHost);
+                        laterHost.push_back((uint64_t)(uintptr_t)s->pinned);
+                        s->pinned = nullptr;
+                        s->hostBytes = 0;
+                    }
+                }
+                timed([&](){ freeOrKeep(a, *cx, laterDev, laterHost); hostRoom(q, slot, n, keep); return true; });
+                return true;
+            };
+            if(large && pi >= largeFrom && beside()){
+                smaller();
+                continue;
+            }
             // runs of the part's chunks in each file (gaps up to 64 KiB read too), laid out in the
             // staging buffer; a chunk's at becomes its place there
             std::vector<Run> runs;
@@ -2857,7 +3009,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // (where its chunks are decoded there too, with their room at once: made larger later, it would be pinned twice)
             uint64_t alsoDecoded = 0;
             for(size_t i = 0; i < nc && fromHost; i++) alsoDecoded += decodedOf(c0+i);
-            if(!dry) timed([&](){ hostRoom(q, slot, stored+alsoDecoded+(1 << 20), here ? stored : 0); return true; });
+            if(!dry && !hostHas(stored+alsoDecoded+(1 << 20), here ? stored : 0)) continue;
             // the reads, in pieces of at most 4 MiB (so that every thread shares big runs), and of
             // 1 MiB (the NFS client's largest read) in runs under 8 MiB, so that small runs keep
             // more reads going: single time points of 128^3 x 2 hypercubes (5 MB runs) read cold
@@ -3068,7 +3220,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 stats.onHost++;
             }
             if(hostAt > stored){
-                if(!dry) timed([&](){ hostRoom(q, slot, hostAt+(1 << 20), stored); return true; });
+                if(!dry && !hostHas(hostAt+(1 << 20), stored)) continue;
                 std::vector<HostChunk> todo;
                 for(size_t i = 0; i < nc && !dry; i++){
                     if(!onHost[i]) continue;
@@ -3249,7 +3401,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             roundsTo(nRounds);
             if(!moves.empty() && !dry){
-                timed([&](){ hostRoom(q, slot, dataEnd, hostAt); return true; });
+                if(!hostHas(dataEnd, hostAt)) continue;
                 for(const auto &m : moves) memcpy(q.host+m.to, q.host+m.from, m.bytes);
             }
             uint64_t tab = al16(dataEnd);
@@ -3271,7 +3423,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             put("guard", guard.data(), 8*guard.size());
             const uint64_t total = tab;
             if(!dry){
-                timed([&](){ hostRoom(q, slot, total, dataEnd); return true; });
+                if(!hostHas(total, dataEnd)) continue;
                 uint64_t t = al16(dataEnd);
                 for(const auto &p : tables){ if(p.second) memcpy(q.host+t, p.first, p.second); t = al16(t+p.second); }
             }
@@ -4128,6 +4280,30 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 toCpu(pi, c0+nc, stored, slot.hostBytes, &asWas);
                 return true;
             };
+            if(large && !pi && !chosen){
+                // (buffers kept that do not hold the first of the parts: what they lack is free, and two such parts have room, or as ever. Looked at before rounds, the CPU
+                // or a lender are)
+                const gpurounds::Four have{{slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes}};
+                if(!gpurounds::fits(whole, have) && freesNow(a, *cx)){
+                    uint64_t more = 0;
+                    for(int k = 0; k < 4; k++) if(whole[k] > have[k]) more += (grownBytes((size_t)whole[k], false)+gpurounds::Page-1)/gpurounds::Page*gpurounds::Page;
+                    gpurounds::Holds h;
+                    {
+                        std::lock_guard<std::mutex> g(cx->m);
+                        idleBuffers(*cx, h);
+                    }
+                    freeThen = deviceFree(a);
+                    if(freeThen < more || freeThen+h.others < 2*gpurounds::held(whole)){
+                        smaller();
+                        continue;
+                    }
+                }
+            }
+            const bool first = mayLarge && !large && !tooLarge && !pi && !chosen;
+            // (ownSlot: the part's buffers are its slot's; start: nvCOMP's memory, where it had not started before them; left: see reservePart)
+            const uint64_t start = first ? nvStartExtra(*cx, decNeed, -1) : 0;
+            uint64_t left = 0;
+            bool ownSlot = false;
             if(!chosen){
                 chosen = true;
                 if(inBlock) fitLent();
@@ -4201,6 +4377,49 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     for(const auto &s : cx->slots) if(!s->busy && !s->lost && !s->dead){ other = SlotHolds(*s); break; }
                 }
                 return laterNeeds(partSize, need, later, other, SlotHolds(slot));
+            };
+            // Whether the read's parts after this one, its first, have room as large ones: the buffers of the two in flight, reckoned from what this part needs, as laterNeeds
+            // reckons, a page for each of a part's buffers (reservePart) and an eighth more, with nvCOMP's memory (start: where it had not started before), in what is free beside this part (left: 0, not known), its own buffers and
+            // the library's idle ones; and those two in what is free alone, as none of these goes before the read's end. Refused in this context, or let go since: the 16th
+            // such read from then on asks again, and wants half as much again. So large and short reads in turn make those buffers anew once in 16 large reads
+            // at most. Beside another call: no, as at the read's start. later: the parts as they would be
+            auto roomForLarge = [&](const std::vector<std::pair<size_t, size_t>> &later, uint64_t left, const uint64_t start){
+                looked = true;
+                if(beside()){
+                    std::lock_guard<std::mutex> g(cx->m);
+                    cx->largeParts = Ctx::Refused;
+                    cx->largeSince = 0;
+                    return false;
+                }
+                uint64_t most = 0;
+                for(const auto &p : later){
+                    const PartSize z = sizeOf(p);
+                    if(!partSize.kind || z.kind != partSize.kind) return false;
+                    const double times = 1.125*std::max((double)z.chunks/(double)partSize.chunks, (double)z.stored/(double)std::max<uint64_t>(1, partSize.stored));
+                    uint64_t each = 0;
+                    for(const uint64_t v : whole) each += (grownBytes((size_t)((double)v*times), false)+gpurounds::Page-1)/gpurounds::Page*gpurounds::Page;
+                    most = std::max(most, each);
+                }
+                const uint64_t two = 2*most+4*gpurounds::Page+start, limit = two+most/4;
+                std::unique_lock<std::mutex> g(cx->m);
+                const bool before = cx->largeParts != Ctx::Undecided;
+                if(before && ++cx->largeSince < 16) return false;
+                cx->largeSince = 0;
+                // (where the read's own way did not ask: buffers kept that hold its first part)
+                if(!left){
+                    g.unlock();
+                    left = deviceFree(a);
+                    g.lock();
+                }
+                gpurounds::Holds h;
+                idleBuffers(*cx, h);
+                for(const size_t v : {slot.compBytes, slot.decBytes, slot.workBytes, slot.tempBytes}) h.others += gpurounds::pages(v);
+                if(left >= two && left+h.others >= (before ? limit+limit/2 : limit)){
+                    cx->largeParts = Ctx::Large;
+                    return true;
+                }
+                cx->largeParts = Ctx::Refused;
+                return false;
             };
             // The room the part's decode buffer is to be made anew with (makeRoom), if it is worth it
             auto wantedRoom = [&](){
@@ -4352,9 +4571,12 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         for(int k = 0; k < 4; k++) askedOf[i].second[k] = std::max(askedOf[i].second[k], need[k]);
                     }
                     if(!spent) spentIn = q.id;
+                    ownSlot = true;
                     if(roundNeed[0]) reservePart(a, cf, *cx, slot, roundNeed[0], 0, roundNeed[1], roundNeed[2], roundNeed[3], tight, laterDev, laterHost, freedIdle, grow);
-                    else reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow, wantedRoom());
+                    // (a large part's stored bytes with a 32nd more, as parts of one read differ by little: a buffer that lasts)
+                    else reservePart(a, cf, *cx, slot, total+(large && total > slot.compBytes ? total/32 : 0), cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow, wantedRoom(), &left, large || (tooLarge && !tight));
                     if(!roundNeed[0] && partSize.chunks) slot.served.add(partSize, SlotHolds(slot).bytes);
+                    slot.large = slot.large || (large && pi >= largeFrom);
                     // (a part as ever: smaller parts would have grown theirs for it too)
                     if(roundsSlot != &slot && slot.asIf[0]){
                         const uint64_t need[4] = {total, decB, workB, tempBytes};
@@ -4377,6 +4599,31 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     if(cf){ v.p[0] = slot.comp; v.b[0] = slot.compBytes; }
                 }
                 growEnd(*cx, grow);
+                // (chunks named zstd or gzip that hold something else, such as blosc's raw ones: more than a 16th of the part's stored bytes, and the parts after it go as ever)
+                uint64_t theirs = 0;
+                if(mayLarge && !pi) for(const Stream &st : streams) if(gzips ? st.codec == Gzip || st.codec == Deflate : st.codec == Zstd) theirs += st.bytes;
+                const bool mostly = theirs >= partSize.stored-partSize.stored/16;
+                if(mayLarge && !pi && !mostly && !fromHost){
+                    looked = true;
+                    if(large){
+                        large = false;
+                        partBytes = smallBytes;
+                        if(parts.size() > 1) replan(1);
+                    }
+                }
+                if(first && ownSlot && mostly && !tight && !fromHost && !dry && !borrow.asked && !partCap && !tried && !roundNeed[0] && parts.size() > 1){
+                    // (the parts after it, planned large)
+                    const std::vector<std::pair<size_t, size_t>> asEver = parts;
+                    partBytes = largeBytes;
+                    replan(1);
+                    large = parts.size() > 2 && parts.size() < asEver.size() &&
+                            roomForLarge(std::vector<std::pair<size_t, size_t>>(parts.begin()+1, parts.end()), left, start);
+                    largeFrom = 1;
+                    if(!large){
+                        parts = asEver;
+                        partBytes = smallBytes;
+                    }
+                }
             }
             catch(const NoGpuMemory &e){
                 startGuard.release();
@@ -4384,6 +4631,10 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 if(inBlock){
                     borrow.reason = GpuZarrScratch::NoRoom;
                     throw Fail(CPPZARR_GPU_ERROR_PREFIX "Not enough GPU memory beside what the read was lent");
+                }
+                if(large){
+                    smaller();
+                    continue;
                 }
                 if(!e.setup) end.look(true, gpurounds::held({{total, decB, workB, tempBytes}})+e.extra, e.freeB);
                 // (refused whole where it seemed to fit, by less than a page: planned again, whole in new buffers or in rounds)
@@ -4720,6 +4971,16 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, true); });
         }
         if(tookSlot && parts.size() > 1) cx->oneByOne = tight;
+        // (one short of memory at its first part already: none for large parts either)
+        // (and one that met another call, if only for a moment, says nothing for the next ones)
+        if(mayLarge){
+            std::lock_guard<std::mutex> g(cx->m);
+            if(ctxCall.joined(*cx)){
+                cx->largeParts = Ctx::Refused;
+                cx->largeSince = 0;
+            }
+            else if(!looked && cx->largeParts == Ctx::Undecided && !large) cx->largeParts = Ctx::Refused;
+        }
         // Without nvCOMP its codecs' chunks were decoded into the slots' pinned buffers: once the read is done, a
         // slot's buffer is kept for the next call only when it is at most half of CPPZARR_KEEP_MB's cap
         // (keptBufferCap: two slots are in flight). (At the end, not after each part: the parts of the read reuse it.)

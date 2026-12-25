@@ -48,9 +48,18 @@ bool lastPage = true;                                   // (whether a buffer may
 size_t lie = 0;                                         // (what the driver says is free beyond what it gives)
 long counts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 long early = 0, launches = 0;                           // (see StandinState)
+// (the library's calls that make, free, ask or queue anything, in their order with their sizes, as one number: see standinCalls)
+uint64_t said = 0;
+thread_local bool program = false;
+void noteCall(const char* const what, const uint64_t n){
+    if(program) return;
+    Lock g;
+    for(const char* c = what; *c; c++) said = (said^(uint64_t)*c)*0x100000001B3ull;
+    said = (said^n)*0x100000001B3ull;
+    said ^= said >> 29;
+}
 long bad = 0;
 char badWhat[200] = "";
-thread_local bool program = false;
 bool place = false, trace = std::getenv("STANDIN_TRACE") != nullptr;
 struct Lent { uint64_t p; size_t n; long uses; };
 std::vector<Lent> lent;                                 // (the program's memory that calls may use now: outputs, blocks)
@@ -66,7 +75,7 @@ size_t pinTaken = 0, streamTaken = 0;
 size_t pinCost(){ return taken; }
 // (the memory the driver keeps for a context's kernels, 0: not looked at. A launch takes it where it is not there, or finds no memory; a request that has
 // no room else gets it, see kernelArea in gpucommon.h. atLaunch: the bytes of the library's buffers as a kernel was launched last)
-size_t areaNeed = 0, atLaunch = 0;
+size_t areaNeed = 0, atLaunch = 0, pinMost = 0, pinSum = 0;
 bool areaThere = false;
 long areaLost = 0, areaRefused = 0;
 size_t sharedBytes = 0;                                 // (of bigBytes: the blocks that lie in such room)
@@ -156,6 +165,8 @@ bool runStream(void* s, std::deque<Op> &q, const Event* const upTo = nullptr){
 void runAll(){ for(bool any = true; any; ){ any = false; for(auto &q : queues) any = runStream(q.first, q.second) || any; } }
 bool stuck(){ if(stallAfter && endless.empty() && std::none_of(heldTo, heldTo+3, [](const int64_t to){ return to == ForGood; })) return false; runAll(); for(auto &q : queues) if(!q.second.empty()) return true; return false; }
 int push(void* s, const char* what, std::vector<Use> uses, std::function<bool()> f){
+    noteCall(what, uses.size());
+    for(const auto &u : uses) noteCall(what, u.n);
     Lock g;
     if(gone.count(s)) return Destroyed;
     for(const Use &u : uses) good(u, what);
@@ -287,6 +298,8 @@ void standinRefuseAt(const long k){ Lock g; refuseAt = k; }
 // copies. Not the k-th launch: a read that borrows launches others than one that does not, so that would be another failure)
 void standinFail(const long which, const long copies){ Lock g; failKernel = which; failCopy = copies; }
 void standinLie(const size_t bytes){ Lock g; lie = bytes; }   // the driver says so much more is free than it gives
+void standinPinMost(const size_t n){ Lock g; pinMost = n; }   // (a larger piece of pinned memory is refused; 0: none)
+void standinPinSum(const size_t n){ Lock g; pinSum = n; }     // (one with which the library's would come to more is refused; 0: none)
 void standinLastPage(const int given){ Lock g; lastPage = given != 0; }
 void standinCost(const int how, const size_t step){ Lock g; cost = how; pinStep = step; }
 void standinPlace(const int on){ place = on != 0; }
@@ -304,6 +317,8 @@ void standinBusy(double ms);
 long standinOrdered(){ Lock g; return ordered; }
 long standinBeside(){ Lock g; return beside; }
 // (the calls that were queued while another stream had one of its own queued, in whatever memory)
+// (what the library has called until now: equal for two processes whose calls were the same, each of the same size)
+uint64_t standinCalls(){ Lock g; return said; }
 long standinAtOnce(){ Lock g; return atOnce; }
 // (that stream is being captured into a graph; the next k-th wait of a stream for an event fails)
 static int captured = 0;
@@ -404,6 +419,7 @@ int cuInit(unsigned){ return 0; }
 int cuDriverGetVersion(int* v){ *v = 12080; return 0; }
 int cuGetErrorString(int r, const char** s){ *s = r == 2 ? "out of memory" : "a stand-in error"; return 0; }
 int cuMemAlloc_v2(Ptr* p, size_t n){
+    noteCall("make", n);
     making();
     Lock g;
     const bool big = n > page/2;
@@ -440,6 +456,7 @@ int cuMemFree_v2(Ptr p){
     if(it->second.roomy){ isBad("cuMemFree of a buffer with room around it", p); return 1; }
     if(it->second.program != program) isBad("cuMemFree of the other side's memory", p);
     const size_t n = it->second.bytes;
+    noteCall("free", n);
     if(it->second.big) bigBytes -= (n+page-1)/page*page;
     else smallBytes -= n;
     if(!program) counts[2]++;
@@ -449,7 +466,7 @@ int cuMemFree_v2(Ptr p){
     if(!program) takenByOthers();
     return 0;
 }
-int cuMemGetInfo_v2(size_t* f, size_t* t){ if(freeTakes && !program) holdUp(freeTakes); Lock g; *f = freeNow()+lie; *t = deviceBytes; counts[3]++; early += !launches; return 0; }
+int cuMemGetInfo_v2(size_t* f, size_t* t){ noteCall("ask", 0); if(freeTakes && !program) holdUp(freeTakes); Lock g; *f = freeNow()+lie; *t = deviceBytes; counts[3]++; early += !launches; return 0; }
 // (the next so many questions for a buffer's ID fail, with an error that is not the one of a buffer that is gone)
 static long noAnswer = 0;
 void standinNoAnswer(const long n){ Lock g; noAnswer = n; }
@@ -755,8 +772,10 @@ int cuMemGetAllocationGranularity(size_t* n, const void*, int){ *n = page; Lock 
 
 static std::multimap<size_t, void*> spare;              // (freed pinned memory, handed out again: making it takes time)
 int cuMemHostAlloc(void** p, size_t n, unsigned){
+    noteCall("pin", n);
     making();
     Lock g;
+    if(!program && ((pinMost && n > pinMost) || (pinSum && pinnedLib+n > pinSum))) return 2;
     if(!program) counts[5]++;
     auto it = spare.lower_bound(n);
     size_t bytes = n;
@@ -826,7 +845,7 @@ int cuMemsetD8Async(Ptr d, unsigned char v, size_t n, void* st){
 // (no stream can be made from now on for want of memory)
 static int noStream = 0;
 void standinNoStream(const int on){ Lock g; noStream = on; }
-int cuStreamCreate(void** o, unsigned){ Lock g; if(noStream) return 2; counts[6]++; takeForStreams(); *o = handle(); queues[*o]; return 0; }
+int cuStreamCreate(void** o, unsigned){ noteCall("stream", 0); Lock g; if(noStream) return 2; counts[6]++; takeForStreams(); *o = handle(); queues[*o]; return 0; }
 // (the next so many looks at a stream say that its work goes on, and to wait for it meanwhile is reported)
 static long linger = 0;
 void standinLinger(const long n){ Lock g; linger = n; }
