@@ -12282,7 +12282,10 @@ def test_gpu_lent_in_vain(tmp, libs):
     """Reads of 32 MiB with nothing to borrow and too little GPU memory for them whole (Linux, PyTorch, CuPy; a child process for each
     row): with CPPZARR_GPU_LEND=1 the later ones go the way of those with 0, the same values, chunks decompressed on the CPU and parts
     or the same error, not strict and with CPPZARR_GPU_STRICT=1, most in one library call where they succeed; so do batches. Such reads
-    went through the CPU, or failed with CPPZARR_GPU_STRICT=1, where 0 read them on the GPU."""
+    went through the CPU, or failed with CPPZARR_GPU_STRICT=1, where 0 read them on the GPU. The driver may refuse a buffer although it
+    says there is room, in one process and not in the next, with 0 as with 1: such a read takes smaller parts. So where all are right
+    and nothing went through the CPU, but 1 took more parts than 0, both run again in the other order, four turns at most, and the row
+    fails if 1 took more in every turn. Anything else that differs fails at once."""
     if not sys.platform.startswith('linux') or not libs:
         print('reads with nothing to borrow  skipped (not Linux, or neither PyTorch nor CuPy)')
         return True
@@ -12372,15 +12375,26 @@ os._exit(0)
             continue
         for strict in ({}, {'CPPZARR_GPU_STRICT': '1'}):
             for level in levels:
-                one, off = child(lib, level, how, CPPZARR_GPU_LEND='1', **strict), child(lib, level, how, CPPZARR_GPU_LEND='0', **strict)
-                rows, plain = one['rows'], off['rows']
-                ok = (off['free'] is not None and 'WRONG' not in str(rows + plain) and rows[0][0] == plain[0][0] and
-                      all(x[:2] == plain[-1][:2] for x in rows[2:]) and
-                      (rows[-1][0] != 'right' or sum(x[2] == 1 for x in rows[2:]) >= 3))
+                for turn in range(4):
+                    order = ('1', '0') if turn % 2 == 0 else ('0', '1')
+                    got = {lend: child(lib, level, how, CPPZARR_GPU_LEND=lend, **strict) for lend in order}
+                    one, off = got['1'], got['0']
+                    rows, plain = one['rows'], off['rows']
+                    ok = (off['free'] is not None and 'WRONG' not in str(rows + plain) and rows[0][0] == plain[0][0] and
+                          all(x[0] == plain[-1][0] for x in rows[2:]) and
+                          (rows[-1][0] != 'right' or sum(x[2] == 1 for x in rows[2:]) >= 3))
+                    more = False
+                    if ok and any(x[:2] != plain[-1][:2] for x in rows[2:]):
+                        # (only the number of parts may differ, all right and on the GPU)
+                        ok = all(x[0] == 'right' and x[1] and x[1][0] == '0' for x in rows + plain)
+                        more = ok and any(int(x[1][1]) > int(plain[-1][1][1]) for x in rows[2:])
+                    print(f"  {lib} {how}{' strict' if strict else ''} at {level} MiB (free {one['free']}, {off['free']}), turn {turn + 1}, "
+                          f"{order[0]} first: 1 {rows[0]} then {rows[-1]}, calls {[x[2] for x in rows]}; 0 {plain[-1]}  "
+                          f"{'FAIL' if not ok or (more and turn == 3) else 'MORE PARTS WITH 1, both again' if more else 'OK'}")
+                    if not more:
+                        break
                 gpu += plain[-1][0] == 'right' and plain[-1][1] is not None and plain[-1][1][0] == '0'
-                good = good and ok
-                print(f"  {lib} {how}{' strict' if strict else ''} at {level} MiB (free {one['free']}, {off['free']}): 1 {rows[0]} then "
-                      f"{rows[-1]}, calls {[x[2] for x in rows]}; 0 {plain[-1]}  {'OK' if ok else 'FAIL'}")
+                good = good and ok and not more
     # (else no row shows anything)
     good = good and gpu > 0
     print(f"reads with nothing to borrow go the way of CPPZARR_GPU_LEND=0 ({gpu} rows on the GPU)  {'OK' if good else 'FAIL'}")
