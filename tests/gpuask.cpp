@@ -22,7 +22,7 @@
 //   R1 it finds the rounds and the buffers that trying split and Needs::rounds for every number finds: in buffers that are there, in what smaller
 //      parts allow (buffers agreed on, too) and in a block of lent memory
 //   R2 with four times the chunks a plan asks about four times the questions about nvCOMP's memory, not sixteen times: where no number of rounds has room, where
-//      many do, and in lent memory
+//      many do, in lent memory, and where one chunk far behind has none by itself
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -700,6 +700,7 @@ int main(int argc, char** argv){
             Part p = partOf(c, (Lie)(next()%3), 1+next()%4);
             if(mix == 4) for(Fact &f : p.facts) if(next()%2) asStored(f);
             if(mix == 5) for(Fact &f : p.facts) if(next()%2) asLz4(f);
+            if(mix == 6) p.facts[n-1-n/20].runs[Zstd].sequences *= 40;
             return p;
         };
         // (every number of rounds, each over every chunk)
@@ -712,13 +713,17 @@ int main(int argc, char** argv){
         };
         long wrong[4] = {}, found[4] = {}, tried = 0;
         for(int i = 0; i < 600; i++){
-            Of o(chunksOf(1+next()%(i % 20 ? 60 : 400), i % 6), i % 3 != 0);
+            Of o(chunksOf(1+next()%(i % 20 ? 60 : 400), i % 7), i % 3 != 0);
             gpurounds::Needs &n = *o.needs;
             n.byCount(i % 2 == 0);
             const Four whole = n.now();
             const size_t most = i % 4 ? n.size() : 1+next()%n.size();
             Four have{}, need{}, was{};
             for(size_t k = 0; k < 4; k++) have[k] = 4096+whole[k]/(1+next()%12)+(k == 1 ? next()%4 << 20 : 0);
+            // (or just enough for the chunk that takes the most by itself, or just not)
+            Four alone{};
+            if(i % 7 == 6 && n.oneRound(n.size()-1-n.size()/20, n.size()-n.size()/20, alone))
+                for(size_t k = 0; k < 4; k++) have[k] = k == 3 ? alone[k]+(next()%8 << 14)-(4 << 14) : whole[k]+alone[k];
             auto same = [&](const int way, const std::vector<size_t> &e, const std::vector<size_t> &before){
                 wrong[way] += e != before || (!e.empty() && need != was);
                 found[way] += before.size() > 1;
@@ -751,19 +756,72 @@ int main(int argc, char** argv){
         const char* const ways[4] = {"in buffers that are there", "in a block of lent memory", "as smaller parts allow", "in the buffers agreed on"};
         for(int w = 0; w < 4; w++) check(!wrong[w] && found[w] > 20, std::string("R1 ")+ways[w]+": "+std::to_string(wrong[w])+" other answers of "+std::to_string(tried)+", "+std::to_string(found[w])+" of them in rounds");
     }
+    // (and with sizes of nvCOMP's that follow no rule, but for one chunk that asks for much by itself: larger runs with it may ask for less)
+    {
+        long wrong = 0, found = 0, none = 0;
+        for(int i = 0; i < 20000; i++){
+            const size_t many = 4+next()%28, large = next()%many;
+            Part p;
+            uint64_t at = 0;
+            for(size_t j = 0; j < many; j++){
+                Fact f;
+                f.placed = f.at = at;
+                f.stored = f.bytes = 1000+next()%(i % 3 ? 9000 : 300);
+                at += f.bytes;
+                f.dec = 4096;
+                f.rows = 1;
+                f.runs[Zstd].add(4096);
+                f.runs[Zstd].sequences = j == large ? 1000 : 1;
+                f.runs[Zstd].literals = next()%4000;
+                p.facts.push_back(f);
+            }
+            const uint64_t salt = next(), often = 2+next()%200;
+            const gpurounds::WorkMemory temp = [&](int, const Run &r, bool, uint64_t &b){
+                const uint64_t h = (salt+r.sum*2654435761u+r.literals*40503u)*0x9E3779B97F4A7C15u >> 20;
+                b = r.sequences >= 1000 ? (r.n == 1 || h % often ? 100 << 20 : 1 << 20) : h % 50 ? 1 << 20 : 100 << 20;
+                return 0;
+            };
+            const gpurounds::Needs n(p.facts, p.tables, temp, Four{{1 << 20, 1 << 20, 1 << 20, 200 << 20}}, false);
+            Four have{{1 << 30, 1 << 30, 1 << 30, 50 << 20}}, need{}, took{};
+            const auto in = [&](const Four &b){ return gpurounds::fits(b, have); };
+            std::vector<size_t> e;
+            for(size_t r = 1; r <= many && e.empty(); r++){
+                e = gpurounds::split(n, r);
+                if(!n.rounds(e, took) || !in(took)) e.clear();
+            }
+            const std::vector<size_t> got = gpurounds::fewest(n, many, in, in, need);
+            wrong += got != e || (!e.empty() && need != took);
+            (e.empty() ? none : found)++;
+        }
+        check(!wrong && found > 1000 && none > 1000, "R1 with sizes that follow no rule: "+std::to_string(wrong)+" other answers of 20000, "+std::to_string(found)+" with rounds");
+    }
     // R2
     {
-        const char* const what[3] = {"no number of rounds has room", "many rounds", "in lent memory"};
-        for(int w = 0; w < 3; w++){
+        const char* const what[4] = {"no number of rounds has room", "many rounds", "in lent memory", "one far behind has no room"};
+        for(int w = 0; w < 4; w++){
             double each[2] = {}, most = 0;
             size_t rounds = 0;
+            bool told = true;
             for(int large = 0; large < 2; large++){
                 const size_t many = large ? 4096 : 1024;
                 std::vector<const Chunk*> c;
-                for(size_t i = 0; i < many; i++) c.push_back(&made[0][0][next() % made[0][0].size()]);
-                Of o(partOf(c, Shards, 1), true);
+                // (w == 3: the others all alike, so that a search that goes on follows every number of rounds up to the late one)
+                for(size_t i = 0; i < many; i++){ const size_t at = next() % made[0][0].size(); c.push_back(&made[0][0][w == 3 ? 0 : at]); }
+                Part p = partOf(c, Shards, 1);
+                if(w == 3) p.facts[many-many/20].runs[Zstd].sequences *= 40;
+                Of o(p, true);
                 const long before = o.questions;
-                if(w == 2){
+                if(w == 3){
+                    // (not for nvCOMP's memory, but without that memory it would have: the bound of one chunk does not tell)
+                    o.needs->byCount(true);
+                    Four need{}, have{};
+                    o.needs->oneRound(many-many/20, many-many/20+1, have);
+                    for(size_t k = 0; k < 4; k++) have[k] = k == 3 ? have[k]-4096 : have[k]+o.needs->now()[k];
+                    const auto in = [&](const Four &b){ return gpurounds::fits(b, have); };
+                    told = told && in(o.needs->atLeast(many-many/20));
+                    rounds = gpurounds::fewest(*o.needs, many, in, in, need).size();
+                }
+                else if(w == 2){
                     o.needs->byCount(true);
                     Four need{};
                     const uint64_t room = gpurounds::held(o.needs->now())/64;
@@ -779,7 +837,7 @@ int main(int argc, char** argv){
                 each[large] = (double)(o.questions-before)/(double)many;
                 most = std::max(most, each[large]);
             }
-            check(most < 4 && each[1] < 2*each[0]+0.1 && (w ? rounds > 4 : !rounds), std::string("R2 ")+what[w]+": "+std::to_string(each[0])+" size questions a chunk with 1,024, "+std::to_string(each[1])+" with 4,096 ("+std::to_string(rounds)+" rounds)");
+            check(told && most < (w < 3 ? 4 : 16) && each[1] < 2*each[0]+0.1 && (w % 3 ? rounds > 4 : !rounds), std::string("R2 ")+what[w]+": "+std::to_string(each[0])+" size questions a chunk with 1,024, "+std::to_string(each[1])+" with 4,096 ("+std::to_string(rounds)+" rounds)");
         }
     }
     std::printf("%d of %d checks of what a read asks passed\n", total-failures, total);

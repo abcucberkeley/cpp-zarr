@@ -518,9 +518,20 @@ inline size_t cutAt(const std::vector<double> &weigh, const size_t i, const size
     }
     return lo+1;
 }
+// Whether every round of split's that can hold chunk c is refused, of as many rounds or more. Such a round is the chunk alone, or less than bound (a
+// round's weight, and one) lies between the middles of its first chunk and its last: with more rounds there are fewer such runs. Not told (false)
+// where that would ask about more runs than there are chunks
+template<class Refused> bool noneHolds(const std::vector<double> &weigh, const size_t c, const double bound, const Refused &refused){
+    const auto mid = [&](const size_t i){ return weigh[i]+(weigh[i+1]-weigh[i])/2; };
+    size_t left = weigh.size()-1;
+    for(size_t a = c+1; a-- > 0 && (a == c || mid(c)-mid(a) < bound);)
+        for(size_t b = c+1; b < weigh.size() && (b == a+1 || mid(b-1)-mid(a) < bound); b++) if(!left-- || !refused(a, b)) return false;
+    return true;
+}
 // The fewest rounds of split's, at most most, whose buffers are allowed: the chunk each ends before (empty: none), and in need what they take.
 // may: whether buffers of these sizes or larger ones may be allowed. Trying split and Needs::rounds for each number looks at every chunk each time,
-// up to n times for n chunks: here a number is dropped at its first round that takes too much, and all of them where one chunk alone does
+// up to n times for n chunks: here a number is dropped at its first round that takes too much, and all of them where one chunk alone does, or every
+// round that can hold it
 template<class May, class Allowed> std::vector<size_t> fewest(const Needs &n, const size_t most, const May &may, const Allowed &allowed, Four &need){
     const size_t top = std::min(n.size(), most);
     std::vector<size_t> e;
@@ -537,7 +548,10 @@ template<class May, class Allowed> std::vector<size_t> fewest(const Needs &n, co
         weigh[i+1] = weigh[i]+(double)n.weight(i);
     }
     if(!may(least)) return e;
-    for(size_t r = 2; r <= top; r++){
+    const auto refused = [&](const size_t i, const size_t k){ Four one{}; return !n.oneRound(i, k, one) || !may(one); };
+    // (the heaviest chunk that is refused by itself, once looked for: n.size() for none)
+    size_t alone = n.size()+1;
+    for(size_t r = 2, walked = 0; r <= top; r++){
         need = {{0, 0, 0, 0}};
         for(size_t i = 0; e.size() < r; i = e.back()){
             const size_t j = e.size()+1, k = j < r ? cutAt(weigh, i, n.size()-(r-j), weigh.back()*(double)j/(double)r) : n.size();
@@ -548,6 +562,16 @@ template<class May, class Allowed> std::vector<size_t> fewest(const Needs &n, co
             e.push_back(k);
         }
         if(e.size() == r && allowed(need)) return e;
+        // (looked at whenever as many rounds as there are chunks were followed: it asks at most twice as much as they did)
+        walked += e.size()+1;
+        if(walked >= n.size() && alone != n.size()){
+            walked = 0;
+            if(alone > n.size()){
+                alone = n.size();
+                for(size_t i = 0; i < n.size(); i++) if((alone == n.size() || n.weight(i) > n.weight(alone)) && refused(i, i+1)) alone = i;
+            }
+            if(alone < n.size() && noneHolds(weigh, alone, weigh.back()/(double)r+1, refused)) return {};
+        }
         e.clear();
     }
     return e;
