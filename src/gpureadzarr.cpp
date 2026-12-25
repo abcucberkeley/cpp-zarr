@@ -246,12 +246,16 @@ void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const 
     const size_t n = need[1] > slot.decBytes ? grownBytes(need[1], false) : slot.decBytes;
     const uint64_t makes = n+(need[0] > slot.compBytes ? grownBytes(need[0], false) : 0)+(need[2] > slot.workBytes ? grownBytes(need[2], false) : 0)+
                            (need[3] > slot.tempBytes ? grownBytes(need[3], false) : 0);
-    // (the room asked for, else the least one: behind 0, not enough is free for either)
+    // (the room asked for, else the least one, which leaves the read's later parts what they may still need: behind 0, not enough is free for either)
     const auto allowed = [&](){
         const uint64_t left = freeGpuMemory(a), beside = nvStartExtra(cx, g.dec, g.comp), holds = grownTo(slot, need);
-        const auto plenty = [&](const RoomShape &s){ return left && left >= roomNeeds(wish.onePart, s, rooms().takes(calls, cx.device, s.front, s.behind, s.pieces), holds, makes)+beside; };
-        if(wish.least.behind && !plenty(wish.least)) return RoomShape();
-        return plenty(wish.room) ? wish.room : wish.least;
+        const auto plenty = [&](const RoomShape &s, const bool onePart, const uint64_t later){
+            return left && left >= roomNeeds(onePart, s, rooms().takes(calls, cx.device, s.front, s.behind, s.pieces), holds, makes)+later+beside;
+        };
+        const bool little = wish.least.behind && plenty(wish.least, true, wish.later);
+        // (a read of one part with too little for the least one has too little for the other)
+        if(wish.onePart && wish.least.behind && !little) return RoomShape();
+        return plenty(wish.room, wish.onePart, 0) ? wish.room : little ? wish.least : RoomShape();
     };
     // (for the check of the device's first one: not the slot's stream, which may wait for the caller's work. Made where there is memory for the room, before the
     // growth lock is held, which is never while the context's is taken)
@@ -2291,6 +2295,26 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             return std::max(room > other ? room-other : 0, std::min(most, (uint64_t)threads*largest));
         };
         auto decodedOf = [&](const size_t i){ const Region &r = P.regions[P.chunks[i].region]; return r.compressor != "none" ? al16(r.chunkBytes) : 0; };
+        // How large part p is, of a read of several as it was planned (kinds: what tells the regions' chunks apart, made once)
+        std::vector<uint64_t> kinds;
+        auto sizeOf = [&](const std::pair<size_t, size_t> &p){
+            if(kinds.empty()) for(const Region &r : P.regions){
+                bool codec[NCodecs] = {};
+                regionCodecs(r, codec);
+                uint64_t v = r.compressor == "blosc";
+                for(const bool c : codec) v = 2*v+c;
+                kinds.push_back((r.chunkBytes << (NCodecs+1))+v);
+            }
+            PartSize z;
+            for(size_t i = p.first; i < p.second; i++){
+                const uint64_t kind = kinds[P.chunks[i].region];
+                z.kind = i == p.first || z.kind == kind ? kind : 0;
+                if(!z.kind) return PartSize();
+                z.chunks++;
+                z.stored += staged(P.chunks[i]);
+            }
+            return z;
+        };
         // (where the part ends that begins at chunk i on the CPU, the chunks before to held: behind them, as many as fit)
         auto cpuTurn = [&](size_t i, const size_t to, const uint64_t behind){
             const bool held = i < to;
@@ -2511,6 +2535,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             std::vector<std::pair<uint64_t, uint64_t>> asWas(nc);
             for(size_t i = 0; i < nc; i++) asWas[i] = {P.chunks[c0+i].at, P.chunks[c0+i].bytes};
             const ReadStats statsWas = stats;
+            const PartSize partSize = parts.size() > 1 ? sizeOf(part) : PartSize();
             for(auto &v : q.streamChunk) v.clear();
             // Before a free of the read's that may follow growBegin's kernel, which does nothing, queued on the part's stream:
             // after its buffers were refused, and where it is planned again for the host with its buffers made. The stream's
@@ -4150,6 +4175,20 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 behind = std::max(behind, b);
                 return true;
             };
+            // What the read's parts after this one, whose buffers need so much, may still ask of the GPU's memory (laterNeeds)
+            auto laterMakes = [&](const size_t (&need)[4]) -> uint64_t {
+                if(pi+1 >= parts.size()) return 0;
+                std::vector<PartSize> later;
+                for(size_t i = pi+1; i < parts.size(); i++) later.push_back(sizeOf(parts[i]));
+                SlotHolds other;
+                // (the slot of the part in front, else the one that the next part takes: see takeSlot)
+                if(pending.size() > 1) other = SlotHolds(*pending.front().slot);
+                else{
+                    std::lock_guard<std::mutex> g(cx->m);
+                    for(const auto &s : cx->slots) if(!s->busy && !s->lost && !s->dead){ other = SlotHolds(*s); break; }
+                }
+                return laterNeeds(partSize, need, later, other, SlotHolds(slot));
+            };
             // The room the part's decode buffer is to be made anew with (makeRoom), if it is worth it
             auto wantedRoom = [&](){
                 // (nor for a read that gives its slots' buffers back at its end)
@@ -4166,8 +4205,11 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 }
                 const RoomShape least = roomLeast(behind);
                 for(const Stream &st : streams) if(roomHelps(st, bytes, holds, front, behind) && !spares(st, r.front, r.behind) && spares(st, least.front, least.behind)) spared += st.allows.followNs();
-                // (the least one for a read of one part, where it spares a quarter of what is followed: nothing where the buffer has it)
-                const auto wish = [&](const RoomShape &s){ return RoomWish(s, parts.size() == 1 && 4*spared >= ns ? least : RoomShape(), parts.size() == 1); };
+                // (the least one where it spares a quarter of what is followed: nothing where the buffer has it; and where it can be told what the read's later parts may need)
+                const auto wish = [&](const RoomShape &s){
+                    const uint64_t later = 4*spared >= ns ? laterMakes(need) : ~(uint64_t)0;
+                    return RoomWish(s, later != ~(uint64_t)0 ? least : RoomShape(), parts.size() == 1, later);
+                };
                 // (one that grows keeps the room it had, as far as the buffers allow it)
                 if(grows && had.behind){
                     for(uint64_t b = std::max<uint64_t>(behind, had.behind); ; b /= 2){
@@ -4298,6 +4340,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     }
                     if(roundNeed[0]) reservePart(a, cf, *cx, slot, roundNeed[0], 0, roundNeed[1], roundNeed[2], roundNeed[3], tight, laterDev, laterHost, freedIdle, grow);
                     else reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow, wantedRoom());
+                    if(!roundNeed[0] && partSize.chunks) slot.served.add(partSize, SlotHolds(slot).bytes);
                     // (a part as ever: smaller parts would have grown theirs for it too)
                     if(roundsSlot != &slot && slot.asIf[0]){
                         const uint64_t need[4] = {total, decB, workB, tempBytes};

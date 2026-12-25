@@ -1777,6 +1777,44 @@ static void zstdPlaces(){
     const auto times = [](const uint64_t behind){ const RoomShape s = roomLeast(behind); return s.front == 4*MB && s.behind == s.pieces*4*MB ? (long)s.pieces : -1L; };
     check(times(0) == 32 && times(128*MB) == 32 && times(128*MB+1) == 64 && times(256*MB) == 64 && times(256*MB+1) == 128 && times(1024*MB) == 128 && times(all) == 128, "H4 how long that is: 128 MiB, 256 or 512");
     check(is(least, 4*MB, 128*MB) && least.behind/least.pieces == 4*MB && roomNeeds(true, least, 4*MB, 50*MB, 7*MB) == 39*MB && roomNeeds(true, least, 0, 50*MB, 7*MB) == 39*MB, "H4 the room where less than that is free: 128 MiB from a block of 4 MiB");
+    // What a read's later parts may still ask for: by turns in the other slot and in the part's own
+    {
+        const uint64_t none = ~(uint64_t)0;
+        const auto sized = [](const uint64_t kind, const uint64_t chunks, const uint64_t stored){ PartSize p; p.kind = kind; p.chunks = chunks; p.stored = stored; return p; };
+        const PartSize part = sized(5, 100, 1000), half = sized(5, 50, 500), dense = sized(5, 100, 2000), other = sized(6, 100, 1000);
+        const size_t need[4] = {40*MB, 64*MB, 8*MB, 200*MB};
+        const uint64_t whole = (46+72+10+226)*MB;
+        const auto holds = [&](const std::initializer_list<uint64_t> bytes, const std::initializer_list<PartSize> parts){
+            SlotHolds s;
+            std::copy(bytes.begin(), bytes.end(), s.bytes);
+            for(const PartSize &p : parts) s.served.add(p, s.bytes);
+            return s;
+        };
+        const SlotHolds empty, served = holds({40*MB, 64*MB, 8*MB, 200*MB}, {part});
+        const auto later = [&](const std::vector<PartSize> &l, const SlotHolds &o, const SlotHolds &m){ return laterNeeds(part, need, l, o, m); };
+        const auto with = [&](SlotHolds s, const int k, const uint64_t bytes){ s.bytes[k] = bytes; return s; };
+        const auto serves = [](const SlotHolds &s, const PartSize &p){ return s.served.serves(p, s.bytes); };
+        check(serves(served, part) && serves(served, half) && !serves(served, dense) && !serves(served, other) && !serves(served, sized(5, 101, 1)) && !serves(empty, PartSize()) &&
+              !serves(empty, part) && serves(with(served, 3, 201*MB), part) && !serves(with(served, 0, 39*MB), part) && !serves(with(served, 3, 0), part),
+              "H4 what a slot's buffers serve: a part no larger than another that they served, of its kind, while none is smaller than then");
+        check(!later({}, empty, empty) && later({part}, empty, empty) == whole && later({half}, empty, served) == (24+36+6+114)*MB && later({dense}, empty, served) == (90+144+18+450)*MB && later({sized(5, 200, 1000)}, empty, served) == (90+144+18+450)*MB && later({sized(5, 1, 1)}, empty, served) == (2+2+2+4)*MB,
+              "H4 what a read's later part may need beside this one: by its size, an eighth more, in whole pages");
+        check(!later({part}, served, empty) && !later({half}, served, empty) && later({part}, with(served, 1, 63*MB), empty) == whole && later({part}, with(served, 1, 72*MB), empty) == 0, "H4 nothing where its slot's buffers served such a part");
+        const SlotHolds larger = holds({45*MB, 72*MB, 9*MB, 225*MB}, {half});
+        check(!later({part}, larger, empty) && later({part}, with(larger, 0, 44*MB), empty) == 46*MB && later({part}, holds({40*MB, 64*MB, 8*MB, 200*MB}, {half}), empty) == whole && later({part}, holds({40*MB, 64*MB, 8*MB, 200*MB}, {other}), empty) == whole,
+              "H4 nor where it has as much and an eighth, whatever it served");
+        check(!later({part, part}, served, empty) && later({part, part}, empty, empty) == whole && later({part, part, part, part, half}, empty, empty) == whole && !later({part, part, part, half}, served, served) &&
+              later({part, dense}, served, served) == (90+144+18+450)*MB && later({dense, dense}, served, served) == 2*(90+144+18+450)*MB && later({dense, part, dense}, served, served) == (90+144+18+450)*MB,
+              "H4 by turns in the two slots, once for the same, and nothing in this part's own for one like it");
+        // (more chunks in one, more stored bytes in the other: they serve both again. Of another kind, or with a smaller buffer since then: the last alone)
+        const PartSize many = sized(5, 110, 900);
+        const SlotHolds two = holds({40*MB, 64*MB, 8*MB, 200*MB}, {part, many, half}), turned = holds({40*MB, 64*MB, 8*MB, 200*MB}, {part, other});
+        SlotHolds anew = with(two, 1, 32*MB);
+        anew.served.add(half, anew.bytes);
+        check(serves(two, part) && serves(two, many) && !serves(served, many) && !serves(turned, part) && serves(turned, other) && serves(anew, half) && !serves(anew, part) && !later({part}, two, empty),
+              "H4 and that is the most of each number of the parts that they served since they were made");
+        check(later({other}, served, served) == none && later({part, part, other}, served, served) == none && laterNeeds(PartSize(), need, {PartSize()}, served, served) == none && !laterNeeds(PartSize(), need, {}, empty, empty), "H4 not to be told for another kind");
+    }
     // (the byte more a sequence: with it a frame goes 1948 bytes beyond 256 MiB, without it 100 less, so that the longer room is the one that serves)
     gpuslots_zstdcheck::SeqTables u;
     u.literals.names(gpuslots_zstdcheck::Literals, 1);

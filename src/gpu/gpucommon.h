@@ -142,6 +142,32 @@ private:
 std::string decodeOnHost(const std::vector<HostChunk> &chunks, int threads, int cpus = 0, uint64_t least = HostRunLeast);
 
 // ---------------------------------------------------------------- GPU state
+// How large a part of a read is: its chunks and their stored bytes. kind: their codec and a chunk's decoded bytes, in one number; 0: of several kinds, or no part
+struct PartSize {
+    uint64_t kind = 0, chunks = 0, stored = 0;
+};
+// What a slot's four GPU buffers have served of reads of several parts: the most of each number, for parts of one kind, and how large the buffers were (in: once one is smaller, none
+// of it counts)
+struct PartsServed {
+    PartSize most;
+    uint64_t in[4] = {0, 0, 0, 0};
+    // Whether buffers of so many bytes, the slot's, serve p too
+    bool serves(const PartSize &p, const uint64_t (&bytes)[4]) const {
+        for(int k = 0; k < 4; k++) if(bytes[k] < in[k]) return false;
+        return p.kind && p.kind == most.kind && p.chunks <= most.chunks && p.stored <= most.stored;
+    }
+    // They serve p now
+    void add(const PartSize &p, const uint64_t (&bytes)[4]){
+        bool there = p.kind == most.kind;
+        for(int k = 0; k < 4; k++){
+            there = there && bytes[k] >= in[k];
+            in[k] = bytes[k];
+        }
+        if(!there) most = p;
+        most.chunks = std::max(most.chunks, p.chunks);
+        most.stored = std::max(most.stored, p.stored);
+    }
+};
 // A GPU read's part's reusable buffers
 struct Slot {
     bool busy = false;
@@ -160,6 +186,7 @@ struct Slot {
     int waits = 0;
     uint64_t asIf[4] = {0, 0, 0, 0};   // (gpurounds::Holds, too)
     bool single = false;               // (there when a read ended whose parts, some in rounds, all went through one slot)
+    PartsServed served;                // (see laterNeeds)
 };
 // A GPU write's part's reusable buffers: pinned host memory for what goes to the GPU (tables and
 // the current contents of chunks the write cuts) and what comes back (the compressed sizes, then
@@ -985,12 +1012,12 @@ static inline RoomShape roomShape(const uint64_t front, const uint64_t behind, c
     return RoomShape();
 }
 // The GPU memory to be free where one is made that takes `takes` bytes: four times that and three times the part's buffers (holds bytes: two parts in flight, and
-// the buffer that this one takes the place of); for a read of one part eight times the room's block, also where the device has it already, and the buffers to be
-// made now (makes bytes): the one that this one takes the place of is there until the call ends, and that much stays for others meanwhile
+// the buffer that this one takes the place of); for a read of one part (and for roomLeast's in any read) eight times the room's block, also where the device has it
+// already, and the buffers to be made now (makes bytes): the one that this one takes the place of is there until the call ends, and that much stays for others meanwhile
 static inline uint64_t roomNeeds(const bool onePart, const RoomShape &s, const uint64_t takes, const uint64_t holds, const uint64_t makes){
     return onePart ? 8*std::max<uint64_t>(takes, s.behind/s.pieces)+makes : 4*takes+3*holds;
 }
-// The room for a read of one part where less than that is free, for frames that ask for so much behind: from a block of 4 MiB, 128 MiB behind, or 256 or 512
+// The room where less than that is free, for frames that ask for so much behind: from a block of 4 MiB, 128 MiB behind, or 256 or 512
 static inline RoomShape roomLeast(const uint64_t behind){
     const size_t block = (size_t)4 << 20;
     size_t n = 32;
@@ -998,12 +1025,43 @@ static inline RoomShape roomLeast(const uint64_t behind){
     return RoomShape(block, n*block, n);
 }
 // What a part's decode buffer is to be made anew with: the room that its frames ask for, the one to take where there is not enough memory free for that
-// (behind 0: none), and whether the read has no other part
+// (behind 0: none), whether the read has no other part, and what the least one leaves free for the read's later parts (laterNeeds)
 struct RoomWish {
     RoomShape room, least;
     bool onePart;
-    RoomWish(const RoomShape &r = RoomShape(), const RoomShape &l = RoomShape(), const bool one = false) : room(r), least(l), onePart(one) {}
+    uint64_t later;
+    RoomWish(const RoomShape &r = RoomShape(), const RoomShape &l = RoomShape(), const bool one = false, const uint64_t n = 0) : room(r), least(l), onePart(one), later(n) {}
 };
+// What a slot's four GPU buffers hold, and what they have served
+struct SlotHolds {
+    uint64_t bytes[4] = {0, 0, 0, 0};
+    PartsServed served;
+    SlotHolds() = default;
+    explicit SlotHolds(const Slot &s) : bytes{s.compBytes, s.decBytes, s.workBytes, s.tempBytes}, served(s.served) {}
+};
+// The GPU memory that a read may still ask for after the part `part`, whose four buffers take `need` bytes, for its later parts (in their order). They go by turns into the
+// other slot and into part's own (mine: before part grows it). Each is reckoned from part's needs by its size, and an eighth more, in whole
+// pages; nothing for one that its slot's buffers serve already. ~0: of several kinds, which part's needs do not tell
+static inline uint64_t laterNeeds(const PartSize &part, const size_t (&need)[4], const std::vector<PartSize> &later, SlotHolds other, SlotHolds mine){
+    const uint64_t page = (uint64_t)2 << 20;
+    const auto times = [](const uint64_t n, const uint64_t of){ return (double)n/(double)std::max<uint64_t>(1, of); };
+    uint64_t all = 0;
+    // (once they are grown for it)
+    mine.served.add(part, mine.bytes);
+    for(size_t i = 0; i < later.size(); i++){
+        const PartSize &p = later[i];
+        if(!part.kind || p.kind != part.kind) return ~(uint64_t)0;
+        SlotHolds &s = i%2 ? mine : other;
+        const double larger = std::max(times(p.chunks, part.chunks), times(p.stored, part.stored));
+        if(!s.served.serves(p, s.bytes)) for(int k = 0; k < 4; k++){
+            const uint64_t about = (uint64_t)((double)need[k]*larger), most = about+about/8;
+            if(s.bytes[k] >= most) continue;
+            s.bytes[k] = grownBytes((size_t)most, false);
+            all += (s.bytes[k]+page-1)/page*page;
+        }
+    }
+    return all;
+}
 // The room is worth making once following frames that it would have spared took more than RoomWorthNs in the context (Ctx's followedNs, and this part's):
 // a room of 16 pieces takes about a third of that to make and to let go again, one of 64 about as long, one of 128 twice.
 // Each time it is not had, for want of memory or because the driver refused, or is let go as a read is short of memory, the count starts again and twice

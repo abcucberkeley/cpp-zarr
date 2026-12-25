@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -116,21 +117,23 @@ void write(const std::string &path, const std::vector<std::string> &cut, const i
 }
 Ptr out[3] = {0, 0, 0};
 int threads = 2;
-// (the same box into the second output too, in the same read)
+// (the same box into the second output too, in the same read; also: of that array, with the same values)
 bool twice = false;
+std::string also;
 // (the output's order: C, or F as the file is stored)
 bool cOrder = false;
 std::string read(const std::string &path, const uint64_t n = N, const int to = 0, GpuZarrScratch* const lent = nullptr){
     try{
-        zarr z(path);
+        zarr z(path), z2(twice && !also.empty() ? also : path);
         std::vector<GpuRegion> r(twice ? 2 : 1);
         for(size_t k = 0; k < r.size(); k++){
             r[k].start = {0, 0, 0};
             r[k].end = {n, n, n};
-            r[k].array = &z;
+            r[k].array = k ? &z2 : &z;
             r[k].out = (void*)(uintptr_t)out[k ? 1 : to];
         }
         z.set_chunkInfo(r[0].start, r[0].end);
+        z2.set_chunkInfo(r[0].start, r[0].end);
         std::string err;
         const uint8_t bad = gpuReadZarr(r, cOrder, nullptr, threads, err, false, lent);
         return bad && err.empty() ? "failed without a word" : bad ? err : "";
@@ -361,38 +364,122 @@ void small(const std::string &p){
     check(e.empty() && standinRoomsMade() > 1, "small boxes, each larger than the last: "+std::to_string(standinRoomsMade()-1)+" made"+e);
     clean("small boxes");
 }
-// A read of two parts, whose buffers are there: room for one's only with four times its block and three times that part's four buffers free. The two are as large as each other, and the second takes no
-// block of its own: both, or none
-void several(const std::string &p){
-    setenv("CPPZARR_GPU_PART_MB", "4", 1);
-    setenv("CPPZARR_GPU_PART_MAX_MB", "16", 1);
-    room("0");
-    std::string e = whole(p);
-    // (the two slots' buffers of more than 1 MiB, each kind's two beside each other by size; a slot has less than 2 MiB in smaller ones)
-    char list[4000];
-    standinList(list, sizeof list);
-    std::vector<size_t> kib;
-    for(const char* c = list; *c; c += *c == '+') kib.push_back(std::strtoull(c, const_cast<char**>(&c), 10));
+// Reads of several parts, two in flight, each in a slot of its own. Their buffers there: the room asked for with four times its block and three times a part's four buffers
+// free; with less the least one, for one slot or for both, by eight times its block and the new decode buffer. The two slots' are as large as each other
+size_t filesOf(const std::string &path){
+    size_t n = 0;
+    for(const auto &f : std::filesystem::directory_iterator(path)) n += std::filesystem::file_size(f.path());
+    return n;
+}
+void several(const std::string &p, const std::string &large){
+    const auto parts = [](const std::string &least, const std::string &most){ setenv("CPPZARR_GPU_PART_MB", least.c_str(), 1); setenv("CPPZARR_GPU_PART_MAX_MB", most.c_str(), 1); };
+    parts("4", "16");
+    std::string e;
+    // (nothing there but what `before` leaves, made with plenty of memory and no room)
+    const auto fresh = [&](const std::function<std::string()> &before){
+        gpuReleaseBuffers();
+        standinFree(size_t(16) << 30);
+        room("0");
+        if(before) e += before();
+        room("256");
+    };
+    const auto list = [](){ char l[4000]; standinList(l, sizeof l); return std::string(l); };
+    fresh([&]{ return whole(p); });
+    // (the two slots' buffers of more than 1 MiB, each kind's two beside each other by size: stored bytes, decoded ones, nvCOMP's; a slot has less than 2 MiB in smaller ones)
+    const std::string both = list();
+    const auto sizes = [](const std::string &l){
+        std::vector<size_t> v;
+        for(const char* c = l.c_str(); *c; c += *c == '+') v.push_back(std::strtoull(c, const_cast<char**>(&c), 10));
+        return v;
+    };
+    const std::vector<size_t> kib = sizes(both);
     size_t holds = 0;
     bool alike = kib.size() == 6;
     for(size_t i = 0; i+1 < kib.size(); i += 2){ holds += kib[i]; alike = alike && kib[i] == kib[i+1]; }
     holds = holds*1024/MiB;
-    room("256");
-    long made[2];
-    // (a read of one part would have room with 128 MiB and its decode buffer)
-    const size_t frees[2] = {64+3*holds-4, 64+3*(holds+2)+4};
-    for(const int k : {0, 1}){
-        standinFree(frees[k]*MiB);
+    // (a new decode buffer, in whole pages of 2 MiB)
+    const size_t dec = alike ? (kib[2]+2047)/2048*2 : 0;
+    const struct { size_t free; long made; size_t block; } of[] = {{29+dec, 0, 0}, {33+dec, 1, 4}, {33+2*dec, 1, 4}, {37+2*dec, 2, 4}, {64+3*holds-4, 2, 4}, {64+3*(holds+2)+4, 2, 16}};
+    bool as = true, stays = true;
+    std::string said;
+    for(const auto &o : of){
+        fresh([&]{ return whole(p); });
+        standinFree(o.free*MiB);
         const long before = standinRoomsMade();
         e += whole(p);
-        made[k] = standinRoomsMade()-before;
+        const long made = standinRoomsMade()-before;
+        const size_t block = standinRoomBlock()/MiB;
+        as = as && made == o.made && block == o.block;
+        said += " "+std::to_string(made)+" of "+std::to_string(block)+" MiB with "+std::to_string(o.free)+" free,";
+        if(o.made < 2) continue;
+        // (with much memory after it: nothing is asked for again)
+        standinFree(size_t(16) << 30);
+        standinRoomRefuse(0);
+        e += whole(p);
+        stays = stays && !standinRoomCalls() && standinRoomsMade()-before == made;
     }
-    check(e.empty() && alike && frees[0] > 128+kib[5]/1024+16 && !made[0] && made[1] == 2, "two parts, buffers of "+std::to_string(holds)+" MiB each: "+std::to_string(made[0])+
-          " made with "+std::to_string(frees[0])+" MiB free, "+std::to_string(made[1])+" with "+std::to_string(frees[1])+" ("+list+" KiB) "+e);
+    check(e.empty() && alike && 37+2*dec < 64+3*holds-4 && as, "several parts, buffers of "+std::to_string(holds)+" MiB each, "+std::to_string(dec)+" of them decoded blocks:"+said+" ("+both+" KiB) "+e);
+    check(e.empty() && stays, "and kept, with nothing asked for, once there is much memory "+e);
+    // (three parts: the third goes into the first one's slot, while that one is in flight as the second is made, and that slot's buffers served such a part before)
+    parts("9", "16");
+    fresh([&]{ return whole(p); });
+    const std::vector<size_t> three = sizes(list());
+    const size_t pages = three.size() == 6 ? (three[3]+2047)/2048*2 : 0;
+    standinFree((37+2*pages)*MiB);
+    long was = standinRoomsMade();
+    state();
+    e += whole(p);
+    const long times3 = state().counts[4], made3 = standinRoomsMade()-was;
+    check(e.empty() && pages && times3 == 3 && made3 == 2, "three parts, "+std::to_string(37+2*pages)+" MiB free: "+std::to_string(made3)+" made in "+std::to_string(times3)+" decompressions "+e);
+    parts("4", "16");
+    // (both slots get their buffers with as little memory free as without room: with nothing there, and with the first slot's there for a larger part. slots: how many
+    // there are of each slot's three of more than 1 MiB, with room or without. With CPPZARR_TEST_LONG=1 from 10 MiB on, else where the second slot's just fit and where there is room beside them)
+    int cases = 0, same = 0, one = 0, roomed = 0;
+    std::string differ;
+    const bool all = std::getenv("CPPZARR_TEST_LONG") != nullptr;
+    for(const bool larger : {false, true}) for(size_t mib = all ? 10 : larger ? 3*holds/2 : 3*holds+6; mib < (all || !larger ? 5*holds : 3*holds); mib += all ? 3 : larger ? 5 : mib < 7*holds/2 ? 1 : 8){
+        long slots[2], given[2];
+        for(const int k : {0, 1}){
+            fresh(larger ? std::function<std::string()>([&]{ parts("1024", "1024"); const std::string w = whole(p); parts("4", "16"); return w; }) : nullptr);
+            if(!k) room("0");
+            standinFree(mib*MiB);
+            state();
+            e += whole(p);
+            const std::string l = list();
+            given[k] = state().counts[4];
+            slots[k] = l.empty() ? 0 : 1+(long)std::count(l.begin(), l.end(), '+');
+            if(k) roomed += standinRoomsMade() > standinRoomsGone();
+        }
+        const bool is = slots[0] == slots[1] && given[0] == given[1];
+        cases++;
+        same += is;
+        one += slots[0] < 6;
+        if(!is && differ.size() < 2000) differ += "\n        "+std::to_string(mib)+" MiB"+(larger ? ", one there" : "")+": "+std::to_string(slots[0])+" and "+std::to_string(slots[1])+" buffers, decompressions "+std::to_string(given[0])+" and "+std::to_string(given[1])+";";
+    }
+    check(e.empty() && same == cases && one > cases/10 && one < cases*9/10 && roomed > cases/5, "the two slots' buffers made, by so much memory free: "+std::to_string(same)+" of "+std::to_string(cases)+" as without room, "+std::to_string(one)+
+          " of them in one slot, "+std::to_string(roomed)+" with room"+differ+" "+e);
+    // (two arrays in a read, one part with chunks of both, whose needs do not tell the next one's: only that one's buffer gets the least room, being the last.
+    // Of one kind: both)
+    long mixed[2];
+    for(const int k : {0, 1}){
+        also = k ? p : large;
+        twice = true;
+        parts(std::to_string((filesOf(p)+filesOf(also)/2)/1000000), "1024");
+        fresh([&]{ return whole(p); });
+        standinFree(150*MiB);
+        was = standinRoomsMade();
+        e += whole(p);
+        mixed[k] = standinRoomsMade()-was;
+        as = standinRoomBlock() == 4*MiB;
+        if(!as) e += " a block of "+std::to_string(standinRoomBlock()/MiB)+" MiB";
+        twice = false;
+        also.clear();
+    }
+    check(e.empty() && mixed[0] == 1 && mixed[1] == 2, "arrays of two kinds in a read: "+std::to_string(mixed[0])+" made, of one kind "+std::to_string(mixed[1])+" "+e);
     unsetenv("CPPZARR_GPU_PART_MB");
     unsetenv("CPPZARR_GPU_PART_MAX_MB");
     standinFree(size_t(16) << 30);
-    clean("two parts");
+    clean("several parts");
 }
 // Reads in lent memory, which never has room, do not count towards the room of the library's own buffers: it is asked for with the same own read after
 // 200 of them as without
@@ -556,8 +643,7 @@ void shortOf(const std::string &p, const bool several, const uint64_t n = N){
     for(size_t mib = 2; mib <= 1200; mib += n < N && mib < 48 ? 1 : mib < 32 ? 5 : mib < 256 ? 21 : 236){
         const Short was = shortOnce(p, mib, 0, several, n);
         onCpu += was.placed[0] > 0;
-        // (a read of several parts never makes the least)
-        for(int how = 1; how <= (several ? 2 : 4); how++){
+        for(int how = 1; how <= 4; how++){
             const Short r = shortOnce(p, mib, how, several, n);
             const bool as = r.err == was.err && r.err.empty() && r.made && !r.kept && r.bad.empty() && !std::memcmp(r.placed, was.placed, sizeof r.placed) && !std::memcmp(r.given, was.given, sizeof r.given);
             cases++;
@@ -1457,9 +1543,10 @@ int main(int argc, char** argv){
     write(large, {}, 1, 2*C);
     apart([&]{ none(large); });
     make();
+    write(both+"some", {}, 1, 2*C);
     apart([&]{ sizes(p); });
     apart([&]{ second(p); });
-    apart([&]{ several(p); });
+    apart([&]{ several(p, both+"some"); });
     apart([&]{ checkedOnce(p, 0, nullptr); });
     apart([&]{ checkedOnce(p, 1, nullptr); });
     apart([&]{ checkedOnce(p, 1300, nullptr); });
