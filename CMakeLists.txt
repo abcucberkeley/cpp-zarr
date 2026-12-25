@@ -905,7 +905,7 @@ if(CPPZARR_BUILD_TESTS)
         target_include_directories(gpuAskReadTest PRIVATE ${SRC_DIR} ${nlohmann_json_SOURCE_DIR}/include)
         target_link_libraries(gpuAskReadTest PRIVATE standinRule cppZarr_shared OpenMP::OpenMP_CXX Threads::Threads ${CMAKE_DL_LIBS})
         add_test(NAME gpuaskread COMMAND ${ROUNDS_ENV} $<TARGET_FILE:gpuAskReadTest> ${CMAKE_CURRENT_BINARY_DIR})
-        # (the time limits of these five are for CPPZARR_TEST_LONG=1; without it each takes less than two minutes)
+        # (the time limits of these five are for CPPZARR_TEST_LONG=1; without it each takes less than three minutes)
         set_tests_properties(gpuaskread PROPERTIES RUN_SERIAL ON TIMEOUT 600)
         # And in the memory that a caller lends them (tests/gpulent.cpp; the same stand-in): every answer, every way out, and what is left; and
         # reads of several parts

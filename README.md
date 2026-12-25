@@ -198,11 +198,15 @@ cppzarr.read_zarr('tzyxc.zarr', [0] * 5, [2, 128, 1024, 1024, 2], out=np.moveaxi
 # (a multiprocessing pool, a data loader's workers): give each process a share with
 # num_threads (a bigger one to those with more to read), or OMP_NUM_THREADS set before
 # cppzarr is imported. Processes that each use every CPU make one another's reads several
-# times slower. Processes made by fork() (on Linux up to Python 3.13 the default of multiprocessing,
+# times slower. With as many reading processes as CPUs, give each one thread (num_threads=1):
+# with more threads each, single reads can take longer.
+# Processes made by fork() (on Linux up to Python 3.13 the default of multiprocessing,
 # and so of PyTorch's DataLoader workers) can read and write too, also after their parent did with
 # several threads.
 # On macOS, where multiprocessing starts processes by spawn by default, fork only while no other
 # thread reads or writes: the system's C library can otherwise leave the child waiting for ever.
+# On Windows, let running reads and writes finish before the program ends: ending it while the compiler's
+# thread libraries start or end threads can hang the process.
 
 # Or read a batch of regions at once (from one array or several), new arrays or into given ones:
 # the reads overlap and share num_threads threads (by default, as for a call, OMP_NUM_THREADS
@@ -296,7 +300,7 @@ kept; while such reads overlap in threads, each slot keeps its buffer for the ne
 ends with no other call under way lets go of every idle slot's buffer above that); such a write copies the
 whole region to host memory first.
 
-The GPU decompresses blosc's zstd, lz4 and zlib streams (byte shuffle or none) and Zarr's zstd and
+The GPU decompresses blosc's zstd, lz4, zlib and snappy streams (byte shuffle or none) and Zarr's zstd and
 gzip codecs; other chunks (blosclz, bitshuffle, ...) are decompressed on the CPU in the same call.
 The values are the same as `read_zarr`'s, missing chunks the fill value. The reader checks
 each zstd stream's structure first and follows the sequences of some;
@@ -306,12 +310,18 @@ for a chunk, or a check of its output fails, the whole read is made again on the
 of a process says so on stderr; with CPPZARR_GPU_STRICT=1 the read fails instead), or the chunk is
 damaged and the read fails with the CPU's reason. A chunk whose frame decodes to another size than the chunk's is an error
 of the file, as on the CPU. (Some writers' frames don't tell their size: one is decoded on the GPU only where its blocks can't hold more than 4
-chunks, or than one in Blosc's chunks, and where the GPU memory for that is free, else on the CPU.) But damage inside a stream's entropy-coded data can
-also make nvCOMP fail with a GPU error that ends the read, or never finish (the call then returns an error after
-CPPZARR_GPU_TIMEOUT seconds of its own GPU work, timed from when the work queued on its stream before the
-call is done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit). The time limit cannot end a read whose nvCOMP work is
-the process's first. After a read that the limit ended, the process may not end by itself either. SIGTERM ends it in both
-cases. An error that says "its work may still write into out" (after "the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (n s)" or, when
+chunks, or than one in Blosc's chunks, and where the GPU memory for that is free, else on the CPU.) But damage can
+also make nvCOMP fail with a GPU error that ends the read.
+
+A damaged zstd chunk can make a GPU read wait for its time limit before it reports the error, and later GPU reads of
+that program on that GPU then fail until that work has ended, which can be only when the program ends, as in 1.9.0. The limit is
+CPPZARR_GPU_TIMEOUT seconds of the call's own GPU work, timed from when the work queued on its stream before the call is
+done: 30 plus 1 per 50 MB of its outputs by default; 0: no limit. The time limit cannot end a read whose nvCOMP work is
+the process's first. After a read that the limit ended, the process may not end by itself either: end it with
+`os._exit()` in Python, or stop it with SIGTERM. Programs on the machine's other GPUs can hold up the driver's calls, in
+rare cases for seconds at a time.
+
+An error that says "its work may still write into out" (after "the GPU did not finish this read within CPPZARR_GPU_TIMEOUT (n s)" or, when
 waiting ended in a CUDA error, "could not confirm that the GPU finished this read (error)" or "this read
 ended with a CUDA error (error) after which nothing in this process can use the GPU any more, ...") returns while
 the read's GPU work may still write into the outputs: they must be kept alive and not reused (the MATLAB GPU functions
@@ -351,8 +361,8 @@ failed too. What does wait for that work, whoever asks, is a free of that GPU's 
 pools give back to the driver included) and the tearing down of a CUDA context, on any GPU; cpp-zarr does neither.
 So `torch.cuda.empty_cache()`, which gives back every GPU's cache, waits as well (cpp-tiff measured 96 s, until a
 kernel on the other GPU ended, and `torch.cuda.memory_reserved()` waited behind it): while a GPU is stuck, use
-`cupy.get_default_memory_pool().free_all_blocks()` with the device you need current, or free nothing. A file whose
-data made the GPU hang would hang the next GPU as well: read it on the CPU. The time
+`cupy.get_default_memory_pool().free_all_blocks()` with the device you need current, or free nothing. Read a file
+that led to such an error on the CPU. The time
 limit bounds the wait for the call's own GPU work, not the caller's work queued on the stream before the
 call, CUDA's setup on a process's first GPU call (first allocations, and loading the kernels, which waits for
 any kernel then running in that CUDA context: on an A100, CUDA calls of the process's other threads, copies on any
@@ -363,11 +373,16 @@ CUDA context (for PyTorch's, CuPy's and MATLAB's memory: on its GPU), the caller
 (it is not done while another call is under way on that GPU, or the work of a call that timed out may run on
 it: the buffers are then kept for later; calls on that GPU that start meanwhile wait for it, those on other
 GPUs do not). Each of a call's waits for its GPU work has a limit
-of its own, the host's work between them is not timed, and after an error the call waits for its GPU work
+of its own (a check that the library makes once a process on each GPU counts toward the wait
+that follows it), the host's work between them is not timed, and after an error the call waits for its GPU work
 once more, up to the limit.
 A C or C++ program should end or join its threads that read or write GPU memory before `main` returns: nvCOMP can't be used
 any more once the program is exiting, and a call still in it can crash. The same holds for daemon threads in Python: join them
 before the program ends.
+As Python ends, the library waits for its own threads that are just asking for Python's lock to borrow memory: as a rule
+not noticeably, at most 5 seconds (10 with cpp-tiff in the same process). A read that asks later goes on without
+borrowed memory.
+
 A GPU read or write that failed because the GPU path could not run (no NVIDIA driver or GPU, a GPU older
 than compute capability 7.0, a CUDA error, too little GPU memory (a read then mostly works on the CPU, a write
 through host memory), a timeout, the work of an earlier call
@@ -379,11 +394,21 @@ CPU. Errors about the data, such as a damaged chunk, stay RuntimeErrors, but dam
 fail with a CUDA error or hang comes back as a GpuError (a timeout, or a CUDA error), which a read on the
 CPU then reports as the damage it is. Damaged data can end a GPU read with a CUDA error after which the process can't
 use the GPU any more; the error then says so. Where data may be damaged, read it on the CPU, or set CPPZARR_NVCOMP=0
-before the process's first GPU read or write. A GpuError's `work_may_still_run` is True when the call's GPU work may still
-use the memory, as above: then `out` must not be reused, even for a read on the CPU. Arrays with checksums (Zarr v3's
-crc32c codec) are checked on the CPU before anything goes to the GPU. nvCOMP does not compare the checksums that some codecs keep
+before the process's first GPU read or write.
+
+A damaged zstd chunk without a checksum often gives wrong values without an error, on the CPU too, and on the GPU
+somewhat more often still; the wrong values can differ between the two. Sound chunks are not affected. A damaged Blosc
+chunk itself can still read as other values (Blosc has no checksum); the healthy chunks around it are right. cpp-zarr
+writes no checksum into its zstd chunks (Zarr v3's zstd codec with `checksum: false`), but compares those that other
+writers put there, as below.
+
+A GpuError's `work_may_still_run` is True when the call's GPU work may still
+use the memory, as above: then `out` must not be reused, even for a read on the CPU. The chunks of arrays with checksums (Zarr v3's
+crc32c codec) are checked on the CPU before the GPU decompresses them. nvCOMP does not compare the checksums that some codecs keep
 themselves: chunks whose zstd frames carry one (Zarr v3's zstd codec with `checksum: true`) are decoded on the CPU, which compares
-it; those of the gzip and zlib codecs, and of blosc's zlib, are not compared on the GPU. For GPU reads, num_threads
+it; those of the gzip and zlib codecs, and of blosc's zlib, are not compared on the GPU.
+
+For GPU reads, num_threads
 sets the threads that prepare the chunks and decompress those that the CPU decompresses (with two threads or more for each
 of these, several share the blocks of a large blosc chunk of zstd or zlib; other chunks take one thread each, as do those
 stored in less than a twelfth of their size, such as ones that are mostly zeros); the
@@ -487,20 +512,27 @@ still read the data, which must then be kept alive and not changed or reused (th
 it, and any copy it made, as it keeps a read's outputs: PyTorch's and CuPy's until the library reports no such work
 left on that GPU, other GPU memory for the life of the process).
 
+A GPU read works in parts of about 64 MB of stored data. A read of more than 256 MB of zstd, Blosc zstd or gzip chunks goes in
+parts of a quarter of it, at most 256 MB, which is usually faster, where the GPU has room for the buffers of two such parts and
+about a quarter more, pinned host memory for them can be had, and no other GPU read or write of the program is under way on
+that GPU; not in borrowed memory, nor with GPUDirect Storage. After such a read met another call or found too little room, the
+next 15 such reads on that GPU go in parts of 64 MB too. So several such reads at once stay at 64 MB: two of 1 GiB at once took
+1.8 times as long as in the larger parts with gzip, and 1.1 times with zstd (an A100). CPPZARR_GPU_PART_MAX_MB=256 lets
+them all go in the larger parts, which take more memory and are slower for uncompressed and lz4 chunks.
+
 The library keeps the GPU buffers (and pinned host memory) of GPU reads and writes for the next call, where PyTorch's
-and CuPy's allocators cannot use them: on an A100 with nvCOMP 6.1, uint16 data in blosc zstd chunks of 128^3, 1.1 GiB of
-GPU memory after a read of 1 GiB (2.3 GiB where it went in larger parts: a read of more than 256 MB of zstd, blosc zstd or
-gzip chunks goes in parts of up to 256 MB instead of 64, which is faster, where the GPU has room for the buffers of two such
-parts and about a quarter more, pinned host memory for them, and no other GPU read or write of the program is under way;
-not in borrowed memory, nor with GPUDirect Storage) and 3.1 GiB after such a write (two thirds of it nvCOMP's own work memory, which grows
-with the number of compressed blocks in a part); a lower CPPZARR_GPU_PART_MAX_MB or CPPZARR_GPU_WRITE_PART_MB makes it
+and CuPy's allocators cannot use them: on an A100 with nvCOMP 6.1, uint16 data in blosc zstd chunks of 128^3, 1.75 GiB of
+GPU memory after a read of 1 GiB in parts of 64 MB, 2.3 GiB after one in larger parts (see above), and
+3.1 GiB after such a write (two thirds of it nvCOMP's own work memory, which grows with the number of compressed blocks in a part); a lower CPPZARR_GPU_PART_MAX_MB or CPPZARR_GPU_WRITE_PART_MB makes it
 smaller. To decompress zstd, nvCOMP needs about 3 times a part's decoded bytes for most data, for data of high levels up to 6.4
 times in a writer's ordinary output. An nvCOMP that cpp-zarr was not compared with, such as one newer than 6.1, gets 1.5 times
 what the newest known one needs, up to 9.7 times: of 11 kinds of data, reads took no more GPU memory for it at level 1, at most
 8 % more at level 5, and typically a third more at level 19. A chunk whose frame doesn't tell its size takes, and keeps,
-room for what its blocks can hold, up to 4 times its decoded bytes. Where zstd reads use a spare block
-of GPU memory, they keep 16 MiB of GPU memory more on that GPU, or 4 MiB where little is free, or 64 MiB beside buffers of 192 MiB and more (84 MiB with buffers of every kind), until
-`gpu_release_buffers()` or a read that is short of GPU memory. All this is for each call running at once: N threads that read or write at once keep about N times as much. (With
+room for what its blocks can hold, up to 4 times its decoded bytes. A zstd part's buffers are a little larger than these figures, and
+zstd reads can keep spare blocks of GPU memory beside them, which all calls on that GPU share: one of 16 MiB, or of 4 MiB
+where little is free, or of 64 MiB beside buffers of 192 MiB and more (at most 84 MiB for the blocks together), until
+`gpu_release_buffers()` or a read that is short of GPU memory. How large the buffers themselves are depends on which reads
+run at once and on how much GPU memory is free. They are for each call running at once: N threads that read or write at once keep about N times as much. (With
 CPPZARR_GPU_LEND=1, Python's calls borrow them from PyTorch's or CuPy's allocator instead: see "Borrow GPU memory from
 PyTorch or CuPy" below.) They are made in whatever GPU memory is free at that moment: a program that gives its cache
 back between its steps (`torch.cuda.empty_cache()`), or asks for more than it caches, while other threads read or write
@@ -562,6 +594,16 @@ same for a CUDA context marked "cannot tell": in that context it advises no free
 torch.cuda.empty_cache() out). In a Python process that has loaded PyTorch or CuPy, the error ends with the setting that
 lets the call borrow what they hold idle (CPPZARR_GPU_LEND=1, below), unless it says that other work is stuck or that
 the kernels' own memory is short; how much they hold, it does not look up or say.
+
+Beside another program on the same GPU that takes the free memory while reads run, until less is left than a read needs,
+reads continue on the CPU until memory is free again; with `CPPZARR_GPU_STRICT=1` they end in the error. With only about 8 to 16
+MiB of GPU memory free, reads of small chunks (64 KiB) can take up to about 4 times as long as on the CPU with 4 CPU threads,
+and up to about 5 times with 16 (reads of 64 MiB on an A100). In 1.9.0 they failed.
+
+After several threads have read at the same time with little GPU memory free, a single reading thread can go on reading
+one part at a time instead of two. `gpu_release_buffers()`, called while no other GPU read or write is under way, ends
+that. (1.9.0 ended most such readers with an out-of-memory error; where it did not, they read to the end.)
+
 `gpu=True` reads also need the output array's memory,
 which CuPy makes before the read. The memory the driver keeps for the kernels themselves (about 3 MiB a multiprocessor:
 250 MiB on a TITAN V, 338 on an A100) is lost for a moment when the driver fails to enlarge it, for any code of the
@@ -629,12 +671,12 @@ included, inside nvCOMP and outside CPPZARR_GPU_TIMEOUT (5.7 s behind a kernel o
 GPU reads and writes use the library's own buffers (above). CPPZARR_GPU_LEND says when Python's borrow memory from
 PyTorch's or CuPy's allocator instead. It is read once a process, at its first GPU read or write:
 - not set, or empty: a read that is short of GPU memory borrows what that allocator holds idle, and nothing else changes (next paragraphs)
-- `1`: reads, batches and writes borrow their buffers at every call (further below)
+- `1`: reads, batches and writes borrow their buffers wherever they can, also where the GPU has room (further below)
 - `0`, or any other value: nothing is borrowed
 
 By default memory is borrowed from PyTorch 2.3 and CuPy 13.0 on, not from older versions.
 Memory is borrowed only for arrays in the GPU's primary CUDA context, and not while a context of the program's own is current on that GPU.
-With CuPy, memory is borrowed by default only on its default stream; with `CPPZARR_GPU_LEND=1` on the others too, so delete no CuPy stream whose work still runs.
+With CuPy, memory is borrowed by default only on the legacy default stream (so not with CUPY_CUDA_PER_THREAD_DEFAULT_STREAM=1); with `CPPZARR_GPU_LEND=1` on the others too, so delete no CuPy stream whose work still runs.
 As with any request to the pool, free no array that work on another stream or in another context still uses (PyTorch: `record_stream`): the pool
 counts its memory as free at once, and a read may borrow it.
 C++ callers can lend memory themselves (`GpuZarrScratch` in `gpureadzarr.h`), and the MATLAB functions never borrow.
@@ -649,35 +691,42 @@ no GPU memory to start, the library tries again after a second. The values are t
 Pinned host memory takes GPU memory too: nothing up to about 880 MiB in the whole process, then 2 MiB for each further GiB (measured with one driver).
 
 **Beside other Python threads**, as those of a PyTorch DataLoader with workers and Jupyter's own, only a short read borrows: one on the main thread, of
-at most 64 MiB of decompressed data in one part, that is expected to take less than 200 ms in the borrowed memory. No other thread runs Python code while it has the
+at most 64 MiB of decompressed and about 32 MB of stored data, that is expected to take less than 200 ms in the borrowed memory. No other thread runs Python code while it has the
 memory, and so none can need it: the read keeps the GIL (Python's lock) for that long. It does so only where
 - each of them waits in a way that is known to run nothing meanwhile: in `queue.get`, `Event.wait`, a lock, a socket, a selector, `time.sleep` and other
   functions of Python's, or in one of a library that this version knows (as ZeroMQ's in Jupyter). Else, and after a look at a thread that it did not know, nothing is borrowed.
+  Of your own functions only those that wait in `time.sleep` are known, not one that calls a lock's `acquire` or a socket's `recv` itself.
   A generator that calls `time.sleep` in its own body counts as working (Python 3.11 on)
 - none of them that Python's `threading` module did not start (Qt's, `_thread`'s, a C library's) is inside a Python function. After one was ended there from outside, as by
   `QThread.terminate()`, the process can borrow beside other threads no more. A C library's thread that calls Python only now and then is not known before a read has held it up once
-- the system lets a process read its own memory with `process_vm_readv`. Some containers' filters refuse that (Docker's before version 23): a program with other Python threads
-  borrows there only with `CPPZARR_GPU_LEND=1`, and the line of `CPPZARR_GPU_PROFILE=1` says so
+- Python's garbage collection is on, or has run once since the program's first GPU read
+- the system lets it look. In containers whose filter does not let a process read its own memory by process_vm_readv (Docker before 23.0 and containerd before 1.7, by default),
+  a program with other Python threads borrows only with `CPPZARR_GPU_LEND=1`; `CPPZARR_GPU_PROFILE=1` says so
 - the read gains more than the others lose, by the CPU time that they used for each of the last twenty reads of about that size. So nothing is borrowed beside a thread that
   computes about as long as a read takes, nor by the first such read of a program. Nor beside a library that starts and ends threads of its own for each step, whose time cannot be told from theirs
 
-The other Python threads stand still while a borrowed read runs, so a program that then waits for one of them can take longer by up to that read's time.
-`CPPZARR_GPU_LEND=0` turns borrowing off.
+Other Python threads stand still while a borrowed read runs, by the forecast at most 0.2 seconds at a time. A program that then waits for one of them can take longer by up to
+that read's time. After a stretch in which borrowing held up the program's other threads, it can take some hundred reads,
+in rare cases more than a thousand, until the library borrows again. Beside a thread that uses much CPU time, some runs of a program borrow in most reads and others hardly at all.
+`CPPZARR_GPU_LEND=0` turns borrowing off. A program that imports `cppzarr` for the first time in a function that runs as Python ends (`atexit`) should set
+`CPPZARR_GPU_LEND=0` before that import.
 
 A thread that waits a millisecond or two at a time (one that polls, or fetches many small things) then gets about half as many turns a second, if
 one such read follows the other. Should a read's work take more than 2 s, the others run again, a message says so once, and
 the process borrows beside other threads no more. A Python told to run without the GIL (`PYTHON_GIL=0`) borrows nothing.
 
 Borrowing by default is for programs that read and compute in turn on one thread. Nothing is borrowed where something else could need that memory meanwhile, or where that cannot be told:
-- while another thread of the program's is there, but for the short reads above, and for a read on another thread than the main one: reads made on several threads
-  at once seldom borrow. (The threads of tqdm and of TensorBoard's writer do not count, nor do the library's own that a
+- while another thread of the program's is there, but for the short reads above. Reads made on another thread than the main one borrow only with `CPPZARR_GPU_LEND=1`. (The threads of tqdm and of TensorBoard's writer do not count, nor do the library's own that a
   `read_zarr_batch` into host memory leaves, once all its reads have ended.)
 - for writes
 - where borrowing would not make the read faster. A zstd read borrows where a forecast from the headers of its chunks, corrected by this process's own
-  reads, tells that it would be: with chunks of 128 KiB to 4 MiB decompressed, with Blosc up to 32 MiB. A read with other chunks or another
+  reads, tells that it would be: with chunks of 128 KiB to 4 MiB decompressed, with Blosc up to 32 MiB (in blocks of 32 to 256 KiB). A read with other chunks or another
   compressor (lz4, gzip, ...) borrows only where the GPU has no room even for its smallest part, so that the CPU would decompress it or it would fail.
-  What is borrowed is one idle piece that holds all the GPU buffers of the read, done whole or in rounds
+  What is borrowed is one idle piece that holds all the GPU buffers of the read, done whole or in rounds. A zstd read of several parts asks first for a piece for two parts
+  at once, about twice as large as for one (574 instead of 280 MiB for 805 MB in chunks of 64^3 on a TITAN V)
+- for arrays that are not compressed or whose chunks nvCOMP does not decompress, without nvCOMP, with GPUDirect Storage, and where a part of the read mixes codecs
 - for other GPU memory than PyTorch tensors and CuPy arrays, and for idle memory of another CUDA context than the output's
+- for an output on another GPU than the calling thread's current one: make that GPU current first (`torch.cuda.set_device`, `cupy.cuda.Device(n).use()`)
 - while a CUDA graph is being captured, inside `backward()`, under a tool of `sys.monitoring` (some debuggers, profilers and coverage), or, but for the short reads above,
   with Qt, gevent or eventlet loaded; while the process has another Python interpreter (`concurrent.interpreters`)
 - with an allocator that is not the library's usual one, CuPy's pool with a limit or managed memory (the latter whatever CPPZARR_GPU_LEND is), or PyTorch's
@@ -687,19 +736,20 @@ Borrowing by default is for programs that read and compute in turn on one thread
   and reads go on without its memory for the rest of the process
 - in a program with an audit hook (`sys.addaudithook`), which would run in the middle of the read
 - once asking for the memory, or giving it back, has taken longer than 1 s, as when a finalizer of the program's waits for a lock that the reading thread holds: the read goes on
-  without the memory, a `RuntimeWarning` says so once, and reads borrow nothing for the rest of the process
+  without the memory, a line on stderr says so once, and reads borrow nothing for the rest of the process
 - before nvCOMP has started for the array's codec. A program that fills the GPU before its first compressed read borrows nothing; make one read first.
 - after a time-out. After a call that timed out, reads in this process borrow nothing more on that GPU, and nothing on its other GPUs until the work has ended and one more call has run on that GPU.
 
 Two kinds of threads cannot be seen: C++ threads that allocate GPU memory by themselves, and a C library's own thread that sleeps in C
 and calls back into Python during the read. A program that has one, and needs its
 cached memory to the last piece, sets CPPZARR_GPU_LEND=0. A C thread that keeps its Python state while it waits, works briefly in Python and ends between two
-reads isn't counted in full. After a look that found nothing to borrow, the next reads of about that size on that
-GPU do not look for a while: 50 times as long as looking held the read up, twice as many times after each further look in vain in a row, at most 5 seconds. A read that could do with a much smaller block looks all the same.
-The same, 50 times each time, from the second read in a row on, for reads of any size, that did not look because other threads needed the time. A read that borrows ends this,
-and the first pause where its block would have served the read that looked in vain.
-Without CPPZARR_GPU_LEND=1 it can take longer: what looks in vain and loans that did not pay cost may be 2 % of the time spent
-reading, or 20 ms where that is more.
+reads isn't counted in full.
+
+The same GPU in another computer can be a few milliseconds faster or slower, mostly because the file is read at another speed; the library corrects its
+forecast from the first read that goes each way. After a look that found nothing to borrow, the next reads of about that size on that GPU
+do not look again for a while, at most 5 seconds; one that could do with a much smaller block still does. The same goes for reads of any size after two in a
+row found other threads busy. A read that borrows ends this. Without CPPZARR_GPU_LEND=1 it can take longer: looks in vain and loans that did not pay may
+together cost 2 % of the time spent reading, or 20 ms where that is more.
 With CPPZARR_GPU_LEND=1 too, the library waits a while before it asks again after a question in vain; only a read that would fail without the memory always asks.
 But it does not ask whether borrowing pays: a read that asks borrows what there is, also where its own way would be as fast, and while other Python threads work.
 With CPPZARR_GPU_PROFILE=1 every read that is short says on stderr what it borrowed, or why nothing.
@@ -729,8 +779,8 @@ empties before it raises an out-of-memory error, and which `torch.cuda.empty_cac
 statistics count it (reserved between calls, allocated during one). (Right after GBs go back to the device, the
 driver clears them, and copies from host memory, a GPU read's first step, run at half speed meanwhile: on an A100
 for about 2 s after 76 GB were freed, which made reads of 64 MiB take 1.3 times as long.) It is about
-what the library keeps for such a call otherwise: 0.3 GiB for a read of 64 MiB and 1.1 GiB for one of 1 GiB, 0.9
-and 3.1 GiB for such writes (the arrays above). A call borrows what the last calls of its kind (read or write) and size needed, on the stream
+what the library keeps for such a call otherwise: 0.3 GiB for a read of 64 MiB and 1.75 GiB for one of 1 GiB in parts of
+64 MB (borrowing reads always use those), 0.9 and 3.1 GiB for such writes (the arrays above). A call borrows what the last calls of its kind (read or write) and size needed, on the stream
 it runs on: the first call of a new kind or size borrows nothing and makes and frees its buffers itself (once
 slower), and so does the part of a call that needs more than it was lent. It is taken as the call starts and
 given back as it ends, also while another thread captures a CUDA graph (the allocator is asked with the thread's
@@ -890,7 +940,7 @@ Set them before the program starts, since most are read once. [AGENTS.md](AGENTS
 | Name | What it does |
 |---|---|
 | `CPPZARR_KEEP_MB` | host memory kept between calls, in MB (1024, or an eighth of the memory the process may use; `0`: none) |
-| `CPPZARR_GPU_LEND` | when GPU calls from Python borrow idle GPU memory of PyTorch or CuPy: not set, a read that is short of GPU memory, where that is faster; `1`: every call; `0`: none (see "Borrow GPU memory from PyTorch or CuPy") |
+| `CPPZARR_GPU_LEND` | when GPU calls from Python borrow idle GPU memory of PyTorch or CuPy: not set, a read that is short of GPU memory, where that is faster; `1`: every call that can; `0`: none (see "Borrow GPU memory from PyTorch or CuPy") |
 | `CPPZARR_NVCOMP`, `CPPZARR_NVCOMP_LIBRARY` | `0`: do not use nvCOMP, so the CPU decompresses and compresses; the nvCOMP library file to load |
 | `CPPZARR_GPU_STRICT` | `1`: GPU calls fail where they would use the CPU for want of nvCOMP or of GPU memory, or because nvCOMP failed |
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its own GPU work (30 plus 1 per 50 MB; `0`: no limit) |
@@ -1045,7 +1095,8 @@ parallelWriteZarr('path/to/file.zarr',im,'sparse',false);
 
 % Writes keep the buffers of chunks over 1 MB for later calls, and so do reads for the chunk files over
 % 1 MB they read ahead from network storage (up to CPPZARR_KEEP_MB MB in all: by default 1024, or an
-% eighth of the memory the job may use if that is less). clear mex frees them.
+% eighth of the memory the job may use if that is less). clear mex frees them (not on macOS: there
+% they stay until MATLAB ends).
 clear mex
 ````
 

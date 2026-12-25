@@ -58,7 +58,7 @@ im = parallelReadZarr('a.zarr', 'bbox', [1 1 1 100 100 50]); % [starts ends]: 1-
 convertZarrToV3('a.zarr'); % rewrites the metadata, keeps the chunks
 ```
 
-- Name-value options (`'threads'`, `'chunks'`, `'uuid'`, ...); `clear mex` frees kept buffers. Errors: `zarr:inputError`,
+- Name-value options (`'threads'`, `'chunks'`, `'uuid'`, ...); `clear mex` frees kept buffers (not on macOS). Errors: `zarr:inputError`,
   `zarr:zarrayError` (missing array, bad compressor), `zarr:dataTypeError`, `zarr:readError`, `zarr:writeError`, `zarr:gpuError`.
 
 #### C++
@@ -98,7 +98,7 @@ int main(){
 | `CPPZARR_GPU_TIMEOUT` | seconds a GPU call waits for its work, but not inside nvCOMP (default 30 + 1 per 50 MB; `0`: none, turn waits too; other waits keep the default) |
 | `CPPZARR_GPU_PART_MB`, `CPPZARR_GPU_PART_MAX_MB`, `CPPZARR_GPU_WRITE_PART_MB` | GPU read parts: at least 32 MB, about 64 (big zstd and gzip reads where there is room: up to 256); write parts 256; smaller when memory is short |
 | `CPPZARR_GPU_READS`, `CPPZARR_GDS`, `CPPZARR_CUFILE_LIBRARY` | GPU file readers (cold: 128+); GPUDirect Storage (`src/gpureadzarr.h`) |
-| `CPPZARR_GPU_LEND` | not set: short reads borrow from PyTorch or CuPy; `1`: all calls; `0`: none (see GPU; read at first call) |
+| `CPPZARR_GPU_LEND` | not set: reads short of GPU memory borrow from PyTorch or CuPy; `1`: all calls; `0`: none (see GPU; read at first call) |
 | `CPPZARR_GPU_PROFILE` | `1`: each GPU call's times and buffer sizes (stderr) |
 
 Others in `src/` and the tests are for measurements and tests only ("Test" sets the ones it needs).
@@ -116,8 +116,8 @@ Others in `src/` and the tests are for measurements and tests only ("Test" sets 
 - End or join threads (Python: daemon ones too) that read or write GPU memory before the program ends: nvCOMP can crash then.
 - GPU calls run beside CUDA graph captures (`torch.cuda.graph`) and leave them valid; on the captured stream (the default
   one there) they raise `GpuError`: `README.md`.
-- Calls keep their GPU buffers. Short of memory, they wait, use smaller parts, then the CPU; before that, reads (short
-  ones, beside other threads) borrow PyTorch's or CuPy's idle memory.
+- Calls keep their GPU buffers. Short of memory, they wait, use smaller parts, then the CPU; before that, reads on the
+  main thread (short ones, beside other threads) borrow PyTorch's or CuPy's idle memory.
   `CPPZARR_GPU_LEND=1`: all calls do; the program's own requests meanwhile can fail (`README.md`).
 
 ### Threads and memory
@@ -125,11 +125,12 @@ Others in `src/` and the tests are for measurements and tests only ("Test" sets 
 - A call uses `num_threads` (Python), else `OMP_NUM_THREADS`, else every CPU the process may use; MATLAB on Linux
   `maxNumCompThreads`. `read_zarr_batch` shares one thread budget.
 - Python calls release the GIL; forked children (DataLoader) read and write too (macOS: fork only while no thread
-  reads or writes). Give each thread or process a share of the CPUs (all on every CPU is far slower). Free-threaded
-  Pythons: the GIL comes on.
+  reads or writes). On Windows, let calls finish before the program ends, or it can hang. Give each thread or process a
+  share of the CPUs (all on every CPU is far slower). Free-threaded Pythons: the GIL comes on.
 
 ### Limits and pitfalls
 
+- Damaged zstd or Blosc chunks without a checksum can read as wrong values without an error.
 - Python raises `RuntimeError` from the library (damaged data, coordinates out of range, unsupported codecs), plain
   `Exception` for a missing array and arguments the wrapper checks (`order`, `chunks`' length, `shards`, `zarr_format`): catch `Exception`.
 - `uuid=False` writes chunks in place (one writer per chunk). No wheels for free-threaded Pythons on Windows.
@@ -156,7 +157,7 @@ MSYS2 UCRT64 in CI). CMake 3.16.3+. The first configure fetches c-blosc, c-blosc
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCPPZARR_BUILD_TESTS=ON -DCMAKE_INSTALL_LIBDIR=lib # 10-30 s, downloads
-cmake --build build --parallel 8 # ~45 s
+cmake --build build --parallel 8 # ~80 s
 cmake --install build --prefix install
 ```
 
@@ -180,15 +181,15 @@ MEX files: `.github/scripts/build_mex.m` (MATLAB line under "Test") builds all s
 # other writers' arrays, CI's pins (Python 3.11+, network)
 python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"') && python tests/make_test_arrays.py
 export CPPZARR_REQUIRE_TEST_ARRAYS=1 # as CI: fail, not skip, without them
-ctest --test-dir build --output-on-failure # ~26 min on 4 cores; writes in build/
+ctest --test-dir build --output-on-failure # ~29 min on 4 cores; writes in build/
 PYTHONPATH=python python python/tests/test_python.py # ~15 min on 4 cores; ends "cppzarr Python round-trip tests PASSED"
 # (Linux: it runs gpu_idle.py, gpu_lender.py and threads_walk.py beside it too, without a GPU; they need g++ with OpenMP and Python's headers, else say NOT RUN or skipped)
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
 - CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `lenderform`, `steptimes`, `gpuask*`, `gpuslots*`, on Linux `nothrow`, `firstfork`, `gpuagain`, `gpurounds*`, `gpulimit`, `gpuroom*`, `gpulent*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
-  `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
-  Before a release also with `CPPZARR_TEST_LONG=1` (`gpurounds*`, `gpulimit`, `gpuaskread`: every case; `gpulent*`: every size, block, room and row, 200 reads
+  `gpulost`, `nvcomp_*` (no GPU: they print "skipped" and CTest says Passed; all but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
+  Before a release also with `CPPZARR_TEST_LONG=1` (`gpurounds*`, `gpuroomread*`, `gpulimit`, `gpuaskread`: every case; `gpulent*`: every size, block, room and row, 200 reads
   in a row for 24), and with `CPPZARR_TEST_TIMES=1` on a quiet machine: then `gpuaskread` and `gpulent` also fail on times.
 - No linter/formatter. Before a commit: C++ and Python tests pass, MATLAB's for changes under `mexSrc/`.
 
@@ -205,7 +206,7 @@ export CPPZARR_TEST_NVCOMP_VERSION=6.1 CPPZARR_GPU_STRICT=1 # 6.1: the major.min
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` (~15 min) |
+| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build -V -R gpu`, then the same with `-R nvcomp` (~30 min; look for "skipped" in the output) |
 | Python GPU part of the suite | CuPy; PyTorch (CUDA), else its checks are skipped | the Python test line above; again with `CPPZARR_GPU_LEND=1`, `=0`; `CPPZARR_TEST_QUIET=1` where nothing else runs: also counts the borrowed reads |
 | GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>`; likewise |
 | test_matlab.m's GPU sections | Parallel Computing Toolbox | the MATLAB line under "Test" |
@@ -215,7 +216,7 @@ Run them after a change to GPU code (`src/gpu*`, `mexSrc/*gpumex.cpp`, `cppzarrw
 
 ### CI
 
-- `.github/workflows/tests.yml`: every push, pull requests, by hand; 15-30 min. Jobs: this file's check; C++ and Python on
+- `.github/workflows/tests.yml`: every push, pull requests, by hand; 20-35 min. Jobs: this file's check; C++ and Python on
   ubuntu-24.04, macos-15, windows-2025 (build, tests, the checks below; Linux: also license copies, its Python tests one
   job each for 3.11, 3.12, 3.15, 3.14t, 3.15t); `tests/parent_project`; MATLAB R2024b on the three, the Windows MEX files as artifact
   `mex-windows` (14 days). Every job gates; none builds a release or publishes.
