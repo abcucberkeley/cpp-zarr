@@ -355,10 +355,33 @@ int main(){
         CHECK(dead.load() && late->read == 4097 && late->backs == at % 2);        // (gone with it; pieces that came too late are not given back)
         delete late;
     }
-    {   // ending says yes from the start: a lender that answers within a step is heard, and the library's first step is waited for to its end
-        Late late; late.l.arg = &late; late.l.lend = lateLend; late.l.back = lateBack; late.l.ending = lateEnding; late.in = 9; late.ends = true;
-        S::Need n{}; n.offers = &one; n.count = 1; S::Piece p[8];
-        { Asker t(late.l, [&]{ std::this_thread::sleep_for(std::chrono::milliseconds(90)); }); CHECK(t.lend(n, p) == 1 && t.claim() && t.back(S::Used, 0) && late.never.load() == 0 && late.backs == 1); }
+    {   // ending says yes from the start: the library's first step is waited for to its end all the same, and a lender that answers within a step is heard. Only where the reading
+        // thread looks in the moment between the two is it left behind, as above. That is frequent where one tick of the system's clock wakes both threads: so steps of several
+        // lengths, until one is heard. Either way nothing is half done
+        int heard = 0;
+        for(int k = 0; k < 20 && !heard; k++){
+            Late* const late = new Late;
+            late->l.arg = late; late->l.lend = lateLend; late->l.back = lateBack; late->l.ending = lateEnding; late->in = 9; late->ends = true;
+            std::atomic<bool> dead{false}, step{false};
+            bool lent = false;
+            {
+                S::Need n{}; n.offers = &one; n.count = 1; S::Piece p[8];
+                const std::shared_ptr<EndsWith> guard(new EndsWith{dead});
+                Asker t(late->l, [guard, &step, k]{ std::this_thread::sleep_for(std::chrono::milliseconds(90+7*k)); step = true; });
+                lent = t.lend(n, p) == 1;
+                CHECK(step.load());
+                if(!lent) CHECK(late->l.reason == S::Ending && late->never.load() == 1 && !p[0].base && !t.claim() && t.back(S::Used, 0));
+                else{
+                    CHECK(late->l.reason == S::NoReason && p[0].base && t.claim());
+                    if(t.back(S::Used, 0)) heard++;
+                    else CHECK(late->l.reason == S::Ending);
+                }
+            }
+            for(int i = 0; i < 500 && !dead.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(dead.load() && late->asked == 1 && late->backs == (lent ? 1 : 0));
+            if(dead.load()) delete late;
+        }
+        CHECK(heard == 1);
     }
     {   // an answer that comes while ending is asked is taken, though it says yes: the lock is free meanwhile
         Late late; late.l.arg = &late; late.l.lend = lateLend; late.l.back = lateBack; late.in = 0; late.l.ending = [](void* a){ Late &x = *(Late*)a; x.never++; x.go = true; std::this_thread::sleep_for(std::chrono::milliseconds(200)); return true; };
