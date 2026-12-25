@@ -2689,6 +2689,47 @@ int main(int argc, char** argv){
             }
         }
         check(ways == (several ? 5 : 4), "trees: "+std::to_string(ways)+" ways");
+        // (the first chunk changed, of two parts at once: the first part is tried again, its bytes go into the lent memory at once, and the host cannot decode the
+        // chunk: the read fails before anything else of it is there. Its work ends in time first, and then stops after so many pieces, until the read has no more: the
+        // lender hears whether it may still use the memory)
+        if(several){
+            put(keys[0], changed[0]);
+            int inUse = 0, after = 0;
+            long long once = 0;
+            for(int stall = 0; stall < 2; stall++) for(after = 0; after < (stall ? 200 : 1); after++){
+                start(forOne, false);
+                Pool p;
+                p.before = [&](const Z::Need&, Z::Piece*, uint64_t k){ if(stall) standinStall(after); return k; };
+                // (what is made once more has room, and its work ends)
+                p.inBack = [&]{ if(p.state != Z::MayRun && !p.noneInBack){ standinStall(-1); room(2000*MiB); } };
+                if(stall) setenv("CPPZARR_GPU_TIMEOUT", "0.2", 1);
+                long given = 0, wrong = 0;
+                standinFrames(&given, &wrong);
+                const Step s = read(t, zero, side, &p.l);
+                standinFrames(&given, &wrong);
+                unsetenv("CPPZARR_GPU_TIMEOUT");
+                const std::string name = "trees, "+kind+", the first part's bytes sent and the read failed, "+(stall ? "work that stops after "+std::to_string(after)+" pieces: " :
+                                         "work that ends: ")+(p.usedInBack ? "in use" : "not in use")+", "+std::to_string(given)+" frames given; "+say(p)+"; "+s.err;
+                check(p.lends == 1 && p.backs == 1 && !s.err.empty() && !given && (p.state == Z::MayRun) == p.usedInBack, name);
+                // (with none of its work left it is made once more without the memory, and that one's error is the read's)
+                const bool ended = !p.usedInBack && !p.noneInBack;
+                if(ended) check(p.state == Z::Again && p.uses > 0 && s.err.rfind("GPU: ", 0) != 0 && s.err.find(keys[0]) != std::string::npos, name+": another end");
+                if(p.usedInBack){ inUse++; once = s.bytes; }
+                else if(stall && ended) check(s.bytes > once, name+": "+std::to_string(s.bytes)+" bytes read, "+std::to_string(once)+" where it was not made once more");
+                standinStall(-1);
+                standinTake(idle);
+                read(z, zero, 64, nullptr);
+                gpuReleaseBuffers();
+                StandinState left;
+                standinState(&left, 1);
+                check(left.libPinned == 0 && left.libBuffers <= 1, name+": "+std::to_string(left.libPinned)+" bytes pinned and "+std::to_string(left.libBuffers)+" buffers left");
+                bad(name);
+                if(stall && ended) break;
+            }
+            put(keys[0], sound[0]);
+            check(inUse > 0 && after < 200, "trees, "+kind+", the first part's bytes sent and the read failed: the memory in use at "+std::to_string(inUse)+" places of "+std::to_string(after));
+            std::printf("trees, %s, the first part's bytes sent and the read failed: the memory in use at %d of %d places where its work stops\n", kind.c_str(), inUse, after);
+        }
     }
 
     // Work that does not end in the lent memory: said so, once, nothing made again; the memory still in use as it is told. Of two parts at once in the

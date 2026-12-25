@@ -2917,8 +2917,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             stats.read += now()-r0;
             clock.go(std::chrono::steady_clock::now());
             if(!err.empty()) throw Fail(err);
-            // (of two parts at once, a later one: its stored bytes on their way while the host makes the rest. From the block's start they come first
-            // whatever the part needs; at its end last, with room for the tables as it was told. They are sent again where the part goes elsewhere after all)
+            // (of two parts at once, a later one, or the first one tried again: its stored bytes on their way while the host makes the rest.
+            // From the block's start they come first whatever the part needs; at its end last, with room for the tables as it was told. They
+            // are sent again where the part goes elsewhere after all)
             if(inBlock && pair.on && !here && stored){
                 q.earlyTop = lent.ownerLo != 0;
                 q.earlyRoom = al4k(stored+gpuask::laterTables(pair.tables, pair.chunks, nc));
@@ -2928,6 +2929,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     q.early = q.earlyTop ? to-n : from;
                     if(prof) for(CUevent &e : q.ev) if(!e) ck(a, a->cuEventCreate(&e, 0), "cuEventCreate");
                     if(prof) a->cuEventRecord(q.ev[0], s);
+                    // (the read's first use of what it was lent, where this is its first part)
+                    borrow.touched = true;
                     ck(a, a->cuMemcpyHtoDAsync(q.early, q.host, stored, s), "cuMemcpyHtoDAsync");
                 }
             }
@@ -4513,7 +4516,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 pi++;
                 continue;
             }
-            // (from here on the read's work may use what it was lent)
+            // (from here on the read's work may use what it was lent, if its stored bytes did not go there early)
             if(inBlock) borrow.touched = true;
             queued = true;
             // (in rounds the buffer of the stored bytes starts with the tables, which go up once, before the first round's bytes and apart
