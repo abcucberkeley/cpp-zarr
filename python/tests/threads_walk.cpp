@@ -5,8 +5,12 @@
 static long Pids = 0;
 #define getpid() (Pids++, getpid())
 #include "threads_at_rest.h"
+// (src/ beside python/ in a clone; in it where a wheel is built, as setup.py needs it)
 #if __has_include("../../src/gpu/questioncosts.h")
 #include "../../src/gpu/questioncosts.h"
+#define COSTS
+#elif __has_include("../src/gpu/questioncosts.h")
+#include "../src/gpu/questioncosts.h"
 #define COSTS
 #endif
 // (Missed: of the loans at whose end engine's thread had wanted the GIL for 1 to 4 ms, so that it was surely in the first of its waits of 5 ms)
