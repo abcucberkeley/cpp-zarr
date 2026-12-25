@@ -334,7 +334,7 @@ Slot& idleSlot(Ctx &c){
     table().cuMemAlloc(&d, 1 << 20);
     s.dec = d;
     s.decBytes = 1 << 20;
-    s.host = reinterpret_cast<uint8_t*>((uintptr_t)(0x5000000 + nextPtr));
+    s.pinned = reinterpret_cast<uint8_t*>((uintptr_t)(0x5000000 + nextPtr));
     s.hostBytes = 1 << 20;
     std::lock_guard<std::mutex> g(c.m);
     s.busy = false;
@@ -1961,7 +1961,7 @@ int main(int argc, char** argv){
         std::lock_guard<std::mutex> g(cb.m);
         cb.laterDev.push_back(0xB1B1);
     }
-    const uint64_t idleADec = idleA.dec, idleBDec = idleB.dec, idleBHost = (uint64_t)(uintptr_t)idleB.host, lostDec = lostSlot.dec;
+    const uint64_t idleADec = idleA.dec, idleBDec = idleB.dec, idleBHost = (uint64_t)(uintptr_t)idleB.pinned, lostDec = lostSlot.dec;
 
     // C1
     {
@@ -2795,6 +2795,25 @@ int main(int argc, char** argv){
             step("D2 ended");
             check(busy0 == 1 && idle0 == 0 && !s0.lost && p0a->lostCount.load() == 0,
                   "D2 a slot of device 0 not ready: "+std::to_string(busy0)+"; once ready: "+std::to_string(idle0));
+            // (two slots of one read, set aside together: the first one's pinned memory may still be read by the second one's work)
+            for(const size_t late : {0, 1}){
+                Slot* const two[2] = {&takeSlot(*p0a), &takeSlot(*p0a)};
+                std::unique_lock<std::mutex> g(p0a->m);
+                for(size_t i = 0; i < 2; i++){
+                    two[i]->stream = (CUstream)(uintptr_t)(0x67+i);
+                    busy.insert(two[i]->stream);
+                    setAside(a, *p0a, *two[i]);
+                }
+                const std::string name = std::string("D2 two slots set aside, the ")+(late ? "second" : "first")+" one's work ends last: ";
+                busy.erase(two[1-late]->stream);
+                const bool pending = lostWorkPendingLocked(a, *p0a);
+                check(pending && two[0]->lost && two[1]->lost && p0a->lostCount.load() == 2, name+"one went back to use before");
+                busy.erase(two[late]->stream);
+                const bool still = lostWorkPendingLocked(a, *p0a);
+                check(!still && !two[0]->lost && !two[1]->lost && p0a->lostCount.load() == 0, name+"not back to use then");
+                g.unlock();
+                step("D2 two slots");
+            }
             // D3
             Slot &s1 = takeSlot(*p1a);
             s1.stream = (CUstream)(uintptr_t)0x62;

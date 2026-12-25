@@ -644,7 +644,7 @@ void releaseGpuBuffers(const Api* a){
             }
             if(s->dec){ dev.push_back((uint64_t)s->dec); s->dec = 0; }
             for(CUdeviceptr* p : {&s->comp, &s->work, &s->temp}) if(*p){ a->cuMemFree(*p); *p = 0; }
-            for(uint8_t** p : {&s->host, &s->small}) if(*p){ a->cuMemFreeHost(*p); *p = nullptr; }
+            for(uint8_t** p : {&s->pinned, &s->small}) if(*p){ a->cuMemFreeHost(*p); *p = nullptr; }
             s->hostBytes = s->compBytes = s->decBytes = s->workBytes = s->tempBytes = 0;
             s->waits = 0;
             for(uint64_t &v : s->asIf) v = 0;

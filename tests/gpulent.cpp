@@ -17,6 +17,8 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -50,8 +52,10 @@ void standinState(StandinState*, int);
 void standinLend(Ptr, size_t);
 long standinTake(Ptr);
 int standinUses(Ptr, size_t);
+int standinNone();
 void standinPlace(int);
 void standinLag(int);
+void standinLazy(int);
 void standinBusy(double);
 void standinLooking(double);
 void standinMaking(double);
@@ -63,11 +67,16 @@ void standinStall(long);
 void standinLie(size_t);
 void standinFail(long, long);
 void standinError(long);
+int standinSpoil(int);
 void standinTemp(double);
 void standinCapture(int);
 void standinFailWait(long);
+void standinNoStream(int);
 long standinOrdered();
 long standinBeside();
+long standinAtOnce();
+void standinLie(size_t);
+long long standinSent();
 void standinFrames(long* given, long* wrong);
 // (zstd's own reader of a Huffman tree's description: of its static library)
 size_t HUF_readStats(unsigned char* weights, size_t size, unsigned* ranks, unsigned* symbols, unsigned* log, const void* src, size_t n);
@@ -104,10 +113,20 @@ void check(const bool ok, const std::string &what){
     if(failed++ < 30) std::printf("FAIL %s\n", what.c_str());
 }
 struct Array { std::string path, cname; uint64_t chunk, shard, side; std::vector<uint16_t> v; };
-void write(Array &a){
+// (noise: so many of its eighths, from the start, are noise that does not compress)
+// (noise, which does not compress: in the first eighths of the array, or, with Few, in the first three chunks along the first axis and along the last)
+constexpr uint64_t Few = 9, Most = 10, Thin = 11, Short = 12;   // (Short: pieces of 8 bytes in random order: little stored for much decoded and much of nvCOMP's memory. Most: 12 bits of 16 all over the array: it compresses by a quarter. Thin: next to nothing stored)
+void write(Array &a, const uint64_t noise = 0){
     a.v.resize(a.side*a.side*a.side);
     uint32_t x = 7;
-    for(uint64_t i = 0; i < a.v.size(); i++){ x ^= x << 13; x ^= x >> 17; x ^= x << 5; a.v[i] = (uint16_t)(400+(i >> 9)%200+(x & 63)); }
+    const auto noisy = [&](const uint64_t i){
+        if(noise == Most) return true;
+        if(noise != Few) return i < a.v.size()/8*noise;
+        const uint64_t c[3] = {i%a.side/a.chunk, i/a.side%a.side/a.chunk, i/a.side/a.side/a.chunk};
+        return !c[1] && ((!c[2] && c[0] < 3) || (!c[0] && c[2] < 3));
+    };
+    uint32_t h = 0;
+    for(uint64_t i = 0; i < a.v.size(); i++){ x ^= x << 13; x ^= x >> 17; x ^= x << 5; if(i%4 == 0) h = (x >> 9) & 63; a.v[i] = noise == Short ? (uint16_t)(400+(h*(i%4+1)*2657 & 0x3FFF)) : noise == Thin ? (uint16_t)(400+(i >> 12)%200) : noisy(i) ? (uint16_t)((x >> 7) & (noise == Most ? 0xFFF : 0xFFFF)) : (uint16_t)(400+(i >> 9)%200+(x & 63)); }
     const Vec shape{a.side, a.side, a.side};
     zarr w;
     w.set_fileName(a.path);
@@ -135,7 +154,7 @@ struct Pool {
     int lends = 0, backs = 0;
     uint64_t state = 99, reason = 99, given = 0, count = 0, rest = 99, part = 99, look = 99;
     double zeroMs = -1;
-    bool inOrder = true, patternKept = true, usedInBack = false, context = false, sameThread = true;
+    bool inOrder = true, patternKept = true, usedInBack = false, noneInBack = false, context = false, sameThread = true;
     std::thread::id thread;
     long uses = 0;
     Z::Lender l;
@@ -169,13 +188,14 @@ struct Pool {
         sameThread = sameThread && thread == std::this_thread::get_id();
         state = s; reason = r;
         usedInBack = standinUses(idle, idleBytes) != 0;
+        noneInBack = standinNone() != 0;
         // (memory that work may still use stays lent for good)
         if(s != Z::MayRun) uses += standinTake(idle);
         if(s == Z::Unused) for(size_t i = 0; i < given && patternKept; i += 97) patternKept = ((const unsigned char*)(uintptr_t)idle)[i] == 0x5A;
         if(inBack) inBack();
     }
 };
-struct Step { std::string err; bool values = true; StandinState s{}; long long bytes = 0; };
+struct Step { std::string err; bool values = true; StandinState s{}; long long bytes = 0, sent = 0; };
 void ask(const char* const how){ if(how) setenv("CPPZARR_GPU_ASK", how, 1); else unsetenv("CPPZARR_GPU_ASK"); }
 void room(const size_t total){
     StandinState s;
@@ -216,9 +236,10 @@ Step read(const Array &a, const Vec &at, const uint64_t n, Z::Lender* const l, Z
     Z s;
     Z &scratch = with ? *with : s;
     scratch.lender = l;
-    const long long was = fileBytes;
+    const long long was = fileBytes, sent = standinSent();
     if(gpuReadZarr(v, false, nullptr, 2, r.err, false, l || with ? &scratch : nullptr) && r.err.empty()) r.err = "failed without a word";
     r.bytes = fileBytes-was;
+    r.sent = standinSent()-sent;
     standinState(&r.s, 1);
     const uint16_t* p = (const uint16_t*)(uintptr_t)o;
     for(uint64_t k = 0; k < n && r.values; k++) for(uint64_t j = 0; j < n && r.values; j++) r.values = !std::memcmp(p+n*(j+n*k), &a.v[at[0]+a.side*(at[1]+j+a.side*(at[2]+k))], 2*n);
@@ -229,6 +250,34 @@ __attribute__((noinline)) void overwrite(){
     volatile unsigned char x[256*1024];
     for(size_t i = 0; i < sizeof(x); i++) x[i] = 0xEE;
 }
+// The first sides[i]^3 of arrays[i], in one call
+Step readAll(const std::vector<const Array*> &arrays, const std::vector<uint64_t> &sides, Z::Lender* const l){
+    Step r;
+    StandinState z;
+    standinState(&z, 1);
+    std::vector<zarr> f;
+    std::vector<uint64_t> at(arrays.size()+1, 0);
+    for(size_t i = 0; i < arrays.size(); i++){
+        const uint64_t n = sides[i];
+        f.emplace_back(arrays[i]->path);
+        f.back().set_chunkInfo({0, 0, 0}, {n, n, n});
+        at[i+1] = at[i]+n*n*n;
+    }
+    std::vector<GpuRegion> v(arrays.size());
+    std::memset((void*)(uintptr_t)out, 0, 2*at.back());
+    for(size_t i = 0; i < v.size(); i++){ v[i].array = &f[i]; v[i].start = {0, 0, 0}; v[i].end = {sides[i], sides[i], sides[i]}; v[i].out = (void*)(uintptr_t)(out+2*at[i]); }
+    Z s;
+    s.lender = l;
+    const long long was = fileBytes, sent = standinSent();
+    if(gpuReadZarr(v, false, nullptr, 2, r.err, false, l ? &s : nullptr) && r.err.empty()) r.err = "failed without a word";
+    r.bytes = fileBytes-was;
+    r.sent = standinSent()-sent;
+    standinState(&r.s, 1);
+    for(size_t i = 0; i < v.size(); i++) for(uint64_t n = sides[i], k = 0; k < n && r.values; k++) for(uint64_t j = 0; j < n && r.values; j++)
+        r.values = !std::memcmp((const uint16_t*)(uintptr_t)out+at[i]+n*(j+n*k), &arrays[i]->v[arrays[i]->side*(j+arrays[i]->side*k)], 2*n);
+    return r;
+}
+Step readAll(const std::vector<const Array*> &arrays, const uint64_t n, Z::Lender* const l){ return readAll(arrays, std::vector<uint64_t>(arrays.size(), n), l); }
 std::string say(const Pool &p){
     return "state "+std::to_string(p.l.state)+", reason "+std::to_string(p.l.reason)+", asked "+std::to_string(p.lends)+", back "+std::to_string(p.backs)+" ("+std::to_string(p.state)+", "+std::to_string(p.reason)+"), given "+
            std::to_string(p.given/MiB)+" MiB of "+std::to_string(p.count)+" offers, used "+std::to_string(p.uses);
@@ -258,10 +307,11 @@ int main(int argc, char** argv){
     cuCtxSetCurrent(theCtx);
     standinProgram(1);
     standinFree(size_t(8) << 30);
-    cuMemAlloc_v2(&out, 2*256*256*256+4096);
+    const size_t outBytes = 2*(several ? 384*384*384 : 256*256*256)+4096;
+    cuMemAlloc_v2(&out, outBytes);
     cuMemAlloc_v2(&idle, idleBytes);
     standinProgram(0);
-    standinLend(out, 2*256*256*256+4096);
+    standinLend(out, outBytes);
     standinPlace(1);
     standinLag(2);
     const Vec zero{0, 0, 0};
@@ -296,6 +346,33 @@ int main(int argc, char** argv){
         const char* const w = "cppzarr GPU: forecast prices: measured for this card (compute capability 8.0, 108 multiprocessors, clock 1.410 GHz; prices for 1.410 GHz)\n";
         check(line.find(w) != std::string::npos && line.find("forecast prices", line.find(w)+strlen(w)) == std::string::npos, "whether the forecast's prices are this card's, once: "+line);
     }
+    // Two parts at once, while the context has one stream yet and the driver refuses a second: one after the other, and what is left is as with nobody to ask
+    if(several){
+        ask("always");
+        bool asked = false;
+        for(size_t mib = 60; mib >= 12 && !asked; mib -= 4){
+            gpuReleaseBuffers();
+            room(mib*MiB);
+            Pool p;
+            standinNoStream(1);
+            Step s, as;
+            const std::string said = profiled(pre+"line.txt", [&]{ s = read(z, zero, 256, &p.l); });
+            asked = p.lends > 0;
+            if(asked){ gpuReleaseBuffers(); room(mib*MiB); as = read(z, zero, 256, nullptr); }
+            standinNoStream(0);
+            if(!asked) continue;
+            check(s.err.empty() && s.values && p.l.state == Z::Used && said.find(" | two parts at once, ") != std::string::npos && as.err.empty(), "no second stream, "+std::to_string(mib)+" MiB: "+s.err+"; "+say(p)+"; "+said);
+            // (the first part ends before the next one starts)
+            check(said.find(" | two parts at once, 1 waited") != std::string::npos, "no second stream: "+said);
+            check(alike(s, as), "no second stream: left "+memory(s)+", else "+memory(as));
+        }
+        check(asked, "no second stream: never asked");
+        bad("no second stream");
+        ask("never");
+    }
+    // (with room for what is left of nvCOMP's start)
+    gpuReleaseBuffers();
+    room(size_t(8) << 30);
     for(const Array &a : all){ const Step s = read(a, zero, 128, nullptr); check(s.err.empty() && s.values, "warm-up: "+s.err); }
 
     // Each read begins with nothing held and 60 MiB free; as: the same one with nobody to ask
@@ -774,16 +851,25 @@ int main(int argc, char** argv){
     };
     if(blocks) return done();
     ask("always");
-    // The room in which a read of an array is short of memory: the largest of these at which it asks
-    std::vector<size_t> shortAt(all.size(), 0);
-    for(size_t i = 0; i < all.size(); i++) for(size_t mib = 60; mib >= 4 && !shortAt[i]; mib -= 4){
-        fresh(mib);
-        Pool p;
-        p.room = 0;
-        const Step s = read(all[i], zero, 256, &p.l);
-        check(s.err.empty() && s.values, all[i].path.substr(pre.size())+" with "+std::to_string(mib)+" MiB: "+s.err);
-        if(p.lends) shortAt[i] = mib;
-    }
+    // The room in which a read of an array is short of memory: the largest of these at which it asks (0: at none). Of several parts: at which its first
+    // part is short, so that it asks for more than room for two at once
+    // (looked for once for each array and part size)
+    std::map<std::string, size_t> askedAt;
+    const auto asksAt = [&](const Array &a){
+        const char* const mb = std::getenv("CPPZARR_GPU_PART_MB");
+        size_t &at = askedAt[a.path+" "+(mb ? mb : "")];
+        for(size_t mib = at ? 0 : 60; mib >= 4; mib -= 4){
+            fresh(mib);
+            Pool p;
+            p.room = 0;
+            const Step s = read(a, zero, a.side, &p.l);
+            check(s.err.empty() && s.values, a.path.substr(pre.size())+" with "+std::to_string(mib)+" MiB: "+s.err);
+            if(p.lends && (!several || p.count > 1)){ at = mib; break; }
+        }
+        return at;
+    };
+    std::vector<size_t> shortAt;
+    for(const Array &a : all) shortAt.push_back(asksAt(a));
     for(size_t i = 0; i < all.size(); i++){
         std::printf("%s asks with %zu MiB free\n", all[i].path.substr(pre.size()).c_str(), shortAt[i]);
         check(&all[i] == &large || shortAt[i] > 0, all[i].path.substr(pre.size())+" never asks");
@@ -1027,17 +1113,27 @@ int main(int argc, char** argv){
             {"nothing idle", [](const Z::Need&, Z::Piece*, uint64_t, Pool&) -> uint64_t { standinTake(idle); return 0; }},
             {"other threads run", [](const Z::Need&, Z::Piece*, uint64_t, Pool &p) -> uint64_t { standinTake(idle); p.l.reason = Z::OthersRun; return 0; }},
             {"a piece too small", [](const Z::Need&, Z::Piece* to, uint64_t k, Pool&){ if(k) to[0].bytes--; return k; }}};
-        long rows = 0, choice = 0, kept = 0, others = 0;
+        long rows = 0, choice = 0, kept = 0, others = 0, later = 0;
         for(const Array &a : all) for(const size_t mib : {6, 10, 16, 22, 28, 40}) for(const No &no : nos){
             if(!isLong && !(&a == &z && (mib == 10 || mib == 22)) && !(&a == &large && mib == 10) && !(a.cname == "lz4" && mib == 40)) continue;
             const std::string name = a.path.substr(pre.size())+", "+std::to_string(mib)+" MiB free, "+no.what+": ";
             std::vector<uint64_t> first;
-            uint64_t own = 0, given = 0, batches = 0;
+            uint64_t own = 0, given = 0, batches = 0, one = 0;
+            // (the block for one part, whole: the first offer to a read asked always. With no room for one, or it is not asked)
+            {
+                fresh(6);
+                Pool p;
+                p.l.when = Z::AskAlways;
+                p.before = [&](const Z::Need &n, Z::Piece*, uint64_t k){ one = n.count ? n.offers[0].bytes : 0; return k; };
+                const Step s = read(a, zero, 256, &p.l);
+                check(s.err.empty() && s.values && one > 0 && p.backs == p.lends, name+"asked always: "+s.err+"; "+say(p));
+            }
             for(const int times : {0, 1, isLong ? 3 : 6, 20}){
                 if(!isLong && times > 6) continue;
                 fresh(mib);
                 std::string e, what;
                 size_t held = 0;
+                uint64_t seen = 0;
                 for(int i = 0; i <= times; i++){
                     Pool p;
                     std::vector<uint64_t> offers;
@@ -1048,7 +1144,23 @@ int main(int argc, char** argv){
                     if(!times){ first = offers; own = p.l.ownBatches; given = p.given; batches = p.l.batches; }
                     others += p.l.ownBatches != own;
                     // (kept buffers may let its own way take fewer batches than the first one's: then no more is asked for than what takes fewer still, from the front)
-                    const bool same = p.l.ownBatches == own ? offers == first : !offers.empty() && offers.size() < p.l.ownBatches && offers.size() <= first.size() && std::equal(offers.begin(), offers.end(), first.begin());
+                    // (one offer for each count of batches below its own way's; before them, to a read of several parts, offers[0] is the one for two parts at once)
+                    const bool ahead = !offers.empty() && offers[0] > one;
+                    const size_t two = ahead && p.rest;
+                    if(ahead && !p.rest) what += "; two parts at once offered to a read of one";
+                    // (the first read was not asked: room for a part whole, but too close to tell. With its buffers there the next ones are sure of one part at
+                    // a time, and are asked for two at once, the same block each time)
+                    if(seen && offers.empty()) what += "; not asked any more, "+std::to_string(i);
+                    if(times && first.empty() && !offers.empty() && two && p.l.ownBatches == 1 && i){
+                        if(offers.size() != 1 || offers[0] < 2*one || (seen && offers[0] != seen) || (i == times && (p.given != offers[0] || p.l.state != Z::Used)))
+                            what += "; asked from the second read on, "+std::to_string(i)+": "+std::to_string(offers.size())+" offers, the first "+std::to_string(offers[0])+" bytes, before "+std::to_string(seen)+", one part "+std::to_string(one)+", "+say(p);
+                        seen = offers[0];
+                        later++;
+                        held = s.s.libBytes;
+                        kept += i < times && held > MiB;
+                        continue;
+                    }
+                    const bool same = p.l.ownBatches == own ? offers == first : !offers.empty() && offers.size()-two < p.l.ownBatches && offers.size() <= first.size() && std::equal(offers.begin(), offers.end(), first.begin());
                     if(!same || (i == times && times && (p.given != given || p.l.batches != batches || (p.l.state == Z::Used) != (given > 0))))
                         what += "; "+std::string(i == times ? "lent after " : "refused before ")+std::to_string(i)+": "+std::to_string(offers.size())+" offers, else "+std::to_string(first.size())+", the first "+std::to_string(offers.empty() ? 0 : offers[0])+
                                 " bytes, else "+std::to_string(first.empty() ? 0 : first[0])+", its own way "+std::to_string(p.l.ownBatches)+" batches, else "+std::to_string(own)+", "+std::to_string(held)+" bytes held before, "+say(p);
@@ -1061,7 +1173,8 @@ int main(int argc, char** argv){
             choice += first.size() > 1;
             bad(name);
         }
-        std::printf("refused, and then lent: %ld rows, %ld with several offers, %ld reads that left buffers, %ld whose own way took another number of batches than the first\n", rows, choice, kept, others);
+        std::printf("refused, and then lent: %ld rows, %ld with several offers, %ld reads that left buffers, %ld whose own way took another number of batches than the first, %ld asked though the first was not\n", rows, choice, kept, others, later);
+        check(!isLong || (later > 0) == several, "refused, and then lent: "+std::to_string(later)+" reads asked though the first was not");
         check(choice > 2 && kept > (isLong ? 50 : 30), "refused, and then lent: too few of a kind");
     }
 
@@ -1265,22 +1378,34 @@ int main(int argc, char** argv){
     }
 
     // nvCOMP says that a stream failed: the pieces go back, and the read is made once more with everything decoded on the host, nothing borrowed
-    // and nvCOMP not called again. With CPPZARR_GPU_STRICT=1 it fails, once
-    for(const long call : {1, 2}) for(const bool strict : {false, true}){
+    // and nvCOMP not called again. With CPPZARR_GPU_STRICT=1 it fails, once. (Two parts at once: the same. Only with CPPZARR_GPU_STRICT=1 it is made
+    // once more as with nobody to ask, whose part finds the same with its bytes there, and tells of them: its error, word for word)
+    for(const long call : {1, 2, 3}) for(const bool strict : {false, true}){
+        if(!several && call > 2) continue;
         const std::string name = "nvCOMP's error in its call "+std::to_string(call)+(strict ? ", CPPZARR_GPU_STRICT=1: " : ": ");
-        fresh(few);
         if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
+        fresh(few);
         Pool p;
-        p.before = [&](const Z::Need&, Z::Piece*, uint64_t k){ standinError(call); return k; };
+        p.before = [&](const Z::Need&, Z::Piece*, uint64_t k){ standinError(several ? -call : call); return k; };
         long called = -1;
         p.inBack = [&]{ StandinState s; standinState(&s, 0); called = s.counts[4]; };
-        const Step s = read(z, zero, 256, &p.l);
+        Step s;
+        const std::string said = profiled(pre+"line.txt", [&]{ s = read(z, zero, 256, &p.l); });
         standinError(0);
-        unsetenv("CPPZARR_GPU_STRICT");
+        if(!several) unsetenv("CPPZARR_GPU_STRICT");
         if(p.l.state == Z::Used && !several && call > 1) continue;   // (one call served it)
         check(strict ? s.err.find("CPPZARR_GPU_STRICT is set, and nvCOMP") != std::string::npos : s.err.empty() && s.values, name+s.err);
         check(p.lends == 1 && p.backs == 1 && p.l.state == Z::Again && p.state == Z::Again && !p.usedInBack, name+say(p));
-        check(called > 0 && s.s.counts[4] == called, name+std::to_string(s.s.counts[4])+" calls of nvCOMP, "+std::to_string(called)+" before the pieces were back");
+        if(several && call == 1 && !strict) check(said.find(" reported an error in a read of 64 chunks; such a read is made on the CPU instead") != std::string::npos, name+"not said: "+said);
+        if(several){
+            fresh(few);
+            standinError(-1);
+            const Step w = read(z, zero, 256, nullptr);
+            standinError(0);
+            unsetenv("CPPZARR_GPU_STRICT");
+            check(s.err == w.err && alike(s, w), name+s.err+" / "+w.err+"; left "+memory(s)+", else "+memory(w));
+        }
+        if(!several || !strict) check(called > 0 && s.s.counts[4] == called, name+std::to_string(s.s.counts[4])+" calls of nvCOMP, "+std::to_string(called)+" before the pieces were back");
         fresh(few);
         const Step next = read(z, zero, 256, nullptr);
         check(next.err.empty() && next.values, name+"the read after it: "+next.err);
@@ -1510,6 +1635,34 @@ int main(int argc, char** argv){
         bad("work of the program's still in the memory");
     }
 
+    // Buffers of rounds stay for one more read once a part has room whole again, but no second beside it. Nobody asked, that read is told as what it is, one in rounds, and not as
+    // one whole part at a time, which is what it was looked at for. (Counted time: every way takes as long, so that nobody is asked)
+    if(several){
+        standinClock(10000);
+        standinSteps(2.5, 0.04);
+        int inRounds = 0;
+        for(size_t mib = 54; mib <= 64; mib += 2){
+            ask("never");
+            fresh(20);
+            read(z, zero, 256, nullptr);
+            ask(nullptr);
+            room(mib*MiB);
+            Pool p;
+            Step s;
+            const std::string l = profiled(pre+"line.txt", [&]{ s = read(z, zero, 256, &p.l); });
+            const std::string name = "room for one part again, "+std::to_string(mib)+" MiB: ";
+            check(s.err.empty() && s.values, name+s.err);
+            if(p.lends || l.find(" rounds (") == std::string::npos) continue;
+            inRounds++;
+            check(p.l.ownBatches > 1 && l.find("without lent memory in rounds") != std::string::npos, name+"told as "+std::to_string(p.l.ownBatches)+" batches: "+l);
+        }
+        standinSteps(0, 0);
+        standinClock(1);
+        std::printf("room for one part again: %d of 6 reads in rounds, nobody asked\n", inRounds);
+        check(inRounds > 0, "room for one part again: no read in rounds with nobody asked");
+        bad("room for one part again");
+    }
+
     // Reads of several parts whose first part is refused whole before the caller is asked, and what came after them in the row below: from the same start,
     // nothing held or the buffers of the read before, each leaves the same memory with and without lent memory. Refused though the driver said there was
     // room for it, in the last ones: it has fewer MiB than it says
@@ -1519,8 +1672,8 @@ int main(int argc, char** argv){
         const std::vector<Case> row{{&large, 131, {40, 31, 15}, 37, 0, false}, {&sh, 198, {42, 58, 16}, 37, 0, false}, {&l, 209, {34, 32, 24}, 37, 0, false},
                                     {&sh, 246, {3, 4, 7}, 37, 0, false}, {&large, 181, {1, 71, 32}, 37, 0, false}, {&sh, 223, {7, 24, 14}, 37, 0, false},
                                     {&z, 113, {96, 98, 53}, 28, 0, false}, {&l, 246, {5, 9, 1}, 28, 0, false}, {&sh, 198, {42, 58, 16}, 36, 0, true},
-                                    {&sh, 223, {7, 24, 14}, 36, 0, true}, {&sh, 107, {22, 103, 138}, 40, 4, true}, {&sh, 144, {7, 67, 27}, 37, 8, true},
-                                    {&sh, 107, {22, 103, 138}, 41, 3, true}};
+                                    {&sh, 223, {7, 24, 14}, 36, 0, true}, {&sh, 107, {7, 7, 27}, 32, 6, true}, {&sh, 144, {7, 7, 27}, 34, 8, true},
+                                    {&sh, 198, {7, 7, 27}, 30, 10, true}};
         for(size_t i = 0; i < row.size(); i++) for(const bool after : {false, true}){
             if(after && !i) continue;
             const Case &c = row[i];
@@ -1573,7 +1726,7 @@ int main(int argc, char** argv){
                     StandinState q;
                     standinState(&q, 0);
                     before = q.counts[1];
-                    if(nvcomp) standinError(1);
+                    if(nvcomp) standinError(-1);
                     else standinFail(1, 0);
                     return k;
                 };
@@ -1581,7 +1734,7 @@ int main(int argc, char** argv){
                 for(const bool lend : {false, true}){
                     ask(lend ? "always" : "never");
                     fresh(mib);
-                    if(nvcomp && !lend) standinError(1);
+                    if(nvcomp && !lend) standinError(-1);
                     standinLie(fewer*MiB);
                     r[lend] = read(sh, at, n, lend ? &p.l : nullptr);
                     standinLie(0);
@@ -1597,14 +1750,547 @@ int main(int argc, char** argv){
         bad("several parts from the same start");
     }
 
-    // 24 reads in a row (200 with CPPZARR_TEST_LONG=1), of all kinds, on a device whose room changes, some lent memory and some not: values and errors, and after each the same memory
+    // (the block in which z's parts run one at a time)
+    uint64_t oneAtATime = 0;
+    // Room for two parts, or not: a read whose parts have it asks nobody, and one whose second part has none beside its first asks for room for two at
+    // once, and for nothing else. One of a single part, with room, asks nobody
+    if(several){
+        ask("always");
+        const size_t most = isLong ? 200 : 136;
+        int single = 0, roomy = 0, wrong = 0, edges = 0;
+        size_t lastTwo = 0;
+        std::string first;
+        for(const Array* const a : std::vector<const Array*>{&z, &all[1]}) for(size_t mib = most; mib >= 24; mib -= isLong ? 4 : a == &z ? 24 : 32){
+            if(mib == most) lastTwo = 0;
+            const std::string name = a->path.substr(pre.size())+", "+std::to_string(mib)+" MiB: ";
+            ask("never");
+            fresh(mib);
+            const long was = standinAtOnce();
+            const Step as = read(*a, zero, 256, nullptr);
+            const bool two = standinAtOnce() > was;
+            ask("always");
+            fresh(mib);
+            Pool p;
+            p.room = 0;
+            const Step in_vain = read(*a, zero, 256, &p.l);
+            check(as.err.empty() && in_vain.err.empty() && in_vain.values && alike(in_vain, as), name+"asked in vain: "+in_vain.err+"; left "+memory(in_vain)+", else "+memory(as));
+            // (the second part, taken to be like the first, may need a little less)
+            if(p.lends > 0 && two && (lastTwo = mib)) edges++;
+            else if((p.lends > 0) == two && !wrong++) first = name+"asked "+std::to_string(p.lends)+" times, two at once with nobody to ask: "+std::to_string(two);
+            check(!two || !lastTwo || lastTwo == mib, name+"two at once with nobody to ask, and not with "+std::to_string(lastTwo)+" MiB");
+            roomy += two;
+            if(p.count != 1) continue;
+            single++;
+            fresh(mib);
+            Pool q;
+            const long beside_ = standinBeside();
+            Step s;
+            const std::string line = profiled(pre+"line.txt", [&]{ s = read(*a, zero, 256, &q.l); });
+            check(s.err.empty() && s.values && q.lends == 1 && q.count == 1 && q.l.state == Z::Used && !q.usedInBack, name+s.err+"; "+say(q));
+            check(line.find(" | two parts at once, 0 waited") != std::string::npos && standinBeside() > beside_, name+line);
+            // (with nobody to ask the second part is read once more where it finds no room)
+            check(alike(s, as) && s.bytes <= as.bytes, name+"left "+memory(s)+", else "+memory(as)+"; read "+std::to_string(s.bytes)+" of "+std::to_string(as.bytes));
+            check(line.find("; without lent memory one whole part at a time, "+std::to_string(q.rest+1)+" batches") != std::string::npos, name+line);
+            // (its first part alone has room there)
+            fresh(mib);
+            Pool o;
+            const Step alone = read(*a, zero, 64, &o.l);
+            check(alone.err.empty() && alone.values && !o.lends, name+"one part, with room: "+say(o));
+            bad(name);
+        }
+        // (the driver says that more is free than it gives: the first part has no room after all, and the read goes on as with nobody to ask)
+        int rounds = 0, inVain = 0, untold = 0;
+        for(size_t mib = 76; mib >= 8; mib -= isLong ? 4 : 24) for(const size_t more : {4, 12, 24}){
+            if(!isLong && more == 12) continue;
+            const std::string name = std::to_string(mib)+" MiB, "+std::to_string(more)+" more said than given, asked in vain: ";
+            Step got[3];
+            Pool p, f;
+            p.room = f.room = 0;
+            for(int asks = 0; asks < 3; asks++){
+                ask(asks == 2 ? "forecast" : asks ? "always" : "never");
+                fresh(mib);
+                standinLie(more*MiB);
+                got[asks] = read(z, zero, 256, asks == 2 ? &f.l : asks ? &p.l : nullptr);
+                standinLie(0);
+            }
+            // (nobody asked by the forecast, of a read that would have been asked for: as with nobody to ask, too)
+            if(p.lends && !f.lends){
+                untold++;
+                check(got[0].err == got[2].err && got[2].values == got[0].values && alike(got[2], got[0]) && got[2].s.counts[4] == got[0].s.counts[4], name+"by the forecast not at all: "+got[2].err+"; left "+memory(got[2])+", "+
+                      std::to_string(got[2].s.counts[4])+" decompressions, else "+memory(got[0])+", "+std::to_string(got[0].s.counts[4]));
+            }
+            check(got[0].err == got[1].err && got[1].values == got[0].values && alike(got[1], got[0]) && got[1].s.counts[4] == got[0].s.counts[4], name+say(p)+"; "+got[1].err+"; left "+memory(got[1])+", "+std::to_string(got[1].s.counts[4])+
+                  " decompressions, else "+memory(got[0])+", "+std::to_string(got[0].s.counts[4]));
+            inVain += p.lends;
+            rounds += got[0].s.counts[4] > 5;
+        }
+        std::printf("more said than given: %d asked in vain, %d in rounds or smaller parts, %d not by the forecast\n", inVain, rounds, untold);
+        check(inVain && rounds, "more said than given: "+std::to_string(inVain)+" asked, "+std::to_string(rounds)+" in rounds or smaller parts");
+        std::printf("room for one part at a time: %d of the sizes, for two: %d, %d of them asked\n", single, roomy, edges);
+        check(!wrong && edges <= 2 && single > 1 && roomy > 1, std::to_string(single)+" with room for one, "+std::to_string(roomy)+" for two, "+std::to_string(wrong)+" asked wrongly; "+first);
+    }
+
+    // Two parts at once, one from the block's start and one from its end: the same values, files read once, nothing more held or pinned than with nobody
+    // to ask, and the profile says it. With a smaller block, one after the other
+    if(several){
+        ask("always");
+        // (the later parts of this one, whose first chunks are noise but for one, need more of nvCOMP's memory than its first part tells)
+        Array late{pre+"late.zarr", "zstd", 64, 0, 256, {}};
+        write(late, Few);
+        std::vector<const Array*> ones{&z, &all[1], &late};
+        const auto in = [](const std::string &line, const char* const w){ const size_t at = line.find(w); return at == std::string::npos ? -1 : std::atoi(line.c_str()+at+std::strlen(w)); };
+        int waited = 0;
+        for(const Array* const a : ones){
+            const std::string name = a->path.substr(pre.size())+", two parts at once: ";
+            const size_t few = asksAt(*a);
+            check(few > 0, name+"never asks");
+            fresh(few);
+            const Step as = read(*a, zero, 256, nullptr);
+            std::vector<uint64_t> offers;
+            int needed[2] = {0, 0};
+            Step with[2];
+            for(const char* const how : {"the block", "a page less", "again"}){
+                fresh(few);
+                Pool p;
+                if(!std::strcmp(how, "a page less") && !offers.empty()) p.room = offers[0]-1;
+                p.before = [&](const Z::Need &n, Z::Piece*, uint64_t k){ offers.clear(); for(uint64_t i = 0; i < n.count; i++) offers.push_back(n.offers[i].bytes); return k; };
+                Step s;
+                const long was = standinBeside();
+                const std::string line = profiled(pre+"line.txt", [&]{ s = read(*a, zero, 256, &p.l); });
+                const int waits = in(line, " | two parts at once, ");
+                if(waits < 0 && a == &z) oneAtATime = p.given;
+                needed[waits < 0] = in(line, ", needed ");
+                with[waits < 0] = s;
+                std::printf("%s%s: %zu offers, the first two %llu and %llu MiB, %d waited of %llu parts\n", name.c_str(), how, offers.size(), (unsigned long long)(offers.empty() ? 0 : offers[0]/MiB),
+                            (unsigned long long)(offers.size() < 2 ? 0 : offers[1]/MiB), waits, (unsigned long long)(p.rest+1));
+                check(s.err.empty() && s.values && p.l.state == Z::Used && p.backs == 1 && !p.usedInBack, name+how+": "+s.err+"; "+say(p));
+                check(s.bytes == as.bytes && alike(s, as), name+how+": left "+memory(s)+", else "+memory(as)+"; read "+std::to_string(s.bytes)+" of "+std::to_string(as.bytes));
+                check((waits >= 0) == (p.room == idleBytes), name+how+": "+line);
+                check(waits < 0 || waits == (int)p.rest || standinBeside() > was, name+how+": no two parts beside each other");
+                check(waits < 0 || in(line, " waited, ") == 0, name+how+": "+line);
+                if(a != &late) check(waits <= 0, name+how+": "+std::to_string(waits)+" parts waited");
+                else if(waits > 0) waited += waits;
+                bad(name+how);
+            }
+            check(with[0].s.libPinned == with[1].s.libPinned && with[0].s.counts[5] == with[1].s.counts[5], name+std::to_string(with[0].s.libPinned)+" bytes pinned in "+std::to_string(with[0].s.counts[5])+
+                  " buffers, one at a time "+std::to_string(with[1].s.libPinned)+" in "+std::to_string(with[1].s.counts[5]));
+            // (the stored bytes go to the GPU once: also those that are sent before their part is laid out)
+            std::printf("%ssent %lld bytes, one at a time %lld\n", name.c_str(), with[0].sent, with[1].sent);
+            check(a == &late || with[0].sent == with[1].sent, name+"sent "+std::to_string(with[0].sent)+" bytes, one at a time "+std::to_string(with[1].sent));
+            check(needed[0] > 0 && needed[0] == needed[1], name+"needed "+std::to_string(needed[0])+" MiB, one at a time "+std::to_string(needed[1]));
+        }
+        // (2 parts and more, small last ones among them)
+        {
+            std::string seen;
+            const size_t wasFew = few;
+            for(const char* const mb : {"2", "3", "4", "6"}) for(uint64_t n = 128; n <= 256; n += 32) for(const uint64_t at : {uint64_t(0), 256-n}){
+                if(!isLong && (at || !((n == 256 && (*mb == '2' || *mb == '6')) || (n == 192 && *mb == '6')))) continue;
+                setenv("CPPZARR_GPU_PART_MB", mb, 1);
+                setenv("CPPZARR_GPU_PART_MAX_MB", mb, 1);
+                const size_t few = std::atoi(mb) <= 4 ? wasFew*(size_t)std::atoi(mb)/4 : wasFew;
+                fresh(few);
+                const Step as = read(z, {at, at, at}, n, nullptr);
+                fresh(few);
+                Pool p;
+                Step s;
+                const std::string line = profiled(pre+"line.txt", [&]{ s = read(z, {at, at, at}, n, &p.l); });
+                const std::string name = std::to_string(n)+"^3 in parts of "+mb+" MB, two at once: ";
+                const int waits = in(line, " | two parts at once, ");
+                check(s.err.empty() && s.values && alike(s, as) && s.bytes == as.bytes, name+s.err+"; "+say(p)+"; left "+memory(s)+", else "+memory(as));
+                if(waits < 0) continue;
+                check(in(line, " waited, ") == 0, name+line);
+                seen += " "+std::to_string(p.rest+1);
+                check(!waits, name+line);
+                bad(name);
+            }
+            std::printf("two parts at once, reads of%s parts\n", seen.c_str());
+            setenv("CPPZARR_GPU_PART_MB", "4", 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", "4", 1);
+            check(seen.find(" 2") != std::string::npos && seen.find(" 3") != std::string::npos && seen.find(" 8") != std::string::npos, "two parts at once, reads of"+seen+" parts");
+        }
+        // (later parts of other arrays: with chunks that the host decodes, streams that are moved to where nvCOMP takes them, checksums)
+        {
+            Array host{pre+"blosclz.zarr", "blosclz", 64, 0, 256, {}}, moved{pre+"zlib2.zarr", "zlib", 64, 0, 256, {}};
+            write(host);
+            write(moved);
+            Array thin{pre+"thin.zarr", "zstd", 64, 0, 256, {}};
+            write(thin, Thin);
+            fresh(2000);
+            const Step start = read(moved, zero, 128, nullptr);
+            check(start.err.empty() && start.values && start.s.counts[4] > 0, "a decompressor's start: "+start.err);
+            // (rows 3 and 4: nvCOMP needs far more memory for a stream of zstd than for one of lz4, by which the later parts are told. In row 4 the last part
+            // has no room whole even alone, and is done in rounds)
+            int inRounds = 0, larger = 0;
+            const std::vector<std::vector<const Array*>> orders{{&z, &host, &moved, &all[1]}, {&z, &moved, &z, &host, &z}, {&z, &all[1], &all[3], &z}, {&all[3], &z, &z}, {&all[3], &thin, &thin, &thin, &thin, &thin, &thin}};
+            for(size_t i = 0; i < orders.size(); i++){
+                int beside = 0;
+                for(const uint64_t n : {128, 144}) for(size_t mib = 64; mib >= 16; mib -= 8){
+                    if(!isLong && (n == 128 || mib != 16)) continue;
+                    const std::string name = "arrays of several kinds, row "+std::to_string(i)+", "+std::to_string(n)+"^3 each, "+std::to_string(mib)+" MiB: ";
+                    fresh(mib);
+                    const Step as = readAll(orders[i], n, nullptr);
+                    fresh(mib);
+                    Pool p;
+                    Step s;
+                    const std::string line = profiled(pre+"line.txt", [&]{ s = readAll(orders[i], n, &p.l); });
+                    const int waits = in(line, " | two parts at once, ");
+                    if(waits >= 0) std::printf("%s%d waited, %d with larger tables, of %llu; %s\n", name.c_str(), waits, in(line, " waited, "), (unsigned long long)(p.rest+1), (say(p)+", "+std::to_string(p.l.batches)+" rounds").c_str());
+                    check(as.err.empty() && as.values && s.err.empty() && s.values && alike(s, as) && s.bytes <= as.bytes, name+as.err+s.err+"; "+say(p)+"; left "+memory(s)+", else "+memory(as)+"; read "+std::to_string(s.bytes)+" of "+
+                          std::to_string(as.bytes)+", values "+std::to_string(s.values)+std::to_string(as.values));
+                    beside += waits >= 0;
+                    waited += waits > 0;
+                    larger += in(line, " waited, ") > 0;
+                    if(waits >= 0) inRounds += p.l.batches > p.rest+1;
+                    bad(name);
+                }
+                check(beside > 0, "arrays of several kinds, row "+std::to_string(i)+": never two at once");
+            }
+            // (a first part with next to nothing for nvCOMP, by which the ones after it are told: of the last two of these the second has no room whole, even alone, and goes in rounds.
+            // And with a GPU that does its work as late as it can, so that bytes written over before they are sent are seen)
+            Array raw{pre+"raw.zarr", "none", 64, 0, 128, {}};
+            write(raw);
+            Array flat{pre+"flat.zarr", "zstd", 64, 0, 256, {}}, pieces{pre+"pieces.zarr", "zstd", 64, 0, 256, {}};
+            write(flat, Thin);
+            write(pieces, Short);
+            // (then: two reads of 128^3 more, so that parts follow the one in rounds)
+            struct Unlike { const Array *first, *last; int times; uint64_t n; size_t mib; const Array* then; };
+            for(const Unlike &u : {Unlike{&flat, &pieces, 1, 192, 8, nullptr}, Unlike{&flat, &z, 1, 256, 16, nullptr}, Unlike{&all[3], &flat, 2, 192, 16, nullptr}, Unlike{&all[3], &pieces, 2, 128, 16, nullptr}, Unlike{&all[3], &flat, 2, 256, 16, nullptr},
+                                    Unlike{&flat, &flat, 2, 192, 8, &pieces}}) for(const int slow : {0, 1}){
+                if(!isLong && !slow) continue;
+                std::vector<const Array*> of{u.first, &raw};
+                std::vector<uint64_t> sides{64, 128};
+                for(int i = 0; i < u.times; i++){ of.push_back(u.last); sides.push_back(u.n); }
+                for(int i = 0; i < 2 && u.then; i++){ of.push_back(u.then); sides.push_back(128); }
+                const size_t mib = u.mib;
+                const std::string name = "a first part unlike the rest, "+u.last->path.substr(pre.size())+" "+std::to_string(u.n)+"^3, "+std::to_string(mib)+" MiB"+(u.then ? " and others" : "")+(slow ? ", late: " : ": ");
+                fresh(mib);
+                const Step as = readAll(of, sides, nullptr);
+                fresh(mib);
+                Pool p;
+                standinLag(slow);
+                standinLazy(slow);
+                Step s;
+                const std::string line = profiled(pre+"line.txt", [&]{ s = readAll(of, sides, &p.l); });
+                standinLag(0);
+                standinLazy(0);
+                const int waits = in(line, " | two parts at once, ");
+                std::printf("%s%d waited of %d; %s, %d rounds\n", name.c_str(), waits, (int)p.rest+1, say(p).c_str(), (int)p.l.batches);
+                check(as.err.empty() && as.values && s.err.empty() && s.values && alike(s, as), name+as.err+s.err+"; "+say(p)+"; left "+memory(s)+", else "+memory(as));
+                inRounds += waits >= 0 && p.l.batches > p.rest+1;
+                bad(name);
+            }
+            check(inRounds > 0, "two parts at once: no later part in rounds");
+            check(waited > 0 && larger > 0, "two parts at once: no later part was larger than told");
+        }
+        // A read of several parts with room, whose buffers are kept: the driver's calls are those with nobody to ask. Short of memory, one more look at the most
+        for(const char* const how : {"always", "forecast"}) for(const size_t mib : {2000, 100, 60, 44, 36}){
+            if(!isLong && (how[0] == 'f' || (mib != 44 && mib != 2000))) continue;
+            const std::string name = std::string("the driver's calls, ")+how+", "+std::to_string(mib)+" MiB: ";
+            std::vector<long> looks[2], all_[2];
+            int asked = 0;
+            for(int asks = 0; asks < 2; asks++){
+                ask(asks ? how : "never");
+                fresh(mib);
+                for(int i = 0; i < 4; i++){
+                    Pool p;
+                    p.room = 0;
+                    const Step s = read(z, zero, 256, asks ? &p.l : nullptr);
+                    check(s.err.empty() && s.values, name+s.err);
+                    asked += p.lends;
+                    looks[asks].push_back(s.s.counts[3]);
+                    long n = 0;
+                    for(const long c : s.s.counts) n += c;
+                    all_[asks].push_back(n);
+                }
+            }
+            std::string words;
+            for(size_t i = 0; i < 4; i++) words += " "+std::to_string(looks[0][i])+"/"+std::to_string(looks[1][i])+" of "+std::to_string(all_[0][i])+"/"+std::to_string(all_[1][i]);
+            std::printf("%s%d asked, looks%s\n", name.c_str(), asked, words.c_str());
+            check(mib >= 100 || how[0] != 'a' || asked == 4, name+std::to_string(asked)+" of 4 reads asked");
+            for(size_t i = 0; i < 4; i++) check(mib >= 100 ? !asked && looks[0][i] == looks[1][i] && all_[0][i] == all_[1][i] : looks[1][i] <= looks[0][i]+1 && all_[1][i] <= all_[0][i]+1, name+words);
+        }
+        // (a read that goes one whole part at a time, with nobody asked by the forecast, is told as that with fresh buffers as with kept ones, and not as one with room)
+        {
+            int looked = 0;
+            for(const size_t mib : {44, 60, 52, 36, 30}){
+                if(!isLong && mib != 44) continue;
+                const std::string name = "nobody asked by the forecast, "+std::to_string(mib)+" MiB: ";
+                ask("always");
+                fresh(mib);
+                Pool p;
+                p.room = 0;
+                read(z, zero, 256, &p.l);
+                const bool isShort = p.lends > 0;
+                ask("forecast");
+                for(int i = 0; i < 3 && isShort; i++){
+                    fresh(mib);
+                    Pool q;
+                    q.room = 0;
+                    Step s;
+                    const std::string line = profiled(pre+"line.txt", [&]{ s = read(z, zero, 256, &q.l); });
+                    check(s.err.empty() && s.values && line.find("it has room") == std::string::npos, name+s.err+line);
+                    looked++;
+                }
+            }
+            std::printf("nobody asked by the forecast: %d reads short of room for two parts\n", looked);
+            check(looked > 0, "nobody asked by the forecast: at no size");
+        }
+        ask("always");
+        // (a damaged chunk in the first part, the second or a later one: the same error, word for word, as with nobody to ask)
+        int again = 0;
+        for(const char* const at : {"0/0/0", "3/3/0", "1/2/1", "0/0/2", "2/1/3", "3/3/3"}) for(const bool strict : {false, true}){
+            // (the short form: the first part, the second and the last)
+            if(!isLong && std::strcmp(at, "0/0/0") && std::strcmp(at, "1/2/1") && std::strcmp(at, "3/3/3")) continue;
+            Array hurt = z;
+            hurt.path = pre+"hurt"+at[0]+at[2]+at[4]+".zarr";
+            if(!strict){
+                write(hurt);
+                std::fstream f(hurt.path+"/"+at, std::ios::in | std::ios::out | std::ios::binary);
+                f.seekg(0, std::ios::end);
+                const std::streamoff n = f.tellg();
+                f.seekp(n/2);
+                f << std::string((size_t)(n-n/2), '\xFF');
+                check(f.good() && n > 1000, std::string("a chunk to damage: ")+at);
+            }
+            if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
+            fresh(few);
+            const Step as = read(hurt, zero, 256, nullptr);
+            fresh(few);
+            Pool p;
+            const Step s = read(hurt, zero, 256, &p.l);
+            unsetenv("CPPZARR_GPU_STRICT");
+            const std::string name = std::string("chunk ")+at+" damaged"+(strict ? ", CPPZARR_GPU_STRICT=1: " : ": ");
+            if(!strict) std::printf("%s%s\n", name.c_str(), s.err.c_str());
+            check(!as.err.empty() && s.err == as.err && as.err.find(at) != std::string::npos, name+s.err+" / "+as.err);
+            // (found in the first part before the question: nobody is asked)
+            check((p.lends ? p.lends == 1 && p.backs == 1 && p.l.state == Z::Again : p.l.state == Z::NotAsked) && !p.usedInBack && alike(s, as), name+say(p)+"; left "+memory(s)+", else "+memory(as));
+            again += p.lends > 0;
+            bad(name);
+        }
+        check(again >= (isLong ? 8 : 4), "damaged chunks: "+std::to_string(again)+" reads made once more");
+        // (and with a few bytes changed anywhere, at places drawn from a fixed seed: the same error, word for word, the block given back, no less free and no more held)
+        int lent = 0;
+        for(const char* const at : {"0/0/0", "3/3/3"}){
+            Array hurt = z;
+            hurt.path = pre+"hurt"+at[0]+".zarr";
+            write(hurt, Short);
+            const std::string chunk = hurt.path+"/"+at;
+            std::ifstream in_(chunk, std::ios::binary);
+            const std::string sound((std::istreambuf_iterator<char>(in_)), std::istreambuf_iterator<char>());
+            in_.close();
+            const size_t few = asksAt(hurt);
+            check(few > 0 && sound.size() > 1000, std::string("a chunk to damage: ")+at);
+            std::mt19937 draw(5);
+            int errors = 0;
+            bool last = false;
+            for(int j = 0; j < 40 && errors < 6 && !last && sound.size() > 1000; j++){
+                std::string b = sound;
+                const size_t from = draw()%(b.size()-8);
+                for(size_t k = 0; k < 8; k++) b[from+k] = (char)(b[from+k]^(draw()%255+1));
+                std::ofstream(chunk, std::ios::binary | std::ios::trunc).write(b.data(), (std::streamsize)b.size());
+                for(const bool strict : {false, true}){
+                    if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
+                    fresh(few);
+                    const Step w = read(hurt, zero, 256, nullptr);
+                    // (a chunk that decodes all the same: the next draw)
+                    if(w.err.empty()){ unsetenv("CPPZARR_GPU_STRICT"); break; }
+                    // (the errors have two endings; one draw with this one is enough)
+                    last = last || w.err.find("start a new process") != std::string::npos;
+                    fresh(few);
+                    Pool p;
+                    const Step s = read(hurt, zero, 256, &p.l);
+                    unsetenv("CPPZARR_GPU_STRICT");
+                    const std::string name = std::string("a damaged chunk, ")+at+", draw "+std::to_string(j)+(strict ? ", CPPZARR_GPU_STRICT=1: " : ": ");
+                    std::printf("%s%s; %s; left %s, else %s\n", name.c_str(), s.err.c_str(), say(p).c_str(), memory(s).c_str(), memory(w).c_str());
+                    check(w.err.find(at) != std::string::npos && s.err == w.err, name+s.err+" / "+w.err);
+                    check(p.lends <= 1 && p.backs == p.lends && !p.usedInBack && (!p.lends || p.l.state == Z::Again), name+say(p));
+                    check(s.s.free >= w.s.free && s.s.libBytes <= w.s.libBytes && s.s.libPinned <= w.s.libPinned, name+"left "+memory(s)+", else "+memory(w));
+                    // (one part at a time: the same error, or, where that one has the longer ending, one that names the chunk as well)
+                    if(!strict){
+                        fresh(few);
+                        Pool q;
+                        q.l.when = Z::AskAlways;
+                        const Step one = read(hurt, zero, 256, &q.l);
+                        const bool longer = w.err.find("start a new process") != std::string::npos;
+                        check((longer ? one.err.find(at) != std::string::npos : one.err == w.err) && q.backs == q.lends && one.s.free >= w.s.free, name+"one part at a time: "+one.err+"; left "+memory(one));
+                    }
+                    errors += !strict;
+                    lent += p.lends > 0;
+                    bad(name);
+                }
+            }
+            std::printf("damaged chunks drawn, %s: %d, %d reads lent memory so far\n", at, errors, lent);
+            check(errors > 0, std::string("damaged chunks drawn, ")+at+": none was found");
+        }
+        check(lent > 0, "damaged chunks drawn: no read was lent memory");
+        // (asked always, as a call that was lent nothing: one at a time)
+        {
+            fresh(few);
+            Pool p;
+            p.l.when = Z::AskAlways;
+            Step s;
+            const std::string line = profiled(pre+"line.txt", [&]{ s = read(z, zero, 256, &p.l); });
+            check(s.err.empty() && s.values && p.l.state == Z::Used && p.given <= oneAtATime && in(line, " | two parts at once, ") < 0, "two parts at once, asked always: given "+std::to_string(p.given)+
+                  " bytes, one at a time "+std::to_string(oneAtATime)+": "+s.err+"; "+line);
+            bad("two parts at once, asked always");
+        }
+        // (another thread's reads, begun once the memory is lent: none gets a slot of the two before the last part has ended)
+        for(int i = 0; i < (isLong ? 4 : 2); i++){
+            const size_t few = asksAt(z);
+            fresh(few);
+            Pool p;
+            std::atomic<bool> done{false};
+            std::atomic<int> reads{0};
+            Step o;
+            std::thread other;
+            p.before = [&](const Z::Need&, Z::Piece*, uint64_t k){
+                // (with room for them, so that they wait for no turn)
+                room(400*MiB);
+                other = std::thread([&]{
+                    cuCtxSetCurrent(theCtx);
+                    do{ o = read(z, {64, 128, 64}, 64, nullptr, nullptr, out+2*256*256*256); reads++; }while(o.err.empty() && o.values && !done);
+                });
+                return k;
+            };
+            // (work that runs late: what it takes from pinned memory lies there for longer)
+            standinLag(i % 2 ? 40 : 2);
+            const Step s = read(z, zero, 256, &p.l);
+            const int during = reads;
+            done = true;
+            if(other.joinable()) other.join();
+            standinLag(2);
+            check(s.err.empty() && s.values && p.l.state == Z::Used, "two parts at once beside another thread's reads: "+s.err+"; "+say(p));
+            check(during > 1 && o.err.empty() && o.values, "another thread's reads beside two parts at once, "+std::to_string(during)+" reads: "+o.err);
+            bad("two parts at once beside another thread's reads");
+        }
+        // (two slots that have pinned memory of their own, with another read's bytes in it: the parts' bytes are in the first one's all the same)
+        for(const Array* const x : {(const Array*)&z, (const Array*)&all[1]}){
+            const std::string name = "two parts at once after a read of small parts, "+x->path.substr(pre.size())+": ";
+            const size_t few = asksAt(*x);
+            fresh(few);
+            setenv("CPPZARR_GPU_PART_MB", "1", 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", "1", 1);
+            const Step w = read(all[3], zero, 128, nullptr);
+            setenv("CPPZARR_GPU_PART_MB", "4", 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", "4", 1);
+            Pool p;
+            Step s;
+            const std::string line = profiled(pre+"line.txt", [&]{ s = read(*x, zero, 256, &p.l); });
+            check(w.err.empty() && w.values && w.s.libPinned >= 2*64*MiB, name+w.err+"; "+std::to_string(w.s.libPinned)+" bytes pinned before it");
+            check(s.err.empty() && s.values && p.l.state == Z::Used && in(line, " | two parts at once, ") >= 0, name+s.err+"; values "+std::to_string(s.values)+", "+say(p));
+            bad(name);
+        }
+        // (nvCOMP that fails on a stream, and a check of its output that fails too: that ends the read with CPPZARR_GPU_STRICT=1, and nothing is made again)
+        for(const bool strict : {false, true}){
+            if(strict) setenv("CPPZARR_GPU_STRICT", "1", 1);
+            fresh(24);
+            Pool p;
+            long called = -1;
+            p.before = [&](const Z::Need&, Z::Piece*, uint64_t k){ standinError(-1); standinSpoil(1); return k; };
+            p.inBack = [&]{ StandinState q; standinState(&q, 0); called = q.counts[4]; };
+            const Step s = readAll({&z, &z}, 128, &p.l);
+            standinError(0);
+            const bool still = standinSpoil(0);
+            unsetenv("CPPZARR_GPU_STRICT");
+            const std::string name = std::string("two parts at once, nvCOMP's error and a failed check")+(strict ? ", CPPZARR_GPU_STRICT=1: " : ": ");
+            check(strict ? s.err.find("CPPZARR_GPU_STRICT is set, and a check of nvCOMP") != std::string::npos : s.err.empty() && s.values, name+s.err);
+            check(!still && p.rest == 1, name+"no guard changed, "+say(p));
+            check(p.l.state == Z::Again && !p.usedInBack && s.s.counts[4] == called, name+say(p)+", "+std::to_string(s.s.counts[4])+" calls of nvCOMP, "+std::to_string(called)+" before the pieces were back");
+            bad(name);
+        }
+        // (a first part that was refused before the question: the block's parts go two at once all the same)
+        {
+            int found = 0, one = 0;
+            for(const size_t less : {4, 8, 12, 2, 6}) for(size_t m = 16; m <= 56 && found < 3; m += 2){
+                long refused = 0, was = 0;
+                Pool p;
+                p.before = [&](const Z::Need&, Z::Piece*, uint64_t k){ StandinState q; standinState(&q, 0); refused = q.counts[1]; was = standinBeside(); return k; };
+                fresh(m);
+                standinLie(less*MiB);
+                Step s;
+                const std::string line = profiled(pre+"line.txt", [&]{ s = read(z, zero, 256, &p.l); });
+                standinLie(0);
+                check(s.err.empty() && s.values, "after a refusal, two parts at once: "+s.err);
+                if(p.l.state != Z::Used || !refused || in(line, " | two parts at once, ") < 0) continue;
+                found++;
+                one += standinBeside() == was;
+            }
+            std::printf("a refusal before two parts at once: %d reads\n", found);
+            check(found > 0 && !one, "after a refusal, two parts at once: "+std::to_string(found)+" reads, "+std::to_string(one)+" of them one part at a time");
+            bad("two parts at once after a refusal");
+        }
+        // (nvCOMP that fails in the first, second or third part: once more, without)
+        for(const long call : {1, 2, 3}){
+            fresh(few);
+            Pool p;
+            p.before = [&](const Z::Need&, Z::Piece*, uint64_t k){ standinError(call); return k; };
+            const Step s = read(z, zero, 256, &p.l);
+            standinError(0);
+            check(s.err.empty() && s.values && p.l.state == Z::Again && !p.usedInBack, "two parts at once, nvCOMP's error in call "+std::to_string(call)+": "+s.err+"; "+say(p));
+            bad("two parts at once, nvCOMP's error");
+        }
+        // (larger parts: no more is pinned, and none waits)
+        {
+            setenv("CPPZARR_GPU_PART_MB", "14", 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", "14", 1);
+            Step s[2];
+            Pool p;
+            std::string line;
+            const size_t few = asksAt(z);
+            check(few > 0, "two larger parts at once: never asks");
+            for(const int k : {0, 1}){
+                fresh(few);
+                line = profiled(pre+"line.txt", [&]{ s[k] = read(z, zero, 256, k ? &p.l : nullptr); });
+            }
+            std::printf("parts of 14 MB: %d waited; pinned %zu, else %zu\n", in(line, " | two parts at once, "), s[1].s.libPinned, s[0].s.libPinned);
+            check(in(line, " | two parts at once, ") == 0, "two larger parts at once: "+line);
+            check(s[1].err.empty() && s[1].values && alike(s[1], s[0]), "two larger parts at once: "+s[1].err+"; left "+memory(s[1])+", else "+memory(s[0]));
+            setenv("CPPZARR_GPU_PART_MB", "4", 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", "4", 1);
+            bad("two larger parts at once");
+        }
+        // (parts whose stored bytes are more than half the pinned memory: each has all of it in turn, and none waits)
+        {
+            Array wide{pre+"wide.zarr", "zstd", 64, 0, 384, {}};
+            write(wide, Most);
+            for(const char* const mb : {"84", "36"}){
+                setenv("CPPZARR_GPU_PART_MB", mb, 1);
+                setenv("CPPZARR_GPU_PART_MAX_MB", mb, 1);
+                const std::string name = std::string("two parts of ")+mb+" MB at once: ";
+                const uint64_t n = *mb == '8' ? 384 : 320;
+                const Vec at = *mb == '8' ? zero : Vec{32, 32, 0};
+                const size_t few = asksAt(wide);
+                check(few > 0, name+"never asks");
+                Step s[2];
+                Pool p;
+                std::string line;
+                for(const int k : {0, 1}){
+                    fresh(few);
+                    line = profiled(pre+"line.txt", [&]{ s[k] = read(wide, at, n, k ? &p.l : nullptr); });
+                }
+                const int waits = in(line, " | two parts at once, ");
+                std::printf("%s%d waited of %llu; pinned %zu, else %zu; %s", name.c_str(), waits, (unsigned long long)(p.rest+1), s[1].s.libPinned, s[0].s.libPinned, line.c_str());
+                check(s[1].err.empty() && s[1].values && alike(s[1], s[0]) && !waits && p.rest, name+s[1].err+"; "+std::to_string(waits)+" waited; left "+memory(s[1])+", else "+memory(s[0]));
+                bad(name);
+            }
+            setenv("CPPZARR_GPU_PART_MB", "4", 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", "4", 1);
+        }
+    }
+
+    // 24 reads in a row (40 of several parts, 200 with CPPZARR_TEST_LONG=1), of all kinds, on a device whose room changes, some lent memory and some not: values and errors, and after each the same memory
     // free, held and pinned (at most) as with nobody to ask
-    const int reads = isLong ? 200 : 24;
+    const int reads = isLong ? 200 : several ? 40 : 24;
+    // (and as the forecast has it, which asks nobody of some: those go as with nobody to ask, whatever the reads before them left)
+    int alone = 0;
+    for(const uint32_t seed : several ? isLong ? std::vector<uint32_t>{4711, 815, 1234, 15838, 23757} : std::vector<uint32_t>{15838} : std::vector<uint32_t>{4711}){
     std::vector<Step> was;
-    for(const bool lend : {false, true}){
-        ask(lend ? "always" : "never");
+    for(const char* const how : {"never", "always", "forecast"}){
+        if(!isLong && !several && how[0] == 'f') continue;
+        const bool lend = std::strcmp(how, "never"), always = !std::strcmp(how, "always");
+        ask(how);
         gpuReleaseBuffers();
-        uint32_t x = 4711;
+        uint32_t x = seed;
         const auto dice = [&](const uint32_t n){ x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x%n; };
         size_t mibs = 60;
         int used = 0, asked = 0;
@@ -1612,7 +2298,7 @@ int main(int argc, char** argv){
             const Array &a = all[dice(5)];
             const uint64_t n = 96+dice(161);
             const Vec at{dice((uint32_t)(256-n+1)), dice((uint32_t)(256-n+1)), dice((uint32_t)(256-n+1))};
-            if(!dice(3)) mibs = 6+dice(several ? 50 : 180);
+            if(!dice(3)) mibs = 6+dice(several ? 110 : 180);
             const size_t can = dice(3) ? idleBytes : (size_t)dice(120)*MiB;
             room(mibs*MiB);
             Pool p;
@@ -1621,18 +2307,21 @@ int main(int argc, char** argv){
             if(!lend){ was.push_back(r); check(r.values || !r.err.empty(), "values, read "+std::to_string(i)); continue; }
             asked += p.lends;
             used += p.l.state == Z::Used;
+            alone += !always && !p.lends && r.s.counts[4];
             const Step &w = was[(size_t)i];
-            const std::string name = "read "+std::to_string(i)+" ("+a.path.substr(pre.size())+", "+std::to_string(n)+", "+std::to_string(mibs)+" MiB; "+say(p)+"): ";
+            const std::string name = std::string(how)+" ("+std::to_string(seed)+"), read "+std::to_string(i)+" ("+a.path.substr(pre.size())+", "+std::to_string(n)+", "+std::to_string(mibs)+" MiB; "+say(p)+"): ";
             check((r.err == w.err || (r.err.empty() && r.values)) && (r.values || !r.err.empty()), name+"error or values: "+r.err+" / "+w.err);
             check(alike(r, w), name+"left "+memory(r)+", else "+memory(w));
             check(p.lends == 0 || p.l.state == Z::Used || p.l.state == Z::Nothing, name+"what became of it");
         }
         if(lend){
-            std::printf("%d reads in a row: %d asked, %d lent memory\n", reads, asked, used);
-            check(used > reads*3/20 && asked > used, std::to_string(asked)+" asked, "+std::to_string(used)+" lent memory");
+            std::printf("%d reads in a row, %s: %d asked, %d lent memory\n", reads, how, asked, used);
+            if(always) check(used > reads*3/20 && asked > used, std::to_string(asked)+" asked, "+std::to_string(used)+" lent memory");
         }
         bad("reads in a row");
     }
+    }
+    check(alone > 0 || (!isLong && !several), "reads in a row: the forecast asks always");
 
     // Small chunks with room for a few at a time: a read that would decompress next to nothing at a time goes to the CPU (gpurounds::dribbles), whoever could lend and whatever came of
     // it: nothing there, nobody asked, refused, or too little lent. Lent enough, it runs in that
@@ -1778,12 +2467,16 @@ int main(int argc, char** argv){
 
     // Frames with a changed tree in an array of 64 chunks, zstd's and Blosc's: in a block lent from the beginning, in one too small for the parts as
     // planned, which are cut and made again, in a loan with room and in the smallest one that is offered, which takes rounds. In several parts: two of
-    // them side by side in the block, and a loan for all. Sound: the right values, on that way. The first chunk's tree or the last one's changed: nvCOMP
+    // them side by side in the block, a loan for all, and one for two parts at once, where a chunk of the second part is changed too; that
+    // also with the host buffers of older reads in both slots. Sound: the right values, on that way. The first chunk's tree or the last one's changed: nvCOMP
     // is never given that frame, and the read fails as the CPU says, with the chunk's name.
     ask("always");
-    if(!blocks) for(const bool blosc : {false, true}){
+    // Short: frames whose headers allow more than their place holds, one of them 2 bytes short, which is followed first, in the first
+    // of two parts at once and in the second. nvCOMP is not given that frame either.
+    if(!blocks) for(const std::string kind : {"zstd", "blosc", "short"}){
         const uint64_t c = 64, side = 256;
-        const std::string kind = blosc ? "blosc" : "zstd";
+        const bool blosc = kind == "blosc", brief = kind == "short";
+        if(brief && !several) continue;
         Array t{pre+"trees_"+kind+".zarr", "zstd", c, 0, side, {}};
         {
             zarr w;
@@ -1794,15 +2487,22 @@ int main(int argc, char** argv){
         }
         t.v.resize(side*side*side);
         const auto put = [&](const std::string &key, const bloscblocks::Bytes &b){ std::ofstream(t.path+"/"+key, std::ios::binary | std::ios::trunc).write((const char*)b.data(), (std::streamsize)b.size()); };
-        // (sound: the two chunks to be changed; changed: with a byte of a tree changed, so that zstd refuses the tree)
-        const std::string keys[2] = {"0.0.0", "3.3.3"};
-        bloscblocks::Bytes sound[2], changed[2];
+        // (sound: the chunks to be changed; changed: with a byte of a tree changed, so that zstd refuses the tree)
+        const std::string keys[3] = {"0.0.0", "3.3.3", "0.3.0"};
+        bloscblocks::Bytes sound[3], changed[3];
         uint64_t x = 88172645463325252ull;
         const auto next = [&]{ x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x >> 16; };
         for(uint64_t k = 0; k < 64; k++){
             const uint64_t at[3] = {k%4, k/4%4, k/16};
             std::vector<uint8_t> raw(2*c*c*c);
-            for(uint8_t &b : raw){ int n = 0; while(n < 250 && next()%25) n++; b = (uint8_t)n; }
+            if(brief) for(uint64_t i = 0; i < raw.size(); i += 2){
+                // (runs, noise and words again)
+                const uint64_t z = i/(2*c*c)%32;
+                const uint16_t v = (uint16_t)(!z ? 0 : z > 8 ? next() : i%8 ? (raw[i-2] | raw[i-1] << 8)*31+7 : 1+next()%200);
+                raw[i] = (uint8_t)v;
+                raw[i+1] = (uint8_t)(v >> 8);
+            }
+            else for(uint8_t &b : raw){ int n = 0; while(n < 250 && next()%25) n++; b = (uint8_t)n; }
             for(uint64_t i = 0; i < c*c; i++) std::memcpy(&t.v[at[0]*c+side*(at[1]*c+i%c+side*(at[2]*c+i/c))], &raw[2*c*i], 2*c);
             const size_t each = blosc ? 1 << 17 : raw.size(), n = raw.size()/each;
             bloscblocks::Bytes b(blosc ? 16+4*n : 0);
@@ -1819,7 +2519,7 @@ int main(int argc, char** argv){
             const std::string key = std::to_string(at[0])+"."+std::to_string(at[1])+"."+std::to_string(at[2]);
             put(key, b);
             // (the last frame's last tree)
-            for(int e = 0; e < 2; e++) if(key == keys[e]){
+            for(int e = 0; e < 3 && !brief; e++) if(key == keys[e]){
                 sound[e] = b;
                 const std::vector<size_t> trees = bloscblocks::treesOf(&b[frame]);
                 for(int turn = 0; !trees.empty() && turn < 200 && changed[e].empty(); turn++){
@@ -1841,28 +2541,108 @@ int main(int argc, char** argv){
                 }
             }
         }
-        check(!changed[0].empty() && !changed[1].empty(), "trees, "+kind+": no tree to change");
-        if(changed[0].empty() || changed[1].empty()) continue;
+        const bool found = brief || (!changed[0].empty() && !changed[1].empty() && !changed[2].empty());
+        check(found, "trees, "+kind+": no tree to change");
+        if(!found) continue;
         fresh(2000);
         Z none;
         const Step own = read(t, zero, side, nullptr, &none);
         check(own.err.empty() && own.values && none.needed > 0, "trees, "+kind+", its own memory: "+own.err);
+        // (as much memory as the first part of several has room in, and the second beside it has not)
+        size_t forOne = 0;
+        // (older: reads before it have left both slots their pinned host buffers, with bytes of other parts, and no GPU memory)
+        const auto start = [&](const size_t mib, const bool older){
+            fresh(older ? 2000 : mib);
+            if(!older) return;
+            setenv("CPPZARR_GPU_PART_MB", "2", 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", "2", 1);
+            const Step one = read(t, zero, side, nullptr);
+            setenv("CPPZARR_GPU_PART_MB", "4", 1);
+            setenv("CPPZARR_GPU_PART_MAX_MB", "4", 1);
+            room(mib*MiB);
+            Z gives;
+            gives.nothingCached = true;
+            const Step two = read(t, zero, side, nullptr, &gives);
+            StandinState now;
+            standinState(&now, 0);
+            check(one.err.empty() && two.err.empty() && one.values && two.values && now.libBytes < MiB, "trees, "+kind+", reads before: "+std::to_string(now.libBytes)+" bytes held; "+one.err+" / "+two.err);
+            room(mib*MiB);
+        };
+        const auto twoAt = [&](const size_t mib, const bool older, Step &step, Pool &p){
+            start(mib, older);
+            long given = 0, wrong = 0;
+            standinFrames(&given, &wrong);
+            const std::string line = profiled(pre+"line.txt", [&]{ step = read(t, zero, side, &p.l); });
+            return p.lends == 1 && line.find(" | two parts at once, ") != std::string::npos;
+        };
+        for(size_t mib = 136; several && mib >= 24 && !forOne; mib -= 8){
+            Step step;
+            Pool p;
+            if(twoAt(mib, false, step, p)) forOne = mib;
+        }
+        // (each of the first chunks, in the order that they are read, 2 bytes short in turn, its frame without its size)
+        if(brief){
+            for(const bool older : {false, true}){
+                // (in: the first part's, the second one's; before the second there are the first part's frames alone, given in the loan and in the read made again)
+                int in[2] = {0, 0}, later = 0, others = 0;
+                long front = 0;
+                std::string places;
+                for(uint64_t k = 0; k < 32; k++){
+                    const std::string key = std::to_string(k/16)+"."+std::to_string(k/4%4)+"."+std::to_string(k%4);
+                    std::ifstream i(t.path+"/"+key, std::ios::binary);
+                    const bloscblocks::Bytes whole((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
+                    std::vector<uint8_t> raw(2*c*c*c), f(ZSTD_compressBound(raw.size()));
+                    ZSTD_decompress(raw.data(), raw.size(), whole.data(), whole.size());
+                    ZSTD_CCtx* const cc = ZSTD_createCCtx();
+                    ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, 1);
+                    ZSTD_CCtx_setParameter(cc, ZSTD_c_contentSizeFlag, 0);
+                    f.resize(ZSTD_compress2(cc, f.data(), f.size(), raw.data(), raw.size()-2));
+                    ZSTD_freeCCtx(cc);
+                    Step step;
+                    Pool p;
+                    p.inBack = [&]{ room(2000*MiB); };
+                    start(forOne, older);
+                    put(key, bloscblocks::Bytes(f.begin(), f.end()));
+                    long given = 0, wrong = 0;
+                    standinFrames(&given, &wrong);
+                    step = read(t, zero, side, &p.l);
+                    standinFrames(&given, &wrong);
+                    put(key, whole);
+                    const std::string name = "short, "+std::string(older ? "after other reads, " : "")+"chunk "+key+": "+std::to_string(given)+" frames given, "+std::to_string(wrong)+" short; "+say(p)+"; "+step.err;
+                    check(!step.err.empty() && step.err.find(key) != std::string::npos && p.lends == 1 && p.backs == 1, name);
+                    if(wrong) others++;
+                    else{
+                        if(!given) front = (long)k+1;
+                        (!given ? in[0] : given == 2*front ? in[1] : later)++;
+                        places += " "+key+" ("+std::to_string(given)+")";
+                    }
+                    bad(name);
+                }
+                const std::string name = "short, "+std::string(older ? "after other reads, " : "")+"two parts at once with "+std::to_string(forOne)+" MiB: followed first in the first part "+std::to_string(in[0])+", in the second "+std::to_string(in[1])+", in later ones "+std::to_string(later)+
+                                         ", given to nvCOMP "+std::to_string(others)+";"+places;
+                std::printf("%s\n", name.c_str());
+                check(forOne > 0 && in[0] > 0 && in[0] == front && in[1] > 0 && !others, name);
+            }
+            continue;
+        }
         int ways = 0;
-        for(int k = 0; k < 4; k++){
-            const char* const way = std::array<const char*, 4>{"a block", "a block too small for the parts as planned", "a loan", "the smallest loan"}[(size_t)k];
-            const bool small = k == 1, lent = k >= 2, smallest = k == 3;
+        for(int k = 0; k < 6; k++){
+            const char* const way = std::array<const char*, 6>{"a block", "a block too small for the parts as planned", "a loan", "the smallest loan", "a loan for two parts at once", "a loan for two parts at once after other reads"}[(size_t)k];
+            const bool small = k == 1, lent = k >= 2, smallest = k == 3, two = k >= 4, older = k == 5;
+            if(two && !several) continue;
             // (parts of 4 MiB are not cut further)
             if(small && several) continue;
             ways++;
             long calls = 0;
-            for(int e = -1; e < 2; e++){
+            for(int e = -1; e < (two ? 3 : 2); e++){
+                if(two) start(forOne, older);
+                else fresh(lent ? 10 : 60);
                 if(e >= 0) put(keys[e], changed[e]);
-                fresh(lent ? 10 : 60);
                 const size_t bytes = small ? none.needed*5/8 : none.needed;
                 Z block;
                 Pool p;
                 if(lent){
-                    p.l.when = Z::AskAlways;
+                    if(!two) p.l.when = Z::AskAlways;
                     // (a read that fails in it is made again without it, and has room then)
                     if(e >= 0) p.inBack = [&]{ room(2000*MiB); };
                     if(smallest) p.before = [&](const Z::Need &q, Z::Piece* to, uint64_t k) -> uint64_t {
@@ -1881,47 +2661,83 @@ int main(int argc, char** argv){
                 long given = 0, wrong = 0;
                 standinFrames(&given, &wrong);
                 const long beside = standinBeside();
-                const Step s = read(t, zero, side, lent ? &p.l : nullptr, lent ? nullptr : &block);
+                Step s;
+                bool atOnce = true;
+                if(two && e < 0) atOnce = twoAt(forOne, older, s, p);
+                else s = read(t, zero, side, lent ? &p.l : nullptr, lent ? nullptr : &block);
                 standinFrames(&given, &wrong);
                 const long now = s.s.counts[4];
                 if(!lent) standinTake(idle);
-                const std::string name = "trees, "+kind+", "+way+(e < 0 ? ", sound: " : e ? ", the last chunk's changed: " : ", the first chunk's changed: ")+std::to_string(given)+" frames given, "+std::to_string(wrong)+" of them changed, "+std::to_string(now)+" calls"+
+                const std::string name = "trees, "+kind+", "+way+(e < 0 ? ", sound: " : e == 2 ? ", one of the second part's changed: " : e ? ", the last chunk's changed: " : ", the first chunk's changed: ")+std::to_string(given)+" frames given, "+std::to_string(wrong)+" of them changed, "+std::to_string(now)+" calls"+
                                          (lent ? ", "+std::to_string(p.l.batches)+" rounds, "+std::to_string(p.rest)+" parts to come; "+say(p) : ", "+std::to_string(standinBeside()-beside)+" of other parts looked at")+"; "+s.err;
                 std::printf("%s\n", name.c_str());
                 if(e < 0){
                     calls = now;
                     check(s.err.empty() && s.values && !wrong && given == (blosc ? 256 : 64), name);
-                    check(lent ? p.lends == 1 && p.l.state == Z::Used && (several ? p.rest > 0 : p.rest == 0) && (!smallest || p.l.batches > (several ? p.rest+1 : 1)) :
+                    check(two ? atOnce && p.lends == 1 && p.l.state == Z::Used && standinBeside() > beside : lent ? p.lends == 1 && p.l.state == Z::Used && (several ? p.rest > 0 : p.rest == 0) && (!smallest || p.l.batches > (several ? p.rest+1 : 1)) :
                                  block.used > 0 && (several ? standinBeside() > beside : small ? now > 1 : now == 1), name+": another way");
                 }
                 else{
                     check(!wrong && !s.err.empty() && s.err.rfind("GPU: ", 0) != 0 && s.err.find(keys[e]) != std::string::npos, name);
                     // (where the first of several parts is sound, that is on the way too; after a loan the read is made again, all its parts)
                     check((!lent || (p.lends == 1 && p.backs == 1)) && (!several || !e || (given > 0 && now < calls*(lent ? 2 : 1))), name+": another way");
+                    // (the first part's frames alone, of its ten chunks, in the loan and in the read made again)
+                    check(e != 2 || (given > 0 && given <= 2*(blosc ? 40 : 10)), name+": not the second part");
                     put(keys[e], sound[e]);
                 }
                 bad(name);
             }
         }
-        check(ways == (several ? 3 : 4), "trees: "+std::to_string(ways)+" ways");
+        check(ways == (several ? 5 : 4), "trees: "+std::to_string(ways)+" ways");
     }
 
-    // Work that does not end in the lent memory: said so, once, nothing made again; the memory still in use as it is told
+    // Work that does not end in the lent memory: said so, once, nothing made again; the memory still in use as it is told. Of two parts at once in the
+    // first, the second or a later one (after 2 pieces of work, 12, 22, ..., until the read has no more than that); no slot goes back to use before
+    // both have ended
     ask("always");
-    setenv("CPPZARR_GPU_TIMEOUT", "1", 1);
-    {
-        fresh(few);
+    setenv("CPPZARR_GPU_TIMEOUT", isLong ? "1" : "0.2", 1);
+    int stalls = 0, none = 0;
+    // (and in a read of two parts, whose last one goes in the second slot, its bytes and results in the first one's pinned memory)
+    int stallsOf[2] = {0, 0};
+    for(const int two : {0, 1}) for(long after = 2; after < 500 && (!two || several); after += two ? isLong ? 2 : 6 : isLong ? 10 : 30){
+        fresh(two ? 24 : few);
         Pool p;
-        p.before = [](const Z::Need&, Z::Piece*, uint64_t k){ standinStall(2); return k; };
-        const Step s = read(z, zero, 256, &p.l);
-        check(!s.err.empty() && p.lends == 1 && p.backs == 1 && p.l.state == Z::MayRun && p.state == Z::MayRun && p.usedInBack, "work that does not end: "+say(p)+"; "+s.err);
+        p.before = [after](const Z::Need&, Z::Piece*, uint64_t k){ standinStall(after); return k; };
+        const Step s = two ? readAll({&z, &z}, 128, &p.l) : read(z, zero, 256, &p.l);
+        const std::string name = std::string("work that does not end, ")+(two ? "in one of two parts, " : "")+"after "+std::to_string(after)+" pieces: ";
+        if(p.l.state == Z::Used){
+            standinStall(-1);
+            check(s.err.empty() && s.values && stallsOf[two] && (!two || p.rest == 1), name+say(p)+"; "+s.err);
+            break;
+        }
+        stallsOf[two]++;
+        stalls++;
+        // (the second stream begins with a launch of nothing: once, at the most, that alone is what does not end)
+        none += p.noneInBack;
+        check(!s.err.empty() && p.lends == 1 && p.backs == 1 && p.l.state == Z::MayRun && p.state == Z::MayRun && (p.usedInBack || p.noneInBack), name+say(p)+"; "+s.err);
         // (and no question while it may run)
         Pool q;
         read(z, zero, 128, &q.l);
-        check(!q.lends, "asked beside work that does not end: "+say(q));
+        check(!q.lends, name+"asked beside it: "+say(q));
+        // (and once some of it has run, the work of one of two parts perhaps: no other read gets a slot whose pinned memory the rest still takes from)
+        for(int i = 0; i < 24; i++){
+            standinStall(1);
+            gpuReleaseBuffers();
+            read(z, zero, 64, nullptr);
+        }
         standinStall(-1);
         standinTake(idle);
-        bad("work that does not end");
+        // (all of it ended: every slot goes back, and with it its buffers)
+        read(z, zero, 64, nullptr);
+        gpuReleaseBuffers();
+        StandinState left;
+        standinState(&left, 1);
+        check(left.libPinned == 0 && left.libBuffers <= 1, name+std::to_string(left.libPinned)+" bytes pinned and "+std::to_string(left.libBuffers)+" buffers left");
+        bad(name);
+        if(!several) break;
     }
+    std::printf("work that does not end: at %d places, %d of them in a read of two parts\n", stalls, stallsOf[1]);
+    check(!several || stallsOf[1] > 3, "work that does not end: in a read of two parts at "+std::to_string(stallsOf[1])+" places");
+    check(stalls-none >= (several ? 3 : 1) && none <= 2*several, "work that does not end: at "+std::to_string(stalls)+" places alone, "+std::to_string(none)+" of them with no work in the memory");
     return done();
 }

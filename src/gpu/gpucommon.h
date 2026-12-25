@@ -148,7 +148,8 @@ struct Slot {
     bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPendingLocked sees it ended)
     bool dead = false;               // (its stream could not be queried, or its context was reset: never used again)
     CUstream stream = nullptr;       // (its own non-blocking stream, which all of its parts' GPU work goes on; kept with it)
-    uint8_t* host = nullptr;         // pinned staging: stored bytes, chunks decoded on the host, tables
+    uint8_t* pinned = nullptr;       // pinned staging: stored bytes, chunks decoded on the host, tables. A part's bytes are at its Pending::host, which is not
+                                     // always this: of two parts at once in lent memory both have theirs in the first slot's
     size_t hostBytes = 0;
     uint8_t* small = nullptr;        // pinned: the decompression checks' results
     CUdeviceptr comp = 0, dec = 0, work = 0, temp = 0;
@@ -207,6 +208,8 @@ struct Ctx {
     std::atomic<bool> cannotTell{false};
     // (the reads that only what smaller parts do before they fail could serve, or rounds, since gpuReleaseBuffers)
     std::atomic<unsigned> pastSmallest{0};
+    // (its last read of several parts had one in flight at a time, for want of GPU memory: see oneOnly in gpureadzarr.cpp)
+    std::atomic<bool> oneByOne{false};
     // (of its reads short of GPU memory: how long the program's work went on after the last three began, and what they
     // learnt for the question whether to borrow, a gpuaskwhen::Memory (gpuaskwhen.h), made with the first that puts it)
     std::atomic<uint64_t> busyTimes{0};
@@ -703,31 +706,33 @@ static inline void setAside(const Api* a, Ctx &c, S &sl){
 // counted, so that it holds up no free in its context, and never used again (every call in a context with a sticky
 // error fails anyway). Under its context's lock.
 template <typename S>
-static inline bool stillLost(const Api* a, Ctx &c, S &sl){
-    if(!sl.lost) return false;
-    if(sl.stream){
-        const CUresult r = a->cuStreamQuery(sl.stream);
-        if(r == 600 /* CUDA_ERROR_NOT_READY */) return true;
-        // (an error of a stream capture in another thread, 900-907: the work may still run, and the stream answers
-        // once the capture has ended)
-        if(r >= 900 && r <= 907) return true;
-        if(r) sl.dead = true;
-    }
+static inline bool stillLost(const Api* a, S &sl){
+    if(!sl.lost || !sl.stream) return false;
+    const CUresult r = a->cuStreamQuery(sl.stream);
+    // (900 to 907: a stream capture in another thread; the work may still run, and the stream answers once the capture has ended)
+    if(r == 600 /* CUDA_ERROR_NOT_READY */ || (r >= 900 && r <= 907)) return true;
+    if(r) sl.dead = true;
+    return false;
+}
+template <typename S>
+static inline void backToUse(const Api* a, Ctx &c, S &sl){
+    if(!sl.lost) return;
     sl.lost = false;
     c.lostCount--;
     a->setAsideSlots--;
-    return false;
 }
 
 // Whether GPU work of an earlier call that timed out (a slot set aside) is still queued or running in c, under c's lock
-// (c's context current): its slots whose work has ended are put back to use first. Waits for nothing (cuStreamQuery).
+// (c's context current): its slots are put back to use once the work of all of them has ended: one's may take its
+// bytes from another's pinned memory, see Pair. Waits for nothing (cuStreamQuery).
 // Every GPU read and write asks it of its own context first (context), before any allocation, free or queued work, and
 // fails at once while it is: a free (cuMemFree, cuMemFreeHost) waits for the GPU work of its own context, which may
 // never end.
 static inline bool lostWorkPendingLocked(const Api* a, Ctx &c){
     bool pending = false;
-    for(auto &sl : c.slots) if(stillLost(a, c, *sl)) pending = true;
-    for(auto &sl : c.writeSlots) if(stillLost(a, c, *sl)) pending = true;
+    for(auto &sl : c.slots) pending = stillLost(a, *sl) || pending;
+    for(auto &sl : c.writeSlots) pending = stillLost(a, *sl) || pending;
+    if(!pending){ for(auto &sl : c.slots) backToUse(a, c, *sl); for(auto &sl : c.writeSlots) backToUse(a, c, *sl); }
     return pending;
 }
 

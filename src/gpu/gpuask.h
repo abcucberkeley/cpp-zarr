@@ -156,8 +156,8 @@ struct Offer {
     size_t firstEnd = 0;                  // (see Offers::ends)
 };
 
-// A later part of the read whose files are not read yet: what the lists of its chunks say
-struct LaterPart { uint64_t chunks = 0, mostStored = 0, mostDecoded = 0; };
+// A later part of the read whose files are not read yet: what the lists of its chunks say (of the largest, and of all of them)
+struct LaterPart { uint64_t chunks = 0, mostStored = 0, mostDecoded = 0, stored = 0, decoded = 0; };
 
 // The block for buffers of these sizes, one after the other (lentBytes), each from a 4 KiB boundary on: the first one lies up to 4 KiB
 // behind the block's start
@@ -168,11 +168,27 @@ inline uint64_t blockBytes(const gpurounds::Four &need){
     return (t+gpurounds::Page-1)/gpurounds::Page*gpurounds::Page;
 }
 
+// Two parts at once: the block for the buffers of both, one from its start and one from its end, for the offer and for the reader alike.
+// nvCOMP's memory is Apart at the least, as in memory lent before the call
+constexpr uint64_t Apart = uint64_t(1) << 20;
+inline gpurounds::Four apart(gpurounds::Four need){ need[3] = std::max(need[3], Apart); return need; }
+inline uint64_t pairBytes(const gpurounds::Four &a, const gpurounds::Four &b){
+    uint64_t t = BlockAlign;
+    for(const gpurounds::Four &n : {apart(a), apart(b)}) for(const uint64_t v : n) t += (v+BlockAlign-1)/BlockAlign*BlockAlign;
+    return (t+gpurounds::Page-1)/gpurounds::Page*gpurounds::Page;
+}
+// The room for the tables of a later part whose stored bytes are sent before its tables are known: told from the first one's (tables, for so many chunks), a
+// quarter and 16 KiB more, for the offer and for the reader alike
+inline uint64_t laterTables(const uint64_t tables, const uint64_t chunks, const uint64_t later){
+    return (uint64_t)std::ceil(1.25*(double)tables*std::max((double)later/(double)std::max<uint64_t>(chunks, 1), 1.0))+(uint64_t(16) << 10);
+}
+
 struct Asked {
     size_t ownBatches = 0;         // the rounds, or smaller parts, that the part takes without a block: only fewer are offered. 0: it goes to the CPU, or fails: any
     bool rounds = true;            // whether it can be done in rounds at all (not with chunks decoded on the host or streams moved: then in one only)
     bool canCount = false;         // as for Needs: nvCOMP's memory for zstd can be had by the count of the headers
     std::vector<LaterPart> later;
+    bool pair = false;             // whether two parts at once may be offered
 };
 
 // (sizes only, from what the read has counted: every input is const, and nothing of the read is laid out here. The offer that is served is
@@ -191,6 +207,7 @@ class Offers {
     std::vector<double> weigh;
     uint64_t most[gpurounds::Codecs] = {};
     size_t n = 0;
+    uint64_t both = 0;             // (the block for two parts at once, see pair)
 
     Run run(const size_t c, const size_t i, const size_t k) const {
         const Run &a = sums[c*(n+1)+i], &b = sums[c*(n+1)+k];
@@ -274,6 +291,18 @@ class Offers {
         }
         return true;
     }
+    // What a later part whole needs, told from the first one's need (one, its chunks' stored and decoded bytes), its tables by the number of
+    // chunks, nvCOMP's memory by that or by the stored bytes and 1/16 more. Where it needs more after all, it waits for the part before it
+    static Four laterNeed(const Four &one, const uint64_t stored, const uint64_t decoded, const uint64_t chunks, const LaterPart &l){
+        const double c = (double)l.chunks/(double)chunks, by = std::max(c, (double)l.stored/(double)std::max<uint64_t>(stored, 1));
+        auto times = [](const uint64_t v, const double k){ return (uint64_t)std::ceil((double)v*k); };
+        Four n;
+        n[0] = l.stored+16*l.chunks+laterTables(one[0]-std::min(one[0], stored), chunks, l.chunks);
+        n[1] = l.decoded+16*l.chunks+(one[1]-std::min(one[1], decoded));
+        n[2] = times(one[2], std::max(c, 1.0));
+        n[3] = (times(one[3], by*17/16)+4095)/4096*4096;
+        return n;
+    }
 public:
     // facts, tables, temp: what needs was made from. None where nvCOMP does not say what it needs. Changes nothing; how needs counts at the
     // moment (Needs::byCount) does not matter
@@ -325,6 +354,16 @@ public:
         };
         list.reserve(Counts);
         if(offer(one)) cuts.push_back(n);
+        if(a.pair && a.rounds && !list.empty() && !a.later.empty()){
+            uint64_t stored = 0;
+            for(const gpurounds::Fact &f : facts) stored += f.stored;
+            Four before = one.need;
+            for(const LaterPart &l : a.later){
+                const Four next = laterNeed(one.need, stored, dec[n], n, l);
+                both = std::max(both, pairBytes(before, next));
+                before = next;
+            }
+        }
         for(size_t at = 1; at < Counts; at++){
             const size_t r = counts()[at];
             if(r > n || !a.rounds || (a.ownBatches && r >= a.ownBatches)) break;
@@ -344,6 +383,8 @@ public:
         }
     }
     size_t size() const { return list.size(); }
+    // The block in which two of the read's parts run at once, each whole: 0 where that is not offered. The first part is laid out as in offer 0
+    uint64_t pair() const { return both; }
     const Offer& operator[](const size_t i) const { return list[i]; }
     // The chunk each round of offer i ends before: the read in the block runs with these
     std::vector<size_t> ends(const size_t i) const {

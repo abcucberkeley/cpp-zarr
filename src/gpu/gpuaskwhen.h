@@ -36,8 +36,8 @@ inline Switch switchOf(const char* const word, const bool lends){
 
 // ---- The question
 
-// How the read is done without lent memory
-enum class Own { Whole, Rounds, SmallerParts, Cpu, Fails };
+// How the read is done without lent memory (OnePart: each part whole, but one at a time, for want of room for two)
+enum class Own { Whole, OnePart, Rounds, SmallerParts, Cpu, Fails };
 
 // Why nobody is asked, in the order in which it is looked at
 enum class Why {
@@ -129,6 +129,7 @@ struct Offer {
     size_t rounds = 1;
     Batches lent;
     forecast::Given given;
+    bool pair = false;           // two of the read's parts at once, each whole: the first offer, and the only one where the read goes one whole part at a time without
 };
 constexpr size_t MostOffers = 16;
 
@@ -302,7 +303,8 @@ inline Decision decide(const Facts &f, const Read &r, const Memory &m){
     k.uploadsBeside = r.own == Own::Cpu;
     bool fails = r.own == Own::Fails, byForecast = f.ask == Switch::Forecast && !fails;
     // (asked for the fewest rounds in any case: this read, too, shows how long its own way takes)
-    d.answer = forecast::ask(state, k, questionOf(r, &r.offers[0]));
+    const size_t first = r.offers[0].pair && r.offers.size() > 1 ? 1 : 0;
+    const forecast::Answer one = d.answer = forecast::ask(state, k, questionOf(r, &r.offers[first]));
     const bool priced = r.fitted && d.answer.zeroMs > 0 && d.answer.lentMs > 0;
     if(byForecast && !priced){
         if(!r.noRoom){ d.why = Why::NoPrice; d.counts = !fails; return d; }
@@ -312,9 +314,11 @@ inline Decision decide(const Facts &f, const Read &r, const Memory &m){
     d.counts = !fails;
     d.why = Why::NotFaster;
     for(size_t i = 0; i < r.offers.size() && d.offers.size() < MostOffers; i++){
-        const forecast::Answer a = i ? forecast::ask(state, k, questionOf(r, &r.offers[i])) : d.answer;
+        const forecast::Answer a = i == first ? one : forecast::ask(state, k, questionOf(r, &r.offers[i]));
         if(byForecast) d.all.push_back(a);
         if(byForecast && a.way != forecast::Borrow) continue;
+        // (one part at a time in a block no smaller than for two at once: never better)
+        if(i && !d.offers.empty() && r.offers[0].pair && d.offers[0] == 0 && r.offers[i].bytes >= r.offers[0].bytes) continue;
         if(d.offers.empty()) d.answer = a;
         d.offers.push_back(i);
         d.answers.push_back(a);
@@ -467,6 +471,7 @@ struct Outcome {
     bool noLook = false;             // Nothing, but not because no idle memory was found: no look, or none that counts
     bool othersRun = false;          // so because the program's other threads run
     bool givenUp = false;            // lend or back did not come back in time, or as the program ended: it says nothing of the memory, nor of what a question or a block takes
+    bool hidden = false;             // two parts at once, and so much of the read was reading the later one's files that this may have hidden the GPU's work
     double mixedShare = 0;           // of the read's time, what threads that read files and decode in turns spent reading: the clock cannot be stopped for that
                                      // (nothing sets it: every way reads a part's files first, all of them, with the clock stopped. For one that does not)
     double lookMs = 0;               // what asking and giving back took, with what was lost by the wait for the program's work before it (lostWaitMs)
@@ -489,6 +494,11 @@ constexpr double MostMixedShare = 0.03;
 inline double lostWaitMs(const Read &r, const Decision &d, const double waitMs){
     return r.own == Own::Cpu ? std::max(0.0, std::min(waitMs, d.answer.times*d.answer.hostZeroMs)) : 0;
 }
+// (Outcome::hidden: above this share of the read's time)
+constexpr double MostHiddenShare = 0.25;
+// (laterMs: of reading the later part's files. A time that is short all the same, but not below what the read is told to take without lent memory, is
+// told: it can only be longer than that, and untold such a read would be lent memory for good)
+inline bool hides(const Decision &d, const double laterMs, const double ms){ return laterMs > MostHiddenShare*ms && ms < d.answer.zeroMs; }
 struct Tell {
     bool compared = false;           // it went without lent memory: to forecast::compared, with its time where that is not told besides, and whether that holds more than the read's own
     bool timed = false, disturbed = false;
@@ -501,7 +511,7 @@ struct Tell {
 inline Tell whatToTell(const Decision &d, const Outcome &o){
     Tell t;
     t.compared = d.counts && o.came != Came::Borrowed && o.came != Came::Again;
-    const bool loan = d.counts && o.came == Came::Borrowed && !o.failed, waited = o.waited || o.mixedShare > MostMixedShare;
+    const bool loan = d.counts && o.came == Came::Borrowed && !o.failed, waited = o.waited || o.hidden || o.mixedShare > MostMixedShare;
     t.waits = loan && (waited || o.givenUp);
     if(o.givenUp){ t.disturbed = t.timed = t.compared && !o.failed; return t; }
     // (every answer but a loan, whatever the reason: from the question to its answer, a wait of the lender's thread for a core included, the read lost that time. The pauses alone don't bound it: a refusal

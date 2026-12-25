@@ -17,6 +17,8 @@
 //      one offer for one chunk; none where nvCOMP does not say what it needs
 //   O3 each holds one chunk of every later part, larger ones than the first part's among them; offers go only where one would not
 //   O4 all offers of 8 and of 64 regions, 8 chunks each: at most 50 us; SizeCalls gives what the size call gives
+//   O6 two parts at once: the block holds the first part's buffers and those told for the next one, one from its start and one from its end, wherever it
+//      begins, and a page less does not; what is told of a later part like the first holds that; none without later parts, or where rounds cannot be
 //   O5 what the read planned is the same, byte for byte, after all offers are made
 // The search for the fewest rounds (src/gpu/gpurounds.h), over chunks of one size and of many, with a large one among them, and stored ones:
 //   R1 it finds the rounds and the buffers that trying split and Needs::rounds for every number finds: in buffers that are there, in what smaller
@@ -644,6 +646,67 @@ int main(int argc, char** argv){
             for(size_t j = 0; j < l.size(); j++) wrong += !everywhere(l[j].bytes, need);
         }
         check(!wrong && many > 20 && gone > 20, "O3 a later part of 100,000 to 300,000 chunks: "+std::to_string(wrong)+" of "+std::to_string(many)+" offers do not hold its tables, "+std::to_string(gone)+" others are gone");
+    }
+    // O6
+    {
+        const auto both = [](const uint64_t base, const uint64_t bytes, const Four &x, const Four &y){
+            Lent l;
+            l.set((void*)(uintptr_t)base, bytes);
+            uint64_t end = base;
+            for(int p = 0; p < 2; p++){
+                const Four n = gpuask::apart(p ? y : x);
+                const size_t b[4] = {(size_t)n[0], (size_t)n[1], (size_t)n[2], (size_t)n[3]};
+                const CUdeviceptr at = l.take(1+p, lentBytes(b, 4));
+                if(!at || b[3] < (size_t(1) << 20)) return false;
+                PartBufs v{};
+                layOut(v, at, b, 4);
+                for(int k = 0; k < 4; k++) if(b[k]){ if(v.p[k] < end) return false; end = v.p[k]+b[k]; }
+            }
+            return end <= base+bytes;
+        };
+        long pairs = 0, none = 0, small = 0, large = 0, waits = 0;
+        for(int i = 0; i < 300; i++){
+            Four n[2];
+            for(Four &f : n) for(int k = 0; k < 4; k++) f[(size_t)k] = next()%8 ? 16+next()%(uint64_t(1) << (10+next()%18)) : k == 3 ? 0 : 16;
+            const uint64_t bytes = gpuask::pairBytes(n[0], n[1]);
+            for(const uint64_t b : Bases) small += !both(b, bytes, n[0], n[1]);
+            // (a page less: for no start of the block within its first 4 KiB, but for some of them it may hold them)
+            bool less = true;
+            for(const uint64_t b : Bases) less = less && both(b, bytes-(2 << 20), n[0], n[1]);
+            large += less;
+        }
+        for(size_t k = 0; k < made[0].size(); k++) for(const size_t later : {4, 32, 64, 96}) for(const size_t parts : {1, 3}){
+            std::vector<const Chunk*> c, d;
+            for(size_t i = 0; i < 64; i++) c.push_back(&made[0][k][i % made[0][k].size()]);
+            gpuask::LaterPart q;
+            for(size_t i = 0; i < later; i++){
+                d.push_back(c[i%64]);
+                q.chunks++; q.stored += c[i%64]->stored; q.decoded += c[i%64]->decoded;
+                q.mostStored = std::max(q.mostStored, c[i%64]->stored); q.mostDecoded = std::max(q.mostDecoded, c[i%64]->decoded);
+            }
+            Of o(partOf(c, Files, 3), true);
+            gpuask::Asked a;
+            a.canCount = a.pair = true;
+            none += o.offers(a).pair() != 0;
+            a.later.assign(parts, q);
+            const gpuask::Offers l = o.offers(a);
+            const Four one = really(o.part, {64}, true), after = really(partOf(d, Files, 3), {later}, true);
+            pairs += l.pair() > l[0].bytes;
+            waits += !both(Bases[0], l.pair(), one, after);
+            // (and where its stored bytes lie last, sent before the tables are known: with the room told for those, which holds them)
+            uint64_t before = 0, sent = 0;
+            for(const Chunk* const x : c) before += x->stored;
+            for(const Chunk* const x : d) sent += (x->stored+15)/16*16;
+            Four last = after;
+            last[0] = sent+gpuask::laterTables(one[0]-before, c.size(), later);
+            waits += last[0] < after[0] || !both(Bases[0], l.pair(), one, last);
+            a.rounds = false;
+            none += o.offers(a).pair() != 0;
+            a.rounds = true; a.pair = false;
+            none += o.offers(a).pair() != 0;
+        }
+        check(!small && !large, "O6 the block for two parts: "+std::to_string(small)+" of 900 do not hold them, "+std::to_string(large)+" would with a page less");
+        check(pairs == (long)(8*made[0].size()) && !none && !waits, "O6 offered to "+std::to_string(pairs)+" of "+std::to_string(8*made[0].size())+" reads of several parts, to "+std::to_string(none)+" others; "+std::to_string(waits)+" later parts told too small");
     }
     // O4
     {

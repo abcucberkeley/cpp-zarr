@@ -747,6 +747,73 @@ void clocks(){
         check(z > a.d.answer.rawZeroMs && std::fabs(z-learnt) < 1, "the program's work "+std::to_string(busy)+" ms, reading "+std::to_string(reading)+" ms: learnt "+std::to_string(z)+" ms, else "+std::to_string(learnt));
     }
 }
+// Two parts at once, the first offer: where its own forecast tells it to be faster than the read's own way, whatever one at a time is told; that is offered
+// after it, but in a smaller block; the only offer where the read goes one whole part at a time without. And what came of it
+void pairs(){
+    int taken = 0, left = 0, alone_ = 0;
+    for(const size_t parts : {2, 3, 8}) for(const bool overlap : {true, false}) for(const bool larger : {true, false}) for(const double times : {1.0, 40.0}){
+        Made m;
+        m.cpu = true;
+        m.parts = parts;
+        Memory mem;
+        Asked a;
+        ask(m, mem, a);
+        const std::string name = "two of "+std::to_string(parts)+" parts at once"+(overlap ? "" : ", no faster")+(times > 1 ? ", dear" : "")+(larger ? ": " : ", its block no larger: ");
+        const Decision alone = a.d;
+        const size_t all = alone.offers.size();
+        Offer o;
+        o.pair = true;
+        o.bytes = larger ? 2*a.r.offers[0].bytes : a.r.offers[0].bytes;
+        // (dear: so many batches that nobody would borrow for them)
+        o.lent = alike(a.r.stored, a.r.decoded, a.r.frames, (double)(parts*m.chunks), (size_t)times > 1 ? 5000 : parts);
+        o.lent.inFlight = overlap ? 2 : 1;
+        a.r.offers.insert(a.r.offers.begin(), o);
+        const Decision d = decide(m.f, a.r, mem);
+        check(alone.why == Why::Asks && d.why == Why::Asks, name+words(d.why));
+        if(d.offers.empty() || alone.offers.empty()) continue;
+        const forecast::Answer both = forecast::ask(mem.state[Zstd], mem.constants[Zstd], questionOf(a.r, &a.r.offers[0]));
+        const bool better = both.way == forecast::Borrow;
+        // (what is not offered is kept too: a read that goes without compares for it)
+        check(d.all.size() == a.r.offers.size(), name+"the forecast of "+std::to_string(d.all.size())+" of "+std::to_string(a.r.offers.size())+" offers kept");
+        check((d.offers[0] == 0) == better && better == (both.lentMs < both.zeroMs), name+std::to_string(both.lentMs)+" ms against "+std::to_string(both.zeroMs));
+        (better ? taken : left)++;
+        if(better){
+            check(std::fabs(d.ms[0]-(both.lentMs-a.r.before)) < 1e-9 && d.answers[0].lentMs == both.lentMs && d.answer.lentMs == both.lentMs, name+"told "+std::to_string(d.ms[0])+" ms");
+            check(d.offers.size() == all+(larger ? 1 : 0) && d.offers[1] == (larger ? 1u : 2u), name+std::to_string(d.offers.size())+" offers, one at a time "+std::to_string(all));
+        }
+        else check(d.offers.size() == all && d.offers[0] == 1 && d.ms == alone.ms, name+"one at a time as ever");
+        // (told to ask always: two at once, whatever the times)
+        Facts always = m.f;
+        always.ask = Switch::Always;
+        const Decision told = decide(always, a.r, mem);
+        check(!told.offers.empty() && told.offers[0] == 0, name+"not offered though told to ask always");
+        // (a read that would not ask for one part at a time asks for two all the same)
+        Read cheap = a.r;
+        cheap.offers.resize(2);
+        cheap.offers[1].lent = alike(cheap.stored, cheap.decoded, cheap.frames, (double)(parts*m.chunks), 5000);
+        const Decision two = decide(m.f, cheap, mem);
+        check(better ? two.offers == std::vector<size_t>{0} : two.offers.empty() && two.why == Why::NotFaster, name+"by its own forecast alone: "+words(two.why));
+        // (room for one whole part, none for two: nothing else is offered)
+        Read one = a.r;
+        one.own = Own::OnePart;
+        one.ownBatches = alike(one.stored, one.decoded, one.frames, (double)(parts*m.chunks), parts);
+        one.offers.resize(1);
+        const Decision only = decide(m.f, one, mem);
+        const forecast::Answer its = forecast::ask(mem.state[Zstd], mem.constants[Zstd], questionOf(one, &one.offers[0]));
+        check(its.zeroMs > 0 && (its.way == forecast::Borrow ? only.why == Why::Asks && only.offers == std::vector<size_t>{0} : only.why == Why::NotFaster && only.offers.empty()) && only.zeroMs > 0 && only.counts,
+              name+"one whole part at a time without: "+words(only.why)+", "+std::to_string(its.lentMs)+" ms against "+std::to_string(its.zeroMs));
+        alone_ += only.why == Why::Asks;
+        if(times > 1) check(only.why == Why::NotFaster, name+"one whole part at a time without, and asked");
+        // (files read beside the GPU's work hide it: nothing is learnt)
+        Outcome came;
+        came.came = Came::Borrowed;
+        check(whatToTell(d, came).tells, name+"it teaches");
+        came.hidden = true;
+        check(!whatToTell(d, came).tells, name+"it teaches though reading hid the GPU's work");
+    }
+    std::printf("two parts at once: taken %d times, left %d; beside one whole part at a time %d\n", taken, left, alone_);
+    check(taken >= 6 && left >= 6 && alone_ > 0, "two parts at once: taken "+std::to_string(taken)+" times, left "+std::to_string(left)+"; beside one whole part at a time "+std::to_string(alone_));
+}
 }  // namespace
 
 // A program's 400 equal reads. One that is made to compare with, but teaches nothing of the way asked about (it went another one, or is told as another offer's), is a comparison made, for every offer that was
@@ -1237,6 +1304,34 @@ void loansGetFaster(){
     }
 }
 
+// Two parts at once whose time may be the files' (Outcome::hidden): not told where it is less than without lent memory is told to take. A loan that takes
+// longer all the same is told, or such reads would borrow for good
+static void hiddens(){
+    for(const double f : {0.7, 0.95, 1.3, 2.0}) for(const bool cpu : {true, false}){
+        Made m;
+        m.cpu = cpu;
+        m.seen = false;
+        Memory mem;
+        int loans = 0;
+        for(int i = 0; i < 2000; i++){
+            Asked a;
+            ask(m, mem, a);
+            Outcome o;
+            double ms = a.d.answer.rawZeroMs;
+            if(a.d.why == Why::Asks){
+                o.came = Came::Borrowed;
+                ms = f*a.d.answer.rawZeroMs;
+                o.hidden = hides(a.d, ms, ms);
+                loans++;
+            }
+            afterRead(mem, a.d, o, ms, 0);
+        }
+        const std::string name = "loans that take "+std::to_string(f)+" times as long, "+(cpu ? "CPU" : "GPU")+": "+std::to_string(loans)+" of 2000";
+        std::printf("%s\n", name.c_str());
+        // (untold, it compares once in some 32 reads)
+        check(f > 1 ? loans < 20 : loans > 1900, name);
+    }
+}
 // Reads one after the other beside another Python thread, on a clock made here, with the rule by which the lender lends then (python/lender.h, pays): an offer's time below the read's own
 // way less all the time gone by, the thread's work for each read, and what a question takes. Three loans that took nearly as long as the own way, or longer, and then ones that are faster: with an idle
 // thread they are found (after three in a row that were not worth it the next one is tried after 8 times the constants' retry reads, and the two before after 2 and 4 times as many: 8 on a card with measured prices, 32 on others), and with one that has 3 ms to do they are not asked for. Told as from the decision on, no loan would
@@ -1307,6 +1402,8 @@ void besideThreads(){
 }
 
 int main(){
+    hiddens();
+    pairs();
     table();
     besideThreads();
     refusedQuestions();

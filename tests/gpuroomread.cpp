@@ -53,6 +53,10 @@ void standinCheck(int, void (*)());
 long standinChecks();
 size_t standinRoomBlock();
 long standinQueued();
+long standinTake(Ptr);
+int standinNone();
+int standinUses(Ptr, size_t);
+void standinArea(size_t);
 int cuMemAlloc_v2(Ptr*, size_t);
 int cuMemFree_v2(Ptr);
 int cuCtxSetCurrent(void*);
@@ -1031,6 +1035,189 @@ void grown(const std::string &p){
           " with both, "+std::to_string(then)+" after the next read "+e+(state().bad ? standinBadWhat() : ""));
     clean("one outgrown");
 }
+// What a read prints in the profile (stderr goes to file)
+std::string profiled(const std::string &file, const std::function<void()> &f){
+    if(!std::freopen(file.c_str(), "w", stderr)) return "";
+    f();
+    std::fflush(stderr);
+    std::ifstream in(file);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+// Reads of several parts whose caller has a block for two at once, after one with plenty of memory that left both slots a buffer with room
+struct Loan {
+    static constexpr size_t Bytes = size_t(128) << 20;
+    GpuZarrScratch s;
+    GpuZarrScratch::Lender l;
+    Ptr p = 0;
+    int lends = 0, backs = 0;
+    // (as it lends)
+    void (*then)() = nullptr;
+    Loan(){
+        standinProgram(1);
+        cuMemAlloc_v2(&p, Bytes);
+        standinProgram(0);
+        s.lender = &l;
+        l.arg = this;
+        l.lend = [](void* const me, const GpuZarrScratch::Need* const n, GpuZarrScratch::Piece* const to) -> uint64_t {
+            Loan &o = *static_cast<Loan*>(me);
+            o.lends++;
+            for(uint64_t i = 0; i < n->count; i++) if(n->offers[i].pieces == 1 && n->offers[i].bytes <= Bytes){
+                to[0].base = (void*)(uintptr_t)o.p;
+                to[0].bytes = n->offers[i].bytes;
+                standinLend(o.p, n->offers[i].bytes);
+                if(o.then) o.then();
+                return i+1;
+            }
+            return 0;
+        };
+        // (memory that work may still use stays lent)
+        l.back = [](void* const me, const uint64_t state, uint64_t){ Loan &o = *static_cast<Loan*>(me); o.backs++; if(state != GpuZarrScratch::MayRun) standinTake(o.p); };
+    }
+    ~Loan(){
+        standinTake(p);
+        standinProgram(1);
+        cuMemFree_v2(p);
+        standinProgram(0);
+    }
+};
+// (the read with plenty, of small parts; then mib MiB free beside its buffers, for larger ones. Returns the parts of room there are)
+long roomsFirst(const std::string &p, const size_t mib, std::string &e){
+    standinFree(size_t(16) << 30);
+    setenv("CPPZARR_GPU_PART_MB", "2", 1);
+    setenv("CPPZARR_GPU_PART_MAX_MB", "2", 1);
+    const long made = standinRoomsMade();
+    e += whole(p);
+    if(standinRoomsMade() != made+2) e += " "+std::to_string(standinRoomsMade()-made)+" rooms made";
+    setenv("CPPZARR_GPU_PART_MB", "4", 1);
+    setenv("CPPZARR_GPU_PART_MAX_MB", "4", 1);
+    standinFree(mib*MiB);
+    return standinRoomLeft();
+}
+// (what is left once the buffers are given back, and what the stand-in found wrong)
+std::string leaves(){
+    gpuReleaseBuffers();
+    const StandinState s = state();
+    return (standinRoomLeft() || s.libBuffers > 1 ? " "+std::to_string(standinRoomLeft())+" parts of room and "+std::to_string(s.libBuffers)+" buffers left" : "")+(s.bad ? std::string(" ")+standinBadWhat() : "");
+}
+int launchesLeft = 0;
+size_t kernelsNeed = 0;
+long queuedThen = -1;
+void noKernels(){
+    if(--launchesLeft > 0){ standinBefore(0, noKernels); return; }
+    queuedThen = standinQueued();
+    standinArea(kernelsNeed);
+    standinFree(0);
+}
+int stallAfter = 0;
+void besidePair(const std::string &p){
+    const bool long_ = std::getenv("CPPZARR_TEST_LONG") != nullptr;
+    room("256");
+    setenv("CPPZARR_GPU_ASK", "always", 1);
+    // (looked at once a process)
+    setenv("CPPZARR_GPU_PROFILE", "1", 1);
+    if(!std::freopen((p+".txt").c_str(), "w", stderr)) std::printf("no file for the profile\n");
+    size_t at = 0;
+    int pairs = 0;
+    std::string wrong;
+    for(size_t mib = 0; mib <= 48; mib += long_ ? 2 : 12){
+        size_t left[2] = {0, 0};
+        long rooms[2] = {0, 0};
+        std::string line, e[2];
+        long before = 0;
+        for(const int lend : {0, 1}){
+            Loan loan;
+            before = roomsFirst(p, mib, e[lend]);
+            line = profiled(p+".txt", [&]{ e[lend] += whole(p, N, 0, lend ? &loan.s : nullptr); });
+            const StandinState s = state();
+            left[lend] = s.free;
+            rooms[lend] = standinRoomLeft();
+            if(s.bad) e[lend] += std::string(" ")+standinBadWhat();
+            if(lend && loan.lends != loan.backs) e[1] += " lent "+std::to_string(loan.lends)+" times, given back "+std::to_string(loan.backs);
+            e[lend] += leaves();
+        }
+        if(line.find(" | two parts at once, ") == std::string::npos){ if(!e[1].empty()) wrong += " "+std::to_string(mib)+" MiB: "+e[1]; continue; }
+        pairs++;
+        if(!at) at = mib;
+        if(!e[0].empty() || !e[1].empty() || !before || rooms[0] || rooms[1] || left[0] != left[1])
+            wrong += " "+std::to_string(mib)+" MiB: "+std::to_string(rooms[1])+" parts of room (else "+std::to_string(rooms[0])+") of "+std::to_string(before)+", "+std::to_string(left[1])+" bytes free (else "+std::to_string(left[0])+")"+e[1]+" / "+e[0]+";";
+    }
+    check(pairs > 0 && wrong.empty(), "two parts at once in a lent block, after a read that left room: "+std::to_string(pairs)+" reads, no room left and as much memory free as with nobody to lend"+wrong);
+    if(!pairs) return;
+    // The kernels' memory is lost at each of the launches from the loan on (some of them, but with CPPZARR_TEST_LONG=1). Where there is none for it at all the
+    // read fails; where the read's own buffers make room for it, once they are let go, it is made once more without the block. The first launch is the look at
+    // that memory before the block is used: the block goes back, and the read fails as with nobody to lend. After its last part the read looks twice more, for
+    // how it would have gone without the block, and is right whatever is said there
+    for(const size_t need : {size_t(8)*MiB, size_t(64) << 30}){
+        const bool fails = need > 8*MiB;
+        int lost = 0, beside_ = 0, served = 0;
+        std::string first;
+        bool ended = false;
+        wrong.clear();
+        for(int k = 1; k < 200; k += long_ ? 1 : 3){
+            std::string e, said;
+            {
+                Loan loan;
+                loan.then = []{ standinBefore(0, noKernels); };
+                kernelsNeed = need;
+                launchesLeft = k;
+                queuedThen = -1;
+                roomsFirst(p, at, e);
+                said = whole(p, N, 0, &loan.s);
+                standinBefore(0, nullptr);
+                standinArea(0);
+                standinFree(size_t(16) << 30);
+                if(state().bad) e += std::string(" ")+standinBadWhat();
+                if(loan.lends != 1 || loan.backs != 1) e += " lent "+std::to_string(loan.lends)+" times, given back "+std::to_string(loan.backs);
+            }
+            e += whole(p);
+            e += leaves();
+            if(queuedThen < 0){ if(!e.empty() || !said.empty()) wrong += " after the last: "+e+" | "+said; break; }
+            lost++;
+            beside_ += queuedThen > 0;
+            served += said.empty();
+            if(k == 1) first = said;
+            if(fails && k > 1){ if(ended && !said.empty()) e += " an error after a read that was right"; ended = ended || said.empty(); }
+            if(!said.empty() && said.find("for the GPU kernels' own memory") == std::string::npos) e += " "+said;
+            if(!e.empty()) wrong += " launch "+std::to_string(k)+":"+e+";";
+        }
+        check(lost > 9 && beside_ >= lost-2 && !first.empty() && (fails ? served <= 2 : served == lost-1) && wrong.empty(), std::string("the kernels' memory lost in a read of two parts at once, ")+(fails ? "for good" : "until its buffers go")+": at "+std::to_string(lost)+
+              " launches, "+std::to_string(beside_)+" beside work, "+std::to_string(served)+" of these reads right, the others an error, and nothing left"+wrong);
+    }
+    // Its work goes on for longer than the time limit, from each of its pieces on: both rooms stay, and the next read is refused, until it has ended
+    // (idle: all that does not end is a launch that uses no memory, after the block's work: the room may have gone by then, as with nobody to lend)
+    int places = 0, idle = 0;
+    wrong.clear();
+    for(stallAfter = 1; stallAfter < 400; stallAfter += long_ ? 1 : 5){
+        std::string e;
+        Loan loan;
+        loan.then = []{ standinStall(stallAfter); };
+        const long before = roomsFirst(p, at, e);
+        setenv("CPPZARR_GPU_TIMEOUT", "0.1", 1);
+        const std::string said = whole(p, N, 0, &loan.s);
+        unsetenv("CPPZARR_GPU_TIMEOUT");
+        if(said.empty()){ standinStall(-1); wrong += e+leaves(); break; }
+        places++;
+        const bool none = standinNone() && !standinUses(loan.p, Loan::Bytes);
+        idle += none;
+        if(said.find("its work may still write into out") == std::string::npos) e += " "+said;
+        gpuReleaseBuffers();
+        const long left = standinRoomLeft();
+        const std::string next = read(p, 64, 1);
+        if(standinRoomLeft() != left || (left != before && !(none && !left))) e += " "+std::to_string(left)+" parts of room of "+std::to_string(before);
+        if(next.find(StillRuns) == std::string::npos) e += " the next read: "+next;
+        if(state().bad) e += std::string(" ")+standinBadWhat();
+        standinStall(-1);
+        standinTake(loan.p);
+        standinFree(size_t(16) << 30);
+        e += whole(p);
+        e += leaves();
+        if(!e.empty() && wrong.size() < 2000) wrong += " after "+std::to_string(stallAfter)+" pieces:"+e+";";
+    }
+    check(places > (long_ ? 40 : 8) && idle < 4 && wrong.empty(), "work of two parts at once that outlasts the time limit: from "+std::to_string(places)+" places on, "+std::to_string(idle)+" of them of no memory's: both rooms stay until it has ended, then all goes"+wrong);
+    unsetenv("CPPZARR_GPU_PART_MB");
+    unsetenv("CPPZARR_GPU_PART_MAX_MB");
+    unsetenv("CPPZARR_GPU_ASK");
+}
 // The last of the marks behind the decoded blocks changed: with room behind them the read is made again on the CPU
 void marks(const std::string &p){
     for(const int which : {1, 2}) for(const char* const v : {"0", "256"}){
@@ -1286,6 +1473,7 @@ int main(int argc, char** argv){
     apart([&]{ cutOff(p); });
     apart([&]{ between(p); });
     apart([&]{ grown(p); });
+    apart([&]{ besidePair(p); });
     apart([&]{ marks(p); });
     apart([&]{ during(p); });
     apart([&]{ reset(p); });

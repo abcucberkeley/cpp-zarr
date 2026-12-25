@@ -198,18 +198,18 @@ Step read(const Array &a, const Vec &at, const uint64_t n, const double busyMs =
     double pieces = 0, touched = 1;
     for(int d = 0; d < 3; d++) touched *= (double)((at[d]+n-1)/a.chunk-at[d]/a.chunk+1);
     if(then) touched += std::pow(std::ceil((double)n/(double)then->chunk), 3);
-    char way[20] = "", kind[20] = "";
+    char way[40] = "", kind[40] = "";
     const std::string itself = from(" | without lent memory ");
     if(!itself.empty()){
         const bool shared = gpuask::ThreadsShareAChunk && cpus > (turns ? 1 : touched) && a.cname == "zstd" && !a.few && 2*a.chunk*a.chunk*a.chunk >= (1 << 20);
         const double most = shared ? touched*std::max(1.0, std::ceil(2.0*(double)(a.chunk*a.chunk*a.chunk)/32768)) : touched;
-        check(std::sscanf(itself.c_str(), "%19[^,], by %d threads, %lf pieces", kind, &by, &pieces) == 3 && (pieces > touched ? by >= 2 && by <= cpus : by == cpus) && pieces >= 1 && pieces <= most, "threads told of: "+itself.substr(0, 60)+", of "+std::to_string((long)touched)+" chunks");
+        check(std::sscanf(itself.c_str(), "%39[^,], by %d threads, %lf pieces", kind, &by, &pieces) == 3 && (pieces > touched ? by >= 2 && by <= cpus : by == cpus) && pieces >= 1 && pieces <= most, "threads told of: "+itself.substr(0, 60)+", of "+std::to_string((long)touched)+" chunks");
         r.would = kind;
         r.pieces = pieces;
         r.otherwise = itself.substr(0, itself.find('\n')).find("; it went another way") != std::string::npos;
     }
     const std::string without = from("; without lent memory ");
-    if(!without.empty() && std::sscanf(without.c_str(), "%19[^,], %ld batches", way, &r.batches) == 2) r.own = way;
+    if(!without.empty() && std::sscanf(without.c_str(), "%39[^,], %ld batches", way, &r.batches) == 2) r.own = way;
     if(values){
         const uint16_t* o = (const uint16_t*)(uintptr_t)out;
         for(uint64_t k = 0; k < n && r.values; k++) for(uint64_t j = 0; j < n && r.values; j++) r.values = !std::memcmp(o+n*(j+n*k), &a.v[at[0]+a.side*(at[1]+j+a.side*(at[2]+k))], 2*n);
