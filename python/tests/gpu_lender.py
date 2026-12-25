@@ -2251,7 +2251,7 @@ def test_w4():
         got = [g for g in pool.map(ended, range(50)) if g is not True]
     check('W4 a read of a finalizer once Python has ended other threads', not got, (len(got), got[:2]))
     # (first Python by itself: a free-threaded one can crash in its own next collection after such an end, 3.15 does, and then nothing can be said of the reads)
-    # (on a stack that the system has back at once, and on one of the usual size. reused, next: the next thread gets that stack, with the ended one's identifier: one of threading's, or the lender's.
+    # (on a stack too large to be used again, and on one of the usual size. reused, next: the next thread gets that stack, with the ended one's identifier: one of threading's, or the lender's.
     # From Python 3.13 on such a thread has to be joined for that)
     # (dropped: the program has let go of its Thread object. mapped: on a stack that a C library made, and that is gone after its end. raw: one that _thread started)
     crashed = set()
@@ -3771,10 +3771,14 @@ def on_a_stack_of_its_own(t):
 
 def ended_inside(how, stack=''):
     # A thread that a C library ended inside a function of Python's: what looks for its frames on its stack crashes then
+    import resource
+
     def ends():
         ctypes.CDLL(None).pthread_exit(None)
-    # (a stack that is given back to the system at once)
-    threading.stack_size(0 if stack else 64 * M)
+    # (a stack that no thread gets again: the C library keeps an ended one's, and gives it to a thread that asks for a fourth of its size or more. By default that is the system's limit: 8 MiB as a rule,
+    # 16 on some systems)
+    usual = resource.getrlimit(resource.RLIMIT_STACK)[0]
+    threading.stack_size(0 if stack else max(64 * M, (0 if usual == resource.RLIM_INFINITY else 8 * usual) // 4096 * 4096))
     e = threading.Event()
     waits = threading.Thread(target=e.wait, daemon=True)
     first = stack in ('usual', 'dropped', 'mapped', 'next')
