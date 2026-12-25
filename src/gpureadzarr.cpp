@@ -2030,6 +2030,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // waits within one time limit. The outputs are the same whatever the parts: each chunk goes to its own place.
         // (toCpu: a read with no room for even its smallest part, after its wait, goes on without GPU buffers in place of the error)
         uint64_t partCap = 0;
+        // (halves: the last part, of minPart at most and so not cut above, is cut in two for want of room, see halved: what is left of the read are
+        // pieces of it, none of planned size, and count as those that partCap cuts do)
+        bool halves = false;
         const uint64_t minPart = std::max<uint64_t>(1, envBytes(partMB, 1e6)/4);
         bool fillsWaited = false;
         // Cuts part pi so that it stages at most cap bytes (one chunk at least); what is left of it becomes the part
@@ -2048,6 +2051,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // cut down before it would keep the read slow; see RoomTurn)
         auto replan = [&](const size_t from){
             const size_t c0 = parts[from].first;
+            halves = false;
             parts.resize(from);
             size_t s0 = c0;
             uint64_t acc = 0;
@@ -2526,6 +2530,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     return true;
                 };
                 if(more && !e.setup && !e.area && !startOnly && (!lending || (inSlots && !cpuWay())) && halved()){
+                    halves = true;
                     leftAt = ~size_t(0);
                     past = true;
                     return;
@@ -3864,7 +3869,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         beforeNeed = thisNeed;
                         atPart = pi;
                     }
-                    thisNeed = partCap ? 0 : q.lentNeed;
+                    thisNeed = partCap || halves ? 0 : q.lentNeed;
                     if(beforeNeed && thisNeed) lent.needed = std::max<uint64_t>(lent.needed, beforeNeed+thisNeed+8192);
                 }
                 PartBufs &v = q.bufs;

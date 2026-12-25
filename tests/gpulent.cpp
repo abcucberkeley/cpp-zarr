@@ -958,7 +958,8 @@ int main(int argc, char** argv){
     // its largest part as planned, with all that nvCOMP asks for, however small its own parts were cut and however little the count of its frames came to; and the same least.
     // With one part, just as much; with several that go one by one, one part's, never more than with room, and its least may be that of a smaller part, as the later ones were cut
     // before they were planned. Nothing at all, and never something in between, only where the CPU decompresses it from its first part on: no call that may be lent a block does,
-    // it needs what one with room does, though it fails (the short form: every way for one array, and for the others and with the limit some of them; three rooms)
+    // it needs what one with room does, though it fails (the short form: every way for one array, and for the others and with the limit some of them; three rooms.
+    // With limit 0 one read, whose only part is cut in two and those once more: two of its pieces are not what is in flight at ease)
     {
         struct How { const char* what; bool keep, cached, lender; uint64_t when; bool lends; const char* ask; };
         const std::vector<How> hows{{"nothing lent", false, false, false, 0, false, nullptr}, {"nothing lent, nothing cached", false, true, false, 0, false, nullptr}, {"its buffers kept", true, true, false, 0, false, nullptr},
@@ -968,10 +969,11 @@ int main(int argc, char** argv){
         long rows = 0, onCpu = 0, fails = 0, cut = 0, turn = 0;
         double lowest = 1, highest = 0;
         for(const char* const limit : {(const char*)nullptr, "2", "0"}){
-            if(limit && *limit == '0' && !isLong) continue;
+            const bool one = limit && *limit == '0' && !isLong;
             if(limit) setenv("CPPZARR_GPU_LIMIT", limit, 1); else unsetenv("CPPZARR_GPU_LIMIT");
             for(const Array &a : all) for(const uint64_t n : {256, 128}) for(const How &h : hows){
-                if(!isLong && (n == 128 || &a == &z32 || ((limit || &a != &z) && turn++%5))) continue;
+                if(one && !(n == 128 && &a == &all[3] && h.cached && !h.keep && !h.lender)) continue;
+                if(!isLong && !one && (n == 128 || &a == &z32 || ((limit || &a != &z) && turn++%5))) continue;
                 const std::string name = a.path.substr(pre.size())+", "+std::to_string(n)+"^3, "+h.what+(limit ? std::string(", limit ")+limit : "")+", ";
                 Z roomy;
                 std::string line;
