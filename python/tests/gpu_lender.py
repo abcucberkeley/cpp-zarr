@@ -2319,20 +2319,23 @@ def test_w14():
                 for _ in range(warm):
                     once()
             globals_.update(names)
-            # (a thread that has not begun yet, or is through already, shows nothing: another one is looked at then, five at the most)
+            # (a thread that has not begun yet, or is through already, shows nothing: another one is looked at then, five at the most.
+            # So too where the look came late, as on a machine that stood still: the thread's wait of 0.2 s may be over then)
             for again in range(5):
                 thread = threading.Thread(target=once, daemon=True)
+                began = time.monotonic()
                 thread.start()
                 time.sleep(0.07)
                 frame = sys._current_frames().get(thread.ident)
+                late = time.monotonic()-began > 0.15
                 while frame is not None and frame.f_code.co_filename != '<string>':
                     frame = frame.f_back
                 at, code = (-1, run.__code__) if frame is None else (frame.f_lasti, frame.f_code)
                 del frame
                 thread.join()
-                if at >= 0:
+                if at >= 0 and not late:
                     break
-                print(f'     W14 {line!r}{" often run" if warm else ""}: look {again + 1} did not find the thread in it')
+                print(f'     W14 {line!r}{" often run" if warm else ""}: look {again + 1} {"came late" if late else "did not find the thread in it"}')
             places_ = {**rest.calls(code, 'sleep'), **rest.calls(code, 'time.sleep'), **rest.calls(code, 'Q.get')}
             special += bool(warm) and at >= 0 and running(code)[at] != code.co_code[at]
             known = at in places_ and (places_[at][0] is None or running(code)[at] in places_[at][0])
