@@ -476,9 +476,9 @@ else:
     asks8 = []
     _alloc8 = _w._lend_alloc
 
-    def alloc8(m, n, device, stream):
+    def alloc8(m, n, device, stream, *grant):
         asks8.append((m, n >> 20))
-        return _alloc8(m, n, device, stream)
+        return _alloc8(m, n, device, stream, *grant)
     _w._lend_alloc = alloc8
     tp = torch.empty(small.shape[::-1], dtype=torch.uint16, device=f'cuda:{dv}').permute(2, 1, 0)
 

@@ -763,6 +763,12 @@ if(CPPZARR_BUILD_TESTS)
         target_link_libraries(atEndTest PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
         add_test(NAME atend COMMAND atEndTest ${CMAKE_CURRENT_BINARY_DIR} $<TARGET_FILE:atEndUse>)
     endif()
+    # When loans of GPU memory that hold up other Python threads make a program's steps shorter (python/steptimes.h; no Python,
+    # no GPU, no clock)
+    add_executable(stepTimesTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/steptimes.cpp)
+    set_target_properties(stepTimesTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(stepTimesTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/python)
+    add_test(NAME steptimes COMMAND stepTimesTest)
     # Ordinary calls throw no exception and leave random() alone (tests/nothrow.cpp; Linux: the program exports its own
     # _Unwind_RaiseException and getentropy, which come before the shared libgcc's and the C library's)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

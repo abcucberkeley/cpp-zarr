@@ -15,6 +15,7 @@ against the freshly built+installed wheel, so it also verifies the wheel imports
 bundles its native library. Exits non-zero on any failure.
 """
 import atexit
+import collections
 import gzip
 import json
 import os
@@ -1996,6 +1997,9 @@ print(json.dumps(res))
     ok = ok and test_region_write_garbage(tmp)
     ok = ok and test_cupy_context()
     ok = ok and test_gpu_context_ended(tmp)
+    ok = ok and test_gpu_idle()
+    ok = ok and test_gpu_lender()
+    ok = ok and test_threads_walk()
     gpu_ok, why = cppzarr.gpu_available()
     libs = []
     if gpu_ok:
@@ -2026,10 +2030,13 @@ print(json.dumps(res))
         print(f"writing from GPU memory  skipped ({why or 'no CuPy or PyTorch'})")
     else:
         ok = ok and test_gpu(tmp, rng, libs)
+        ok = ok and test_gpu_idle_reads(tmp, libs)
+        ok = ok and test_gpu_idle_training(tmp, libs)
         ok = ok and test_gpu_write(tmp, rng, libs)
         ok = ok and test_gpu_nvcomp(tmp, rng, libs)
         ok = ok and test_gpu_nvcomp_start(tmp, libs)
         ok = ok and test_gpu_nvcomp_start_unlent(tmp, libs)
+        ok = ok and test_gpu_lent_in_vain(tmp, libs)
         ok = ok and test_gpu_lend_cupy_unasked(tmp, libs)
         ok = ok and test_gpu_memory(tmp, libs)
         ok = ok and test_gpu_lend_off(tmp, libs)
@@ -2436,6 +2443,10 @@ class _TwoGpus:
         Stream.from_external = staticmethod(lambda s: Stream(s.__cuda_stream__()[1]))
         self.Stream = Stream
         class Pool:
+            # (what it takes memory from, which the wrapper compares with a new pool's)
+            __slots__ = ('under',)
+            def __init__(self):
+                self.under = copy
             def free_all_blocks(self):
                 w.ask('emptied')
             def free_bytes(self):
@@ -2444,10 +2455,10 @@ class _TwoGpus:
                 return w.ask('all cached', 8)
             def malloc(self, n):
                 return w.ask('block', NS(ptr=64))
-        pool = Pool()
         def copy(a, *args, **k):
             w.ask('copy')
             return a
+        pool = Pool()
         rt = NS(streamIsCapturing=lambda h: w.ask('capturing', 0, h), memGetInfo=lambda: w.memory(), streamSynchronize=lambda h: w.ask('synchronize'),
                 eventCreateWithFlags=lambda f: w.ask('event', 1), eventDisableTiming=2, eventRecord=lambda e, h: (w.streams.append(h), w.ask('record')),
                 streamWaitEvent=lambda h, e, f: (w.streams.append(h), w.ask('wait')), eventDestroy=lambda e: w.ask('destroy'), getDevice=lambda: w.device())
@@ -2747,7 +2758,7 @@ def test_cupy_context(every=None):
     wr, w = cppzarr.cppzarrwrappers, _TwoGpus()
     cp, th, OWN = w.cupy, w.torch, w.OWN
     mods = {k: sys.modules.get(k) for k in ('cupy', 'torch')}
-    names = ('_lend_driver', 'pybind11_gpu_relax_capture_mode', 'pybind11_gpu_restore_capture_mode')
+    names = ('_lend_driver', 'pybind11_gpu_relaxed')
     was = {k: getattr(wr, k) for k in names}
     native = list(wr._lend_torch_native)
     wrong, skip, steps = [], {}, 0
@@ -2820,7 +2831,7 @@ def test_cupy_context(every=None):
               'PyTorch on a GPU not used': (2, 1, 0, (1,)), 'PyTorch on another GPU than CUDA': (2, 1, 0, (0, 1))}
     try:
         wr._lend_driver = lambda: w.driver
-        wr.pybind11_gpu_relax_capture_mode, wr.pybind11_gpu_restore_capture_mode = lambda: -1, lambda m: None
+        wr.pybind11_gpu_relaxed = lambda f: f()
         wr._lend_torch_native[:] = [True]
         for m in ('cupy', 'torch'):
             sys.modules.pop('cupy', None)
@@ -3409,10 +3420,10 @@ def test_cupy_context(every=None):
 
 
 def test_lend_default(tmp):
-    """Lending is off unless CPPZARR_GPU_LEND is 1: unset, empty, 0 or anything else, reads, batches and writes of a
-    stand-in PyTorch's memory are sent lend -1 with no block and nothing is asked of its allocator, not even what it
-    holds. Then the error of one short of GPU memory names the variable, once, in fixed words, where PyTorch or CuPy is
-    loaded: not with neither, nor for the kernels' own memory, nor for another error, nor for a call whose work may still
+    """Calls lend nothing by themselves unless CPPZARR_GPU_LEND is 1: unset, empty, 0 or anything else, reads, batches and writes of a
+    stand-in PyTorch's memory are sent no block and nothing is asked of its allocator, not even what it holds: with lend -1.
+    (Unset or empty, reads get a lender that the library may ask once it is short: gpu_idle.py and gpu_lender.py; the stand-in here never asks it.)
+    The error of a call short of GPU memory names the variable, once, in fixed words, where PyTorch or CuPy is loaded: not with neither, nor for the kernels' own memory, nor for another error, nor for a call whose work may still
     run, nor where the error says that other work is stuck. It asks the allocator nothing then either: it comes at once while another thread holds the lock its figures take
     (as torch.cuda.empty_cache() does until the GPU's work has ended). A child process, the binding and PyTorch
     stand-ins: no GPU"""
@@ -3435,6 +3446,8 @@ def stats(device=None):
 torch.Tensor = Tensor
 torch.cuda = types.SimpleNamespace(memory_stats_as_nested_dict=stats, get_allocator_backend=lambda: 'native', is_initialized=lambda: True)
 from cppzarr import cppzarrwrappers as wr
+# (the binding's stand-ins here know no lender: gpu_idle.py and gpu_lender.py test the question in the middle of a read)
+wr._idle_lender = lambda *a, **k: None
 sys.modules['torch'] = torch
 sent = []
 def binding(at):
@@ -3464,14 +3477,17 @@ def said(what):
         return str(e)
 def short(what):
     return f"GPU: Not enough GPU memory for this {'write' if what == 'write' else 'read'} (57 MiB more needed, 17 MiB free, for its smallest part): x"
-res = {'off': {}, 'words': {}}
+res, lenders = {'off': {}, 'words': {}}, []
+wr._idle_lender = lambda mem, given, when=0: lenders.append(when)
 for v in (None, '', '0', 'yes', '01', '1 '):
     os.environ.pop('CPPZARR_GPU_LEND', None)
     if v is not None: os.environ['CPPZARR_GPU_LEND'] = v
     wr._lend_off, state['asked'] = None, 0
     del sent[:]
     ends = [said(w) for w in calls]
-    res['off'][str(v)] = ends == ['', '', ''] and sent == [(-1, 0, 0)] * 3 and state['asked'] == 0
+    # (nothing before the call, and a lender for the middle of it only for reads, where the variable is not set)
+    res['off'][str(v)] = ends == ['', '', ''] and sent == [(-1, 0, 0)] * 3 and lenders == ([] if v else [0, 0]) and state['asked'] == 0 or [ends, sent, lenders, state['asked']]
+    del lenders[:]
 os.environ['CPPZARR_GPU_LEND'] = '1'
 res['on'] = wr._lend_env() is False
 os.environ.pop('CPPZARR_GPU_LEND')
@@ -3528,7 +3544,7 @@ print(json.dumps(res))
     try:
         run = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=300)
         r = json.loads(run.stdout.strip().splitlines()[-1])
-        good = run.returncode == 0 and all(r['off'].values()) and r['on'] and not any(r['words'].values())
+        good = run.returncode == 0 and all(v is True for v in r['off'].values()) and r['on'] and not any(r['words'].values())
         said = '' if good else r
     except (subprocess.TimeoutExpired, ValueError, IndexError, KeyError) as e:
         good, said = False, f'{e!r} {getattr(locals().get("run"), "stderr", "")[-600:]}'
@@ -3692,8 +3708,8 @@ if sys.argv[4] == 'slowly': sys.stdout = Slow()
 
 
 def test_lend_off_asks_nothing(tmp):
-    """With CPPZARR_GPU_LEND unset no GPU call asks an allocator for anything (test_lend_default: one call of each kind; here
-    their sizes, repeats and threads). Without a GPU (a child process): stand-ins for the bindings, which refuse a call whose
+    """With CPPZARR_GPU_LEND unset a GPU call asks an allocator for nothing unless the library asks its lender (gpu_idle.py and gpu_lender.py;
+    here there is none) (test_lend_default: one call of each kind; here their sizes, repeats and threads). Without a GPU (a child process): stand-ins for the bindings, which refuse a call whose
     buffers do not fit in what the device has free, and for the allocators, which count every request. Checked: (enough)
     reads, batches and writes needing 5 to 640 MiB of buffers, from PyTorch and CuPy memory, 12 times each and then 9 at
     once: each one library call, lend -1, no request, no cache emptied; (refused) short of memory with room in the
@@ -3704,6 +3720,8 @@ def test_lend_off_asks_nothing(tmp):
 import json, os, sys, threading, time, types
 os.environ.pop('CPPZARR_GPU_STRICT', None); os.environ.pop('CPPZARR_GPU_TIMEOUT', None)
 from cppzarr import cppzarrwrappers as wr
+# (the binding's stand-ins here know no lender: gpu_idle.py and gpu_lender.py test the question in the middle of a read)
+wr._idle_lender = lambda *a, **k: None
 MiB = 1 << 20
 SIZED = 'GPU: Not enough GPU memory for this {} ({} MiB more needed, {} MiB free, for its smallest part): a stand-in'
 lock = threading.Lock()
@@ -3758,17 +3776,17 @@ wr._check_given = lambda *a: None
 wr._default_read_stream = lambda outs, keys=None: None
 wr._gpu_library_call = lambda what, call, relaxed=False: call()
 wr._lend_standard_allocator = lambda m: True
+wr._lend_managed = lambda ptr: False
 wr._lend_torch_native[:] = [True]
 wr.pybind11_gpu_set_aside_on = lambda device: 0
 wr.pybind11_gpu_set_aside_any = lambda: 0
-wr.pybind11_gpu_relax_capture_mode = lambda: 0
-wr.pybind11_gpu_restore_capture_mode = lambda m: None
+wr.pybind11_gpu_relaxed = lambda f: f()
 # (the allocators: room for blocks; every request, every emptying of a cache)
 pool = {'room': 0, 'out': 0, 'most': 0, 'blocks': 0, 'most blocks': 0}
 asks, emptied, capturing = [], [], [False]
 class Held:
     def __init__(self, n): self.n = n
-def alloc(m, n, device, stream):
+def alloc(m, n, device, stream, *grant):
     with lock:
         asks.append((m, n >> 20))
         if capturing[0] or pool['out'] + n > pool['room']: raise RuntimeError('CUDA out of memory (a stand-in)')
@@ -3796,7 +3814,7 @@ def fresh(setting, dev_free, room, hold=0.0, error=None):
     if setting is None: os.environ.pop('CPPZARR_GPU_LEND', None)
     else: os.environ['CPPZARR_GPU_LEND'] = setting
     wr._lend_off = None
-    for name in ('_lend_hints', '_lend_small', '_lend_starved', '_lend_tights', '_lend_refused', '_lend_tight', '_lend_turns', '_lend_lenders', '_lend_lost'):
+    for name in ('_lend_hints', '_lend_small', '_lend_starved', '_lend_tights', '_lend_vain', '_lend_refused', '_lend_tight', '_lend_turns', '_lend_lenders', '_lend_lost'):
         v = getattr(wr, name, None)
         if v is not None: v.clear()
     if getattr(wr, '_lend_env', None): wr._lend_env()
@@ -3922,6 +3940,62 @@ print(json.dumps(res)); sys.stdout.flush(); os._exit(0)
     return good
 
 
+def test_gpu_idle():
+    """Reads that borrow idle memory while CPPZARR_GPU_LEND is not set (_idle_lend), with stand-ins for the allocators and the
+    library: gpu_idle.py beside this file, in a process of its own, which prints a line for each of its checks. No GPU needed"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu_idle.py')
+    try:
+        run = subprocess.run([sys.executable, path], env=dict(os.environ, CUDA_VISIBLE_DEVICES=''), capture_output=True, text=True, timeout=600)
+        lines = run.stdout.splitlines()
+        good = run.returncode == 0 and lines[-1:] == ['cppzarr idle memory tests PASSED']
+        said = '' if good else [line for line in lines if not line.startswith('ok ')] + [run.stderr[-1500:]]
+    except subprocess.TimeoutExpired as e:
+        good, lines, said = False, [], repr(e)
+    print(f"reads short of GPU memory borrow idle memory by themselves ({sum(line.startswith('ok ') for line in lines)} checks)  "
+          f"{'OK' if good else f'FAIL ({said})'}")
+    return good
+
+
+def test_gpu_lender():
+    """The two functions with which a read borrows idle memory in the middle of its call, with the real binding around a stand-in for the
+    library's read: gpu_lender.py beside this file, in a process of its own. Linux with g++, in a clone with install/; no GPU needed"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu_lender.py')
+    try:
+        run = subprocess.run([sys.executable, path], env=dict(os.environ, CUDA_VISIBLE_DEVICES=''), capture_output=True, text=True, timeout=1500)
+        lines = run.stdout.splitlines()
+        skipped = run.returncode == 0 and lines[-1:] and lines[-1].startswith('skipped')
+        # (where the machine was too busy for some of its times, their names follow)
+        passed, _, open_ = (lines or [''])[-1].partition(', ')
+        good = run.returncode == 0 and (passed == 'cppzarr lender tests PASSED' or skipped and not (
+            sys.platform.startswith('linux') and os.environ.get('CPPZARR_REQUIRE_TEST_ARRAYS')))
+        said = '' if good else [line for line in lines if not line.startswith('ok ')] + [run.stderr[-1500:]]
+    except subprocess.TimeoutExpired as e:
+        good, skipped, lines, said = False, False, [], repr(e)
+    print(f"a GPU read asks for idle memory in the middle of its call ({sum(line.startswith('ok ') for line in lines)} checks)  "
+          f"{(lines[-1] if skipped else 'OK' + (open_ and f', {open_}')) if good else f'FAIL ({said})'}")
+    return good
+
+
+def test_threads_walk():
+    """What the library sees of a program's other threads before it borrows beside them, by Python's own list of them: threads_walk.py beside this
+    file, in processes of its own. Linux with g++ and Python's headers; no GPU needed"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'threads_walk.py')
+    try:
+        run = subprocess.run([sys.executable, path], env=dict(os.environ, CUDA_VISIBLE_DEVICES=''), capture_output=True, text=True, timeout=900)
+        lines = run.stdout.splitlines()
+        # (what ran twice or could not be judged on a busy machine follows)
+        last = (lines or [''])[-1]
+        passed, _, open_ = last.partition(', ')
+        skipped = run.returncode == 0 and last.startswith('NOT RUN')
+        good = run.returncode == 0 and (passed == 'threads walk tests PASSED' or skipped and not (
+            sys.platform.startswith('linux') and os.environ.get('CPPZARR_REQUIRE_TEST_ARRAYS')))
+        said = '' if good else [line for line in lines if ' ok' not in line] + [run.stderr[-1500:]]
+    except subprocess.TimeoutExpired as e:
+        good, skipped, last, open_, said = False, False, '', '', repr(e)
+    print(f"the program's other threads, seen by Python's own list of them  {(last if skipped else 'OK' + (open_ and f', {open_}')) if good else f'FAIL ({said})'}")
+    return good
+
+
 def test_lend_line(tmp, libs=None):
     """The Python wrapper's line of lent GPU calls short of GPU memory, without a GPU (a child process): stand-ins in place
     of PyTorch's and CuPy's allocators (_lend_alloc, _lend_free, _lend_rooms, _lend_capturing), each with a byte budget,
@@ -3962,6 +4036,8 @@ os.environ.pop('CPPZARR_GPU_TIMEOUT', None)
 # (start 10 sets it: a suite run with it on must not change the other cases)
 os.environ.pop('CPPZARR_GPU_STRICT', None)
 from cppzarr import cppzarrwrappers as wr
+# (the binding's stand-ins here know no lender: gpu_idle.py and gpu_lender.py test the question in the middle of a read)
+wr._idle_lender = lambda *a, **k: None
 MiB = 1 << 20
 NEED = 100 * MiB
 res = {}
@@ -4005,7 +4081,7 @@ asks, most = [], {'out': 0}
 class Held:
     def __init__(self, m, n):
         self.m, self.n = m, n
-def alloc(m, n, device, stream):
+def alloc(m, n, device, stream, *grant):
     with lock:
         asks.append((m, n >> 20, used[m] + n <= budget[m]))
         if used[m] + n > budget[m]:
@@ -4055,6 +4131,7 @@ class Cai:
         self.__cuda_array_interface__ = {'data': (4096, False), 'shape': (1,), 'typestr': '<u2', 'version': 3}
 _cupy_std = wr._lend_standard_allocator
 wr._lend_standard_allocator = lambda m: True
+wr._lend_managed = lambda ptr: False
 log = []
 def make_call(name, hold, need=NEED, fail_first=None, lost=False, ends=None):
     # (a stand-in binding: call(mode, ptr, nbytes, holder), putting a marker (None) in holder before it enters the
@@ -4104,17 +4181,22 @@ def started_now():
     if not _has_started:
         return {}
     return {'started': wr._lend_kept_gen[0] if (wr._lend_lost or wr._lend_kept) else None}
+unfit = []
 def lent(name, mem, hold=0.05, kind='r', need=NEED, recheck=None, nb=64 * MiB, **kw):
     call = make_call(name, hold, need, **kw)
     try:
         wr._lent_call(call, mem, kind, nb, 0, recheck=recheck, **started_now())
         return call.n['runs'], ''
     except Exception as e:
+        # (a stand-in that no longer fits the wrapper: said as such, not only by what is then missing)
+        if isinstance(e, (TypeError, AttributeError, NameError)):
+            unfit.append(f'{name}: {type(e).__name__}: {e}')
         return call.n['runs'], f'{type(e).__name__}: {e}'
 def reset(b_torch, b_cupy=0):
     budget['torch'], budget['cupy'] = b_torch, b_cupy
     log.clear(); asks.clear(); most['out'] = 0
     wr._lend_refused.clear()
+    getattr(wr, '_lend_vain', {}).clear()
     getattr(wr, '_lend_tight', {}).clear()
     time.sleep(0.01)
 def starts(name=None):
@@ -4598,6 +4680,7 @@ lean_calls, lean = [], {'need': 2 * MiB, 'fail': 0}
 def lean_bind(*a, **k):
     lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
     lean_calls.append((lend, ptr))
+    lean['bytes'] = nb
     holder.append(None)
     if lean['fail']:
         lean['fail'] -= 1
@@ -4787,6 +4870,316 @@ def a8():
     ok = all(v['keys'] and all(k[-1] == v['want'] for k in v['keys']) for v in got.values())
     return {'got': got, 'ok': ok}
 lean_check('A8 a region of an existing array keyed by its codec', a8)
+def a9():
+    # A9 a read that no allocator has the memory for, by a library that refuses what is lent too little (error: also what is lent
+    # nothing): a last call as with CPPZARR_GPU_LEND=0 (lend -1), whose values or error are the read's; the next 39 that call alone, but
+    # for one that fails so, which asks as before; once the pause is over and the memory there, lent again, and no pause left. For a kind
+    # that is lent, one kept small, and with the device's free memory known (then no second refused call)
+    got, bad = {}, []
+    word = 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): '
+    vain = getattr(wr, '_lend_vain', {})
+    for small, known, error in [(s, k, e) for s in (False, True) for k in (False, True) for e in (False, True)]:
+        sh, need = (64, 64, 8), 2 * MiB if small else NEED
+        for d in (wr._lend_hints, wr._lend_small, wr._lend_starved, wr._lend_refused, wr._lend_tight, wr._lend_nothing, vain):
+            d.clear()
+        reset(10 * NEED)
+        calls, short = [], {'on': False}
+        def bind(*a, **k):
+            lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+            calls.append((lend, nb > 0))
+            holder.append(None)
+            r = ((word + 'refused' if lend >= 0 else word + 'none lent', need, 0) if short['on'] and not nb and (lend >= 0 or error)
+                 else ('', need, 0))
+            holder.append(False)
+            holder.append(r)
+            return r
+        def one():
+            del calls[:]
+            try:
+                rd(TT(shape=sh))
+                return ''
+            except Exception as e:
+                return str(e)
+        wr.pybind11_read_zarr_gpu = bind
+        free0 = wr._lend_free_memory
+        wr._lend_free_memory = lambda chain, device: 1 * MiB if known else None
+        try:
+            one(), one()
+            short['on'] = True
+            budget['torch'] = 0
+            first, seen = one(), list(calls)
+            later = []
+            for i in range(39):
+                for mark in vain.values():
+                    mark[0] = time.monotonic() + 1000
+                later.append((one(), list(calls)))
+            for mark in vain.values():
+                mark[0] = 0.0
+            budget['torch'] = 10 * NEED
+            for d in (wr._lend_refused, wr._lend_tight):
+                d.clear()
+            again, lent = one(), list(calls)
+        finally:
+            wr._lend_free_memory = free0
+            wr.pybind11_read_zarr_gpu = lean_bind
+        end = word + 'none lent' if error else ''
+        most = (2 if known else 3) + small
+        ok = ((first.startswith(end) if error else first == '') and seen[-1] == (-1, False) and 1 < len(seen) <= most and
+              all((x[0].startswith(end) and x[1][0] == x[1][-1] == (-1, False) and len(x[1]) <= most + 1) if error else
+                  x == ('', [(-1, False)]) for x in later) and again == '' and lent[-1] == (0, True) and not vain and used['torch'] == 0)
+        row = f'small {small} known {known} error {error}'
+        got[row] = [first[-120:], seen, later[0], later[-1], again, lent, len(vain), ok]
+        if not ok:
+            bad.append(row)
+    # (the pause: 50 times what was spent, up to a minute or, beside other calls, 5 s, or twice the last one up to 5 s;
+    # once over, one read tries, the others go on)
+    if hasattr(wr, '_lend_in_vain'):
+        v = wr._lend_in_vain
+        waits = []
+        for spent, beside in ((0.001, False), (0.001, False), (0.02, False), (0.08, False), (0.001, False), (0.2, False), (3, False), (3, True)):
+            v('k', spent, beside)
+            waits.append(round(vain['k'][1], 3))
+        # (and of eight at the same moment, one, longer where its own cost asks for more)
+        for spent in (0.02,) * 7 + (0.03,):
+            v('k2', spent, False, 0, 5.0)
+        waits.append(round(vain['k2'][1], 3))
+        paused = v('k')
+        vain['k'][0] = 0.0
+        tries = [v('k'), v('k'), v('other')]
+        vain.clear()
+        got['pause'] = [waits, paused, tries]
+        if waits != [0.05, 0.1, 1.0, 4.0, 5.0, 10.0, 60.0, 5.0, 1.5] or [paused] + tries != [True, False, True, False]:
+            bad.append('pause')
+    reset(10 * NEED)
+    return {'got': {k: got[k] for k in bad if k in got} or 'all', 'bad': bad, 'ok': not bad and 'pause' in got}
+lean_check('A9 a read nobody lends to: a last call lending nothing, then that call alone', a9)
+def a10():
+    # A10 two threads in turns, one with large reads that are lent their block, one with small ones that are refused: the small ones ask
+    # at first, once more after the first block given back, and then only by their own pause; after a loan of their own again so
+    # (sizes of their own: W5's kind has learnt nothing yet)
+    big, small, room = (64, 64, 64), (64, 64, 3), {'small': False}
+    for d in (wr._lend_hints, wr._lend_small, wr._lend_starved, wr._lend_nothing):
+        d.clear()
+    reset(10 * NEED)
+    def bind(*a, **k):
+        lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+        large = threading.current_thread() is not me
+        need = 3 * NEED if large else NEED
+        holder.append(None)
+        if large or room['small'] or lend < 0:
+            r = ('', need, 0)
+        else:
+            time.sleep(0.02)
+            r = ('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', need, 0)
+        if not large:
+            asked.append(lend >= 0)
+        holder.append(False)
+        holder.append(r)
+        return r
+    me, asked, got = threading.current_thread(), [], []
+    go, done, stop = threading.Event(), threading.Event(), []
+    def larger():
+        while go.wait(30) and not stop:
+            go.clear()
+            rd(TT(shape=big))
+            done.set()
+    def one():
+        del asked[:]
+        rd(TT(shape=small))
+        return any(asked)
+    wr.pybind11_read_zarr_gpu = bind
+    try:
+        th = threading.Thread(target=larger)
+        th.start()
+        room['small'] = True
+        # (both kinds' needs learnt)
+        for _ in range(2):
+            go.set(); done.wait(30); done.clear()
+            one()
+        for _ in range(2):
+            room['small'] = False
+            row = [one(), one()]
+            for _ in range(12):
+                go.set(); done.wait(30); done.clear()
+                row.append(one())
+            got.append(row)
+            # (a loan of its own)
+            room['small'] = True
+            for v in getattr(wr, '_lend_vain', {}).values():
+                v[0] = 0.0
+            got.append([one(), len(getattr(wr, '_lend_vain', {}))])
+    finally:
+        stop.append(1)
+        go.set()
+        th.join(30)
+        wr.pybind11_read_zarr_gpu = lean_bind
+    want = [True, False, True] + [False] * 11
+    reset(10 * NEED)
+    return {'got': got, 'ok': got == [want, [True, 0]] * 2}
+lean_check('A10 a larger block given back ends the pause of smaller reads once', a10)
+def a11():
+    # A11 8 threads whose reads are refused together make one read in vain: a pause of what one of them cost, not doubled 7 times
+    for d in (wr._lend_hints, wr._lend_small, wr._lend_starved, wr._lend_nothing):
+        d.clear()
+    reset(0)
+    noted, real, together = [], wr._lend_in_vain, threading.Barrier(8)
+    def note(kind, spent=None, *a):
+        if spent is not None:
+            noted.append(spent)
+        return real(kind, spent, *a)
+    here = threading.local()
+    def bind(*a, **k):
+        lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+        holder.append(None)
+        if not hasattr(here, 'met'):
+            # (each has begun before the first is refused)
+            here.met = together.wait(30)
+        r = ('' if lend < 0 else 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', NEED, 0)
+        holder.append(False)
+        holder.append(r)
+        return r
+    wr.pybind11_read_zarr_gpu, wr._lend_in_vain = bind, note
+    try:
+        ths = [threading.Thread(target=lambda: rd(TT(shape=(64, 64, 3)))) for _ in range(8)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join(30)
+    finally:
+        wr.pybind11_read_zarr_gpu, wr._lend_in_vain = lean_bind, real
+    pause = [v[1] for v in wr._lend_vain.values()]
+    reset(10 * NEED)
+    return {'pause': pause, 'spent': noted, 'ok': len(noted) == 8 and len(pause) == 1 and pause[0] <= 50 * max(noted) + 1e-9}
+lean_check('A11 reads refused together are one in vain', a11)
+def a13():
+    # A13 in the pause of its kind a read takes the short way: one library call, lend -1, and no _Lend; the slow path once it is over. For a
+    # kind that is lent and one kept small, neither of another device
+    got = {}
+    for name, need in (('lent', NEED), ('small', 2 * MiB)):
+        for d in (wr._lend_hints, wr._lend_small, wr._lend_starved, wr._lend_vain):
+            d.clear()
+        reset(10 * NEED)
+        lean['need'] = need
+        for i in range(2):
+            rd(TT(shape=(64, 64, 3)))
+        kind = ('r', TT, (64 * 64 * 3 * 2).bit_length())
+        wr._lend_vain[(kind, 0)] = [time.monotonic() + 1000, 1000.0, 0, False, 0.0]
+        row = got[name] = []
+        for dev in (0, 0, 1):
+            inits['n'] = 0
+            del lean_calls[:]
+            rd(TT(dev, (64, 64, 3)))
+            row.append((inits['n'], [c[0] for c in lean_calls]))
+        wr._lend_vain[(kind, 0)][0] = 0.0
+        inits['n'] = 0
+        rd(TT(shape=(64, 64, 3)))
+        row.append((inits['n'], len(wr._lend_vain)))
+    # (one that fails there as CPPZARR_GPU_STRICT refuses the CPU for nvCOMP's start asks all the same, and makes that call once)
+    lean['need'] = NEED
+    for d in (wr._lend_hints, wr._lend_small, wr._lend_vain):
+        d.clear()
+    reset(10 * NEED)
+    for i in range(2):
+        rd(TT(shape=(64, 64, 3)))
+    wr._lend_vain[(('r', TT, (64 * 64 * 3 * 2).bit_length()), 0)] = [time.monotonic() + 1000, 1000.0, 0, False, 0.0]
+    modes = []
+    def strict(*a, **k):
+        lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+        modes.append(lend)
+        r = ('' if lend >= 0 else "GPU: CPPZARR_GPU_STRICT is set, and chunks of x: nvCOMP is not available (GPU memory is too short for nvCOMP's start "
+             'on this GPU)', NEED, 0)
+        holder.extend((None, False, r))
+        return r
+    wr.pybind11_read_zarr_gpu = strict
+    try:
+        rd(TT(shape=(64, 64, 3)))
+    except Exception as e:
+        modes.append(str(e)[:60])
+    finally:
+        wr.pybind11_read_zarr_gpu = lean_bind
+    lean['need'] = 2 * MiB
+    for d in (wr._lend_hints, wr._lend_small, wr._lend_vain):
+        d.clear()
+    reset(10 * NEED)
+    return {'got': got, 'strict': modes, 'ok': modes == [-1, 0] and all(r[:2] == [(0, [-1])] * 2 and r[2][1] != [-1] and r[3] == (1, 0) for r in got.values())}
+lean_check('A13 the short way in the pause of a read lent nothing', a13)
+def a14():
+    # A14 what a read made a last time as with CPPZARR_GPU_LEND=0 needed (the binding says 0 then; here a little, as if it said that) is not
+    # remembered: once the memory is there, the next one asks for as much as if none had been refused. After one refusal and after 20 of
+    # them, each followed by one in the pause (the short way), by a library that says nvCOMP's start is short of memory and by one that doesn't
+    # The pause keeps the size too, which says what blocks given back end it: also of the first read of its kind
+    got, sizes = {}, []
+    word = 'GPU: Not enough GPU memory for this read (9 MiB more needed%s, 1 MiB free): refused'
+    for start in (False, True):
+        for often in (0, 1, 20):
+            for d in (wr._lend_hints, wr._lend_small, wr._lend_starved, wr._lend_refused, wr._lend_tight, wr._lend_nothing, wr._lend_vain):
+                d.clear()
+            reset(10 * NEED)
+            calls, short = [], {'on': False}
+            def bind(*a, **k):
+                lend, ptr, nb, holder, keep_, kept_ = bind_args(a, k)
+                calls.append((lend, nb))
+                refused = short['on'] and lend >= 0 and nb < NEED
+                r = (word % (" (4 MiB of it for nvCOMP's start on this GPU)" if start else '') if refused else '', NEED if lend >= 0 else 3 * MiB, 0)
+                holder.extend((None, False, r))
+                return r
+            wr.pybind11_read_zarr_gpu = bind
+            try:
+                short['on'], budget['torch'] = True, 0
+                rd(TT(shape=(64, 64, 8)))
+                sizes.extend(v[2] for v in wr._lend_vain.values())
+                short['on'], budget['torch'] = False, 10 * NEED
+                for d in (wr._lend_hints, wr._lend_refused, wr._lend_vain):
+                    d.clear()
+                for i in range(2):
+                    rd(TT(shape=(64, 64, 8)))
+                short['on'], budget['torch'] = True, 0
+                asked = []
+                for i in range(often):
+                    for mark in wr._lend_vain.values():
+                        mark[0] = 0.0
+                    for k in range(2):
+                        del calls[:]
+                        rd(TT(shape=(64, 64, 8)))
+                        asked.append([c[0] for c in calls])
+                for mark in wr._lend_vain.values():
+                    mark[0] = 0.0
+                budget['torch'] = 10 * NEED
+                del calls[:]
+                rd(TT(shape=(64, 64, 8)))
+            except Exception as e:
+                calls.append(repr(e)[:200])
+            finally:
+                wr.pybind11_read_zarr_gpu = lean_bind
+            got[f'start {start}, refused {often}'] = [list(calls), all(x[-1] == -1 and len(x) > 1 for x in asked[::2]) and all(x == [-1] for x in asked[1::2]), asked[-2:]]
+    for d in (wr._lend_hints, wr._lend_small, wr._lend_refused, wr._lend_vain):
+        d.clear()
+    reset(10 * NEED)
+    return {'got': got, 'sizes': sizes, 'ok': sizes == [NEED] * 6 and all(g[0] == [(0, NEED)] and g[1] for g in got.values())}
+lean_check('A14 a read refused a block, then served without one: the next is lent as much as before', a14)
+def a15():
+    # A15 where the system lets no process read its own memory (the header's switch) a read beside another thread is lent a block all the same: with 1 nothing looks at the threads before
+    for d in (wr._lend_hints, wr._lend_small, wr._lend_starved, wr._lend_vain):
+        d.clear()
+    reset(10 * NEED)
+    lean['need'] = NEED
+    end = threading.Event()
+    beside = threading.Thread(target=end.wait)
+    beside.start()
+    wr.pybind11_threads_why_not(1)
+    try:
+        for i in range(3):
+            del lean_calls[:]
+            rd(TT(shape=(64, 64, 3)))
+    finally:
+        wr.pybind11_threads_why_not(0)
+        end.set()
+        beside.join()
+        lean['need'] = 2 * MiB
+    lent, nb = lean_calls[:], lean['bytes']
+    reset(10 * NEED)
+    return {'lent': lent, 'bytes': nb, 'ok': len(lent) == 1 and lent[0][0] >= 0 and lent[0][1] != 0 and nb >= NEED}
+lean_check('A15 CPPZARR_GPU_LEND=1 lends beside another thread where no process may read its own memory', a15)
 (wr.pybind11_read_zarr_gpu, wr.pybind11_write_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of) = saved_l[:5]
 if saved_l[5] is not None:
     wr._lend_env = saved_l[5]
@@ -4944,25 +5337,27 @@ def w6():
             used == {'torch': 0, 'cupy': 0} and unreachable6 == 0}
 g_check('W6 16 threads x 50 calls with give-backs', w6)
 # P1-P4 (the refusal audit prompted by the sibling library cpp-tiff's unbounded retry): a binding that fails the same way
-# every time ends in a few library calls. P1 the sized error alone: the call and the run once more, the error raised with
+# every time ends in a few library calls. P1 the sized error alone: the call, the run once more and a last one lending nothing, the error raised with
 # the wrapper's note. P2 the sized error with the give-back words (a write): at most 9 calls. P3 the setup's words: at most
 # 9. P4 a lent block the library refuses ("(GpuZarrScratch)"): the call and once more lending nothing (mode -1)
 def p_seq(err, kind='r', limit=2.0):
     asks.clear()
     t0 = time.monotonic()
+    # (no pause left of the one before: _lend_vain)
+    getattr(wr, '_lend_vain', {}).clear()
     m, e = run_seq([err], T(), kind)
     return m, e, time.monotonic() - t0
 def p1():
     m, e, s = p_seq('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x')
     return {'modes': m, 'error': e[:120], 'secs': round(s, 3),
-            'ok': len(m) == 2 and e.startswith('_LibraryError: GPU: Not enough GPU memory') and 'ran it once more in its turn' in e and s < 2}
-g_check('P1 the sized error every time: 2 library calls', p1)
+            'ok': len(m) == 3 and m[-1] == -1 and e.startswith('_LibraryError: GPU: Not enough GPU memory') and 'ran it once more in its turn' in e and s < 2}
+g_check('P1 the sized error every time: 3 library calls, the last lending nothing', p1)
 def p2():
     m, e, s = p_seq(SIZED + WORDS.format('lz4 compressor'), 'w')
     return {'modes': m, 'error': e[:80], 'secs': round(s, 3), 'ok': 2 <= len(m) <= 9 and e.startswith('_LibraryError: GPU: Not enough') and s < 2}
 def p_last():
-    # (a write with the sized error in its run in its turn too: a last run, lending nothing, out of the line; with
-    # CPPZARR_GPU_STRICT=1, a read, and a write whose work may still run: none)
+    # (a write or a read with the sized error in its run in its turn too: a last run, lending nothing, out of the line; with
+    # CPPZARR_GPU_STRICT=1 a write none, a read as well, whose values it may still bring)
     err = 'GPU: Not enough GPU memory for this write (9 MiB more needed, 1 MiB free, for its smallest part): x'
     got, was = {}, os.environ.pop('CPPZARR_GPU_STRICT', None)
     def go(kind, mend=True, nested=False):
@@ -4975,6 +5370,7 @@ def p_last():
                 holder.extend([None, False, r])
             return r
         asks.clear()
+        getattr(wr, '_lend_vain', {}).clear()
         try:
             if nested:
                 wr._lend_inside[me] = 1
@@ -4987,10 +5383,11 @@ def p_last():
                 wr._lend_inside.pop(me, None)
     try:
         got['works'], got['fails'], got['read'] = go('w'), go('w', False), go('r')
+        got['read fails'] = go('r', False)
         # (made inside one of the wrapper's own requests of an allocator: one run, and that last one)
         inside = [go('w', nested=True), go('w', False, True), go('r', nested=True)]
         os.environ['CPPZARR_GPU_STRICT'] = '1'
-        got['strict'] = go('w')
+        got['strict'], got['strict read'] = go('w'), go('r')
         inside.append(go('w', nested=True))
     finally:
         os.environ.pop('CPPZARR_GPU_STRICT', None)
@@ -5000,10 +5397,11 @@ def p_last():
     nested = [([x[0] >= 0 for x in seen], e == '', not e or e.startswith(err)) for seen, e in inside]
     return {'got': {k: (v[0], v[1][:60]) for k, v in got.items()}, 'nested': [(s, e[:60]) for s, e in inside],
             'ok': nested == [([True, False], True, True), ([True, False], False, True), ([True], False, True), ([True], False, True)] and
-            all(len(modes[k]) == 3 and modes[k][2] == -1 and min(modes[k][:2]) >= 0 for k in ('works', 'fails')) and
-            all(len(modes[k]) == 2 and min(modes[k]) >= 0 for k in ('read', 'strict')) and not got['works'][1] and got['works'][0][-1][1:] == (0, 0) and
-            all(got[k][1].startswith(err) and 'ran it once more in its turn' in got[k][1] for k in ('fails', 'read', 'strict'))}
-g_check('P1b a write no allocator has the memory for: a last run, lending nothing, also inside a request of an allocator', p_last)
+            all(len(modes[k]) == 3 and modes[k][2] == -1 and min(modes[k][:2]) >= 0 for k in ('works', 'fails', 'read', 'read fails', 'strict read')) and
+            len(modes['strict']) == 2 and min(modes['strict']) >= 0 and
+            all(not got[k][1] and got[k][0][-1][1:] == (0, 0) for k in ('works', 'read', 'strict read')) and
+            all(got[k][1].startswith(err) and 'ran it once more in its turn' in got[k][1] for k in ('fails', 'read fails', 'strict'))}
+g_check('P1b a call no allocator has the memory for: a last run, lending nothing, also inside a request of an allocator', p_last)
 g_check('P2 the give-back words every time: at most 9 library calls', p2)
 def p3():
     m, e, s = p_seq(SETUPERR + SETUP)
@@ -5058,9 +5456,11 @@ def p5():
         for _ in range(5):
             wr._lent_call(call5, T(), 'r', 900 * MiB, 0)
         return seen
-    context_of, lend_in = wr._lend_context_of, wr._lend_in
+    context_of, lend_in, primary = wr._lend_context_of, wr._lend_in, wr._primary_context
     # (the driver, where there is one, crashes when told to make a made-up context current)
     wr._lend_in = lambda context, f, *args: f(*args)
+    # (the primary context, whichever it is: any other is lent nothing)
+    wr._primary_context = lambda device: wr._lend_context_of(None)
     try:
         got = {}
         for name, bad in (('once', (1,)), ('not in a row', (1, 3)), ('twice', (1, 2))):
@@ -5070,11 +5470,62 @@ def p5():
         wr._lend_context_of = lambda mem: 8
         got['another context'] = calls5(())
     finally:
-        wr._lend_context_of, wr._lend_in = context_of, lend_in
+        wr._lend_context_of, wr._lend_in, wr._primary_context = context_of, lend_in, primary
         wr._lend_misfits.clear()
     return {**got, 'ok': got == {'once': [True, False] + [True] * 4, 'not in a row': [True, False, True, True, False, True, True], 'twice': [True, False] * 2 + [False] * 3,
                                  'another context': [True] * 5} and not wr._lend_unlendable}
 g_check('P5 blocks of another CUDA context refused: none asked for after two in a row', p5)
+def p6():
+    # (a read with CPPZARR_GPU_STRICT=1 whose first run, in the pause of its kind, finds nvCOMP's start short of memory: the allocators
+    # give their caches back all the same, and it works)
+    reset(10 * NEED)
+    getattr(wr, '_lend_vain', {})[(('r', T, (64 * MiB).bit_length()), 0)] = [time.monotonic() + 1000, 1000.0, 0, False, 0.0]
+    seen = []
+    def call6(mode, ptr, nbytes, holder=None):
+        seen.append(mode)
+        emptied = any(a[1] == TOTAL >> 20 for a in asks)
+        r = ('' if emptied else "GPU: CPPZARR_GPU_STRICT is set, and chunks of x: nvCOMP is not available (GPU memory is too short for nvCOMP's start "
+             'on this GPU (20 MiB free of the 56 MiB its first use there needs once))', 80 * MiB, 0)
+        if holder is not None:
+            holder.extend((None, False, r))
+        return r
+    try:
+        wr._lent_call(call6, T(), 'r', 64 * MiB, 0)
+        e = ''
+    except Exception as x:
+        e = f'{type(x).__name__}: {x}'
+    getattr(wr, '_lend_vain', {}).clear()
+    return {'modes': seen, 'error': e[:120], 'ok': e == '' and seen[0] == -1 and seen[-1] >= 0}
+g_check('P6 a read in the pause that nvCOMP\'s start stops, with CPPZARR_GPU_STRICT=1: the caches given back all the same', p6)
+def p7():
+    # (a read nobody lends to, with the free memory known, makes its last run out of the line: another, whose block is there, doesn't wait)
+    reset(10 * NEED)
+    free7, wr._lend_free_memory = wr._lend_free_memory, lambda chain, device: MiB
+    last, seen = threading.Event(), []
+    def call7(mode, ptr, nbytes, holder=None):
+        seen.append(mode)
+        if mode < 0:
+            last.set()
+            time.sleep(1.5)
+        r = ('' if mode < 0 else 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', 40 * NEED, 0)
+        if holder is not None:
+            holder.extend((None, False, r))
+        return r
+    try:
+        for _ in range(2):
+            lent('p7', T(), hold=0.0, nb=20 * MiB)
+        th = threading.Thread(target=lambda: wr._lent_call(call7, T(), 'r', 3000 * MiB, 0))
+        th.start()
+        there = last.wait(20)
+        t0 = time.monotonic()
+        other = lent('p7', T(), hold=0.0, nb=20 * MiB)
+        waited = time.monotonic() - t0
+        th.join(30)
+    finally:
+        wr._lend_free_memory = free7
+        getattr(wr, '_lend_vain', {}).clear()
+    return {'modes': seen, 'other': other, 'waited': round(waited, 3), 'ok': there and seen == [0, -1] and other == (1, '') and waited < 0.7}
+g_check('P7 the last run of a read nobody lends to is out of the line', p7)
 if _total0 is not None:
     wr._lend_total = _total0
 else:
@@ -5317,8 +5768,8 @@ def s9():
     reset(10 * NEED)
     cached[('torch', 43)] = 512 * MiB
     alloc0, free0 = wr._lend_alloc, wr._lend_free
-    def alloc9(m, n, device, stream):
-        r = alloc0(m, n, device, stream)
+    def alloc9(m, n, device, stream, *grant):
+        r = alloc0(m, n, device, stream, *grant)
         cached[(m, device)] = 0
         return r
     def free9(m, held):
@@ -5477,7 +5928,7 @@ class modelled:
              '_stream_of', '_check_library_stream', '_lend_off')
     def __enter__(self):
         self.was = {k: getattr(wr, k) for k in self.names if hasattr(wr, k)}
-        def m_alloc(m, n, device, stream):
+        def m_alloc(m, n, device, stream, *grant):
             return models[device].alloc(n, stream), 4096
         def m_free(m, held):
             models[held[0]].give(held)
@@ -5664,7 +6115,7 @@ def s15():
     # (the start's room looked for in the call's second run alone. (i) the cache can give the 152 MiB that run then needs:
     # lent; (ii) it cannot (64): it refuses, its cache goes back to the device, and the run with nothing lent works. The
     # other order: the first run names the start, the second does not look: two runs at most. And a binding that names
-    # the start in every run, or in all but the first: 2 and 3 runs, the error raised; a write once more, lending nothing)
+    # the start in every run, or in all but the first: 2 and 3 runs, the error raised; once more, lending nothing)
     got = {}
     with modelled() as env:
         d = 140
@@ -5707,8 +6158,7 @@ def s15():
             return ends(v) == ['short', 'start', 'cpu'] and [x[0] for x in v] == [1, 0, -1]
         if k.endswith('other order'):
             return ends(v) == ['start', 'cpu'] and v[1][0] == -1
-        w = k.startswith('w')
-        return v == ((2 if k.endswith('always') else 3) + w, -1 if w else 0, 'GPU: Not enough GPU memory for this read')
+        return v == (3 if k.endswith('always') else 4, -1, 'GPU: Not enough GPU memory for this read')
     bad = {k: v for k, v in got.items() if not ok(k, v)}
     return {'bad': bad, 'cases': len(got), 'one': got['r torch ii'], 'ok': not bad and len(got) == 20}
 s_check("start 15 a run once more that alone names the start is made a last time", s15)
@@ -5719,9 +6169,9 @@ def s16():
     got = {}
     with modelled() as env:
         real_alloc, asked16 = wr._lend_alloc, []
-        def alloc16(m, n, device, stream):
+        def alloc16(m, n, device, stream, *grant):
             asked16.append(n >> 20)
-            return real_alloc(m, n, device, stream)
+            return real_alloc(m, n, device, stream, *grant)
         wr._lend_alloc = alloc16
         for i, how in enumerate(('kept', 'caller', 'wrapper', 'refusal')):
             d = 170 + i
@@ -5929,7 +6379,7 @@ class Strict(Pool):
             holder.extend((None, False, r))
         return r
 def anew():
-    for k in ('_lend_refused', '_lend_tight', '_lend_cupy_back', '_lend_nothing', '_lend_starved', '_lend_tights', '_lend_hints', '_lend_small',
+    for k in ('_lend_refused', '_lend_tight', '_lend_cupy_back', '_lend_nothing', '_lend_starved', '_lend_tights', '_lend_vain', '_lend_hints', '_lend_small',
               '_lend_gave_back', '_lend_setup_gave', '_lend_unlendable'):
         getattr(wr, k, {}).clear()
 ends = lambda v: [x[2] if isinstance(x, tuple) else x[:60] for x in v]
@@ -6146,8 +6596,9 @@ def s22():
                         continue
                     q = rnd.choice(sizes) * MiB
                     tally[1] += 1
+                    # (the call, and its look at its memory's context, first, as in the wrapper: nothing slow between question and take)
+                    x = wr._Lend(C(d), 'r', 64 * MiB, 0)
                     if wr._lend_cupy_askable('cupy', d, q, 0):
-                        x = wr._Lend(C(d), 'r', 64 * MiB, 0)
                         if x.take(q):
                             tally[0] += 1
                             held.append(x)
@@ -6220,7 +6671,8 @@ def s24():
     return {'got': got, 'ok': all(v[-1] for v in got.values())}
 s_check('start 24 an interrupt as a block is given back does not lose it', s24)
 def s25():
-    # The words of a call's error: how many times it was run once more, and whether its wait ran out beside another call
+    # The words of a call's error: how many times it was run once more (a read's last run, lending nothing, not counted), and
+    # whether its wait ran out beside another call
     got = {}
     with modelled() as env:
         anew()
@@ -6229,6 +6681,7 @@ def s25():
         plain = 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x'
         def run25(seq):
             modes = []
+            getattr(wr, '_lend_vain', {}).clear()
             try:
                 wr._lent_call(seq_call(seq, modes), T(340), 'r', 64 * MiB, 0)
             except Exception as e:
@@ -6255,9 +6708,9 @@ def s25():
             th25.join()
         del x
     waited = ' in its turn, having waited in line until no other'
-    return {'got': got, 'ok': got['once'][0] == 2 and 'ran it once more' + waited in got['once'][1] and
-            got['twice'][0] == 3 and 'ran it 2 times more' + waited in got['twice'][1] and
-            got['late'][0] == 2 and 'ran it once more in its turn, having waited in line up to its time limit' in got['late'][1]}
+    return {'got': got, 'ok': got['once'][0] == 3 and 'ran it once more' + waited in got['once'][1] and
+            got['twice'][0] == 4 and 'ran it 2 times more' + waited in got['twice'][1] and
+            got['late'][0] == 3 and 'ran it once more in its turn, having waited in line up to its time limit' in got['late'][1]}
 s_check('start 25 the words of an error after the runs once more', s25)
 def s26():
     # The most library runs, give-backs and requests of one call, the library answering each run at random (words: a part of
@@ -6276,7 +6729,7 @@ def s26():
     os.environ['CPPZARR_GPU_STRICT'] = '1'
     try:
         with modelled() as env:
-            def ralloc(m, n, device, stream):
+            def ralloc(m, n, device, stream, *grant):
                 state['whole-cache requests' if n >= TOTAL else 'block requests'] += 1
                 if n >= TOTAL or rnd.random() < state['refuse']:
                     raise RuntimeError('CUDA out of memory (a model)')
@@ -6957,9 +7410,12 @@ def outside(frame):
     code = frame.f_code
     if code not in _outside:
         import dis
+        # (3.9 looks for no signal just before a try or a with: those are passed over too)
+        old = sys.version_info[:2] == (3, 9)
         op = dis.opmap.get('NOT_TAKEN')
         table = [(e.start, e.end) for e in dis.Bytecode(code).exception_entries] if op is not None else []
-        _outside[code] = {i.offset for i in dis.get_instructions(code) if i.opcode == op and not any(a <= i.offset < b for a, b in table)} if op is not None else ()
+        _outside[code] = {i.offset for i in dis.get_instructions(code) if i.opcode == op and not any(a <= i.offset < b for a, b in table)} if op is not None else (
+            {i.offset for i in dis.get_instructions(code) if i.opname in ('SETUP_FINALLY', 'SETUP_WITH')} if old else ())
     if frame.f_lasti not in _outside[code]:
         return False
     passed.add((code.co_name, frame.f_lasti))
@@ -7135,7 +7591,7 @@ def s36():
             sys.setprofile(None)
         return r, len(hit), (used['torch'] - used0) >> 20, len(wr._kept_after_lost_work) - kept0, d in wr._lend_lost
     done_ = lambda f, ev, a: ev == 'call' and f.f_code is wr._work_may_run.__code__ and f.f_back.f_code.co_name == '_lend_called'
-    come = lambda f, ev, a: ev == 'c_return' and f.f_code is wr._Lend.take.__code__ and getattr(a, '__name__', '') == 'append'
+    come = lambda f, ev, a: ev == 'c_return' and f.f_code is wr._Lend._take.__code__ and getattr(a, '__name__', '') == 'append'
     got['a call that worked'] = at_point(KeyboardInterrupt(), done_)
     got['a block that came'] = at_point(E('a handler'), come)
     got['a block that came, an interrupt'] = at_point(KeyboardInterrupt(), come)
@@ -7158,24 +7614,53 @@ def s37():
     # (C functions, as PyTorch's: a block of n bytes is its entry of pool taken out; given gets it once the call has ended)
     pool = {}
     raw_alloc, raw_free = pool.pop, back.append
+    class Dev47:
+        def __init__(self, i=d):
+            self.id = i
+        def use(self):
+            pass
     fake = types.ModuleType('torch')
     fake._C = types.SimpleNamespace(_cuda_cudaCachingAllocator_raw_alloc=raw_alloc, _cuda_cudaCachingAllocator_raw_delete=raw_free)
     fake.cuda = types.SimpleNamespace(caching_allocator_alloc=lambda n, dev, stream: raw_alloc(n, stream), caching_allocator_delete=raw_free,
                                       current_device=lambda: d, _exchange_device=lambda i: d, _maybe_exchange_device=lambda i: d)
-    class Block:
+    # (CuPy's: a pointer object and its memory, which goes back by its free(), once, or as the object goes. Its device, d, is current)
+    class PooledMemory:
         def __init__(self):
             self.ptr = 4096 * (len(given) + 1)
             given.append(self.ptr)
-        def __del__(self):
-            back.append(self.ptr)
-    def cupy_alloc(m, n, device, stream):
-        b = Block()
-        return b, b.ptr
+        def free(self):
+            if self.ptr:
+                self.ptr, p = 0, self.ptr
+                back.append(p)
+        __del__ = free
+    class Block:
+        def __init__(self, n):
+            self.mem = PooledMemory()
+            self.ptr = self.mem.ptr
+    fake_cupy, memory = types.ModuleType('cupy'), types.ModuleType('cupy.cuda.memory')
+    memory.PooledMemory = PooledMemory
+    fake_cupy.cuda = types.SimpleNamespace(Device=Dev47, Stream=types.SimpleNamespace(null=Dev47(0)), get_current_stream=Dev47, alloc=Block,
+                                           driver=types.SimpleNamespace(ctxGetCurrent=lambda: 1))
+    # (there for the wrapper's own request and free alone: the rest of it asks the other stand-ins)
+    def with_cupy(f):
+        def g(*a):
+            sys.modules.update({'cupy': fake_cupy, 'cupy.cuda.memory': memory})
+            try:
+                return f(*a)
+            finally:
+                for x in ('cupy', 'cupy.cuda.memory'):
+                    sys.modules.pop(x, None)
+        return g
+    cupy_alloc, cupy_free = with_cupy(alloc_real), with_cupy(free_real)
+    # (the exception of the last call: the program keeps it, as an interactive session does. Let go of, it would give back a block
+    # that only its frames still hold)
+    held_by = []
     ends = {'works': '', 'fails': 'GPU: a stand-in failed', 'lost': 'GPU: the GPU did not finish this read within 1 s: its work may still write into out',
             'handler': ''}
     def one(m, how, k, names=None):
         # (names: before every instruction of these functions alone)
         every = EVERY or names is not None
+        del held_by[:]
         wr._lend_lost.clear()
         del wr._lend_kept[:], wr._kept_after_lost_work[:], given[:]
         gc.collect()
@@ -7212,15 +7697,11 @@ def s37():
         (sys.settrace if every else sys.setprofile)(trace if every else prof)
         try:
             wr._lent_call(call, (T if m == 'torch' else C)(d), 'r', 64 * MiB, 0)
-            e = ''
-        except KeyboardInterrupt:
-            e = 'interrupted'
-        except Exception as x:
-            e = str(x)
+        except (KeyboardInterrupt, Exception) as x:
+            held_by.append(x)
         finally:
             (sys.settrace if every else sys.setprofile)(None)
             sys.unraisablehook = hook
-        del e
         given.extend(i << 40 for i in range(1, 513) if i * MiB not in pool)
         lost = how == 'lost' and bool(entered)
         kept, entries = len(wr._kept_after_lost_work), len(wr._lend_kept)
@@ -7259,12 +7740,13 @@ def s37():
         wr._Lend.leave = leaves
         wr._lend_small.clear()
         for m in ('torch', 'cupy'):
-            wr._lend_alloc, wr._lend_free = (alloc_real, free_real) if m == 'torch' else (cupy_alloc, lambda m, h: None)
+            wr._lend_alloc, wr._lend_free = (alloc_real, free_real) if m == 'torch' else (cupy_alloc, cupy_free)
             if m == 'torch':
                 sys.modules['torch'] = fake
-            # (and two short ones before every instruction of the call's own two functions, whose second finally covers what
-            # comes between the steps of the first: Python 3.9 can raise an interrupt there)
-            own = ('_lent_call', '_lent_call_once')
+            # (and two short ones before every instruction of the call's own functions, whose end, _lent_over, is run again after an
+            # interrupt in it. Of _lent_call, which does that, on Python 3.9 alone: later ones can raise there only as a call of it
+            # returns, inside its try, which the others come through)
+            own = ('_lent_call_once', '_lent_over', '_lent_end', '_lent_lost') + (('_lent_call',) if sys.version_info[:2] == (3, 9) else ())
             for how, names in [(h, None) for h in ends] + [('fails', own) if m == 'torch' else ('lost', own)]:
                 for k in range(3):
                     one(m, how, 0)
@@ -7283,6 +7765,7 @@ def s37():
         for k, v in saved.items():
             setattr(wr, k, v)
         wr._Lend.leave = leave
+        del held_by[:]
         if was is not None:
             sys.modules['torch'] = was
         for x in (wr._lend_inside, wr._lend_turns, wr._lend_nothing, wr._lend_lost, wr._lend_cupy_back):
@@ -7556,11 +8039,11 @@ def s40():
             inside[0] = False
             signal.setitimer(signal.ITIMER_REAL, 0)
     nth, was_alloc = [0], wr._lend_alloc
-    def slow_alloc(m, n, device, stream):
+    def slow_alloc(m, n, device, stream, *grant):
         nth[0] -= 1
         if nth[0] == 0:
             slow()
-        return was_alloc(m, n, device, stream)
+        return was_alloc(m, n, device, stream, *grant)
     class Ctx:
         # (the device asked for is the current one)
         def __init__(self, i=d):
@@ -7665,7 +8148,7 @@ def s40():
                   TypeError('x'), AttributeError('x'), ValueError('x'), KeyError('x'), IndexError('x'), ImportError('x'),
                   AssertionError('x'), FutureWarning('x'), SystemError('x'), own('Mine', MemoryError, '__main__')('x')):
             reset(8 * NEED)
-            def refuses(m, n, device, stream):
+            def refuses(m, n, device, stream, *grant):
                 raise e
             wr._lend_alloc = refuses
             r = lent('refused', T(d), hold=0.0)
@@ -7674,7 +8157,7 @@ def s40():
         # (and what is not: it goes on)
         for e in (Exception('x'), OSError('x'), own('Mine', RuntimeError, '__main__')('x')):
             reset(8 * NEED)
-            def refuses(m, n, device, stream):
+            def refuses(m, n, device, stream, *grant):
                 raise e
             wr._lend_alloc = refuses
             try:
@@ -8006,9 +8489,9 @@ if hasattr(wr, '_lend_kept'):
 wr._lend_total = lambda m, device: TOTAL
 timed = []
 _alloc20 = wr._lend_alloc
-def alloc20(m, n, device, stream):
+def alloc20(m, n, device, stream, *grant):
     try:
-        r = _alloc20(m, n, device, stream)
+        r = _alloc20(m, n, device, stream, *grant)
         timed.append((time.monotonic(), n >> 20, True))
         return r
     except Exception:
@@ -8672,11 +9155,11 @@ res['nested in a wait in line'] = {'returned': not tn.is_alive(), 'got': nested,
 t6 = wr._lend_turn(6)
 _alloc22 = wr._lend_alloc
 inner = {}
-def alloc_calls_back(m, n, device, stream):
+def alloc_calls_back(m, n, device, stream, *grant):
     if device == 6 and inner.get('armed'):
         inner['armed'] = False
         inner['r'] = lent('nested in a block request', T(6), kind='r', hold=0.0, nb=3 * MiB)
-    return _alloc22(m, n, device, stream)
+    return _alloc22(m, n, device, stream, *grant)
 nest = {}
 try:
     wr._lend_alloc = alloc_calls_back
@@ -8706,12 +9189,12 @@ res['nested in a block request'] = {'paths': nest, 'ok': len(nest) == 2 and all(
 _alloc23, _free23 = wr._lend_alloc, wr._lend_free
 _devfree23 = getattr(wr, '_lend_device_free', None)
 pool = {'chunk': 40 * MiB, 'dev': 30 * MiB, 'asked': []}
-def frag_alloc(m, n, device, stream):
+def frag_alloc(m, n, device, stream, *grant):
     if device == 7 and m == 'cupy':
         pool['asked'].append((n >> 20, n <= pool['chunk']))
         if n > pool['chunk']:
             raise RuntimeError('CUDA out of memory (a stand-in for a split pool)')
-    return _alloc23(m, n, device, stream)
+    return _alloc23(m, n, device, stream, *grant)
 frag = {}
 try:
     wr._lend_alloc = frag_alloc
@@ -8949,6 +9432,7 @@ os.environ.pop('CPPZARR_GPU_TIMEOUT')
 res['give fails'] = {'got': g1, 'left in line': left, 'next waited': round(waited, 3), 'next': rb,
                      'ok': g1 == 'KeyboardInterrupt' and left == (0, 0) and waited < 1.0 and rb == (1, '')}
 used['torch'] = 0
+res['stand-ins fit'] = {'unfit': unfit[:5], 'ok': not unfit}
 print(json.dumps(res))
 """
     env = {k: v for k, v in os.environ.items() if k != 'CPPZARR_GPU_TIMEOUT'}
@@ -9322,7 +9806,7 @@ def timed(name, call):
 def load():
     begin.wait()
     loaded.append(wr.pybind11_gpu_nvcomp_version())
-calls = {'capture mode': lambda: wr.pybind11_gpu_restore_capture_mode(wr.pybind11_gpu_relax_capture_mode()),
+calls = {'capture mode': lambda: wr.pybind11_gpu_relaxed(int),
          'gpu_available': wr.pybind11_gpu_available, 'set_nvcomp': lambda: pybind11_gpu_set_nvcomp('none'),
          'set_cufile': lambda: pybind11_gpu_set_cufile('none')}
 threads = [threading.Thread(target=load)] + [threading.Thread(target=timed, args=c) for c in calls.items()]
@@ -11794,6 +12278,115 @@ os._exit(0)
     return good
 
 
+def test_gpu_lent_in_vain(tmp, libs):
+    """Reads of 32 MiB with nothing to borrow and too little GPU memory for them whole (Linux, PyTorch, CuPy; a child process for each
+    row): with CPPZARR_GPU_LEND=1 the later ones go the way of those with 0, the same values, chunks decompressed on the CPU and parts
+    or the same error, not strict and with CPPZARR_GPU_STRICT=1, most in one library call where they succeed; so do batches. Such reads
+    went through the CPU, or failed with CPPZARR_GPU_STRICT=1, where 0 read them on the GPU."""
+    if not sys.platform.startswith('linux') or not libs:
+        print('reads with nothing to borrow  skipped (not Linux, or neither PyTorch nor CuPy)')
+        return True
+    a = ((np.arange(256 ** 3, dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape((256,) * 3)
+    path = os.path.join(tmp, 'gpu_in_vain.zarr')
+    cppzarr.write_zarr(path, a, chunks=[64] * 3, cname='zstd', clevel=1, order='C')
+    code = r"""
+import ctypes, json, os, re, sys, tempfile
+import numpy as np, cppzarr
+from cppzarr import cppzarrwrappers as wr
+lib, path, level, batch = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == 'batch'
+want = ((np.arange(256 ** 3, dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape((256,) * 3)
+if lib == 'torch':
+    import torch
+    new = lambda s: torch.empty(s, dtype=torch.uint16, device='cuda:0')
+    back = lambda x: x.cpu().numpy()
+    empty = torch.cuda.empty_cache
+    free = lambda: torch.cuda.mem_get_info(0)[0]
+else:
+    import cupy
+    new = lambda s: cupy.empty(s, cupy.uint16)
+    back = cupy.asnumpy
+    empty = cupy.get_default_memory_pool().free_all_blocks
+    free = lambda: cupy.cuda.Device(0).mem_info[0]
+outs = [new((128, 256, 256)), new((128, 256, 256))] if batch else [new((256,) * 3)]
+def read():
+    if batch:
+        cppzarr.read_zarr_batch([(path, [0, 0, 0], [128, 256, 256], outs[0]), (path, [128, 0, 0], [256, 256, 256], outs[1])])
+    else:
+        cppzarr.read_zarr(path, out=outs[0])
+# (nvCOMP started, and the library's kernels loaded, with room; then the device filled with memory that nobody can give back)
+read()
+cppzarr.gpu_release_buffers()
+empty()
+cu, held = ctypes.CDLL('libcuda.so.1'), []
+for step in [1 << k for k in range(36, 20, -1)]:
+    while free() - step >= level << 20:
+        p = ctypes.c_uint64()
+        if cu.cuMemAlloc_v2(ctypes.byref(p), ctypes.c_size_t(step)):
+            break
+        held.append(p.value)
+res = {'free': free() >> 20, 'rows': []}
+bound, calls = wr.pybind11_read_zarr_gpu, [0]
+def counted(*a, **k):
+    calls[0] += 1
+    return bound(*a, **k)
+wr.pybind11_read_zarr_gpu = counted
+for i in range(8):
+    for x in outs:
+        x[...] = 0
+    calls[0] = 0
+    said, was = tempfile.TemporaryFile(), os.dup(2)
+    os.dup2(said.fileno(), 2)
+    got = None
+    try:
+        read()
+    except Exception as e:
+        # (the library's own words, without the figures and what the wrapper adds)
+        got = re.sub(r'[\d.]+', 'N', re.split('; the Python wrapper ran|; if PyTorch or CuPy', f'{type(e).__name__}: {e}')[0])
+    finally:
+        os.dup2(was, 2)
+        os.close(was)
+    if got is None:
+        got = 'right' if np.array_equal(np.concatenate([back(x) for x in outs]), want) else 'WRONG'
+    said.seek(0)
+    ways = re.findall(r'chunks \((\d+) decoded on the host\).*? in (\d+) parts', said.read().decode(errors='replace'))
+    res['rows'].append([got, ways[-1] if ways else None, calls[0]])
+for p in held:
+    cu.cuMemFree_v2(ctypes.c_uint64(p))
+print(json.dumps(res), flush=True)
+os._exit(0)
+"""
+    env = {k: v for k, v in os.environ.items() if k != 'CPPZARR_GPU_STRICT'}
+    env['CPPZARR_GPU_PROFILE'] = '1'
+
+    def child(lib, level, how, **more):
+        c = subprocess.run([sys.executable, '-c', code, lib, path, str(level), how], env=dict(env, **more), capture_output=True, text=True,
+                           timeout=300)
+        try:
+            return json.loads(c.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return {'free': None, 'rows': [['the child failed: ' + c.stderr[-300:], None, 0]] * 8}
+
+    good, gpu = True, 0
+    for lib, how, levels in [(m, 'one', (76, 100, 124, 140)) for m in ('torch', 'cupy')] + [('torch', 'batch', (76, 124))]:
+        if lib not in libs:
+            continue
+        for strict in ({}, {'CPPZARR_GPU_STRICT': '1'}):
+            for level in levels:
+                one, off = child(lib, level, how, CPPZARR_GPU_LEND='1', **strict), child(lib, level, how, CPPZARR_GPU_LEND='0', **strict)
+                rows, plain = one['rows'], off['rows']
+                ok = (off['free'] is not None and 'WRONG' not in str(rows + plain) and rows[0][0] == plain[0][0] and
+                      all(x[:2] == plain[-1][:2] for x in rows[2:]) and
+                      (rows[-1][0] != 'right' or sum(x[2] == 1 for x in rows[2:]) >= 3))
+                gpu += plain[-1][0] == 'right' and plain[-1][1] is not None and plain[-1][1][0] == '0'
+                good = good and ok
+                print(f"  {lib} {how}{' strict' if strict else ''} at {level} MiB (free {one['free']}, {off['free']}): 1 {rows[0]} then "
+                      f"{rows[-1]}, calls {[x[2] for x in rows]}; 0 {plain[-1]}  {'OK' if ok else 'FAIL'}")
+    # (else no row shows anything)
+    good = good and gpu > 0
+    print(f"reads with nothing to borrow go the way of CPPZARR_GPU_LEND=0 ({gpu} rows on the GPU)  {'OK' if good else 'FAIL'}")
+    return good
+
+
 def test_gpu_lend_cupy_unasked(tmp, libs):
     """A lent GPU read into CuPy memory with the device held by live CuPy arrays, below what one of the read's parts
     needs with nvCOMP's start beside it (Linux, nvCOMP, CuPy; each level a child process that never imports PyTorch, so
@@ -11841,10 +12434,10 @@ pool = Pool()
 cupy.cuda.set_allocator(pool.malloc)
 asks = []
 _alloc = wr._lend_alloc
-def alloc(m, nb, device, stream):
+def alloc(m, nb, device, stream, *grant):
     ok = False
     try:
-        r = _alloc(m, nb, device, stream)
+        r = _alloc(m, nb, device, stream, *grant)
         ok = True
         return r
     finally:
@@ -11853,9 +12446,9 @@ def alloc(m, nb, device, stream):
 wr._lend_alloc = alloc
 agains = []
 _again = wr._Lend.again
-def again(self, needed, give_back=None):
+def again(self, needed, *a, **k):
     agains.append(int(needed) >> 20)
-    return _again(self, needed, give_back)
+    return _again(self, needed, *a, **k)
 wr._Lend.again = again
 gcs = [0]
 gc.callbacks.append(lambda phase, info: gcs.__setitem__(0, gcs[0] + (phase == 'start')))
@@ -12643,10 +13236,12 @@ print(json.dumps(res))
 
 
 def test_gpu_lend_off(tmp, libs):
-    """GPU calls with lending off, the default, on the GPU (a child process, CPPZARR_GPU_LEND unset): (enough) reads of 2,
+    """GPU calls with CPPZARR_GPU_LEND unset, the default, on the GPU (a child process): (enough) reads of 2,
     32 and 128 MiB, batches and writes, PyTorch and CuPy, one at a time and from 4 threads: right, and the wrapper asks no
-    allocator for anything; (error) a 128 MiB read of 16 MiB chunks and a 32 MiB write with 4 MiB free, where PyTorch or CuPy's pool holds
-    1.5 GiB idle: the library's sized error, ending with CPPZARR_GPU_LEND=1 in the fixed words, no allocator asked;
+    allocator for anything; (short) a 128 MiB read of 16 MiB chunks and a 32 MiB write with 4 MiB free, where PyTorch or CuPy's pool holds
+    1.5 GiB idle: the read borrows one block of it, and is right; the write, and with CPPZARR_GPU_LEND=0 (another child) both,
+    get the library's sized error, ending with CPPZARR_GPU_LEND=1 in the fixed words, no allocator asked; and the read of 0.5 MiB chunks is right in either child, with
+    CPPZARR_GPU_LEND=0 without asking (with nvCOMP);
     (steps) 3 threads read as the main thread runs training steps of varying batch sizes on the
     same GPU: no step fails, nothing asked, the values right; (2 GiB cached and 220 MiB free) steps that take PyTorch's cached
     2 GiB back beside 4 reading threads: none refused, by PyTorch's allocator or at a launch of the step's own kernels, and as
@@ -12656,7 +13251,7 @@ def test_gpu_lend_off(tmp, libs):
     nvCOMP a call may do with 4 MiB: that it was short is then not required. Needs PyTorch and CuPy and a GPU with 6 GiB
     free; skipped, with a note, otherwise."""
     if 'cupy' not in libs or 'torch' not in libs:
-        print("GPU calls with lending off, and lent writes' files  skipped (needs both CuPy and PyTorch with CUDA)")
+        print("GPU calls with CPPZARR_GPU_LEND not set and 0, and lent writes' files  skipped (needs both CuPy and PyTorch with CUDA)")
         return True
     code = r"""
 import json, os, shutil, sys, threading, time
@@ -12673,9 +13268,9 @@ nv = cppzarr.gpu_nvcomp_version()[0] is not None
 # (every request the wrapper makes of an allocator, the blocks out, and the caches it empties)
 asks, emptied, lock, out = [], [], threading.Lock(), {'n': 0, 'most': 0}
 _alloc, _free, _all, _empty = wr._lend_alloc, wr._lend_free, wr._lend_cupy_free_all, torch.cuda.empty_cache
-def alloc(m, n, device, stream):
+def alloc(m, n, device, stream, *grant):
     with lock: asks.append(n >> 20)
-    r = _alloc(m, n, device, stream)
+    r = _alloc(m, n, device, stream, *grant)
     with lock: out['n'] += 1; out['most'] = max(out['most'], out['n'])
     return r
 def free_(m, held):
@@ -12684,7 +13279,13 @@ def free_(m, held):
 def free_all(device): emptied.append('cupy'); return _all(device)
 def empty_cache(*a): emptied.append('torch'); return _empty(*a)
 wr._lend_alloc, wr._lend_free, wr._lend_cupy_free_all, torch.cuda.empty_cache = alloc, free_, free_all, empty_cache
-def clear(): asks.clear(); emptied.clear(); out['most'] = out['n']
+# (what each read of the library was told to borrow: 36 an idle block)
+lends, library = [], wr.pybind11_read_zarr_gpu
+def noting(reqs, order, threads, handle, lend, *rest):
+    lends.append(lend)
+    return library(reqs, order, threads, handle, lend, *rest)
+wr.pybind11_read_zarr_gpu = noting
+def clear(): asks.clear(); emptied.clear(); lends.clear(); out['most'] = out['n']
 def raw_fill(leave):
     blocks, step = [], 1 << 30
     while step >= 2 * MiB:
@@ -12699,6 +13300,8 @@ def drop():
     torch.cuda.synchronize(); _empty(); cupy.get_default_memory_pool().free_all_blocks(); cppzarr.gpu_release_buffers()
 def cached(mib):
     t = torch.empty(mib * MiB, dtype=torch.uint8, device='cuda'); del t
+def pooled(mib):
+    t = cupy.empty(mib * MiB, dtype=np.uint8); del t
 SHAPE = (256, 512, 512)
 x = ((np.arange(np.prod(SHAPE), dtype=np.uint64) // 7) % 3000).astype(np.uint16).reshape(SHAPE)
 x += np.random.default_rng(7).integers(0, 8, SHAPE, dtype=np.uint16)
@@ -12752,7 +13355,7 @@ def error():
               "lets the library borrow it. Set it only if the program allocates no GPU memory while reads or writes run and leaves some "
               "free: see README.md")
     bad, seen = [], []
-    # (strict: the read would be decompressed on the CPU, and the write go through host memory, instead)
+    # (strict: a write would go through host memory instead)
     was = os.environ.get('CPPZARR_GPU_STRICT')
     if nv: os.environ['CPPZARR_GPU_STRICT'] = '1'
     for lib, mk in (('PyTorch', T), ("CuPy's pool", E)):
@@ -12762,23 +13365,41 @@ def error():
         for op, call in (('read', lambda: rd(o, p=big)), ('write', wr_)):
             drop()
             if lib == 'PyTorch': cached(1536)
-            else: t = cupy.empty(1536 * MiB, dtype=np.uint8); del t
+            else: pooled(1536)
+            if op == 'read': o[...] = 0
             blocks = raw_fill(4 * MiB); clear(); e = ''
             try: call()
             except cppzarr.GpuError as x_: e = str(x_)
             finally: raw_free(blocks)
+            if op == 'read' and sys.argv[2] == 'off' and nv:
+                # (the variable not set: it borrows what lies idle, once, during the one run in the library)
+                seen.append(f'{lib}: borrowed {asks} MiB')
+                if e or lends != [-1] or len(asks) != 1 or emptied or not right(o): bad.append((lib, op, e[:200], lends[:], asks[:], len(emptied)))
+                continue
+            if op == 'read' and sys.argv[2] == '0' and set(lends) != {-1}: bad.append((lib, 'asked for more than its own buffers', lends[:]))
             seen.append(e[-430:] if op == 'read' else e[:60])
             if not e:
                 if nv: bad.append((lib, op, 'worked'))
                 continue
             if not re.match(r'GPU: Not enough GPU memory for this \w+ \(\d+ MiB more needed', e) or asks or emptied: bad.append((lib, op, e[:200], len(asks)))
             elif not e.endswith(ADVICE) or e.count('CPPZARR_GPU_LEND') != 1: bad.append((lib, op, 'not named', e[-300:]))
+        # (and of small chunks, which the read can take a few at a time: right with CPPZARR_GPU_LEND=0 too, nobody asked; not set, it may borrow
+        # where that is told to be faster, once at most. 6 MiB: a chunk of 512 KiB with the 2 MiB of room beside what zstd decodes takes two pages of 2 MiB, and the
+        # small buffers, nvCOMP's among them, may take one more)
+        if nv:
+            drop(); cached(1536) if lib == 'PyTorch' else pooled(1536); o[...] = 0; blocks = raw_fill(6 * MiB); left = f'{lib}: {free() / MiB:.1f} MiB free'; clear(); e = ''
+            try: rd(o)
+            except cppzarr.GpuError as x_: e = str(x_)
+            finally: raw_free(blocks)
+            if e or len(asks) > (sys.argv[2] == 'off') or emptied or lends != [-1] or not right(o): bad.append((left, 'small chunks', e[:200], lends[:], asks[:], len(emptied)))
+            seen.insert(0, 'small chunks, '+left)
         drop(); rd(o); wr_()
         if not right(o): bad.append((lib, 'after'))
     os.environ.pop('CPPZARR_GPU_STRICT', None)
     if was is not None: os.environ['CPPZARR_GPU_STRICT'] = was
     return not bad, (seen if not bad else bad[:4])
-if sys.argv[2] == 'off': case('error', error)
+if sys.argv[2] != 'lent': case('short, ' + sys.argv[2], error)
+if sys.argv[2] == '0': print(json.dumps(res)); sys.stdout.flush(); os._exit(0)
 def files(q): return {os.path.relpath(os.path.join(d, f), q): open(os.path.join(d, f), 'rb').read() for d, _, fs in os.walk(q) for f in fs}
 def writes():
     bad, asked, n = [], 0, 0
@@ -12890,21 +13511,21 @@ print(json.dumps(res)); sys.stdout.flush(); os._exit(0)
     env = {k: v for k, v in os.environ.items() if k not in ('CPPZARR_GPU_LEND', 'CPPZARR_GPU_TIMEOUT', 'CPPZARR_GPU_PART_MB',
                                                              'CPPZARR_GPU_PART_MAX_MB', 'CPPZARR_GPU_WRITE_PART_MB', 'PYTORCH_CUDA_ALLOC_CONF')}
     r = {}
-    for mode in ('off', 'lent'):
+    for mode in ('off', '0', 'lent'):
         child = None
         try:
-            child = subprocess.run([sys.executable, '-c', code, tmp, mode], env=dict(env, CPPZARR_GPU_LEND='1') if mode == 'lent' else env,
+            child = subprocess.run([sys.executable, '-c', code, tmp, mode], env=dict(env, CPPZARR_GPU_LEND='1' if mode == 'lent' else '0') if mode != 'off' else env,
                                    capture_output=True, text=True, timeout=1200)
             r.update(json.loads(child.stdout.strip().splitlines()[-1]))
         except (subprocess.TimeoutExpired, ValueError, IndexError) as e:
             r[f'the child process ({mode})'] = [False, f'{e!r} {child.stderr[-600:] if child else ""}'[:900]]
     if 'skip' in r:
-        print(f"GPU calls with lending off, and lent writes' files  skipped ({r['skip']})")
+        print(f"GPU calls with CPPZARR_GPU_LEND not set and 0, and lent writes' files  skipped ({r['skip']})")
         return True
     for name, (good, got) in r.items():
         print(f"  {name}: {'OK' if good else 'FAIL'} {got}")
     good = all(v[0] for v in r.values())
-    print(f"GPU calls with lending off, and lent writes' files  {'OK' if good else 'FAIL'}")
+    print(f"GPU calls with CPPZARR_GPU_LEND not set and 0, and lent writes' files  {'OK' if good else 'FAIL'}")
     return good
 
 
@@ -12913,8 +13534,8 @@ def test_gpu_lending_contexts(tmp, libs):
     where PyTorch's allocator gives its memory), a child process: reads into it are right before any call has lent on that
     GPU, after PyTorch has lent there (a block of PyTorch's, which the library refuses before it queues anything: the read
     runs on the library's own buffers; at most two such blocks, then none is asked for), and again; and reads into interface-only memory of the primary
-    context are still lent. CuPy lending managed memory (its pool on malloc_managed): reads into CuPy arrays are right (on an
-    A100 the library takes such a block, so this does not reach the refusal); a small read into memory of another
+    context are still lent. CuPy lending managed memory (its pool on malloc_managed): reads into CuPy arrays are right, and
+    every such block goes back to the pool at once; a small read into memory of another
     context, short of memory, run once more with a block of PyTorch's, which the library refuses: it fails with the
     memory error, not "(GpuZarrScratch)".
     Needs PyTorch (and CuPy for the managed case); skipped, with a note, otherwise."""
@@ -13074,7 +13695,8 @@ if mode == 'managed':
             right += bool(np.array_equal(cupy.asnumpy(out, order='A'), x))
         except Exception as e:
             errs.append(f'{type(e).__name__}: {str(e)[:200]}')
-    res = {'right': right, 'errors': errs[:2], 'taken': taken, 'ok': right == 4 and not errs}
+    # (a block is asked for, as only the driver tells what the pool is on, and given back: none was lent)
+    res = {'right': right, 'errors': errs[:2], 'taken': taken, 'used': pool.used_bytes(), 'ok': right == 4 and not errs and bool(taken) and not any(t[1] for t in taken) and not pool.used_bytes()}
 else:
     import torch
     cu = ctypes.CDLL('libcuda.so.1')
@@ -13147,7 +13769,7 @@ def test_gpu_lending_pressure(tmp, libs):
     8 threads, 6 reads of 32 MiB each into PyTorch tensors at once with 200 MiB free, lent and with CPPZARR_GPU_LEND=0:
     the lent reads do as well as the kept ones (all right); small reads (one chunk of 8 MiB, kept on the library's buffers)
     with PyTorch's cache holding all but 2 MiB of the device: all 4 right (each run once more, lent memory from that
-    cache); a first 64 MiB read with the device full and PyTorch's cache holding less than it needs, in 16 MiB pieces:
+    cache; with the variable empty each borrows by itself, with 0 all fail); a first 64 MiB read with the device full and PyTorch's cache holding less than it needs, in 16 MiB pieces:
     it works (run once more, the allocator having refused what it needed); with
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, reads and writes lent blocks are right; the line's acceptance bar,
     suite-sized (all right lent, and at least as many as with CPPZARR_GPU_LEND=0): all lent at 400 MiB free, 4 threads on
@@ -13213,6 +13835,16 @@ def raw_fill(leave):
 def raw_free(blocks):
     for b in blocks:
         cupy.cuda.runtime.free(b)
+# (what each call of the library was told to borrow, -1 its own buffers; and the blocks that the allocators gave)
+lends, library, given, alloc = [], wr.pybind11_read_zarr_gpu, [], wr._lend_alloc
+def noting(reqs, order, threads, handle, lend, *rest):
+    lends.append(lend)
+    return library(reqs, order, threads, handle, lend, *rest)
+def giving(m, *a, **k):
+    r = alloc(m, *a, **k)
+    given.append(m)
+    return r
+wr.pybind11_read_zarr_gpu, wr._lend_alloc = noting, giving
 res = {}
 if mode == 'press':
     # (8 threads, 6 reads of 32 MiB each, the threads' memory by groups: torch, cupy, cai (a tensor known only by its
@@ -13310,6 +13942,8 @@ elif mode == 'small':
     blocks = raw_fill(2 * MiB)
     del held
     good = 0
+    lends.clear()
+    given.clear()
     for i in range(4):
         o.zero_()
         try:
@@ -13319,7 +13953,7 @@ elif mode == 'small':
         except cppzarr.GpuError as e:
             res['error'], res['end'] = str(e)[:200], str(e)[-450:]
     raw_free(blocks)
-    res['right'], res['taken'] = good, len(taken)
+    res['right'], res['taken'], res['lends'], res['given'] = good, len(taken), lends, len(given)
 elif mode == 'refused':
     # a 64 MiB read with the device full and PyTorch's cache holding less than it needs, in 16 MiB pieces: the wrapper's
     # request for the part's buffers is refused (PyTorch empties its cache first) and the read runs once more. A read
@@ -13394,8 +14028,9 @@ print(json.dumps(res))
     nvcomp = cppzarr.gpu_nvcomp_version()[0] is not None
     by = {'CPPZARR_GPU_STRICT': '1' if nvcomp else '0'}
     small, refused = child('small', **by), child('refused')
-    # (the same small reads with lending off, the default: they fail, and their error names the variable)
-    off = child('small', CPPZARR_GPU_LEND='', **by)
+    # (the same small reads with the variable empty: each works, in idle memory that it borrows by itself. With 0: they fail, and
+    # their error names the variable)
+    alone, off = child('small', CPPZARR_GPU_LEND='', **by), child('small', CPPZARR_GPU_LEND='0', **by)
     expandable = child('expandable', PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')
     rows = {'8 threads at 200 MiB free': ('total' in lent and 'total' in kept and lent['ok'] >= kept['ok'] and lent['ok'] == lent['total'],
                                          f'lent {lent.get("ok")} of {lent.get("total")} right, with CPPZARR_GPU_LEND=0 '
@@ -13403,9 +14038,14 @@ print(json.dumps(res))
             'small reads, the room in the cache': (small.get('right') == 4, f'{small.get("right")} of 4 right {small.get("error", "")}'
                                                    f'{small.get("failed", "")}'),
             # (without nvCOMP a read can cut its part to 0.5 MiB and work)
-            'small reads, lending off': (off.get('taken') == 0 and (off.get('right') == 0 or not nvcomp and 'right' in off) and
-                                         (off.get('right') == 4 or 'CPPZARR_GPU_LEND=1' in off.get('end', '')),
-                                         f'{off.get("right")} of 4 right, {off.get("end", "")}{off.get("failed", "")}'),
+            'small reads, the variable empty': (alone.get('right') == 4 and alone.get('taken') == 0 and
+                                                alone.get('lends') == [-1]*4 and (alone.get('given') == 4 or not nvcomp),
+                                                f'{alone.get("right")} of 4 right, {alone.get("given")} borrowed {alone.get("error", "")}'
+                                                f'{alone.get("failed", "")}'),
+            'small reads, CPPZARR_GPU_LEND=0': (off.get('taken') == 0 and off.get('given') == 0 and off.get('lends') == [-1]*4 and
+                                                (off.get('right') == 0 or not nvcomp and 'right' in off) and
+                                                (off.get('right') == 4 or 'CPPZARR_GPU_LEND=1' in off.get('end', '')),
+                                                f'{off.get("right")} of 4 right, {off.get("end", "")}{off.get("failed", "")}'),
             'a refused retry': (refused.get('right') is True and refused.get('warm') is True and
                                 (not refused.get('nvcomp') or any(not given for _, given in refused.get('taken', []))), f'{refused}'),
             'expandable segments': (expandable.get('right') is True and any(ok for _, ok in expandable.get('taken', [])),
@@ -13610,6 +14250,7 @@ outs = []
 for d in gpus:
     with contextlib.nullcontext() if own else cuda.Device(d):
         outs.append(cp.empty(x.shape, np.uint16))
+        outs[-1].fill(0)
 other = cuda.Stream(non_blocking=True)
 cppzarr.read_zarr(p, out=outs[0])
 cppzarr.write_zarr(w, outs[0], chunks=[64, 256, 256])
@@ -13654,9 +14295,15 @@ def call(what):
             warnings.simplefilter('error')
             out = cppzarr.read_zarr(p, gpu=True, stream=other.ptr if 'handle' in what else other if 'stream=' in what else None)
     else:
+        # (zeros first: the values of the read before would hide one that writes nothing)
+        with contextlib.nullcontext() if own else out.device:
+            out.fill(0)
+            cuda.runtime.deviceSynchronize()
         cppzarr.read_zarr(p, out=out, stream=other if 'stream=' in what else None)
     return lambda: bool((out.get() == x).all())
-res = {'cupy': cp.__version__, 'gpus': len(gpus), 'borrowed': 0, 'changed': [], 'wrong': [], 'calls': 0, 'no room': 0}
+nvcomp = cppzarr.gpu_nvcomp_version()[0] is not None
+res = {'cupy': cp.__version__, 'nvcomp': nvcomp, 'gpus': len(gpus), 'borrowed': 0, 'idle': 0, 'elsewhere': [], 'changed': [], 'wrong': [], 'calls': 0, 'no room': 0,
+       'apart': bool(wr._lend_apart(context if own else 0, 0))}
 default = [cuda.Stream.null, cuda.Stream.ptds]
 @contextlib.contextmanager
 def chosen(how):
@@ -13681,7 +14328,7 @@ def chosen(how):
     else:
         default[how == 'Stream.ptds.use()'].use()
         yield
-calls = (('short', True, 256), ('short, stream=', True, 256), ('short, nothing idle', True, 0), ('with room', False, 0), ('with room, stream=', False, 0),
+calls = (('short', True, 256), ('short, enough idle', True, 1024), ('short, stream=', True, 256), ('short, nothing idle', True, 0), ('with room', False, 0), ('with room, stream=', False, 0),
          ('gpu=True', False, 0), ('gpu=True, stream=', False, 0), ('gpu=True, stream=a handle', False, 0), ('write', False, 0), ('write', True, 256),
          ('an allocator that fails', False, 0)) + ((("the second GPU's array", False, 0),) if len(gpus) > 1 else ())
 for how in sys.argv[4:]:
@@ -13698,19 +14345,30 @@ for how in sys.argv[4:]:
             if not same(before, state()):
                 res['wrong'].append([how, what, 'the test itself changed the stream'])
             del given[:]
+            # (not set, or 0: a read that must fail without the idle block, so that it asks for it whatever the time says)
+            must = {'CPPZARR_GPU_STRICT': '1', 'CPPZARR_GPU_ASK': 'always'} if what == 'short, enough idle' and nvcomp and os.environ.get('CPPZARR_GPU_LEND') != '1' else {}
+            os.environ.update(must)
             try:
                 right = call(what)
             except cppzarr.GpuError as e:
                 # (short of memory, a call may say so: the stream is looked at all the same)
                 if not (short and 'Not enough GPU memory' in str(e)):
                     raise
-                right = lambda: True
+                # (but not in a block of CuPy's that is as large as the need)
+                refused = what == 'short, enough idle' and 'cupy' in given and 'CPPZARR_GPU_LEND' not in os.environ
+                right = lambda: not refused
                 res['no room'] += 1
+            finally:
+                for name in must:
+                    del os.environ[name]
             after = state()
             if held:
                 cuda.runtime.free(held)
             res['calls'] += 1
             res['borrowed'] += 'cupy' in given
+            res['idle'] += 'cupy' in given and what == 'short, enough idle'
+            if 'cupy' in given and (own or 'stream=' in what or os.environ.get('CUPY_CUDA_PER_THREAD_DEFAULT_STREAM') == '1' or how not in ('none', 'Stream.null.use()')):
+                res['elsewhere'].append([how, what])
             if not same(before, after):
                 res['changed'].append([how, what, repr(before), repr(after)])
                 # (for the next one)
@@ -13769,8 +14427,16 @@ print(json.dumps(res))
             bad.append(f"{name}: changed by {len(r['changed'])} of {r['calls']} calls: {r['changed'][:2]}")
         if r['wrong']:
             bad.append(f"{name}: wrong {r['wrong'][:3]}")
-        if (r['borrowed'] < len(hows)) if value == '1' else r['borrowed']:
-            bad.append(f"{name}: {r['borrowed']} calls borrowed, so that the case shows nothing")
+        # (memory in a context of the program's own is lent nothing, with 1 neither: _lend_apart)
+        if r['apart'] != bool(own):
+            bad.append(f"{name}: _lend_apart says {r['apart']}")
+        # (with the variable not set a read borrows only on CuPy's legacy default stream: the library asks on a thread of its own, where the
+        # per-thread default stream is another one. There one that must fail otherwise borrows each time; the others where that is told to be faster)
+        want = len(hows) if value == '1' and not own else 0 if own or ptds or value == '0' else sum(h in ('none', 'Stream.null.use()') for h in hows)
+        if (r['borrowed'] < want) if value == '1' and not own else r['nvcomp'] and r['idle'] != want or not want and r['borrowed']:
+            bad.append(f"{name}: {r['borrowed']} calls borrowed, {r['idle']} of those that must, {want} should")
+        if value is None and r['elsewhere']:
+            bad.append(f"{name}: borrowed on another stream: {r['elsewhere'][:3]}")
         calls += r['calls']
         notes.update(['no stream-ordered pool'] if 'no stream-ordered pool' in r else [])
         gpus = max(gpus, r['gpus'])
@@ -13937,14 +14603,7 @@ def call(i=0):
         cppzarr.read_zarr_batch([(p, None, None, t), (p, None, None, a)])
     else:
         cppzarr.read_zarr(p, out=a, **k)
-    want = before
-    if bare and not copied and os.environ.get('CPPZARR_GPU_LEND') == '1':
-        # (what lending asks of CuPy leaves such a thread the GPU's primary context, as CuPy's own calls do: that one, and no other)
-        h = ctypes.c_void_p()
-        ck(cu.cuDevicePrimaryCtxRetain(ctypes.byref(h), 0), 'cuDevicePrimaryCtxRetain')
-        ck(cu.cuDevicePrimaryCtxRelease_v2(0), 'cuDevicePrimaryCtxRelease')
-        want = (h.value, before[1])
-    got['the context and device current after are those before'] = (current(), chosen()) == want and before[0] == (0 if bare else own.value or 0) and got.get('the context and device current after are those before', True)
+    got['the context and device current after are those before'] = (current(), chosen()) == before and before[0] == (0 if bare else own.value or 0) and got.get('the context and device current after are those before', True)
     # (but for what nvCOMP does: its first call takes the GPU's primary context, whichever is current, as with 1.9.0; and
     # for data that CuPy copies first, from a new thread: it calls cudaSetDevice before the first kernel it compiles, and the thread's
     # device can be put back by that alone, which makes the context, as in 1.9.0)
@@ -14104,6 +14763,209 @@ def _checked_frame(b, spoiled):
     end = bytearray((h & 0xFFFFFFFF).to_bytes(4, 'little'))
     end[3] ^= 0x5A if spoiled else 0
     return f + bytes(end)
+
+
+def test_gpu_idle_reads(tmp, libs):
+    """Whole GPU reads that borrow idle memory of PyTorch's and CuPy's by themselves (CPPZARR_GPU_LEND not set; a GPU full but for 40 MiB,
+    in a process of its own), with the library asking wherever it can (CPPZARR_GPU_ASK=always): the values, at least one read that ran in
+    memory lent, as much free afterwards as with 0, and that the program is served from what was idle. With 0: none asks. Needs nvCOMP and 3 GB free"""
+    if not cppzarr.gpu_nvcomp_version()[0]:
+        print('whole GPU reads that borrow idle memory  skipped (no nvCOMP)')
+        return True
+    p = os.path.join(tmp, 'gpu_idle_reads.zarr')
+    # (256 MiB: one of 32 gains nothing by borrowing, so none does)
+    n = np.arange(128 * 1024 * 1024, dtype=np.uint64)
+    cppzarr.write_zarr(p, ((n // 7 + n % 13) % 3000).astype(np.uint16).reshape(128, 1024, 1024), chunks=[32, 256, 256], order='C')
+    code = """
+import ctypes, json, sys
+import numpy as np
+import cppzarr
+from cppzarr import cppzarrwrappers as wr
+M, driver = 1 << 20, ctypes.CDLL('libcuda.so.1')
+if sys.argv[2] == 'torch':
+    import torch
+    get, out, host = lambda n: torch.empty(n * M, dtype=torch.uint8, device='cuda'), torch.zeros((128, 1024, 1024), dtype=torch.uint16, device='cuda'), lambda t: t.cpu().numpy()
+    held = torch.cuda.memory_reserved
+else:
+    import cupy
+    get, out, host = lambda n: cupy.empty(n * M, 'u1'), cupy.zeros((128, 1024, 1024), 'u2'), lambda t: t.get()
+    held = cupy.get_default_memory_pool().total_bytes
+
+def free():
+    f, t = ctypes.c_size_t(), ctypes.c_size_t()
+    assert driver.cuMemGetInfo_v2(ctypes.byref(f), ctypes.byref(t)) == 0
+    return f.value
+library, states, reasons, used = wr.pybind11_read_zarr_gpu, [], [], []
+
+def noting(*a, **k):
+    got = library(*a, **k)
+    states.append(got[6][0] if len(got) > 6 else None)
+    reasons.append(got[6][1] if len(got) > 6 else None)
+    used.append(got[2] if states[-1] == 3 else 0)
+    return got
+wr.pybind11_read_zarr_gpu = noting
+want = cppzarr.read_zarr(sys.argv[1], order='C')
+# (with room: what the first read makes for good)
+cppzarr.read_zarr(sys.argv[1], out=out)
+cppzarr.gpu_release_buffers()
+idle, taken = get(900), []
+for step in (512, 64, 8, 2):
+    while free() > (40 + step) * M:
+        q = ctypes.c_uint64()
+        if driver.cuMemAlloc_v2(ctypes.byref(q), ctypes.c_size_t(step * M)):
+            break
+        taken.append(q)
+del idle, states[:], reasons[:], used[:]
+was, right, left = held(), True, []
+for i in range(6):
+    out[...] = 0
+    cppzarr.read_zarr(sys.argv[1], out=out)
+    right = right and bool((host(out) == want).all())
+    # (the program has its idle memory back)
+    b = get(900)
+    del b
+    left.append(free() // M)
+print(json.dumps(dict(states=states, reasons=reasons, used=used, right=right, held=held() - was, left=left)))
+"""
+    bad, said = [], []
+    for name in [k for k in ('torch', 'cupy') if k in libs]:
+        if name == 'torch':
+            import torch
+            if not hasattr(torch, 'uint16'):
+                continue
+        got = {}
+        for lend in ('', '0'):
+            env = dict(os.environ, CPPZARR_GPU_ASK='always', CPPZARR_GPU_LEND=lend, CPPZARR_GPU_PROFILE='1')
+            env.pop('PYTORCH_CUDA_ALLOC_CONF', None)
+            run = subprocess.run([sys.executable, '-c', code, p, name], env=env, capture_output=True, text=True, timeout=300)
+            if run.returncode:
+                bad.append(f'{name}, CPPZARR_GPU_LEND={lend!r}: {run.stderr[-600:]}')
+                break
+            got[lend] = json.loads(run.stdout.splitlines()[-1])
+            # (the first read is known not to: it learns what the card's own way takes)
+            if not lend and not all(got[lend]['used'][1:]):
+                why = sorted({part.strip() for line in run.stderr.splitlines() for part in line.split(' | ') if 'lent' in part or 'asks' in part})
+                print(f"  {name}: not every read borrowed: the lender's states {got[lend]['states']}, reasons {got[lend]['reasons']}; {'; '.join(why)}")
+        if len(got) < 2:
+            continue
+        a, b, left = got['']['used'], got['0'], got['']['left']
+        if not (sum(a) > 0 and got['']['right'] and b['right'] and not got['']['held'] and not sum(b['used']) and set(b['states']) == {None} and left == b['left']):
+            bad.append(f'{name}: {got}')
+        said.append(f'{name}: {sum(x > 0 for x in a)} of {len(a)} in {max(a, default=0) >> 20} MiB lent, {left} MiB free after them, with 0 {b["left"]}')
+    if not bad and not said:
+        print('whole GPU reads that borrow idle memory  skipped (a PyTorch without uint16, and no CuPy)')
+        return True
+    good = not bad
+    print(f"whole GPU reads that borrow idle memory ({'; '.join(said)})  {'OK' if good else f'FAIL {bad}'}")
+    return good
+
+
+def test_gpu_idle_training(tmp, libs):
+    """A training loop of one Python thread with PyTorch, with nothing set: read into a tensor, forward, backward(), optimizer step, 60 times, on a GPU
+    full but for 64 MiB beside the memory that PyTorch keeps from the steps before; one loop reads its loss at each step, one does not, so that its
+    reads begin while the GPU still works on the step before. The values, every loss, the weights and the memory left are those of the same loop with
+    CPPZARR_GPU_LEND=0, every read says what came of it, and where the loss is read at least one borrows. How many do depends on what else the machine
+    does: one loan that was held up can keep the later reads of a process from borrowing. So only with CPPZARR_TEST_QUIET=1, for a machine on which
+    nothing else runs, they are counted: at least 50 with the loss read, 10 without, in one of up to three processes. Needs nvCOMP and 4 GB free"""
+    name = 'a training loop whose reads borrow idle memory'
+    if 'torch' not in libs or not cppzarr.gpu_nvcomp_version()[0]:
+        print(f'{name}  skipped (no PyTorch or no nvCOMP)')
+        return True
+    p = os.path.join(tmp, 'gpu_idle_training.zarr')
+    n = np.arange(128 * 1024 * 1024, dtype=np.uint64)
+    cppzarr.write_zarr(p, ((n // 7 + n % 13) % 3000).astype(np.int16).reshape(-1, 256, 256), chunks=[32, 128, 128], order='C')
+    code = """
+import collections, ctypes, json, sys
+import torch
+import cppzarr
+from cppzarr import cppzarrwrappers as wr
+M, driver = 1 << 20, ctypes.CDLL('libcuda.so.1')
+
+def free():
+    f, t = ctypes.c_size_t(), ctypes.c_size_t()
+    assert driver.cuMemGetInfo_v2(ctypes.byref(f), ctypes.byref(t)) == 0
+    return f.value
+library, came = wr.pybind11_read_zarr_gpu, collections.Counter()
+
+def noting(*a, **k):
+    got = library(*a, **k)
+    q = got[6] if len(got) > 6 else (None, None)
+    came['borrowed' if q[0] == 3 else f'state {q[0]}, reason {q[1]}'] += 1
+    return got
+wr.pybind11_read_zarr_gpu = noting
+torch.use_deterministic_algorithms(True)
+torch.manual_seed(0)
+want = torch.from_numpy(cppzarr.read_zarr(sys.argv[1], order='C'))
+batch = torch.zeros(want.shape, dtype=torch.int16, device='cuda')
+nn = torch.nn
+net = nn.Sequential(nn.Conv3d(1, 8, 3, 2, 1), nn.ReLU(), nn.Conv3d(8, 16, 3, 2, 1), nn.ReLU(), nn.Conv3d(16, 1, 1)).cuda()
+steps = torch.optim.AdamW(net.parameters(), lr=1e-3)
+
+def step():
+    steps.zero_grad(set_to_none=True)
+    loss = (net(batch.float()[None, None] / 3000) - 0.5).pow(2).mean()
+    loss.backward()
+    steps.step()
+    return loss.detach()
+# (what PyTorch and the first read keep for good, before the rest of the GPU is taken)
+cppzarr.read_zarr(sys.argv[1], out=batch)
+for i in range(3):
+    step()
+torch.cuda.synchronize()
+cppzarr.gpu_release_buffers()
+taken = []
+for size in (1024, 128, 16, 2):
+    while free() > (64 + size) * M:
+        q = ctypes.c_uint64()
+        if driver.cuMemAlloc_v2(ctypes.byref(q), ctypes.c_size_t(size * M)):
+            break
+        taken.append(q)
+held, right, losses = torch.cuda.memory_reserved(), True, []
+came.clear()
+for i in range(60):
+    if i % 10 == 0:
+        batch.zero_()
+    cppzarr.read_zarr(sys.argv[1], out=batch)
+    if i % 10 == 0:
+        right = right and torch.equal(batch.cpu(), want)
+    losses.append(step())
+    if sys.argv[2] == 'read':
+        losses[-1].item()
+print(json.dumps(dict(came=came, right=right, grew=torch.cuda.memory_reserved() - held, left=free(),
+                      losses=[float(l) for l in losses], weights=[float(w.double().abs().sum()) for w in net.parameters()])))
+"""
+    bad, said, quiet = [], [], os.environ.get('CPPZARR_TEST_QUIET') == '1'
+    for loop, least in (('read', 50 if quiet else 1), ('queued', 10 if quiet else 0)):
+        runs = []
+        for lend in ('0', '', '', '') if quiet else ('0', ''):
+            env = dict(os.environ, CPPZARR_GPU_LEND=lend, CPPZARR_GPU_PROFILE='1', CUBLAS_WORKSPACE_CONFIG=':4096:8')
+            for k in ('CPPZARR_GPU_ASK', 'PYTORCH_CUDA_ALLOC_CONF', 'PYTORCH_ALLOC_CONF'):
+                env.pop(k, None)
+            run = subprocess.run([sys.executable, '-c', code, p, loop], env=env, capture_output=True, text=True, timeout=300)
+            if run.returncode:
+                bad.append(f'loss {loop}, CPPZARR_GPU_LEND={lend!r}: {run.stderr[-600:]}')
+                break
+            got = json.loads(run.stdout.splitlines()[-1])
+            runs.append(got)
+            zero, borrowed = runs[0], got['came'].get('borrowed', 0)
+            # (64 KiB: what the driver's own share differs by now and then, between two processes with 0 too)
+            if (not got['right'] or got['grew'] or any(got[k] != zero[k] for k in ('losses', 'weights')) or abs(got['left'] - zero['left']) > 65536
+                    or (lend == '0' and borrowed)):
+                bad.append(f"loss {loop}, CPPZARR_GPU_LEND={lend!r}: values right {got['right']}, PyTorch's memory grew by {got['grew']}, {got['left']} bytes free "
+                           f"(with 0 {zero['left']}), losses and weights as with 0 {[got[k] == zero[k] for k in ('losses', 'weights')]}, {got['came']}")
+            # (nothing, not used and borrowed: none failed in lent memory, or may still run there)
+            if sum(got['came'].values()) != 60 or (lend == '' and any(k[:7] not in ('borrowe', 'state 0', 'state 1', 'state 2') for k in got['came'])):
+                bad.append(f"loss {loop}, CPPZARR_GPU_LEND={lend!r}: what came of the 60 reads: {got['came']}")
+            if lend == '':
+                why = collections.Counter(re.sub(r'[0-9.]{3,}', 'N', part.strip()) for line in run.stderr.splitlines() for part in line.split(' | ') if 'not lent' in part or 'asks nobody' in part)
+                print(f"  loss {loop}: {borrowed} of 60 reads of the training loop borrowed: {got['came']}; {dict(why)}")
+                if borrowed >= least:
+                    break
+        else:
+            bad.append(f'loss {loop}: no process borrowed for {least} of its 60 reads')
+        said.append(f"loss {loop}: {[r['came'].get('borrowed', 0) for r in runs[1:]]} of 60 reads borrowed")
+    print(f"{name} ({'; '.join(said)})  {f'FAIL {bad}' if bad else 'OK'}")
+    return not bad
 
 
 def test_gpu_checksums(tmp, libs):

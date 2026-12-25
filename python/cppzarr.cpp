@@ -25,6 +25,7 @@
 // when Python ended took the whole process down)
 #define GILRELEASE_NAMESPACE cppzarr_gil
 #include "gilrelease.h"
+#include "lender.h"
 using cppzarr_gil::GilReleased;
 
 // (the library's own, not in its installed headers, src/gpu/gpucommon.h: whether any CUDA context of a device still has
@@ -492,9 +493,10 @@ static pybind11::str pyText(const std::string &s) {
 // outcome goes into holder as a bool after the marker; then the result (e as text, needed, used, least, and whether the
 // call took the CPU route for want of nvCOMP's start (startShort) and whether it ran one part at a time for want of GPU
 // memory (tight): see GpuZarrScratch), also into holder.
-// holder, keep, kept: None for none
+// holder, keep, kept: None for none. asked: what became of a lender's question (PyLender::outcome), the result's last item; none without
 static pybind11::tuple endGpuCall(const std::string &e, const GpuZarrScratch &s, const pybind11::object &holder,
-                                  const pybind11::object &keep, const pybind11::object &kept) {
+                                  const pybind11::object &keep, const pybind11::object &kept,
+                                  const PyLender<GpuZarrScratch>* asked = nullptr) {
     const bool mayRun = e.find("its work may still write into out") != std::string::npos ||
                         e.find("its work may still read the data") != std::string::npos;
     // (PyList_Append under the GIL: this module does not declare Py_mod_gil_not_used, so a free-threaded Python turns
@@ -508,6 +510,7 @@ static pybind11::tuple endGpuCall(const std::string &e, const GpuZarrScratch &s,
     }
     if (!holder.is_none() && PyList_Append(holder.ptr(), mayRun ? Py_True : Py_False)) throw pybind11::error_already_set();
     pybind11::tuple result = pybind11::make_tuple(pyText(e), s.needed, s.used, s.least, s.startShort, s.tight);
+    if (asked) result = pybind11::make_tuple(result[0], result[1], result[2], result[3], result[4], result[5], asked->outcome());
     if (!holder.is_none() && PyList_Append(holder.ptr(), result.ptr())) throw pybind11::error_already_set();
     return result;
 }
@@ -734,12 +737,14 @@ std::vector<std::tuple<std::vector<uint64_t>, std::string, std::string>> pybind1
 }
 
 // Reads regions into GPU memory (gpureadzarr.h): lend, scratchPtr, scratchBytes and what it returns as for
-// pybind11_write_zarr_gpu
+// pybind11_write_zarr_gpu.
+// lender, box: who can lend the read idle memory in the middle of the call (lender.h)
 pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<uint64_t>, uint64_t,
                                                          std::string, std::vector<uint64_t>>> &requests,
                             const std::string &order, const int64_t numThreads, const uint64_t stream, const int lend,
                             const uint64_t scratchPtr, const uint64_t scratchBytes, const pybind11::object &holder,
-                            const pybind11::object &keep, const pybind11::object &kept) {
+                            const pybind11::object &keep, const pybind11::object &kept, const pybind11::object &lender,
+                            const pybind11::object &box) {
     if (order != "C" && order != "F") throw std::runtime_error("order must be 'C' or 'F', not '" + order + "'");
     if (numThreads < 0) throw std::runtime_error("num_threads must be at least 1");
     std::string err;
@@ -749,6 +754,12 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
     scratch.bytes = scratchBytes;
     scratch.keep = lend >= 0 && (lend & 1);
     scratch.nothingCached = lend >= 0 && (lend & 4);
+    // (settled, with the GIL, whatever way this function ends)
+    using Lender = PyLender<GpuZarrScratch>;
+    const std::shared_ptr<Lender> shared = Lender::make(lender, box, keep, kept);
+    Lender &lending = *shared;
+    const Lender::Settled settled{lending};
+    scratch.lender = lending.lender();
     // (holder: the marker, as for pybind11_write_zarr_gpu, put in before the GIL is released: taking it once more just
     // before the library made every read of several at once wait there for the others' Python. The arrays are opened and
     // the arguments checked after that, without the GIL, so the marker is taken off again when one of them is refused:
@@ -763,6 +774,7 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
         std::vector<size_t> which;
         std::vector<zarr> arrays = openZarrs(names, which);
         std::vector<GpuRegion> regions;
+        uint64_t bytes = 0;
         for (size_t i = 0; i < requests.size(); i++) {
             const auto &q = requests[i];
             zarr &Z = arrays[which[i]];
@@ -781,27 +793,40 @@ pybind11::tuple pybind11_read_zarr_gpu(const std::vector<std::tuple<std::string,
                 throw std::runtime_error("out has data type " + std::get<4>(q) + ", not the array's " + Z.get_dtype() +
                                          (want.bigEndian ? " (in this machine's byte order)" : ""));
             }
+            uint64_t writes = want.bytes;
+            for (uint64_t d = 0; d < nDims; d++) writes *= end[d] - start[d];
+            bytes += writes;
             regions.push_back({&Z, start, end, reinterpret_cast<void*>(static_cast<uintptr_t>(std::get<3>(q)))});
         }
+        lending.writes(bytes);
         entered = true;
+        // (gone before release asks for the GIL)
+        const Lender::Returned returned{lending};
         r = gpuReadZarr(regions, order == "C", reinterpret_cast<void*>(static_cast<uintptr_t>(stream)), (int)numThreads, err, false,
-                        lend >= 0 ? &scratch : nullptr);
+                        lend >= 0 || scratch.lender ? &scratch : nullptr);
+        lending.over();
     } catch (...) {
         // (the GIL is back: release's destructor has run. Should the removal fail, the marker stays, the careful side:
         // outcome not known)
-        if (entered) keepOnEscape(keep, kept);
+        if (entered) {
+            lending.settle();
+            keepOnEscape(keep, kept);
+        }
         else if (!holder.is_none()) {
             const Py_ssize_t n = PyList_Size(holder.ptr());
             if (n < 1 || PyList_SetSlice(holder.ptr(), n-1, n, nullptr)) PyErr_Clear();
         }
         throw;
     }
+    lending.settle();
+    // (a lender was given: the outcome is there also where the library got none, as Python ends)
     if (r && err.empty()) err = "The GPU read failed";
-    return endGpuCall(r ? err : std::string(), scratch, holder, keep, kept);
+    return endGpuCall(r ? err : std::string(), scratch, holder, keep, kept, lender.is_none() ? nullptr : &lending);
 }
 
 PYBIND11_MODULE(cppzarr, m) {
 	pybind11::module::import("numpy");
+	LenderPython::get().find();
 
 	// (std::runtime_error, which the bindings throw with the library's errors, as RuntimeError as before, its text decoded
 	// with bytes that are not UTF-8 replaced: pybind11's own translation decodes it strictly, which raises
@@ -901,6 +926,34 @@ PYBIND11_MODULE(cppzarr, m) {
 	      "1 while a GPU read's or write's work may still run anywhere in the process as far as the library counts (a slot "
 	      "set aside, or a context it cannot tell about), else 0; three atomic loads");
 
+	m.def("pybind11_gpu_audited", &isAudited, "Whether the program has an audit hook (lender.h)");
+	m.def("pybind11_gpu_others", [](const pybind11::object &frames, const unsigned long caller, const pybind11::tuple &quiet, const pybind11::tuple &ours, const pybind11::object &idle) {
+	    const long n = AtRest::others(frames.ptr(), caller, quiet.ptr(), ours.ptr(), idle.ptr());
+	    if (PyErr_Occurred()) throw pybind11::error_already_set();
+	    return n;
+	}, "How many other threads have a frame (threads_at_rest.h)");
+	m.def("pybind11_gpu_asking", [](const double ms, const bool again) {
+	    const bool never = PyLender<GpuZarrScratch>::never();
+	    PyLender<GpuZarrScratch>::waitsMs() = ms;
+	    if (again) PyLender<GpuZarrScratch>::never() = false;
+	    return never;
+	}, "For the tests: how long a read waits for lend and for back, and whether it may ask after one that took longer; whether one did");
+	m.def("pybind11_threads_why_not", [](const int refuses) {
+	    if (refuses >= 0) PythonThreads::refuses() = refuses;
+	    const char *const why = AtRest::whyNot();
+	    return std::string(why ? why : "");
+	}, pybind11::arg("refuses") = -1, "Why the last look did not find the other threads at rest, where it is not that one was just at work (threads_at_rest.h). "
+	   "refuses, for the tests: 1 from now on as where the system does not let a process read its own memory so, 0 not any more");
+	m.def("pybind11_gpu_clocks", [](const double ms) {
+	    Questions::ahead() = Questions::ahead()+ms;
+	    return Questions::readings().load();
+	}, "For the tests: the clock by which reads look when a question was, moved on by ms; how often the other threads' clocks were read");
+	m.def("pybind11_gpu_ends", [](const bool look) {
+	    // (the end of another interpreter is not the program's)
+	    return look ? Door::isShut() : PyInterpreterState_Get() != PyInterpreterState_Main() || Door::shuts();
+	}, pybind11::arg("look") = false, "As Python ends, for atexit: from now on no read borrows. False: a thread of the library's was still on its way to the GIL after 5 s (lender.h). "
+	   "look, for the tests: whether that was called");
+	m.def("pybind11_gpu_forked", [] { LenderPython::get().forked(); }, "In a forked child: gc's threshold as the parent had it, if a question was on (lender.h)");
 	// (without the GIL: it may load the driver)
 	m.def("pybind11_gpu_ended_text", [](const int code, const std::string &text) { return std::string(czcuda::endedText(nullptr, code, text)); },
 	      pybind11::arg("code"), pybind11::arg("text"), pybind11::call_guard<GilReleased>(),
@@ -913,8 +966,9 @@ PYBIND11_MODULE(cppzarr, m) {
 	m.def("pybind11_read_zarr_gpu", &pybind11_read_zarr_gpu, pybind11::arg("requests"), pybind11::arg("order"),
 	      pybind11::arg("numThreads") = 0, pybind11::arg("stream") = 0, pybind11::arg("lend") = -1, pybind11::arg("scratchPtr") = 0,
 	      pybind11::arg("scratchBytes") = 0, pybind11::arg("holder") = pybind11::none(),
-	      pybind11::arg("keep") = pybind11::none(), pybind11::arg("kept") = pybind11::none(),
-	      "Read regions of zarr files into GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used, the smallest block worth lending it, whether it took the CPU route for want of nvCOMP's start, whether it ran one part at a time for want of GPU memory), "
+	      pybind11::arg("keep") = pybind11::none(), pybind11::arg("kept") = pybind11::none(), pybind11::arg("lender") = pybind11::none(),
+	      pybind11::arg("box") = pybind11::none(),
+	      "Read regions of zarr files into GPU memory: (error or '', the GPU memory it needed, the most of the lent memory it used, the smallest block worth lending it, whether it took the CPU route for want of nvCOMP's start, whether it ran one part at a time for want of GPU memory; with a lender, what became of its question: (state, reason, batches planned without, batches run, milliseconds of lend and of back, what went wrong in them or None, whether a block could not be given back)), "
 	      "also appended to holder (a list) before it returns, after whether the read's work may still run; then keep's objects "
 	      "are appended to kept (a list)");
 
@@ -954,7 +1008,7 @@ PYBIND11_MODULE(cppzarr, m) {
 	          gpuReleaseBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
-	m.def("pybind11_gpu_relax_capture_mode", []() {
+	const auto relax = []() {
 	          // (a process's first call loads the driver, without the GIL. Later ones wait for no lock and keep it: made around
 	          // every lent call, and getting it back can take 5 ms beside a busy Python thread)
 	          if (!czcuda::apiIfLoaded()) {
@@ -962,11 +1016,19 @@ PYBIND11_MODULE(cppzarr, m) {
 	              return gpuZarrRelaxCaptureMode();
 	          }
 	          return gpuZarrRelaxCaptureMode();
-	      },
+	      };
+	m.def("pybind11_gpu_relax_capture_mode", relax,
 	      "Set the calling thread's CUDA stream capture mode to relaxed; returns the mode it had, or -1 when nothing was changed");
 
 	m.def("pybind11_gpu_restore_capture_mode", &gpuZarrRestoreCaptureMode, pybind11::arg("mode"),
 	      "Set the calling thread's CUDA stream capture mode back to what pybind11_gpu_relax_capture_mode returned");
+
+	// (this one and the next: the sibling library cpp-tiff's too)
+	// (both in one step of the interpreter: an interrupt as the mode is relaxed, or before it is set back, cannot leave it relaxed)
+	m.def("pybind11_gpu_relaxed", [relax](const pybind11::function &f) -> pybind11::object {
+	          struct Back { const int mode; ~Back() { gpuZarrRestoreCaptureMode(mode); } } back{relax()};
+	          return f();
+	      }, pybind11::arg("f"), "Call f() with the calling thread's CUDA stream capture mode relaxed, and set it back: returns what it returned, or raises");
 
 	m.def("pybind11_default_threads", &cppzarrCallThreads,
 	      "The threads a call uses by default from the calling thread (OMP_NUM_THREADS, or every CPU it may run on)");
