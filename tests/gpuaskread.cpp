@@ -1,5 +1,6 @@
-// GPU reads short of GPU memory that put the question whether to borrow (CPPZARR_GPU_ASK; src/gpu/gpuaskwhen.h, nobody is asked yet): what they say,
-// the time they tell of themselves beside slow files and work of the program's, and that the question changes nothing.
+// GPU reads short of GPU memory that put the question whether to borrow (CPPZARR_GPU_ASK; src/gpu/gpuaskwhen.h): what they say,
+// the time they tell of themselves beside slow files and work of the program's, and that the question changes nothing. Most of
+// them have no lender, and say what they would ask one for; reads that a lender answers: gpulent.cpp
 // On a stand-in for the driver and nvCOMP (tests/standinrule.cpp; Linux, no GPU). gpuAskReadTest <folder> [long]: long, more reads and longer work, about four times
 // the time (it starts itself again with other second words, for what a context without a past shows)
 #include <algorithm>
@@ -1239,10 +1240,10 @@ int main(int argc, char** argv){
         countIt = false;
         standinSteps(0, 0);
         standinClock(1);
-        // (on the wall only in a build that is optimised. In one that is not the read's own work is so long that with files in memory its thread was seen to wait 2 to 5 ms for a
-        // CPU in it, beside the process's other threads, on a quiet machine too: these reads told 2 to 4 ms more than those of slow files, in which that comes while they wait
-        // for the files, which is not counted)
-        if(timed) whenQuiet(name+"slow files", 2, compared);
+        // (on the wall only in a build that is optimised, and with CPPZARR_TEST_TIMES=1. In one that is not the read's own work is so long that with files in memory its thread was
+        // seen to wait 2 to 5 ms for a CPU in it, beside the process's other threads, on a quiet machine too: these reads told 2 to 4 ms more than those of slow files, in which
+        // that comes while they wait for the files, which is not counted. In one that is, they told more by over 1 ms in about 1 of 100 comparisons)
+        if(timed) whenQuiet(name+"slow files", 3, compared, false);
         else{ notCompared++; std::printf("%sslow files: times not compared on the wall, this build is not optimised\n", name.c_str()); }
         // (work that ended while the files were read, before the question: how long it took is not known, but that it held nothing up)
         whenQuiet(name+"work that ended before the question", 2, [&]() -> std::string {
