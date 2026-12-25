@@ -287,7 +287,9 @@ void second(const std::string &p){
         e += whole(p, n);
         e += beside2;
     };
+    // (nvCOMP is started by a read before them: else the second one waits for its start by the first one, and then reads on the CPU)
     room("0");
+    e += whole(p, n);
     both();
     room("256");
     e += whole(p, n);

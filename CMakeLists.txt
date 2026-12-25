@@ -893,7 +893,7 @@ if(CPPZARR_BUILD_TESTS)
         add_test(NAME gpuroomread_short COMMAND ${ROUNDS_ENV} CPPZARR_NVCOMP_LIBRARY=$<TARGET_FILE:standinRuleRoom> $<TARGET_FILE:gpuRoomReadTest> --short ${CMAKE_CURRENT_BINARY_DIR})
         file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/roomrounds)
         add_test(NAME gpurounds_room COMMAND ${ROUNDS_ENV} CPPZARR_GPU_ROOM=256 CPPZARR_NVCOMP_LIBRARY=$<TARGET_FILE:standinRuleRoom> $<TARGET_FILE:gpuRoundsRoomTest> ${CMAKE_CURRENT_BINARY_DIR}/roomrounds)
-        set_tests_properties(gpuroomread gpuroomread_short gpurounds_room PROPERTIES RUN_SERIAL ON TIMEOUT 600)
+        set_tests_properties(gpuroomread gpuroomread_short gpurounds_room PROPERTIES RUN_SERIAL ON TIMEOUT 1200)
         # And in whole reads: the time a read tells of itself, and that asking changes nothing (tests/gpuaskread.cpp; the same stand-in; with
         # CPPZARR_TEST_LONG=1: every case, and ten times the reads)
         add_executable(gpuAskReadTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuaskread.cpp)
