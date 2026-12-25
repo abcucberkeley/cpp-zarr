@@ -68,7 +68,7 @@
 //
 // GPU memory: a read keeps the GPU buffers of its two parts in flight for the next call (the stored bytes, the
 // decoded blocks and nvCOMP's own work memory, which is most of it: 1.1 GiB after a read of 1 GiB of uint16 in
-// blosc zstd chunks on an A100; gpuReleaseBuffers frees them), unless the caller lends it GPU memory for them
+// blosc zstd chunks on an A100; gpuReleaseBuffers frees them; with room behind the decoded blocks, gpu/gpuroom.h, 16 MiB more, or 64 MiB beside 192 MiB of them and more, 80 with both kinds), unless the caller lends it GPU memory for them
 // (GpuZarrScratch, below: with CPPZARR_GPU_LEND=1 the Python wrapper lends PyTorch's and CuPy's memory). A read whose next part the GPU lacks the memory for
 // lets its GPU work so far end, and goes on with one part in flight, the
 // library's own idle buffers freed (when no other GPU read or write is under way in its CUDA context) and parts cut
@@ -135,7 +135,8 @@ void gpuSetCufileLibrary(const std::string &path);
 // (a free waits for the GPU's work, theirs too) and returns at once; a call that starts while it
 // frees waits for it. After a context is
 // reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or destroyed, the next call sees that its
-// kernels and buffers went with it and makes new ones: nothing is to be freed then. Python's gpu_release_buffers() and MATLAB's clear of the GPU mex files (or clear mex) call
+// kernels and buffers went with it and makes new ones: nothing is to be freed then (but buffers with room behind the decoded
+// blocks, whose memory outlives the context: that call lets them go, or this function). Python's gpu_release_buffers() and MATLAB's clear of the GPU mex files (or clear mex) call
 // it; releaseBuffers (parallelwritezarr.h) frees the host buffers of CPU reads and writes. While the
 // work of a call that timed out may still run in a CUDA context, that context's buffers are left as they are (a free
 // there would wait for that work); the other contexts' are freed. A context marked "cannot tell" (a call there ended

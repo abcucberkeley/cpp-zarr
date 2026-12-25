@@ -1078,6 +1078,14 @@ int run(std::vector<Array> &all, const uint32_t seed, const int sequences, const
     // (nvCOMP's parts started, with room)
     from(0);
     for(const Array &a : all) if(a.name != "damaged"){ const Step w = step(boxOf(a, 128)); check(w.err.empty() && w.values, "warm-up, "+a.name+": "+w.err); }
+    // (and the streams of a context, which the driver takes memory for once and keeps: also the one of the second part in flight)
+    setTo("CPPZARR_GPU_PART_MB", "1");
+    setTo("CPPZARR_GPU_PART_MAX_MB", "4");
+    for(const Array &a : all) if(a.name == "l128"){ const Step w = step(Box{&a, {0, 0, 0}, 224}); check(w.err.empty() && w.values, "warm-up in parts, "+a.name+": "+w.err); }
+    setTo("CPPZARR_GPU_PART_MB", nullptr);
+    setTo("CPPZARR_GPU_PART_MAX_MB", nullptr);
+    StandinState warm;
+    standinState(&warm, 0);
     // The same reads both ways; after each: no less memory left than by smaller parts, right values, none refused that those serve
     struct Do { Box b; size_t room; };
     std::vector<Step> was, now, smaller;
@@ -1118,6 +1126,7 @@ int run(std::vector<Array> &all, const uint32_t seed, const int sequences, const
     // alone: each read against one in smaller parts that starts from what the reads before it left in rounds (else: from what they left in smaller parts)
     auto both = [&](const std::vector<Do> &todo, const std::string &what, const bool alone){
         now = go(todo, InRounds, todo.size());
+        check(now.back().s.streams == warm.streams, what+": "+std::to_string(now.back().s.streams)+" streams, "+std::to_string(warm.streams)+" before");
         was = go(todo, Smaller, todo.size());
         bool served = true;
         for(size_t i = 0; alone && i < todo.size(); i++){

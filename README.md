@@ -298,10 +298,10 @@ whole region to host memory first.
 
 The GPU decompresses blosc's zstd, lz4 and zlib streams (byte shuffle or none) and Zarr's zstd and
 gzip codecs; other chunks (blosclz, bitshuffle, ...) are decompressed on the CPU in the same call.
-The values are the same as `read_zarr`'s, missing chunks the fill value. nvCOMP checks less than
-the CPU's decoders do: the reader checks each zstd stream's structure first (one that fails is
-decoded on the CPU, which reports damage; so is a sound one of so many tiny blocks that nvCOMP would
-need more than 16 times its decoded size of GPU memory for it), and where nvCOMP reports an error
+The values are the same as `read_zarr`'s, missing chunks the fill value. The reader checks
+each zstd stream's structure first and follows the sequences of some;
+one that fails is decoded on the CPU, which reports damage, and so is a sound one of so many
+tiny blocks that nvCOMP would need more than 16 times its decoded size of GPU memory for it. Where nvCOMP reports an error
 for a chunk, or a check of its output fails, the whole read is made again on the CPU: the values are those of a read on the CPU (the first such read
 of a process says so on stderr; with CPPZARR_GPU_STRICT=1 the read fails instead), or the chunk is
 damaged and the read fails with the CPU's reason. A chunk whose frame decodes to another size than the chunk's is an error
@@ -495,7 +495,9 @@ smaller. To decompress zstd, nvCOMP needs about 3 times a part's decoded bytes f
 times in a writer's ordinary output. An nvCOMP that cpp-zarr was not compared with, such as one newer than 6.1, gets 1.5 times
 what the newest known one needs, up to 9.7 times: of 11 kinds of data, reads took no more GPU memory for it at level 1, at most
 8 % more at level 5, and typically a third more at level 19. A chunk whose frame doesn't tell its size takes, and keeps,
-room for what its blocks can hold, up to 4 times its decoded bytes. All this is for each call running at once: N threads that read or write at once keep about N times as much. (With
+room for what its blocks can hold, up to 4 times its decoded bytes. Where zstd reads use a spare block
+of GPU memory, they keep 16 MiB of GPU memory more on that GPU, or 64 MiB beside buffers of 192 MiB and more (80 MiB with buffers of both kinds), until
+`gpu_release_buffers()` or a read that is short of GPU memory. All this is for each call running at once: N threads that read or write at once keep about N times as much. (With
 CPPZARR_GPU_LEND=1, Python's calls borrow them from PyTorch's or CuPy's allocator instead: see "Borrow GPU memory from
 PyTorch or CuPy" below.) They are made in whatever GPU memory is free at that moment: a program that gives its cache
 back between its steps (`torch.cuda.empty_cache()`), or asks for more than it caches, while other threads read or write
@@ -506,11 +508,12 @@ thread as it is called, it frees nothing and returns at once, and it leaves the 
 call that timed out may still run as they are, freeing those of the other GPUs (its frees wait for the other GPU work in
 their own CUDA context; a call that starts while it frees waits for it).
 After a reset of the GPU's context (MATLAB's reset(gpuDevice), cudaDeviceReset, CuPy's cupy.cuda.runtime.deviceReset()),
-which frees them itself, the next call makes new ones too.
+which frees them itself, the next call makes new ones too. (Some buffers of zstd reads stay taken until
+that call, or `gpu_release_buffers()`.)
 A warm call, whose kept buffers are big enough (or whose borrowed memory holds its buffers), does not, once nvCOMP has
 started on that GPU, ask the driver for its free memory, a query that waits behind other processes' driver calls, nor
 allocates or frees GPU memory. A process's first calls, calls whose buffers grow, calls that run short of GPU memory
-(below) and calls after `gpu_release_buffers()` do: beside a process that frees and allocates tens of GB of GPU memory,
+(below), a few zstd reads that make their buffers anew and calls after `gpu_release_buffers()` do: beside a process that frees and allocates tens of GB of GPU memory,
 on any GPU of the machine, they can wait for seconds. Warm up with the largest region first, and don't release the
 buffers in a loop.
 

@@ -115,6 +115,8 @@ struct Api {
     CUresult (*cuGraphLaunch)(void*, CUstream) = nullptr;
     CUresult (*cuGraphExecDestroy)(void*) = nullptr;
     CUresult (*cuGraphDestroy)(void*) = nullptr;
+    // The virtual memory calls, for room behind the decoded blocks (roomCalls in gpucommon.h): each null when the driver lacks it
+    void* roomCalls[8] = {};
     // nvCOMP: all null until nvcomp (below) has returned true, and for good when it returns false. No code
     // reads them before.
     NvcompApi nv;

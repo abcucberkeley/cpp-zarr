@@ -1177,7 +1177,7 @@ int main(int argc, char** argv){
     }
     took("several parts, other calls");
 
-    // 2. The time told: of files in memory and of slow ones, sharded (their indexes slow too) or not; beside work of the program's of 0, 20 and 150 ms. The
+    // 2. The time told: of files in memory and of slow ones, sharded (their indexes slow too) or not; beside work of the program's of 0 and at least 20 and 150 ms. The
     // GPU's work takes no time here, so that the rest is steady
     standinPlace(0);
     // (on the CPU and in several parts too, whose later files are read between them)
@@ -1229,8 +1229,12 @@ int main(int argc, char** argv){
             slowMs = 0;
             return over.err.empty() && over.told > 0 && over.wall < 0 && over.busy >= 0 && over.busy < 1 ? "" : ": "+num(over.wall)+", "+num(over.busy)+" on the read's clock "+over.err;
         });
-        for(const double busy : {20.0, isLong ? 150.0 : 60.0}) whenQuiet(name+"beside "+num(busy)+" ms", 2, [&]() -> std::string {
-            const Step warm = one(0, 0), t = one(0, busy);
+        for(const double most : {20.0, isLong ? 150.0 : 60.0}) whenQuiet(name+"beside "+num(most)+" ms", 2, [&]() -> std::string {
+            // (longer than the read's own time, which following its frames makes 20 ms and more in a build that is not optimised: work that ends before
+            // the read has to wait for it is not told of)
+            const Step warm = one(0, 0);
+            const double busy = std::max(most, warm.told+10);
+            const Step t = one(0, busy);
             std::printf("%stold %.3f ms alone, %.3f beside %.3f ms of the program's work (%.3f on the read's clock)\n", name.c_str(), warm.told, t.told, t.wall, t.busy);
             return std::fabs(t.wall-busy) < 1 && t.busy <= t.wall && t.busy > 0 && t.told > t.busy && t.told-t.busy < warm.told+1 ? "" : ": the work "+num(t.wall)+" ms, "+num(t.busy)+" on the read's clock, told "+num(t.told)+", alone "+num(warm.told);
         });

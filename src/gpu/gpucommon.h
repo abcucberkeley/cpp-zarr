@@ -23,6 +23,15 @@
 #include "hostthreads.h"
 #include "../gpureadzarr.h"
 #include "lender_form.h"
+// (hidden, as in gpureadzarr.cpp)
+#ifndef _WIN32
+#pragma GCC visibility push(hidden)
+#endif
+#define GPUROOM_NAMESPACE cppzarr_gpuroom
+#include "gpuroom.h"
+#ifndef _WIN32
+#pragma GCC visibility pop
+#endif
 
 namespace czcuda {
 
@@ -201,6 +210,15 @@ struct Ctx {
     // (of its reads short of GPU memory: how long the program's work went on after the last three began, and what they
     // learnt for the question whether to borrow, a gpuaskwhen::Memory (gpuaskwhen.h), made with the first that puts it)
     std::atomic<uint64_t> busyTimes{0};
+    // (what following zstd frames that room behind the decoded blocks would have spared took here since such room was made, or asked for in vain,
+    // last, in ns as Reach::followNs reckons it; and from how much on it is made: see RoomWorthNs)
+    std::atomic<int64_t> followedNs{0}, roomAtNs{20000000 /* RoomWorthNs */};
+    // (made since it was last let go for want of memory: see roomShort)
+    std::atomic<bool> roomMade{false};
+    // (found reset or destroyed for certain, not just unable to say)
+    bool gone = false;
+    // (found so while marked "cannot tell": its buffers with room are never let go)
+    bool roomsStay = false;
     std::shared_ptr<void> learnt;
     CUstream copyStream = nullptr;   // (GDS reads: the stored bytes' copies to the host, on their own)
     std::mutex m;
@@ -214,6 +232,8 @@ struct Ctx {
     // (buffers calls outgrew while a slot of this context was set aside or another call was under way in it, GPU and
     // pinned host memory: freed once neither is; see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
+    // (those with room around them that could not be let go when the others were freed: tried again with each later free, see freeAll)
+    std::vector<uint64_t> laterRooms;
     // (the GPU reads and writes under way in the context (counted once they have passed its entry gate: CtxCall); those
     // of them that wait for the others to end, for want of GPU memory, with none of their own GPU work queued and their
     // slots' GPU buffers handed to the context's list (frees do not wait for them); the lock of the one that then goes on,
@@ -926,6 +946,58 @@ static inline void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
     }
 }
 
+// ---------------------------------------------------------------- room behind the decoded blocks
+// A read's decode buffer can have room around it that costs one small block of GPU memory a device (gpuroom.h), so that zstd frames whose headers
+// allow more than their place holds need not be followed first. The library's buffers that have it, of every context; never destroyed
+cppzarr_gpuroom::Rooms& rooms();
+// The driver's calls for it
+cppzarr_gpuroom::Calls roomCalls(const Api* a);
+// The room a buffer is made with: bytes in front and behind, and how often the block lies in the longer of the two. behind 0: none
+struct RoomShape {
+    size_t front, behind, pieces;
+    RoomShape(const size_t f = 0, const size_t b = 0, const size_t p = 0) : front(f), behind(b), pieces(p) {}
+};
+// Whether a room's block is at most a quarter of what the part's four GPU buffers (holds bytes) come to with it
+static inline bool roomFits(const RoomShape &s, const uint64_t holds){ return 3*(uint64_t)(s.behind/s.pieces) <= holds; }
+// The shortest that has so much in front and behind, up to most behind: of three, where it fits the part's buffers (roomFits), else of three with a block of
+// 16 MiB, for buffers of any size (0, where none has)
+static inline RoomShape roomShape(const uint64_t front, const uint64_t behind, const uint64_t most, const uint64_t holds){
+    const size_t M = (size_t)1 << 20;
+    if(!front && !behind) return RoomShape();
+    const auto serves = [&](const RoomShape &s){ return s.behind <= most && front <= s.front && behind <= s.behind; };
+    for(const RoomShape &s : {RoomShape(16*M, 256*M, 16), RoomShape(64*M, 1024*M, 16), RoomShape(64*M, 2048*M, 32)})
+        if(serves(s)){
+            if(roomFits(s, holds)) return s;
+            break;
+        }
+    for(const RoomShape &s : {RoomShape(16*M, 256*M, 16), RoomShape(16*M, 512*M, 32), RoomShape(16*M, 1024*M, 64)}) if(serves(s)) return s;
+    return RoomShape();
+}
+// The GPU memory to be free where one is made that takes `takes` bytes: four times that and three times the part's buffers (holds bytes: two parts in flight, and
+// the buffer that this one takes the place of); for a read of one part eight times the room's block, also where the device has it already, and the buffers to be
+// made now (makes bytes): the one that this one takes the place of is there until the call ends, and that much stays for others meanwhile
+static inline uint64_t roomNeeds(const bool onePart, const RoomShape &s, const uint64_t takes, const uint64_t holds, const uint64_t makes){
+    return onePart ? 8*std::max<uint64_t>(takes, s.behind/s.pieces)+makes : 4*takes+3*holds;
+}
+// The room is worth making once following frames that it would have spared took more than RoomWorthNs in the context (Ctx's followedNs, and this part's),
+// or half of that for buffers that it does not fit (roomFits), whose reads are short.
+// Each time it is not had, for want of memory or because the driver refused, or is let go as a read is short of memory, the count starts again and twice
+// as much is asked for, up to RoomMostNs: a program that is short again and again has it made ever more seldom
+constexpr int64_t RoomWorthNs = 20000000, RoomMostNs = 1280000000;
+static inline void roomAsked(Ctx &c, const bool made){
+    c.followedNs = 0;
+    if(made) c.roomMade = true;
+    else c.roomAtNs = std::min(2*c.roomAtNs.load(), RoomMostNs);
+}
+// Buffers in list go for want of memory: where one has room, that counts as not had, once for all made since the last time
+void roomShort(Ctx &c, const std::vector<uint64_t> &list);
+// When buffers with room may be let go: only as a call ends or its program gives them back, and inside a call for want of memory
+enum class RoomGoes { No, AtEnd, Short };
+// The GPU buffers in list freed, and list emptied; under c's lock, with c current. Those with room last, only when they may (goes) and only where
+// all work of the slots' streams is seen to have ended: letting them go waits for none, as a free does. One that is not let go now stays in c's
+// laterRooms. Whether all went
+bool freeAll(const Api* a, Ctx &c, std::vector<uint64_t> &list, RoomGoes goes);
+
 // Every entry of from appended to to, and from emptied: all or none (std::bad_alloc leaves both lists as they were), so
 // that no buffer is ever in two lists (freed twice) or in none
 static inline void moveAll(std::vector<uint64_t> &from, std::vector<uint64_t> &to){
@@ -993,7 +1065,7 @@ static inline bool freesNow(const Api*, const Ctx &c){
 // library's own kept buffers; the next call that takes such a slot makes its buffers again). Calls that wait for the
 // others' end for want of GPU memory (Ctx's waiting: see RoomTurn) do not count as under way: they have no GPU
 // work queued, and the GPU buffers of their slots are in c's list, freed here with the rest. Returns whether the
-// frees were made now.
+// frees were made now, all of them (see freeAll).
 // ending: the call's CtxCall at its end-of-call freeOrKeep: the call is counted out under c's lock, when it keeps once
 // its buffers are in c's lists, when it frees once the frees are done, so that of calls ending together exactly one of
 // the last frees what they all kept (the decision counts the deciding call itself, <= 1: a call that decided before it,
@@ -1004,9 +1076,12 @@ static inline bool freesNow(const Api*, const Ctx &c){
 // freeOrKeep does not find the lock still held and keep. When c's lock is busy (the try below), the call waits for it,
 // also with nothing of its own to give back, and frees there when it is then the last (decided as above, the call still
 // counted), under c's lock without the contexts' lock, as below.
+// shortEnd: a call short of memory lets buffers with room go at its end, still counted, without the idle slots' others.
 static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
                               void (*more)(void*, std::vector<uint64_t>&) = nullptr, void* arg = nullptr, const bool idle = false,
-                              CtxCall* ending = nullptr){
+                              CtxCall* ending = nullptr, const bool shortEnd = false){
+    const RoomGoes goes = idle || shortEnd ? RoomGoes::Short : ending ? RoomGoes::AtEnd : RoomGoes::No;
+    if(goes == RoomGoes::Short) roomShort(c, dev);
     // (self: whether the deciding call is still counted under way: a call already counted out that comes here again,
     // after an exception past its end-of-call freeOrKeep, decides as one not under way)
     const int self = ending && ending->c != &c ? 0 : 1;
@@ -1029,12 +1104,11 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
         if(setAsideIn(c) || c.cannotTell.load() || c.inFlight.load()-c.waiting.load() > self){ ending->out(c); return false; }
         moveAll(c.laterDev, dev);
         moveAll(c.laterHost, host);
-        for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
+        const bool all = freeAll(a, c, dev, goes);
         for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
-        dev.clear();
         host.clear();
         ending->out(c);
-        return true;
+        return all;
     }
     // (freesNow's test, with the deciding call counted as it is: see self)
     if(setAsideIn(c) || c.cannotTell.load() || c.inFlight.load()-c.waiting.load() > self){
@@ -1051,14 +1125,13 @@ static inline bool freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, 
     }
     ctxHeld.held = false;
     a->ctxMutex.unlock();
-    for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
+    const bool all = freeAll(a, c, dev, goes);
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
-    dev.clear();
     host.clear();
     // (counted out once the frees are done, c's lock still held: a call that waits for its turn for want of GPU memory
     // (RoomTurn), which goes by the calls counted, has it only once this memory is back)
     if(ending) ending->out(c);
-    return true;
+    return all;
 }
 
 // ---------------------------------------------------------------- nvCOMP's start in a context (see Ctx's nvDec)
@@ -1217,7 +1290,9 @@ static inline double gateSeconds(const double own, const double dflt){
 // inside the driver or nvCOMP, never for a lock of the library, so that no cycle of waits is possible. One exception: a
 // read with GPUDirect Storage whose buffer of stored bytes must grow for its tables copies those bytes over on the GPU
 // under it and waits for that copy (growComp's keep, in reservePart: the start that the lock is held for needs them in
-// place). Calls that need the lock meanwhile wait up to their limit, then go on without it (StartBusy for a start).
+// place). A read that starts zstd's decompressor also follows frames under it (gpuReadZarrCall), on the pool's threads: they take
+// no lock but the pool's own, which nobody holds while waiting for this one. Calls that need the lock meanwhile wait up to their
+// limit, then go on without it (StartBusy for a start).
 // Not under it: a call's setup (streams, events), the stored bytes' buffer that a GPUDirect Storage read makes before it
 // reads (readGds), or grows in a call given a scratch, and the buffer a write's stage B makes where one laid out in lent
 // memory is too small. Nor does it cover the caller's allocations or those of PyTorch or CuPy. (In an unnamed namespace, as

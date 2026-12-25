@@ -656,6 +656,7 @@ struct Holds {
     Four have{{0, 0, 0, 0}};      // the buffers of the part's slot
     uint64_t others = 0;          // the pages of the context's other buffers, which are let go too where memory is short,
     uint64_t small = 0, smalls = 0;   // and those of at most half a page, which share pages: their bytes, and how many
+    uint64_t shared = 0;          // what comes back once more when both those and the part's are let go: gpuroom.h's blocks
     uint64_t freeB = 0;           // the device's free memory (not looked at for a read's later parts)
     bool last = true;             // the read's last part: before it the buffers there may be more than smaller parts hold so far, as they were at the
                                   // read's start, for a later part may need them; what the read leaves is bounded as ever
@@ -665,7 +666,7 @@ struct Holds {
     // (with every buffer let go)
     Holds letGo() const {
         Holds h;
-        h.freeB = freeB+others;
+        h.freeB = freeB+others+shared;
         h.small = small;
         h.smalls = smalls;
         h.last = last;
@@ -688,7 +689,7 @@ inline Plan planPart(Needs &n, const Holds &h, const uint64_t least, std::unique
     const bool later = (bool)steps;
     std::unique_ptr<Ladder> l = std::move(steps);
     const Four &whole = n.whole();
-    uint64_t firstNeed = 0, grown = 0, room = h.freeB+h.others, small = h.small, smalls = h.smalls;
+    uint64_t firstNeed = 0, grown = 0, room = h.freeB+h.others+h.shared, small = h.small, smalls = h.smalls;
     Four inPlace = whole, more{{0, 0, 0, 0}};
     for(int k = 0; k < 4; k++){
         room += pages(h.have[k]);

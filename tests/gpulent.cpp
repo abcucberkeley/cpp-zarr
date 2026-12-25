@@ -28,8 +28,10 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <zstd.h>
 #include "gpureadzarr.h"
 #include "parallelwritezarr.h"
+#include "bloscblocks.h"
 #include "looseframes.h"
 // (the forecast's own steps, for what is held against its times)
 #define BORROWFORECAST_NAMESPACE cppzarr_forecast
@@ -66,6 +68,9 @@ void standinCapture(int);
 void standinFailWait(long);
 long standinOrdered();
 long standinBeside();
+void standinFrames(long* given, long* wrong);
+// (zstd's own reader of a Huffman tree's description: of its static library)
+size_t HUF_readStats(unsigned char* weights, size_t size, unsigned* ranks, unsigned* symbols, unsigned* log, const void* src, size_t n);
 const char* standinBadWhat();
 long standinCurrentAsked();
 int cuMemAlloc_v2(Ptr*, size_t);
@@ -1769,6 +1774,136 @@ int main(int argc, char** argv){
             }
             bad(name+"the reads after it");
         }
+    }
+
+    // Frames with a changed tree in an array of 64 chunks, zstd's and Blosc's: in a block lent from the beginning, in one too small for the parts as
+    // planned, which are cut and made again, in a loan with room and in the smallest one that is offered, which takes rounds. In several parts: two of
+    // them side by side in the block, and a loan for all. Sound: the right values, on that way. The first chunk's tree or the last one's changed: nvCOMP
+    // is never given that frame, and the read fails as the CPU says, with the chunk's name.
+    ask("always");
+    if(!blocks) for(const bool blosc : {false, true}){
+        const uint64_t c = 64, side = 256;
+        const std::string kind = blosc ? "blosc" : "zstd";
+        Array t{pre+"trees_"+kind+".zarr", "zstd", c, 0, side, {}};
+        {
+            zarr w;
+            w.set_fileName(t.path); w.set_cname("zstd"); w.set_clevel(1); w.set_chunks({c, c, c}); w.set_dtype("<u2"); w.set_shape({side, side, side});
+            w.write_zarray();
+            std::ofstream(t.path+"/.zarray", std::ios::trunc) << R"({"zarr_format": 2, "shape": [256, 256, 256], "chunks": [64, 64, 64], "dtype": "<u2", "compressor": {"id": )" <<
+                (blosc ? R"("blosc", "cname": "zstd", "clevel": 1, "shuffle": 1, "blocksize": 0)" : R"("zstd", "level": 1)") << R"(}, "fill_value": 0, "order": "F", "dimension_separator": ".", "filters": null})";
+        }
+        t.v.resize(side*side*side);
+        const auto put = [&](const std::string &key, const bloscblocks::Bytes &b){ std::ofstream(t.path+"/"+key, std::ios::binary | std::ios::trunc).write((const char*)b.data(), (std::streamsize)b.size()); };
+        // (sound: the two chunks to be changed; changed: with a byte of a tree changed, so that zstd refuses the tree)
+        const std::string keys[2] = {"0.0.0", "3.3.3"};
+        bloscblocks::Bytes sound[2], changed[2];
+        uint64_t x = 88172645463325252ull;
+        const auto next = [&]{ x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x >> 16; };
+        for(uint64_t k = 0; k < 64; k++){
+            const uint64_t at[3] = {k%4, k/4%4, k/16};
+            std::vector<uint8_t> raw(2*c*c*c);
+            for(uint8_t &b : raw){ int n = 0; while(n < 250 && next()%25) n++; b = (uint8_t)n; }
+            for(uint64_t i = 0; i < c*c; i++) std::memcpy(&t.v[at[0]*c+side*(at[1]*c+i%c+side*(at[2]*c+i/c))], &raw[2*c*i], 2*c);
+            const size_t each = blosc ? 1 << 17 : raw.size(), n = raw.size()/each;
+            bloscblocks::Bytes b(blosc ? 16+4*n : 0);
+            if(blosc){ b[0] = 2; b[1] = 1; b[2] = 4 << 5 | 0x10; b[3] = 2; bloscblocks::wr(b, 4, (uint32_t)raw.size()); bloscblocks::wr(b, 8, (uint32_t)each); }
+            size_t frame = 0;
+            for(size_t j = 0; j < n; j++){
+                std::vector<uint8_t> f(ZSTD_compressBound(each));
+                f.resize(ZSTD_compress(f.data(), f.size(), &raw[j*each], each, 1));
+                if(blosc){ bloscblocks::wr(b, 16+4*j, (uint32_t)b.size()); b.resize(b.size()+4); bloscblocks::wr(b, b.size()-4, (uint32_t)f.size()); }
+                frame = b.size();
+                b.insert(b.end(), f.begin(), f.end());
+            }
+            if(blosc) bloscblocks::wr(b, 12, (uint32_t)b.size());
+            const std::string key = std::to_string(at[0])+"."+std::to_string(at[1])+"."+std::to_string(at[2]);
+            put(key, b);
+            // (the last frame's last tree)
+            for(int e = 0; e < 2; e++) if(key == keys[e]){
+                sound[e] = b;
+                const std::vector<size_t> trees = bloscblocks::treesOf(&b[frame]);
+                for(int turn = 0; !trees.empty() && turn < 200 && changed[e].empty(); turn++){
+                    bloscblocks::Bytes d = b;
+                    uint8_t* const tree = &d[frame+trees.back()];
+                    tree[1+tree[0]/2+next()%(tree[0]-tree[0]/2)] ^= (uint8_t)(1+next()%255);
+                    unsigned char weights[256];
+                    unsigned ranks[16], symbols = 0, log = 0;
+                    if(!ZSTD_isError(HUF_readStats(weights, sizeof(weights), ranks, &symbols, &log, tree, 1+(size_t)tree[0]))) continue;
+                    // (one that only the second look sees)
+                    put(key, d);
+                    fresh(2000);
+                    long given = 0, wrong = 0;
+                    standinFrames(&given, &wrong);
+                    const std::string err = read(t, {at[0]*c, at[1]*c, at[2]*c}, c, nullptr).err;
+                    standinFrames(&given, &wrong);
+                    put(key, b);
+                    if(wrong == 1 && !err.empty()) changed[e] = d;
+                }
+            }
+        }
+        check(!changed[0].empty() && !changed[1].empty(), "trees, "+kind+": no tree to change");
+        if(changed[0].empty() || changed[1].empty()) continue;
+        fresh(2000);
+        Z none;
+        const Step own = read(t, zero, side, nullptr, &none);
+        check(own.err.empty() && own.values && none.needed > 0, "trees, "+kind+", its own memory: "+own.err);
+        int ways = 0;
+        for(int k = 0; k < 4; k++){
+            const char* const way = std::array<const char*, 4>{"a block", "a block too small for the parts as planned", "a loan", "the smallest loan"}[(size_t)k];
+            const bool small = k == 1, lent = k >= 2, smallest = k == 3;
+            // (parts of 4 MiB are not cut further)
+            if(small && several) continue;
+            ways++;
+            long calls = 0;
+            for(int e = -1; e < 2; e++){
+                if(e >= 0) put(keys[e], changed[e]);
+                fresh(lent ? 10 : 60);
+                const size_t bytes = small ? none.needed*5/8 : none.needed;
+                Z block;
+                Pool p;
+                if(lent){
+                    p.l.when = Z::AskAlways;
+                    // (a read that fails in it is made again without it, and has room then)
+                    if(e >= 0) p.inBack = [&]{ room(2000*MiB); };
+                    if(smallest) p.before = [&](const Z::Need &q, Z::Piece* to, uint64_t k) -> uint64_t {
+                        if(!k) return 0;
+                        to[0].bytes = p.given = q.offers[q.count-1].bytes;
+                        standinTake(idle);
+                        standinLend(idle, p.given);
+                        return q.count;
+                    };
+                }
+                else{
+                    block.base = (void*)(uintptr_t)idle;
+                    block.bytes = bytes;
+                    standinLend(idle, bytes);
+                }
+                long given = 0, wrong = 0;
+                standinFrames(&given, &wrong);
+                const long beside = standinBeside();
+                const Step s = read(t, zero, side, lent ? &p.l : nullptr, lent ? nullptr : &block);
+                standinFrames(&given, &wrong);
+                const long now = s.s.counts[4];
+                if(!lent) standinTake(idle);
+                const std::string name = "trees, "+kind+", "+way+(e < 0 ? ", sound: " : e ? ", the last chunk's changed: " : ", the first chunk's changed: ")+std::to_string(given)+" frames given, "+std::to_string(wrong)+" of them changed, "+std::to_string(now)+" calls"+
+                                         (lent ? ", "+std::to_string(p.l.batches)+" rounds, "+std::to_string(p.rest)+" parts to come; "+say(p) : ", "+std::to_string(standinBeside()-beside)+" of other parts looked at")+"; "+s.err;
+                std::printf("%s\n", name.c_str());
+                if(e < 0){
+                    calls = now;
+                    check(s.err.empty() && s.values && !wrong && given == (blosc ? 256 : 64), name);
+                    check(lent ? p.lends == 1 && p.l.state == Z::Used && (several ? p.rest > 0 : p.rest == 0) && (!smallest || p.l.batches > (several ? p.rest+1 : 1)) :
+                                 block.used > 0 && (several ? standinBeside() > beside : small ? now > 1 : now == 1), name+": another way");
+                }
+                else{
+                    check(!wrong && !s.err.empty() && s.err.rfind("GPU: ", 0) != 0 && s.err.find(keys[e]) != std::string::npos, name);
+                    // (where the first of several parts is sound, that is on the way too; after a loan the read is made again, all its parts)
+                    check((!lent || (p.lends == 1 && p.backs == 1)) && (!several || !e || (given > 0 && now < calls*(lent ? 2 : 1))), name+": another way");
+                    put(keys[e], sound[e]);
+                }
+                bad(name);
+            }
+        }
+        check(ways == (several ? 3 : 4), "trees: "+std::to_string(ways)+" ways");
     }
 
     // Work that does not end in the lent memory: said so, once, nothing made again; the memory still in use as it is told

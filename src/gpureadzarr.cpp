@@ -221,6 +221,48 @@ void growHost(const Api* a, Slot &s, const size_t need, const size_t keep, std::
     growPinnedLater(a, s.host, s.hostBytes, need, keep, host, 64 << 20);
 }
 
+// What the four GPU buffers of a part's slot hold once they are grown to need (reservePart)
+uint64_t grownTo(const Slot &s, const size_t (&need)[4]){
+    const size_t has[4] = {s.compBytes, s.decBytes, s.workBytes, s.tempBytes};
+    uint64_t n = 0;
+    for(int k = 0; k < 4; k++) n += need[k] > has[k] ? grownBytes(need[k], false) : has[k];
+    return n;
+}
+
+// A slot's decode buffer, of need[1] bytes at least, made anew with room around it (gpuroom.h). Only with plenty of GPU memory free (roomNeeds), and what nvCOMP's
+// start needs beside it.
+// Else, or where the driver refuses, all stays as it is, as while another call makes buffers: never an error for want of memory. onePart: whether the read has no other
+void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const RoomShape &room, const bool onePart, std::vector<uint64_t> &dev, const GrowPlan &g){
+    if(g.g.holds()) return;
+    const cppzarr_gpuroom::Calls calls = roomCalls(a);
+    const size_t n = need[1] > slot.decBytes ? grownBytes(need[1], false) : slot.decBytes;
+    const uint64_t makes = n+(need[0] > slot.compBytes ? grownBytes(need[0], false) : 0)+(need[2] > slot.workBytes ? grownBytes(need[2], false) : 0)+
+                           (need[3] > slot.tempBytes ? grownBytes(need[3], false) : 0);
+    const auto plenty = [&](){
+        const uint64_t left = freeGpuMemory(a);
+        return left && left >= roomNeeds(onePart, room, rooms().takes(calls, cx.device, room.front, room.behind, room.pieces), grownTo(slot, need), makes)+nvStartExtra(cx, g.dec, g.comp);
+    };
+    CUstream copy = nullptr;
+    if(plenty()){
+        // (for the driver's first try: not the slot's stream, which may wait for the caller's work)
+        std::lock_guard<std::mutex> l(cx.m);
+        if(!cx.copyStream && a->cuStreamCreate(&cx.copyStream, 1 /* CU_STREAM_NON_BLOCKING */)) cx.copyStream = nullptr;
+        copy = cx.copyStream;
+    }
+    bool made = copy && rooms().usable(calls, cx.device, copy);
+    // (only now: the growth lock is held across no wait, nor while the context's is taken)
+    std::unique_lock<std::mutex> grows(cx.growM, std::defer_lock);
+    if(made && !grows.try_lock()) return;
+    cppzarr_gpuroom::Ptr p = 0;
+    roomForOne(dev);
+    made = made && plenty() && !rooms().make(calls, cx.device, &cx, n, room.front, room.behind, room.pieces, p);
+    roomAsked(cx, made);
+    if(!made) return;
+    if(slot.dec) dev.push_back((uint64_t)slot.dec);
+    slot.dec = p;
+    slot.decBytes = n;
+}
+
 // A part's GPU buffers, made together before any of its GPU work is queued: the stored bytes and tables (total, the
 // first keep of them there already: GDS), the decoded blocks, the streams' pointers and results (work) and nvCOMP's
 // own (temp; 0: none). Throws NoGpuMemory when the GPU lacks the memory, before it makes any when the driver's count
@@ -230,10 +272,12 @@ void growHost(const Api* a, Slot &s, const size_t need, const size_t keep, std::
 // when no other call is under way (freeOrKeep; freed: whether they were). Nothing is asked of the driver when every
 // buffer is big enough, as for every part of a read after the first of its size, and nothing of nvCOMP is left to start.
 // g: as reserveDevice's (the start's reserve checked with the buffers, its guard taken after the tight frees and left held).
+// room: what the decode buffer is to have around it (makeRoom, with onePart; not of a read short of GPU memory)
 void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size_t total, const size_t keep, const size_t dec,
                  const size_t work, const size_t temp, const bool tight, std::vector<uint64_t> &dev, std::vector<uint64_t> &host,
-                 bool &freed, const GrowPlan &g){
+                 bool &freed, const GrowPlan &g, const RoomShape &room = RoomShape(), const bool onePart = false){
     const size_t need[4] = {total, dec, work, temp};
+    if(room.behind && !tight && !keepsBuffers(cx)) makeRoom(a, cx, slot, need, room, onePart, dev, g);
     if(total <= slot.compBytes && dec <= slot.decBytes && work <= slot.workBytes && temp <= slot.tempBytes){
         startReady(a, cx, g);
         return;
@@ -267,6 +311,14 @@ void reservePart(const Api* a, const Cufile* cf, Ctx &cx, Slot &slot, const size
     growDeviceLater(a, slot.dec, slot.decBytes, dec, dev, tight, &cx);
     growDeviceLater(a, slot.work, slot.workBytes, work, dev, tight, &cx);
     if(temp) growDeviceLater(a, slot.temp, slot.tempBytes, temp, dev, tight, &cx);
+}
+
+// What comes back beyond the pages of the buffers when those of c's idle slots and own, the part's, are let go together: gpuroom.h's blocks. Under c's lock
+uint64_t sharedBlocks(const Ctx &c, const CUdeviceptr own){
+    if(!rooms().held()) return 0;
+    std::vector<cppzarr_gpuroom::Ptr> these{own};
+    for(const auto &s : c.slots) if(!s->busy && !s->lost && !s->dead && s->dec) these.push_back(s->dec);
+    return rooms().gives(these, &c);
 }
 
 // The GPU buffers of c's slots that no call holds, reads' and writes', which freeOrKeep's idle frees let go: their pages, and of those of
@@ -363,6 +415,8 @@ struct Stream {
     int codec;                       // a czcuda::Codec, or -1: stored (copied)
     uint64_t at, bytes, outBytes, outOffset;
     uint64_t room;                   // (its block's)
+    cppzarr_zstdcheck::Reach allows; // (what a zstd frame's headers allow)
+    bool unread;                     // (a zstd frame with a tree whose coded weights have not been read to their end; they are where it goes into lent memory)
 };
 
 // What a run of zstd streams holds, as counted from their headers
@@ -381,7 +435,8 @@ struct Bits {
     uint64_t n, at;
     uint32_t peek(const int k) const {
         uint64_t w = 0;
-        for(uint64_t i = 0; i < 5 && (at >> 3)+i < n; i++) w |= (uint64_t)p[(at >> 3)+i] << (8*i);
+        if((at >> 3)+8 <= n) memcpy(&w, p+(at >> 3), 8);
+        else for(uint64_t i = 0; i < 5 && (at >> 3)+i < n; i++) w |= (uint64_t)p[(at >> 3)+i] << (8*i);
         return (uint32_t)((w >> (at & 7)) & ((uint64_t(1) << k)-1));
     }
     uint32_t get(const int k){ const uint32_t v = peek(k); at += (uint64_t)k; return v; }
@@ -389,8 +444,8 @@ struct Bits {
 
 // Whether bytes start a zstd FSE table description (RFC 8878 4.1.1) that zstd accepts: an
 // accuracy log of at most maxLog, probabilities that add up, symbols up to maxSymbol; used, its
-// bytes
-bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int maxSymbol, uint64_t &used){
+// bytes, and highest, its last symbol; codes: a bit for each symbol it has (of up to 64)
+bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int maxSymbol, uint64_t &used, int &highest, uint64_t* const codes = nullptr){
     Bits r{p, n, 0};
     const int log = (int)r.get(4)+5;
     if(log > maxLog) return false;
@@ -414,6 +469,7 @@ bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int 
         }
         count--;
         remaining -= count >= 0 ? count : -count;
+        if(codes && count) *codes |= (uint64_t)1 << symbol;
         symbol++;
         zero = count == 0;
         if(remaining < threshold){
@@ -427,18 +483,23 @@ bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int 
     }
     if(remaining != 1 || symbol > maxSymbol+1) return false;
     used = (r.at+7)/8;
+    highest = symbol-1;
     return used <= n;
 }
 
 // What a zstd frame's blocks have set up for the blocks after them
-struct ZstdFrameState { bool huffman = false, seqTables = false; };
+// (tables: made for a frame's first block with sequences, and too large for the stack)
+struct ZstdFrameState { bool huffman = false, seqTables = false, unread = false; std::unique_ptr<cppzarr_zstdcheck::SeqTables> tables; };
 
 // Whether a compressed zstd block (RFC 8878 3.1.1.3) is laid out as zstd decodes it: its literals
 // section (the header, a Huffman tree description that zstd accepts, the streams' sizes and end
 // marks) and its sequences section (their number, a mode and table description for each kind of
 // symbol, the bitstream's end mark), within the block, and no more output than a block holds. weights: the tree's weights are
-// decoded too, by zstd's rules (zstdcheck.h)
-bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, const bool weights, ZstdFrameState &st){
+// decoded too, by zstd's rules (zstdcheck.h; the few trees that zstd takes but never writes, and that these rules refuse, are decoded on
+// the CPU); else st.unread says that there are some. A block whose header or few sequences name offsets larger than its frame, of `whole`
+// decoded bytes, fails too
+bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, const uint64_t whole, const bool weights, ZstdFrameState &st,
+                 cppzarr_zstdcheck::Reach &reach){
     const uint8_t* const end = b+size;
     // ---- literals
     const int ltype = b[0] & 3, sf = (b[0] >> 2) & 3;
@@ -469,7 +530,9 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
             const uint8_t h = l[0];
             if(h < 128){
                 uint64_t used = 0;
-                if(h == 0 || 1+(uint64_t)h > comp || !fseTableOk(l+1, h, 6, 255, used) || (weights && !cppzarr_zstdcheck::fseWeightsOk(l+1, h))) return false;
+                int highest = 0;
+                if(h == 0 || 1+(uint64_t)h > comp || !fseTableOk(l+1, h, 6, 255, used, highest) || (weights && !cppzarr_zstdcheck::fseWeightsOk(l+1, h))) return false;
+                st.unread = st.unread || !weights;
                 tree = 1+(uint64_t)h;
             }
             else{
@@ -521,27 +584,49 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
         if(s >= end) return false;
         nseq = ((nseq-0x80) << 8)+*s++;
     }
-    if(nseq == 0) return s == end;
+    if(nseq == 0){
+        reach.bytes(regen);
+        return s == end;
+    }
     // (every sequence makes at least 3 bytes)
     if(regen+3*nseq > blockMax) return false;
     if(s >= end || (*s & 3)) return false;
     const uint8_t modes = *s++;
-    static const int maxLog[3] = {9, 8, 9}, maxSym[3] = {35, 31, 52};
+    static const int maxLog[3] = {9, 8, 9}, maxSym[3] = {35, 31, 52}, predefinedMost[3] = {35, 28, 52};
+    typedef cppzarr_zstdcheck::SeqTable SeqTable;
     for(int k = 0; k < 3; k++){
         const int mode = (modes >> (6-2*k)) & 3;
+        SeqTable::Kind kind = SeqTable::Predefined;
+        const uint8_t* const from = s;
+        uint64_t used = 0;
+        int highest = predefinedMost[k];
+        uint64_t named = 0;
         if(mode == 1){
             if(s >= end || *s > maxSym[k]) return false;
-            s++;
+            kind = SeqTable::OneCode;
+            highest = *s++;
         }
         else if(mode == 2){
-            uint64_t used = 0;
-            if(!fseTableOk(s, (uint64_t)(end-s), maxLog[k], maxSym[k], used)) return false;
+            kind = SeqTable::Described;
+            if(!fseTableOk(s, (uint64_t)(end-s), maxLog[k], maxSym[k], used, highest, &named)) return false;
             s += used;
         }
-        else if(mode == 3 && !st.seqTables) return false;   // (repeats a table no block had)
+        else if(mode == 3){
+            if(!st.seqTables) return false;                 // (repeats a table no block had)
+            continue;
+        }
+        if(!st.tables) st.tables.reset(new cppzarr_zstdcheck::SeqTables);
+        SeqTable &t = k == 0 ? st.tables->literals : k == 1 ? st.tables->offsets : st.tables->matches;
+        t.set(kind, from, used);
+        t.names((cppzarr_zstdcheck::SeqKind)k, mode == 0 ? ((uint64_t)2 << highest)-1 : mode == 1 ? (uint64_t)1 << highest : named);
     }
     st.seqTables = true;
-    return s < end && end[-1] != 0;
+    if(s >= end || end[-1] == 0) return false;
+    uint64_t codes = 0;
+    if((modes >> 4) & 3){ if(cppzarr_zstdcheck::offsetTooLarge(st.tables->offsets.highest, whole)) return false; }
+    else if(!cppzarr_zstdcheck::walkSequences<cppzarr_zstdcheck::Walk::Offsets>(s, (uint64_t)(end-s), nseq, st.tables->literals, st.tables->offsets, st.tables->matches, whole, codes, nullptr)) return false;
+    reach.block(regen, nseq, *st.tables, codes);
+    return true;
 }
 
 // The most room a chunk's frame that does not tell its size is given in the decode buffer, in chunks
@@ -554,14 +639,15 @@ constexpr uint64_t MostRoom = 4;
 // work: what the stream holds is added to it, for nvCOMP's work memory; a stream that
 // cannot be counted fails too, also one that would need more than 16 times its decoded bytes and 64 KiB (zstd makes such frames
 // only when it is flushed every couple of hundred bytes or less)
-// (room: for a frame that does not tell its size and whose blocks can hold more than `want`: what they can hold; unchanged else)
-bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzarr_zstdwork::Work &work, const bool weights = false, uint64_t* const room = nullptr){
+// (allows: what its headers allow, see zstdcheck.h; room: for a frame that does not tell its size and whose blocks can hold more than `want`: what they can hold; unchanged else; unread: whether it has trees whose weights were not decoded)
+bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzarr_zstdwork::Work &work, const bool weights = false, uint64_t* const room = nullptr,
+                 cppzarr_zstdcheck::Reach* const allows = nullptr, bool* const unread = nullptr){
     if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
     const uint8_t fhd = p[4];
     if(fhd & 0x08) return false;                               // (reserved)
     const int fcsFlag = fhd >> 6, single = (fhd >> 5) & 1, checksum = (fhd >> 2) & 1, did = fhd & 3;
     if(did) return false;                                      // (a dictionary)
-    if(checksum) return false;                                 // (the content's: the host compares it, nvCOMP does not)
+    if(checksum) return false;                                 // (the content's: such a chunk goes to the host)
     uint64_t q = 5;
     uint64_t window = 0;
     if(!single){
@@ -583,6 +669,7 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzar
     const uint64_t blockMax = std::min<uint64_t>(window ? window : (uint64_t(1) << 17), uint64_t(1) << 17);
     uint64_t made = 0, upTo = 0;                               // (decoded bytes known, and at most)
     ZstdFrameState st;
+    cppzarr_zstdcheck::Reach reach;
     while(true){
         if(q+3 > n) return false;
         const uint32_t h = (uint32_t)p[q] | ((uint32_t)p[q+1] << 8) | ((uint32_t)p[q+2] << 16);
@@ -592,14 +679,14 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzar
         if(type == 3) return false;                            // (reserved)
         if(type == 0){                                         // raw
             if(size > blockMax || q+size > n) return false;
-            q += size; made += size; upTo += size;
+            q += size; made += size; upTo += size; reach.bytes(size);
         }
         else if(type == 1){                                    // one byte, repeated
             if(size > blockMax || q+1 > n) return false;
-            q += 1; made += size; upTo += size;
+            q += 1; made += size; upTo += size; reach.bytes(size);
         }
         else{                                                  // compressed
-            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, weights, st)) return false;
+            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, want, weights, st, reach)) return false;
             q += size;
             upTo += blockMax;
         }
@@ -612,7 +699,27 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cppzar
         if(!room || upTo > MostRoom*want) return false;
         *room = upTo;
     }
+    if(allows) *allows = reach;
+    if(unread) *unread = st.unread;
     return cppzarr_zstdwork::addFrame(work, p, (size_t)n, want);
+}
+
+// The coded weights of all Huffman trees of a frame that zstdFrameOk took without decoding them: whether zstd accepts them
+bool zstdTreesOk(const uint8_t* p){
+    const int fcsFlag = p[4] >> 6, single = (p[4] >> 5) & 1;
+    p += 5+!single+(fcsFlag ? 1 << fcsFlag : single);
+    while(true){
+        const uint32_t h = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+        const int type = (h >> 1) & 3;
+        p += 3;
+        if(type == 2 && (p[0] & 3) == 2){                      // (a compressed block, whose literals bring a tree)
+            const int sf = (p[0] >> 2) & 3;
+            const uint8_t* const t = p+(sf <= 1 ? 3 : sf == 2 ? 4 : 5);
+            if(t[0] < 128 && !cppzarr_zstdcheck::fseWeightsOk(t+1, t[0])) return false;
+        }
+        if(h & 1) return true;
+        p += type == 1 ? 1 : h >> 3;
+    }
 }
 
 // Splits a blosc chunk into its blocks and streams for the GPU; false if the GPU cannot decode
@@ -677,8 +784,7 @@ bool bloscPlan(const uint8_t* c, const uint64_t at, const uint64_t size, const u
         if(std::adjacent_find(starts.begin(), starts.end()) != starts.end()) return false;
     }
     // Chunks with their blocks in another order, and split ones with a shorter last block: the lengths and distances of lz4 streams
-    // and the weights of zstd frames' Huffman trees are looked through first. zlib's streams, which end with a checksum that the host
-    // compares and the GPU does not, and snappy's stay on the host
+    // and the weights of zstd frames' Huffman trees are looked through first. zlib's and snappy's streams stay on the host
     const bool lookInside = !inOrder || (!dontSplit && ts > 1 && nbytes % blocksize);
     if(lookInside && (codec == Deflate || codec == Snappy)) return false;
     for(uint64_t b = 0; b < nblocks; b++){
@@ -708,19 +814,21 @@ bool bloscPlan(const uint8_t* c, const uint64_t at, const uint64_t size, const u
             if(csize <= 0 || (uint64_t)csize > sub || p+(uint64_t)csize > std::min(size, blockEnd)) return false;
             if((uint64_t)csize == sub){
                 if(nst == 1) storedAt = (int64_t)(at+p);
-                else streams.push_back({blk, -1, at+p, sub, sub, off});
+                else streams.push_back({blk, -1, at+p, sub, sub, off, 0, {}, false});
             }
             else{
                 stored = false;
                 if(codec == Deflate){
                     // (blosc's zlib streams: a zlib header, deflate data, an Adler-32)
                     if(csize <= 6 || (c[p+1] & 0x20)) return false;
-                    streams.push_back({blk, Deflate, at+p+2, (uint64_t)csize-6, sub, off});
+                    streams.push_back({blk, Deflate, at+p+2, (uint64_t)csize-6, sub, off, 0, {}, false});
                 }
                 else{
-                    if(codec == Zstd && !zstdFrameOk(c+p, (uint64_t)csize, sub, work, lookInside)) return false;
+                    cppzarr_zstdcheck::Reach allows;
+                    bool unread = false;
+                    if(codec == Zstd && !zstdFrameOk(c+p, (uint64_t)csize, sub, work, lookInside, nullptr, &allows, &unread)) return false;
                     if(codec == LZ4 && lookInside && !lz4Fits(c+p, (uint64_t)csize, sub)) return false;
-                    streams.push_back({blk, codec, at+p, (uint64_t)csize, sub, off});
+                    streams.push_back({blk, codec, at+p, (uint64_t)csize, sub, off, 0, allows, unread});
                 }
             }
             p += (uint64_t)csize;
@@ -974,6 +1082,7 @@ struct Pending {
     CUevent ev[4] = {nullptr, nullptr, nullptr, nullptr};   // (for CPPZARR_GPU_PROFILE)
     uint64_t decBytes = 0;
     bool guarded = false;            // (guards were set in it: see GuardBytes)
+    bool roomy = false;              // (its decode buffer has room behind it: what changed its last guard lies in the part's own memory)
     std::vector<uint32_t> streamChunk[NCodecs];
     // (for the streams nvCOMP fails on: the part's first chunk, its chunks' places in their files, and per codec its
     // streams' decoded sizes and statuses in the work buffer, and their tables in the staging buffer)
@@ -1571,6 +1680,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             ownMade += sl->compBytes+sl->decBytes+sl->workBytes+sl->tempBytes;
             dropDevice(*sl, laterDev);
         }
+        roomShort(*cx, laterDev);
     };
     auto report = [&](){
         if(!scratch) return;
@@ -1677,8 +1787,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             memcpy(&bad[k], q.slot->small+16*k, 8);
             all += bad[k];
         }
-        for(int k = 0; k < NCodecs && !nvFailed && !hit[1]; k++) if(bad[k]) hostAgain(q, k, all == bad[k] && !hit[0]);
-        if(hit[1] || (hit[0] && !nvFailed)) guardChanged(q, hit[1] != 0);
+        const bool last = hit[1] && !q.roomy;
+        for(int k = 0; k < NCodecs && !nvFailed && !last; k++) if(bad[k]) hostAgain(q, k, all == bad[k] && !hit[0] && !hit[1]);
+        if(last || ((hit[0] || hit[1]) && !nvFailed)) guardChanged(q, last);
         // (its chunks' places in their files again, for a read made again on the host)
         for(size_t i = 0; i < q.inFile.size(); i++){
             P.chunks[q.firstChunk+i].at = q.inFile[i].first;
@@ -2086,6 +2197,10 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // that buffer already (their stored bytes, heldBytes of it), read for a part that was to go to the GPU: they are not read again, and the parts
         // up to there take turns in the room behind them. A part takes at most CPPZARR_GPU_PART_MAX_MB, stored and decoded bytes together, or what
         // is pinned already; more only where the threads would not have a chunk each
+        // (CPPZARR_GPU_ROOM, for tests and measurements: 0, no room behind the decoded blocks; else at most so many MiB of it, from the first frame on that it helps)
+        const char* const roomText = std::getenv("CPPZARR_GPU_ROOM");
+        const bool roomSet = roomText && *roomText;
+        const uint64_t roomMost = roomSet ? (uint64_t)std::max(std::atoll(roomText), 0ll) << 20 : ~(uint64_t)0;
         // (CPPZARR_GPU_LIMIT, for the tests alone: 0, never on the CPU for want of memory; 2, every read short of it; 3, every read)
         const char* const limitSet = std::getenv("CPPZARR_GPU_LIMIT");
         const int limitTest = limitSet && *limitSet ? std::atoi(limitSet) : 1;
@@ -2671,6 +2786,8 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 const Region &r = P.regions[c.region];
                 const uint8_t* p = slot.host+c.at;
                 uint64_t n = c.bytes, room = 0;
+                cppzarr_zstdcheck::Reach allows;
+                bool unread = false;
                 if(r.checksum && !here){
                     uint32_t want = 0;
                     if(n >= 4) memcpy(&want, p+n-4, 4);
@@ -2683,20 +2800,20 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     if(n != r.chunkBytes) throw Fail("Uncompressed chunk is "+std::to_string(n)+" bytes instead of "+std::to_string(r.chunkBytes)+": "+*c.path);
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, (int64_t)c.at});
                 }
-                else if(r.compressor == "zstd" && gpuCodec[Zstd] && zstdFrameOk(p, n, r.chunkBytes, cw[i], false, &room)){
+                else if(r.compressor == "zstd" && gpuCodec[Zstd] && zstdFrameOk(p, n, r.chunkBytes, cw[i], false, &room, &allows, &unread)){
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1, room});
-                    cs[i].push_back({0, Zstd, c.at, n, r.chunkBytes, 0, room});
+                    cs[i].push_back({0, Zstd, c.at, n, r.chunkBytes, 0, room, allows, unread});
                     c.roomy = room > 0;
                 }
                 else if(r.compressor == "gzip" && n > 18 && p[0] == 0x1f && p[1] == 0x8b && gpuCodec[Gzip] && rd32(p+n-4) == (uint32_t)r.chunkBytes){
                     // (its last 4 bytes: the size it decodes to)
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
-                    cs[i].push_back({0, Gzip, c.at, n, r.chunkBytes, 0});
+                    cs[i].push_back({0, Gzip, c.at, n, r.chunkBytes, 0, 0, {}, false});
                 }
                 else if(r.compressor == "gzip" && n > 6 && (p[0] & 0x0f) == 8 && ((p[0] << 8) | p[1]) % 31 == 0 && !(p[1] & 0x20) && gpuCodec[Deflate]){
                     // (a zlib stream: its deflate data, between a 2-byte header and an Adler-32)
                     cb[i].push_back({(uint32_t)i, 0, r.chunkElems, r.chunkBytes, false, -1});
-                    cs[i].push_back({0, Deflate, c.at+2, n-6, r.chunkBytes, 0});
+                    cs[i].push_back({0, Deflate, c.at+2, n-6, r.chunkBytes, 0, 0, {}, false});
                 }
                 else if(r.compressor == "blosc" && bloscPlan(p, c.at, n, (uint32_t)i, r.chunkBytes, r.ts, cb[i], cs[i], gpuCodec, cw[i]) && (!fromHost || cs[i].empty())){
                 }
@@ -3382,7 +3499,10 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 {
                     std::lock_guard<std::mutex> g(cx->m);
                     if(!cx->laterDev.empty() || !cx->laterHost.empty()) { l.buffersWait = true; return l; }
-                    if(!tried) idleBuffers(*cx, holds);
+                    if(!tried){
+                        idleBuffers(*cx, holds);
+                        holds.shared = sharedBlocks(*cx, slot.dec);
+                    }
                 }
                 if(always){
                     // (its own way is smaller parts, planned as they come: only whether it has room, or no chunk has)
@@ -3436,6 +3556,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         if(!cx->laterDev.empty() || !cx->laterHost.empty()) return;
                         h.others = h.small = h.smalls = 0;
                         idleBuffers(*cx, h);
+                        h.shared = sharedBlocks(*cx, slot.dec);
                     }
                     l.holds = h;
                     room = h.letGo().freeB;
@@ -3826,6 +3947,38 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 needAnew();
                 partCap = 0;
             };
+            // Whether room that the part's buffers (holds bytes) allow would spare a zstd frame that has to be followed without any in a decode buffer of that many bytes
+            auto roomHelps = [&](const Stream &st, const uint64_t bytes, const uint64_t holds, uint64_t &front, uint64_t &behind){
+                const uint64_t place = decAt[st.block]+st.outOffset;
+                if(st.codec != Zstd || st.allows.staysIn(place, bytes)) return false;
+                const uint64_t f = st.allows.before(place), b = st.allows.past(place, bytes);
+                if(!roomShape(f, b, roomMost, holds).behind) return false;
+                front = std::max(front, f);
+                behind = std::max(behind, b);
+                return true;
+            };
+            // The room the part's decode buffer is to be made anew with (makeRoom), if it is worth it
+            auto wantedRoom = [&](){
+                // (nor for a read that gives its slots' buffers back at its end)
+                if(!roomMost || dry || tight || inSlots || !cx->sentinel || !roomCalls(a).all()) return RoomShape();
+                const size_t need[4] = {total, decB, workB, tempBytes};
+                const bool grows = decB > slot.decBytes;
+                const uint64_t bytes = grows ? grownBytes(decB, false) : slot.decBytes, holds = grownTo(slot, need);
+                const cppzarr_gpuroom::Room had = rooms().of(slot.dec, cx), r = grows ? cppzarr_gpuroom::Room{0, 0, 0} : had;
+                uint64_t front = 0, behind = 0, ns = 0;
+                for(const Stream &st : streams)
+                    if(roomHelps(st, bytes, holds, front, behind) && !st.allows.staysIn(r.front+decAt[st.block]+st.outOffset, r.front+bytes+r.behind)) ns += st.allows.followNs();
+                // (one that grows keeps the room it had, as far as the buffers allow it)
+                if(grows && had.behind){
+                    for(uint64_t b = std::max<uint64_t>(behind, had.behind); ; b /= 2){
+                        const RoomShape s = roomShape(front, b, roomMost, holds);
+                        if(s.behind || b <= behind || b < ((uint64_t)16 << 20)) return s;
+                    }
+                }
+                const RoomShape s = roomShape(front, behind, roomMost, holds);
+                if(!ns || !s.behind || (!roomSet && cx->followedNs+(int64_t)ns <= cx->roomAtNs/(roomFits(s, holds) ? 1 : 2))) return RoomShape();
+                return s;
+            };
             if(fromHost){
                 // (a part that goes over the CPU starts with empty notes of its buffers: those of an earlier try are gone)
                 q.bufs = PartBufs();
@@ -3926,7 +4079,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         for(int k = 0; k < 4; k++) askedOf[i].second[k] = std::max(askedOf[i].second[k], need[k]);
                     }
                     if(roundNeed[0]) reservePart(a, cf, *cx, slot, roundNeed[0], 0, roundNeed[1], roundNeed[2], roundNeed[3], tight, laterDev, laterHost, freedIdle, grow);
-                    else reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow);
+                    else reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow, wantedRoom(), parts.size() == 1);
                     // (a part as ever: smaller parts would have grown theirs for it too)
                     if(roundsSlot != &slot && slot.asIf[0]){
                         const uint64_t need[4] = {total, decB, workB, tempBytes};
@@ -4018,6 +4171,62 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     startGuard.release();
                     kernelDone();
                     toHost(nvCannotStartWhy(nvPartName(cannot, true)), [](const int st){ return st == NvCannotStart; });
+                    continue;
+                }
+            }
+            // zstd frames near the start or the end of the part's decode buffer whose headers allow more than their place holds are followed
+            // first; a chunk with one that does not come out at its size, or has an offset back before its own start, is decoded on the CPU, and the
+            // part laid out again without it
+            // (the buffer as it is, with the room around it, from its start in every round)
+            const cppzarr_gpuroom::Room r = rooms().of(q.bufs.p[1], cx);
+            q.roomy = r.behind > 0;
+            if(!dry && decNeed[Zstd]){
+                std::vector<const Stream*> look;
+                uint64_t spared = 0, front = 0, behind = 0;
+                // (memory lent, or buffers of the read's own: never with room, so what is followed there does not count towards one)
+                const bool own = q.bufs.p[1] == slot.dec;
+                const uint64_t holds = own ? (uint64_t)slot.compBytes+slot.decBytes+slot.workBytes+slot.tempBytes : 0;
+                for(const Stream &st : streams){
+                    if(st.codec != Zstd || st.allows.staysIn(r.front+decAt[st.block]+st.outOffset, r.front+q.bufs.b[1]+r.behind)) continue;
+                    look.push_back(&st);
+                    if(!tight && own && roomHelps(st, q.bufs.b[1], holds, front, behind)) spared += st.allows.followNs();
+                }
+                std::vector<uint8_t> bad(look.size(), 0);
+                // (each thread follows two at once, but for the last ones, one for each thread)
+                std::atomic<int64_t> next{0};
+                const int64_t count = (int64_t)look.size(), workers = std::min<int64_t>(count, std::max<int64_t>(1, threads));
+                err = pool().run(workers, threads, [&](int64_t){
+                    // (large: neither on the stack nor kept for each thread)
+                    const std::unique_ptr<cppzarr_zstdcheck::FollowTables> tables(new cppzarr_zstdcheck::FollowTables);
+                    cppzarr_zstdcheck::followSome([&](cppzarr_zstdcheck::FrameAt &a, const bool second) -> int64_t {
+                        if(second && count-next.load(std::memory_order_relaxed) < workers) return -1;
+                        const int64_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if(i >= count) return -1;
+                        a = cppzarr_zstdcheck::FrameAt{slot.host+look[i]->at, look[i]->bytes, look[i]->outBytes, 0};
+                        return i;
+                    }, [&](const int64_t i, const bool ok, const cppzarr_zstdcheck::Followed &){ bad[i] = !ok; }, *tables);
+                });
+                if(!err.empty()) throw Fail(err);
+                cx->followedNs += (int64_t)spared;
+                bool some = false;
+                // (into lent memory, or where the read failed in it and is made again: the trees that the look at the headers left)
+                std::vector<const Stream*> trees;
+                if(q.bufs.from == 1 || borrow.over) for(const Stream &st : streams) if(st.unread) trees.push_back(&st);
+                std::vector<uint8_t> refused(trees.size(), 0);
+                if(!trees.empty()) err = pool().run((int64_t)trees.size(), threads, [&](const int64_t i){ refused[i] = !zstdTreesOk(slot.host+trees[i]->at); });
+                if(!err.empty()) throw Fail(err);
+                for(size_t i = 0; i < trees.size(); i++) if(refused[i]) P.chunks[c0+blocks[trees[i]->block].chunk].host = some = true;
+                for(size_t i = 0; i < look.size(); i++) if(bad[i]) P.chunks[c0+blocks[look[i]->block].chunk].host = some = true;
+                if(some){
+                    // (not under the growth lock)
+                    startGuard.release();
+                    kernelDone();
+                    lent.give(pending.back().id);
+                    for(size_t i = 0; i < nc; i++){
+                        P.chunks[c0+i].at = asWas[i].first;
+                        P.chunks[c0+i].bytes = asWas[i].second;
+                    }
+                    stats = statsWas;
                     continue;
                 }
             }
@@ -4285,6 +4494,40 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             std::lock_guard<std::mutex> g(cx->m);
             letGoSlots();
         }
+        // (short of memory: no room behind the decoded blocks is kept. Such a buffer goes, and one without room takes its place, as such a read left it: before the
+        // call is counted out, so that a call that waits for its turn does not see that memory as free)
+        if(tookSlot && (ask.isShort || tight) && rooms().buffers() && freesNow(a, *cx)){
+            struct Plain { Slot* slot; size_t bytes; CUdeviceptr p; };
+            std::vector<Plain> plain;
+            {
+                std::lock_guard<std::mutex> g(cx->m);
+                for(auto &s : cx->slots){
+                    if(s->busy || s->lost || s->dead || !rooms().of(s->dec, cx).behind) continue;
+                    roomForOne(laterDev);
+                    plain.push_back({s.get(), s->decBytes, 0});
+                    laterDev.push_back((uint64_t)s->dec);
+                    s->dec = 0;
+                    s->decBytes = 0;
+                }
+            }
+            if(!plain.empty() && timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, nullptr, nullptr, false, nullptr, true); })){
+                // (before they are made: none is lost for want of host memory)
+                laterDev.reserve(laterDev.size()+plain.size());
+                {
+                    std::unique_lock<std::mutex> grows(cx->growM, std::try_to_lock);
+                    for(Plain &s : plain) if(!grows.owns_lock() || a->cuMemAlloc(&s.p, s.bytes)) s.p = 0;
+                }
+                std::lock_guard<std::mutex> g(cx->m);
+                for(const Plain &s : plain){
+                    if(!s.p) continue;
+                    if(s.slot->busy || s.slot->dec) laterDev.push_back((uint64_t)s.p);
+                    else{
+                        s.slot->dec = s.p;
+                        s.slot->decBytes = s.bytes;
+                    }
+                }
+            }
+        }
         if(tookSlot) timed([&](){ return freeOrKeep(a, *cx, laterDev, laterHost, hostRoute || onHostNow || (nvAsked && !nvHave) ? trimSlots : nullptr, cx, false, &ctxCall); });
         const std::string told = tellAfter();
         report();
@@ -4297,23 +4540,26 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             }
             // (the GPU buffers the context's read slots hold after it: stored bytes and tables, decoded blocks, nvCOMP's own)
             double held[3] = {0, 0, 0};
+            size_t around = 0;
             if(cx){
                 std::lock_guard<std::mutex> g(cx->m);
                 for(const auto &sl : cx->slots){
                     held[0] += (double)(sl->compBytes+sl->workBytes);
                     held[1] += (double)sl->decBytes;
+                    around = std::max(around, rooms().of(sl->dec, cx).behind);
                     held[2] += (double)sl->tempBytes;
                 }
             }
             std::vector<char> text(2048);
             std::snprintf(text.data(), text.size(), "cppzarr GPU read: %zu regions, %zu chunks (%llu decoded on the host), %llu streams in %zu parts, %.1f MB "
                     "read, %.1f MB out | find %.1f ms, then reading %.1f ms%s and setting up %.1f ms | on the GPU: copy %.1f, decompress "
-                    "%.1f, place %.1f ms | done at %.1f ms | GPU buffers kept: %.0f MiB (stored %.0f, decoded %.0f, nvCOMP's %.0f)%s%s%s%s",
+                    "%.1f, place %.1f ms | done at %.1f ms | GPU buffers kept: %.0f MiB (stored %.0f, decoded %.0f, nvCOMP's %.0f)%s%s%s%s%s",
                     P.regions.size(), P.chunks.size(), (unsigned long long)stats.onHost,
                     (unsigned long long)stats.streams, stats.parts, stats.stored/1e6, outBytes/1e6, stats.find, stats.read,
                     stats.gds == 2 ? " (GPUDirect Storage)" : stats.gds == 1 ? " (cuFile, compatibility mode)" : "",
                     stats.host-stats.read, stats.gpu[0], stats.gpu[1], stats.gpu[2], now(),
                     (held[0]+held[1]+held[2])/1048576.0, held[0]/1048576.0, held[1]/1048576.0, held[2]/1048576.0,
+                    around ? (" | room behind the decoded blocks: "+std::to_string(around >> 20)+" MiB").c_str() : "",
                     borrow.through ? " | short of GPU memory: in idle memory of the program's" :
                     fromHost ? (" | short of GPU memory: decompressed on the CPU, placed from pinned host memory ("+
                                 (cpuAtWait < 0 ? "no wait" : std::to_string(cpuAtWait)+" bytes decompressed at its first wait")+")").c_str() :

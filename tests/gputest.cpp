@@ -1175,10 +1175,11 @@ int main(int argc, char** argv){
     checksumChecks(dir);
     {
         int reads = 0, wrong = 0;
-        const std::string bad = looseframes::check(A, dir+"/gpu_loose.zarr", reads, wrong);
+        size_t onGpu = 0;
+        const std::string bad = looseframes::check(A, dir+"/gpu_loose.zarr", reads, wrong, {}, &onGpu);
         total += reads;
         failures += wrong;
-        printf("%s%d of %d reads right of zstd frames that do not tell their size%s\n", wrong || !reads ? "FAIL  " : "", reads-wrong, reads, bad.c_str());
+        printf("%s%d of %d reads right of zstd frames that do not tell their size, %zu of their %d chunks by nvCOMP%s\n", wrong || !reads ? "FAIL  " : "", reads-wrong, reads, onGpu, 4*reads, bad.c_str());
     }
     oddChecks(dir);
     {

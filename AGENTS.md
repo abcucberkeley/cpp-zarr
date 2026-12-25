@@ -186,7 +186,7 @@ PYTHONPATH=python python python/tests/test_python.py # ~15 min on 4 cores; ends 
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `lenderform`, `steptimes`, `gpuask*`, `gpuslots*`, on Linux `nothrow`, `firstfork`, `gpuagain`, `gpurounds`, `gpulimit`, `gpulent*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
+- CTest: `roundtrip`, `blosczctx`, `atend` (not on Windows), `lenderform`, `steptimes`, `gpuask*`, `gpuslots*`, on Linux `nothrow`, `firstfork`, `gpuagain`, `gpurounds*`, `gpulimit`, `gpuroom*`, `gpulent*` (no GPU); `gpu`, `gpucapture`, `gpulend`, `gpuwrite`, on Linux
   `gpulost`, `nvcomp_*` (skip with no GPU, but `nvcomp_forkfailed`); `winhandles`, `winextended` (Windows). MATLAB (licence; CI R2024b): ~35 s, 2.8 GB; ends "MATLAB round-trip tests PASSED".
   Before a release also with `CPPZARR_TEST_LONG=1` (`gpurounds`, `gpulimit`, `gpuaskread`: every case; `gpulent*`: every size, block, room and row, 200 reads
   in a row for 24), and with `CPPZARR_TEST_TIMES=1` on a quiet machine: then `gpuaskread` and `gpulent` also fail on times.

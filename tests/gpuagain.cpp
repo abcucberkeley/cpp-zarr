@@ -7,7 +7,8 @@
 //   A2 it is said once on stderr in a process
 //   A3 a damaged chunk is still an error, the CPU's own, and a damaged array's is found in the first part
 //   A6 what the error advises (to start a new process) is there where nvCOMP failed and the CPU cannot decompress a chunk either, also
-//      another chunk than nvCOMP's, and not where the reader's own check kept a chunk from nvCOMP, nor where the read is right
+//      another chunk than nvCOMP's, and not where the reader's own check kept a chunk from nvCOMP, nor where the read is right, nor where nvCOMP
+//      was given nothing
 //   A7 a check of nvCOMP's output (the guards) fails: the read is made again on the CPU, or, for the last guard of its part, ends with an error
 //   A8 the same where the device has no room for a part's buffers beside the part before it, which nvCOMP fails on, or for a later
 //      part's, or where nvCOMP fails on the part that had no room, for one array and two in a call, with and without lent memory:
@@ -20,7 +21,15 @@
 //   A5 a write whose compressor says nothing about its streams fails
 //   A13 each fill of GPU memory (cuMemsetD8Async) of a read and of a write in turn finds no memory, as where the kernels' memory
 //      is lost: once, right; always, the error "for the GPU kernels' own memory", and no GPU buffer kept
+//   A14 zstd frames near the end of a part whose headers allow more than their place holds are followed first, and decoded on the CPU
+//      where they do not come out at their size: right, or an error that names the chunk (tests/offsetframes.h)
+//   A16 frames whose headers or few sequences name offsets larger than the frame are decoded on the CPU, which reports them: made-up frames,
+//      sound and with one byte changed at random, beside a plain reader of the format (tests/offsetframes.h)
+//   A17 the tables for following frames are made where frames are followed, one set for each thread at the most, and in no other read
+//   A18 a read that follows frames does with the thread's stack that one without them needs (each try a process of its own), and the library takes hardly
+//      any of each thread's stack for itself
 // Usage: gpuAgainTest <the stand-in driver> <scratch folder>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,13 +38,18 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <link.h>
+#include <pthread.h>
 #include <string>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 #include <zstd.h>
 #include "gpu/cudaapi.h"
 #include "gpu/gpurounds.h"
+#define ZSTDCHECK_NAMESPACE gpuagain_zstdcheck
+#include "gpu/zstdcheck.h"
 #include "gpureadzarr.h"
 #include "gpuwritezarr.h"
 #include "parallelreadzarr.h"
@@ -43,9 +57,23 @@
 #include "zarr.h"
 #include "framesizes.h"
 #include "looseframes.h"
+#include "offsetframes.h"
 
 namespace fs = std::filesystem;
 using namespace czcuda;
+
+// (how many of the library's requests for memory were for the tables of frames that are followed, by their size)
+static std::atomic<long> followTables{0};
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+extern "C" void* __libc_malloc(size_t);
+extern "C" void* malloc(size_t n) noexcept {
+    if(n >= sizeof(gpuagain_zstdcheck::FollowTables) && n <= sizeof(gpuagain_zstdcheck::FollowTables)+64) followTables++;
+    return __libc_malloc(n);
+}
+const bool countsTables = true;
+#else
+const bool countsTables = false;
+#endif
 
 static int total = 0, failures = 0;
 static void check(const bool ok, const std::string &what){
@@ -57,7 +85,7 @@ static void check(const bool ok, const std::string &what){
 
 static const std::vector<uint64_t> shape{70, 64, 90}, zero{0, 0, 0};
 static const uint64_t side = 32, chunkBytes = side*side*side*2;
-static std::vector<uint16_t> data;
+static std::vector<uint16_t> data, noise;                 // (noise: what zstd stores as it is, in frames without a sequence)
 static const Api* A = nullptr;
 static long (*fail)(int, long) = nullptr;
 static void (*room)(size_t) = nullptr;
@@ -76,7 +104,7 @@ static std::vector<uint16_t> part(const std::vector<uint64_t> &start, const std:
 }
 
 // the region read on the stand-in GPU: "" and its values, or the error
-static std::string read(const std::string &path, const std::vector<uint64_t> &start, const std::vector<uint64_t> &end, std::vector<uint16_t> &out){
+static std::string read(const std::string &path, const std::vector<uint64_t> &start, const std::vector<uint64_t> &end, std::vector<uint16_t> &out, const int threads = 2){
     zarr z(path);
     uint64_t n = 1;
     for(int d = 0; d < 3; d++) n *= end[d]-start[d];
@@ -85,7 +113,7 @@ static std::string read(const std::string &path, const std::vector<uint64_t> &st
     std::memset((void*)(uintptr_t)p, 0xcd, 2*n);
     std::vector<GpuRegion> g{{&z, start, end, (void*)(uintptr_t)p}};
     std::string err;
-    const bool bad = gpuReadZarr(g, false, nullptr, 2, err) != 0;
+    const bool bad = gpuReadZarr(g, false, nullptr, threads, err) != 0;
     out.resize(n);
     std::memcpy(out.data(), (void*)(uintptr_t)p, 2*n);
     A->cuMemFree(p);
@@ -223,7 +251,7 @@ static void guards(const std::string &p0, const std::string &p1, const bool stri
 
 int main(int argc, char** argv){
     if(argc < 3){ std::printf("usage: gpuAgainTest <the stand-in driver> <scratch folder>\n"); return 2; }
-    const bool strict = argc > 3;                     // (A4, started by this test)
+    const bool strict = argc > 3;                     // (A4, or with an array and a stack's KiB A18: started by this test)
     // (a folder of its own in the scratch folder: a second copy of the test there would remove this one's arrays)
     const std::string driver = argv[1], dir = strict ? std::string(argv[2]) : std::string(argv[2])+"/again_"+std::to_string(getpid());
     fs::create_directories(dir);
@@ -248,6 +276,27 @@ int main(int argc, char** argv){
     uint64_t x = 88172645463325252ull;
     data.resize(shape[0]*shape[1]*shape[2]);
     for(uint64_t i = 0; i < data.size(); i++){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; data[i] = (uint16_t)((i/7)%3000+((x >> 24)&7)); }
+    noise.resize(data.size());
+    for(uint16_t &v : noise){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; v = (uint16_t)(x >> 20); }
+
+    if(argc > 5){
+        // (one whose stack is too small ends: no core file)
+        prctl(PR_SET_DUMPABLE, 0);
+        // (all of the read on a thread with so much stack)
+        struct Todo { const char* path; CUcontext ctx; bool right; } todo = {argv[4], ctx, false};
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_t t;
+        const int no = pthread_attr_setstacksize(&attr, (size_t)std::atoi(argv[5]) << 10) || pthread_create(&t, &attr, [](void* const p) -> void* {
+            Todo &d = *static_cast<Todo*>(p);
+            A->cuCtxSetCurrent(d.ctx);
+            std::vector<uint16_t> out;
+            d.right = read(d.path, zero, shape, out, 1).empty() && (out == data || out == noise);
+            return nullptr;
+        }, &todo);
+        if(!no) pthread_join(t, nullptr);
+        _exit(no || !todo.right);
+    }
 
     struct Array { std::string name, path; };
     std::vector<Array> arrays;
@@ -269,6 +318,12 @@ int main(int argc, char** argv){
         arrays.push_back({"plain zstd "+std::to_string(std::abs(level))+(level < 0 ? " and crc32c" : ""), path});
         if(!strict) plain(path, std::abs(level), level < 0);
     }
+    // (what is damaged below: of a level whose frames are not followed first)
+    const std::string easy = dir+"/again_zstd9.zarr";
+    if(!strict) plain(easy, 9, false);
+    // (and one whose frames have no sequences to follow: whole chunks of noise)
+    const std::string still = dir+"/again_still.zarr";
+    if(!strict){ data.swap(noise); plain(still, 3, false, {35, 32, 30}); data.swap(noise); }
     const std::vector<uint64_t> from{5, 3, 11}, to{61, 50, 80};
     // (and one with a chunk that is not stored: the fill value there)
     const std::string holed = dir+"/again_holed.zarr";
@@ -359,6 +414,7 @@ int main(int argc, char** argv){
         int n = 0, wrong = 0;
         // (with CPPZARR_GPU_STRICT=1: none of them is made again on the CPU. And where nvCOMP fails on one of the 4, that one is named)
         setenv("CPPZARR_GPU_STRICT", "1", 1);
+        size_t onGpu = 0;
         long calls0 = 0, more0 = 0, less0 = 0, calls = 0, more = 0, less = 0;
         work(&calls0, &more0, &less0);
         const std::string bad = looseframes::check(A, dir+"/again_loose.zarr", n, wrong, [&](const zarr &z){
@@ -372,10 +428,10 @@ int main(int argc, char** argv){
             fail(0, 0);
             A->cuMemFree(p);
             return failed && e.find("could not decompress 1 of 4 zstd streams") != std::string::npos && e.find("/0.0.2") != std::string::npos ? std::string() : "one that fails: "+e;
-        });
+        }, &onGpu);
         unsetenv("CPPZARR_GPU_STRICT");
         work(&calls, &more, &less);
-        check(bad.empty() && n == 6, "A10 "+std::to_string(n-wrong)+" of "+std::to_string(n)+" reads right of zstd frames that do not tell their size"+(bad.empty() ? "" : ": NO,"+bad));
+        check(bad.empty() && n == 6 && onGpu == 19, "A10 "+std::to_string(n-wrong)+" of "+std::to_string(n)+" reads right of zstd frames that do not tell their size, "+std::to_string(onGpu)+" of their "+std::to_string(4*n)+" chunks by nvCOMP"+(bad.empty() ? "" : ": NO,"+bad));
         // (nvCOMP's size call is asked by what the frames decode to; the count from their headers stays the least)
         check(calls-calls0 >= 5 && less == less0, "A10 "+std::to_string(calls-calls0)+" decompressions of them, "+std::to_string(less-less0)+" with less work memory than the frames' headers say");
     }
@@ -422,6 +478,75 @@ int main(int argc, char** argv){
         room(plenty);
         A->cuMemFree(p);
         fs::remove_all(path);
+    }
+    {
+        offsetframes::Seen n;
+        room((size_t)4096 << 20);
+        const std::string bad = offsetframes::check(A, dir+"/again_offsets.zarr", 20, n);
+        check(bad.empty() && n.sound == 132 && n.right == 132, "A16 "+std::to_string(n.right)+" of "+std::to_string(n.sound)+" sound frames decompressed by nvCOMP and right"+(bad.empty() ? "" : ": NO,"+bad));
+        check(bad.empty() && n.changed == 2560 && n.answers[2] > 9 && n.answers[3] > 99 && n.answers[4] > 9, "A16 "+std::to_string(n.changed)+" with a byte changed, right or an error: "+
+              std::to_string(n.answers[2])+" where a header names an offset larger than the frame, "+std::to_string(n.answers[3])+" where a sequence does, "+std::to_string(n.answers[4])+" whose sequences are not right: none of these to nvCOMP");
+    }
+
+    {
+        offsetframes::Near n;
+        const std::string bad = offsetframes::followed(A, dir+"/again_followed.zarr", 10, n);
+        check(bad.empty() && n.errors == 10 && n.within == 10, "A14 of 3 chunks one that does not come out at its size when followed: "+std::to_string(n.values)+
+              " that the CPU has values for, right, and "+std::to_string(n.errors)+" that it reports, and "+std::to_string(n.within)+" with an offset back before their own start"+(bad.empty() ? "" : ": NO,"+bad));
+    }
+
+    if(countsTables){
+        // (2 threads, one part)
+        const long a = followTables;
+        const std::string e = read(still, zero, shape, out);
+        const long b = followTables;
+        const std::string f = read(arrays[2].path, zero, shape, out);
+        const long c = followTables;
+        check(e.empty() && f.empty() && b == a && c <= b+2, "A17 tables for following frames: "+std::to_string(b-a)+" sets in a read that follows none, "+std::to_string(c-b)+" in one of level 19 "+e+f);
+        // (a sound frame of 1850 bytes, its size not told, as a chunk of 1024: the last of its few sequences names an offset of 1550 bytes)
+        const std::string path = dir+"/again_larger.zarr";
+        fs::create_directories(path);
+        std::ofstream(path+"/.zarray") << "{\"zarr_format\": 2, \"shape\": [8, 8, 8], \"chunks\": [8, 8, 8], \"dtype\": \"<u2\", \"compressor\": {\"id\": \"zstd\", \"level\": 1}, "
+            "\"fill_value\": 0, \"order\": \"F\", \"filters\": null, \"dimension_separator\": \".\"}";
+        std::vector<uint8_t> v(1850), z(ZSTD_compressBound(1850));
+        uint32_t x = 2463534242u;
+        for(size_t i = 0; i < v.size(); i++){ x ^= x << 13; x ^= x >> 17; x ^= x << 5; v[i] = i < 600 || (i > 1499 && i < 1550) ? (uint8_t)(x >> 9) : v[i < 1500 ? i-300 : i-1550]; }
+        ZSTD_CCtx* const c1 = ZSTD_createCCtx();
+        ZSTD_CCtx_setParameter(c1, ZSTD_c_contentSizeFlag, 0);
+        z.resize(ZSTD_compress2(c1, z.data(), z.size(), v.data(), v.size()));
+        ZSTD_freeCCtx(c1);
+        std::ofstream(path+"/0.0.0", std::ios::binary).write((const char*)z.data(), (std::streamsize)z.size());
+        const int asked = offsetframes::far(z, 1024);
+        const long d = followTables;
+        const std::string g = read(path, zero, {8, 8, 8}, out);
+        const long made = followTables-d;
+        check(asked == 2 && !made && g.find("0.0.0") != std::string::npos, "A17 "+std::to_string(made)+" sets in a read whose one frame names an offset larger than its chunk: decoded on the CPU, which reports it, and not followed first "+g.substr(0, 160));
+        fs::remove_all(path);
+    }
+
+    if(countsTables){
+        std::fflush(stdout);
+        auto does = [&](const std::string &path, const int kib){
+            const pid_t c = fork();
+            if(!c){ execl(argv[0], argv[0], argv[1], dir.c_str(), "stack", path.c_str(), std::to_string(kib).c_str(), (char*)nullptr); _exit(9); }
+            int st = 0;
+            return waitpid(c, &st, 0) == c && WIFEXITED(st) && !WEXITSTATUS(st);
+        };
+        // (to 4 KiB)
+        auto least = [&](const std::string &path){
+            int no = 16, yes = 1024;
+            if(!does(path, yes)) return -1;
+            while(yes-no > 4) (does(path, (yes+no)/8*4) ? yes : no) = (yes+no)/8*4;
+            return yes;
+        };
+        size_t own = 0;
+        dl_iterate_phdr([](dl_phdr_info* const i, size_t, void* const n){
+            if(std::strstr(i->dlpi_name, "cppZarr")) for(int k = 0; k < i->dlpi_phnum; k++) if(i->dlpi_phdr[k].p_type == PT_TLS) *static_cast<size_t*>(n) += i->dlpi_phdr[k].p_memsz;
+            return 0;
+        }, &own);
+        const int without = least(still), with = least(arrays[2].path);
+        check(without > 0 && with > 0 && with <= without+16 && own < 4096, "A18 a stack of "+std::to_string(with)+" KiB does for a read that follows frames, "+std::to_string(without)+
+              " KiB for one that follows none, "+std::to_string(own)+" bytes of each thread's for the library itself");
     }
 
     // 8 chunks of side^3 uint16, the first ones with 3 times the room, read with from..to MiB of GPU memory free; small: 8 chunks of 32^3 of another array too
@@ -484,7 +609,7 @@ int main(int argc, char** argv){
     setenv("CPPZARR_GPU_PART_MAX_MB", "64", 1);
 
     // A3: bytes inside the compressed data changed (found by decoding alone: the frame's layout stays as it was)
-    for(const std::string &p : {hurt, all}){ fs::remove_all(p); fs::copy(arrays[2].path, p, fs::copy_options::recursive); }
+    for(const std::string &p : {hurt, all}){ fs::remove_all(p); fs::copy(easy, p, fs::copy_options::recursive); }
     int spoiled = 0;
     auto spoil = [&](const fs::path &file){
         std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
@@ -505,6 +630,17 @@ int main(int argc, char** argv){
     for(const auto &e : fs::recursive_directory_iterator(all+"/c")) if(e.is_regular_file()){ spoil(e.path()); files++; }
     check(spoiled == files, "A3 "+std::to_string(spoiled)+" of "+std::to_string(files)+" chunks damaged so that zstd fails");
     damaged("A3");
+    {
+        const std::string followed = dir+"/again_damaged19.zarr";
+        fs::remove_all(followed);
+        fs::copy(arrays[2].path, followed, fs::copy_options::recursive);
+        spoil(followed+"/c/1/1/1");
+        fail(0, 0);
+        const std::string e = read(followed, zero, shape, out);
+        const long given = fail(0, 0);
+        const bool named = e.find("/c/1/1/1 could not be decompressed (zstd)") != std::string::npos;
+        check(spoiled == files+1 && named && given > 0, "A3 a damaged chunk of level 19 is an error that names it: "+std::to_string(given)+" streams for nvCOMP"+(named ? "" : ", "+e));
+    }
     guards(arrays[2].path, arrays[2].path, false);
     guards(dir+"/again_odd.zarr", dir+"/again_odd.zarr", false, 36);
     {
@@ -522,12 +658,14 @@ int main(int argc, char** argv){
         setenv("CPPZARR_GPU_PART_MAX_MB", "64", 1);
         const std::string head = dir+"/again_head.zarr";
         fs::remove_all(head);
-        fs::copy(arrays[2].path, head, fs::copy_options::recursive);
+        fs::copy(easy, head, fs::copy_options::recursive);
         { std::fstream f(head+"/c/1/1/1", std::ios::in | std::ios::out | std::ios::binary); f.put('\0'); }
         const std::string own = read(head, zero, shape, out);
         fs::remove_all(head);
-        // (a sound chunk 2 bytes short, before the damaged one or behind it: the advice is there)
+        // (a sound chunk 2 bytes short, before the damaged one or behind it: an error, with the advice where nvCOMP was given the part's streams. Near the
+        // end of the part it is followed first and does not come out at its size: nvCOMP is given nothing, and there is no advice)
         bool mixed = true;
+        std::string found;
         for(const char* const c : {"/c/0/0/0", "/c/2/1/2"}){
             fs::copy(hurt, head, fs::copy_options::recursive);
             std::ifstream f(head+c, std::ios::binary);
@@ -541,15 +679,17 @@ int main(int argc, char** argv){
             fail(0, 0);
             const std::string e2 = read(head, zero, shape, out);
             const long given = fail(0, 0);
-            mixed = mixed && was == chunkBytes && ends(e2) && given == 18;
+            const bool first = c[3] == '0';
+            mixed = mixed && was == chunkBytes && !e2.empty() && given == (first ? 18 : 0) && (e2.find("start a new process") != std::string::npos) == first && ends(e2) == first;
+            found += " "+std::to_string(given)+(ends(e2) ? " with it" : " without it");
             fs::remove_all(head);
         }
-        check(mixed, "A6 the advice is there where one chunk is damaged and another one, before or behind it, a sound frame of another size");
+        check(mixed, "A6 one chunk damaged and another one, before or behind it, a sound frame of another size: the advice is there where nvCOMP was given streams, and only there:"+found);
         // (such a chunk alone: none; beside a check of the output that fails, or streams of another codec that do: the advice.
         // In this stand-in every lz4 stream fails: nothing is said about its size)
         const std::string less = dir+"/again_short.zarr", lz4 = dir+"/again_lz4.zarr";
         for(const std::string &p : {less, lz4}) fs::remove_all(p);
-        fs::copy(arrays[2].path, less, fs::copy_options::recursive);
+        fs::copy(easy, less, fs::copy_options::recursive);
         {
             std::vector<uint8_t> z(ZSTD_compressBound(chunkBytes));
             ZSTD_CCtx* const cc = ZSTD_createCCtx();

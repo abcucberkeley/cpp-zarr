@@ -216,6 +216,9 @@ bool loadDriver(Api &a, std::string &why){
         if(!get(lib, a.cuGraphLaunch, "cuGraphLaunch")) a.cuGraphLaunch = nullptr;
         if(!get(lib, a.cuGraphExecDestroy, "cuGraphExecDestroy")) a.cuGraphExecDestroy = nullptr;
         if(!get(lib, a.cuGraphDestroy, "cuGraphDestroy")) a.cuGraphDestroy = nullptr;
+        static const char* const roomNames[8] = {"cuMemAddressReserve", "cuMemAddressFree", "cuMemCreate", "cuMemRelease", "cuMemMap", "cuMemUnmap", "cuMemSetAccess",
+                                                 "cuMemGetAllocationGranularity"};
+        for(int k = 0; k < 8; k++) get(lib, a.roomCalls[k], roomNames[k]);
     }
     if(!ok){
         why = "the NVIDIA driver (libcuda) lacks functions cpp-zarr needs: it may be too old";

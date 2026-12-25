@@ -168,6 +168,13 @@
 // And the rules for a zstd frame's Huffman trees (gpu/zstdcheck.h) beside zstd's own reader of them:
 //   H1 the trees of made data's frames are taken; of those cut short and those with 1 to 3 bytes changed none that zstd refuses, and all
 //      that it takes but a few with a count for a weight over 11 (see zstdcheck.h)
+//   H2 an offset code is refused where the least offset it names is larger than the frame, and codes 0 and 1, which repeat one, never
+//   H3 a zstd frame followed comes out at its size and at no other; of those with a byte changed it says what a plain reader of the format says
+//      (tests/offsetframes.h). With bytes in front of it, more come out only where every offset stays within these
+//   H4 what a frame's headers allow, beside its place in the decode buffer: at the edges, one byte less and one more
+//   H5 which blocks are walked by their lengths alone, counted at every edge of what lies in front (tests/walkframes.h)
+//   H6 zstd frames, sound and with one byte changed, followed beside zstd's own decoder (tests/zstdagree.h, about 5 s; CPPZARR_TEST_ZSTDAGREE=0
+//      leaves it out)
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -213,6 +220,12 @@
 #include "gpuwritezarr.h"
 #include "parallelreadzarr.h"
 #include "parallelwritezarr.h"
+#include "offsetframes.h"
+#include "walkframes.h"
+#include "zstdagree.h"
+
+// zstd's own reader of a Huffman tree's description (its huf.h; not in zstd.h)
+extern "C" size_t HUF_readStats(unsigned char* weights, size_t size, unsigned* ranks, unsigned* symbols, unsigned* log, const void* src, size_t n);
 
 using namespace czcuda;
 
@@ -1124,6 +1137,118 @@ int wholeCalls(const std::string &driver, const std::string &dir){
                 }
             }
         }
+        {
+            // The coded weights of the trees of every frame that goes into lent memory are read to their end before nvCOMP gets it: a chunk that is one
+            // frame, blosc ones with their blocks in order, whole and split into two streams, and with a shorter last block. Sound ones of four levels
+            // all go to nvCOMP; with a byte of a tree changed, what zstd's own reader refuses goes to the CPU, once, which reports it in the words it has
+            // for it without a GPU
+            std::string no;
+            int refused = 0, others = 0, own = 0, unused = 0, later = 0;
+            const size_t bytes = 1 << 19;
+            CUdeviceptr lent = 0;
+            a->cuMemAlloc(&lent, 64*MB);
+            // (a lender, asked in the middle of a read that is short of memory, gives this. A read that then fails is made again without it)
+            struct Lends { CUdeviceptr at; int times = 0, backs = 0; uint64_t end = 99; } lends{lent};
+            GpuZarrScratch::Lender l;
+            l.arg = &lends;
+            l.when = GpuZarrScratch::AskAlways;
+            l.lend = [](void* p, const GpuZarrScratch::Need* n, GpuZarrScratch::Piece* to) -> uint64_t {
+                Lends &me = *static_cast<Lends*>(p);
+                for(uint64_t i = 0; i < n->count; i++) if(n->offers[i].pieces == 1 && n->offers[i].bytes <= 64*MB){
+                    to[0].base = (void*)(uintptr_t)me.at;
+                    to[0].bytes = n->offers[i].bytes;
+                    me.times++;
+                    return i+1;
+                }
+                return 0;
+            };
+            l.back = [](void* p, const uint64_t state, uint64_t){ sd.room(4096*MB); static_cast<Lends*>(p)->backs++; static_cast<Lends*>(p)->end = state; };
+            std::vector<uint8_t> w(bytes);
+            for(uint8_t &b : w){ int k = 0; while(k < 250 && (x ^= x << 13, x ^= x >> 7, x ^= x << 17, (x >> 16)%25)) k++; b = (uint8_t)k; }
+            for(const int kind : {0, 1, 2, 3}) for(const int memory : {0, 1, 2}) for(const int level : {1, 3, 13, 19}){
+                const std::string to = dir+"/slots_trees_"+std::to_string(kind)+".zarr", what = std::string(kind == 0 ? " one frame" : kind == 1 ? " whole blocks" : kind == 2 ? " split blocks" : " a shorter last block")+(memory == 0 ? "" : memory == 1 ? ", lent memory" : ", lent in the middle")+", level "+std::to_string(level);
+                const std::vector<uint64_t> cube{64, 64, 64};
+                zarr z(to, cube, 0, 1, "zstd", "blosc", 1, ".", "<u2", "0", {}, "F", cube, 2, {0, 0, 0}, false, {1, 1, 1});
+                z.write_zarray();
+                if(!kind) std::ofstream(to+"/.zarray", std::ios::trunc) << R"({"zarr_format": 2, "shape": [64, 64, 64], "chunks": [64, 64, 64], "dtype": "<u2", "compressor": {"id": "zstd", "level": 1}, "fill_value": 0, "order": "F", "filters": null})";
+                // (at: where each frame starts)
+                bloscblocks::Bytes c;
+                std::vector<size_t> at;
+                const size_t block = kind == 2 ? 1 << 18 : kind == 3 ? 127 << 10 : 1 << 17, each = kind == 0 ? bytes : kind == 2 ? block/2 : block, blocks = kind ? (bytes+block-1)/block : 0;
+                if(kind){
+                    c.resize(16+4*blocks);
+                    c[0] = 2; c[1] = 1; c[2] = (uint8_t)(4 << 5 | (kind == 2 ? 0 : 0x10)); c[3] = 2;
+                    bloscblocks::wr(c, 4, (uint32_t)bytes);
+                    bloscblocks::wr(c, 8, (uint32_t)block);
+                }
+                for(size_t from = 0; from < bytes; from += each){
+                    if(kind && from % block == 0) bloscblocks::wr(c, 16+4*(from/block), (uint32_t)c.size());
+                    const size_t n = std::min(each, bytes-from);
+                    std::vector<uint8_t> f(ZSTD_compressBound(n));
+                    f.resize(ZSTD_compress(f.data(), f.size(), &w[from], n, level));
+                    if(kind){ c.resize(c.size()+4); bloscblocks::wr(c, c.size()-4, (uint32_t)f.size()); }
+                    at.push_back(c.size());
+                    c.insert(c.end(), f.begin(), f.end());
+                }
+                if(kind) bloscblocks::wr(c, 12, (uint32_t)c.size());
+                auto given = [&](const bloscblocks::Bytes &b){
+                    std::ofstream(to+"/0.0.0", std::ios::binary | std::ios::trunc).write((const char*)b.data(), (std::streamsize)b.size());
+                    bloscblocks::Counter counter(a);
+                    const size_t n0 = counter.n();
+                    zarr y(to);
+                    std::vector<GpuRegion> g(1);
+                    g[0].array = &y;
+                    g[0].out = (void*)(uintptr_t)out;
+                    said.clear();
+                    GpuZarrScratch s;
+                    if(memory == 1){ s.base = (void*)(uintptr_t)lent; s.bytes = 64*MB; }
+                    if(memory == 2) s.lender = &l;
+                    lends.times = lends.backs = 0;
+                    // (the GPU is short of memory, and no buffer is kept, until the lent memory goes back: a read made again has room)
+                    if(memory == 2){ gpuReleaseBuffers(); sd.room(MB); }
+                    gpuReadZarr(g, false, nullptr, 1, said, false, memory ? &s : nullptr);
+                    // (a tree whose table's description is refused, before the memory is asked for: nothing is left for the GPU to decode, and nobody is
+                    // asked. One refused in it: it goes back unused)
+                    const int asks = said.empty() ? 1 : std::min(lends.times, 1);
+                    unused += memory == 2 && asks && !said.empty();
+                    if((memory == 1 && !s.used && counter.n() > n0) || (memory == 2 && (lends.times != asks || lends.backs != asks || (asks && lends.end != (said.empty() ? GpuZarrScratch::Used : GpuZarrScratch::Unused)))))
+                        no += what+": the lent memory not used as it should be ("+std::to_string(lends.times)+" loans, end "+std::to_string(lends.end)+");";
+                    sd.room(4096*MB);
+                    return counter.n()-n0;
+                };
+                const size_t sound = given(c);
+                if(sound != at.size() || !said.empty()) no += what+": "+std::to_string(sound)+" of "+std::to_string(at.size())+" sound frames given "+said+";";
+                size_t trees = 0;
+                for(int t = 0; t < 30; t++){
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                    const size_t f = at[(x >> 40)%at.size()];
+                    const std::vector<size_t> all = bloscblocks::treesOf(&c[f]);
+                    if(all.empty()) continue;
+                    const size_t which = (x >> 50)%all.size(), tree = all[which];
+                    trees++;
+                    later += which > 0;
+                    bloscblocks::Bytes b = c;
+                    b[f+tree+1+(x >> 8)%c[f+tree]] ^= (uint8_t)(1+(x >> 24)%255);
+                    unsigned char weights[256];
+                    unsigned ranks[16], symbols = 0, log = 0;
+                    if(!ZSTD_isError(HUF_readStats(weights, sizeof(weights), ranks, &symbols, &log, &b[f+tree], 1+(size_t)b[f+tree]))){ others++; continue; }
+                    const size_t got = given(b);
+                    // (in the library's own memory only its table's description is looked at)
+                    if(memory == 0 && got){ own++; continue; }
+                    refused++;
+                    zarr y(to);
+                    y.set_chunkInfo({0, 0, 0}, cube);
+                    std::vector<uint16_t> cpu(bytes/2);
+                    const bool cpuToo = parallelReadZarr(y, cpu.data(), {0, 0, 0}, cube, cube, 16, true, false, false) != 0;
+                    if(got || said.empty() || said.rfind(CPPZARR_GPU_ERROR_PREFIX, 0) == 0 || !cpuToo || said.find("0.0.0") == std::string::npos)
+                        no += what+", a tree changed: "+std::to_string(got)+" frames given, \""+said+"\", the CPU alone \""+y.get_errString()+"\";";
+                }
+                if(trees < 15) no += what+": only "+std::to_string(trees)+" trees;";
+            }
+            check(no.empty() && refused >= 400 && own >= 150 && unused >= 200 && later >= 100, "W11 the coded weights of the Huffman trees of zstd frames that go into lent memory, given with the call or in its middle, are read to their end: sound frames are given to nvCOMP, "+std::to_string(refused)+" with a tree that zstd refuses are left to the CPU, which reports them ("+
+                  std::to_string(others)+" changed ones are trees too; "+std::to_string(later)+" were not their frame's first; "+std::to_string(own)+" in own memory; "+std::to_string(unused)+" found in memory lent in the middle, which goes back unused)"+(no.empty() ? "" : ": NO,"+no.substr(0, 1500)));
+            a->cuMemFree(lent);
+        }
         // W12: 128 KiB, with zstd 1 MiB, behind each part's decoded bytes that nothing of the read's own is in, before nvCOMP's memory too: in the slots'
         // buffers, the read's own and lent memory, in one part and in several, two of them side by side in one block. With zstd as much in front of
         // them, from the start of their buffer or of the lent memory on
@@ -1495,9 +1620,6 @@ int profiles(const std::string &driver, const std::string &dir){
 }
 #endif
 
-// zstd's own reader of a Huffman tree's description (its huf.h; not in zstd.h)
-extern "C" size_t HUF_readStats(unsigned char* weights, size_t size, unsigned* ranks, unsigned* symbols, unsigned* log, const void* src, size_t n);
-
 static void zstdTrees(){
     // (t: the tree's description, its first byte the number of the others)
     auto zstd = [](const std::vector<uint8_t> &t){
@@ -1538,6 +1660,253 @@ static void zstdTrees(){
           " taken; of "+std::to_string(n)+" cut short or changed, "+std::to_string(taken)+" of them sound for zstd, "+std::to_string(less)+" refused that zstd takes, "+std::to_string(more)+" taken that it refuses");
 }
 
+static void zstdOffsets(){
+    bool ok = true;
+    for(const uint64_t size : {(uint64_t)0, (uint64_t)1, (uint64_t)1 << 40}) for(const int code : {0, 1}) ok = ok && !gpuslots_zstdcheck::offsetTooLarge(code, size);
+    for(int code = 2; code < 32; code++){
+        const uint64_t least = ((uint64_t)1 << code)-3;
+        ok = ok && !gpuslots_zstdcheck::offsetTooLarge(code, least) && gpuslots_zstdcheck::offsetTooLarge(code, least-1) && !gpuslots_zstdcheck::offsetTooLarge(code, least+1);
+    }
+    check(ok, "H2 zstd's offset codes: refused where the least offset they name is larger than the frame, not at its size");
+}
+
+static void zstdPlaces(){
+    gpuslots_zstdcheck::Reach a;
+    bool ok = a.front == 8 && !a.most;
+    a.offset(10);
+    a.bytes(5000);
+    ok = ok && a.front == 2044 && a.staysIn(2044, 7044) && !a.staysIn(2043, 7043) && !a.staysIn(2044, 7043) && a.staysIn(3000, 8000) && !a.staysIn(8001, 8000);
+    a.offset(1);
+    a.offset(9);
+    ok = ok && a.front == 2044;
+    a.bytes(~(uint64_t)0);
+    ok = ok && !a.staysIn(2044, ~(uint64_t)0) && a.past(2044, 5000) == ~(uint64_t)0;
+    // (a block that can name the last offset less 1, by offset code 1 and a literal length of 0: its frame's place decides, as with any other, and a byte more a sequence is reckoned)
+    int told = 0;
+    for(const uint64_t offs : {1, 2, 3, 4, 5, 6, 7}) for(const uint64_t lits : {1, 2, 3, 4}) for(const uint64_t read : {(uint64_t)0, (uint64_t)1, (uint64_t)2, (uint64_t)12}){
+        gpuslots_zstdcheck::SeqTables t;
+        t.literals.names(gpuslots_zstdcheck::Literals, lits);
+        t.offsets.names(gpuslots_zstdcheck::Offsets, offs);
+        t.matches.names(gpuslots_zstdcheck::Matches, 1);
+        gpuslots_zstdcheck::Reach b;
+        b.block(9, 1, t, read);
+        const bool can = ((read ? read : offs) & 2) && (lits & 1);
+        told += can;
+        const uint64_t most = 9+3+can;
+        ok = ok && b.most == most && b.staysIn(1 << 20, (1 << 20)+most) && !b.staysIn(1 << 20, (1 << 20)+most-1);
+    }
+    ok = ok && told == 7*2+4*2;
+    // (a table that `names` was not called for, or whose bytes were set again since: followed wherever it lies, whatever its caller made of the others)
+    int marked = 0;
+    for(int missing = 0; missing < 8; missing++) for(const bool again : {false, true}) for(const uint64_t read : {(uint64_t)0, (uint64_t)4}){
+        gpuslots_zstdcheck::SeqTables t;
+        gpuslots_zstdcheck::SeqTable* const three[3] = {&t.literals, &t.offsets, &t.matches};
+        for(int k = 0; k < 3; k++){
+            const bool none = missing >> k & 1;
+            if(!none || again) three[k]->names((gpuslots_zstdcheck::SeqKind)k, 4);
+            if(none && again) three[k]->set(gpuslots_zstdcheck::SeqTable::OneCode, nullptr, 0);
+            if(none){ three[k]->highest = 2; three[k]->longest = 5; }
+        }
+        gpuslots_zstdcheck::Reach b;
+        b.block(9, 1, t, read);
+        marked += !b.staysIn(1 << 20, 2 << 20);
+        ok = ok && b.staysIn(1 << 20, 2 << 20) == !missing && b.sequences == 1 && b.past(1 << 20, 2 << 20) == (missing ? ~(uint64_t)0 : 0);
+        gpuslots_zstdcheck::Reach c;
+        c.block(9, 0, t, read);
+        ok = ok && c.staysIn(1 << 20, 2 << 20);                    // (no sequences: no table is asked)
+    }
+    ok = ok && marked == 7*4;
+    // (the longest length of each code: the next one's shortest less 1, reckoned here from the bits that follow the codes, RFC 8878 3.1.1.3.2.1.1)
+    static const int litBits[] = {1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, matchBits[] = {1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    uint64_t lit = 0;
+    for(int k = 0; k < 36; k++){
+        lit += k < 17 ? k > 0 : 0;
+        if(k > 16) lit += (uint64_t)1 << litBits[k-17];
+        const uint64_t longestLit = lit+(k < 16 ? 0 : ((uint64_t)1 << litBits[k-16])-1);
+        uint64_t match = 3;
+        for(int j = 0; j < 53; j++){
+            match += j < 33 ? j > 0 : 0;
+            if(j > 32) match += (uint64_t)1 << matchBits[j-33];
+            const uint64_t longestMatch = match+(j < 32 ? 0 : ((uint64_t)1 << matchBits[j-32])-1);
+            gpuslots_zstdcheck::SeqTables t;
+            t.literals.names(gpuslots_zstdcheck::Literals, (uint64_t)1 << k);
+            t.offsets.names(gpuslots_zstdcheck::Offsets, 4);
+            t.matches.names(gpuslots_zstdcheck::Matches, (uint64_t)1 << j | 1);
+            gpuslots_zstdcheck::Reach b;
+            b.block(50, 7, t, 0);
+            const uint64_t most = std::max((uint64_t)50, 7*longestLit)+7*longestMatch;
+            ok = ok && b.most == most && b.staysIn(8, 8+most) && !b.staysIn(8, 7+most);
+        }
+    }
+    check(ok, "H4 what a zstd frame's headers allow, beside its place in the decode buffer: followed from one byte too many on, in front and behind, and wherever a block has a table whose codes are not known ("+std::to_string(marked)+" of 28)");
+    a = gpuslots_zstdcheck::Reach();
+    a.bytes(5000);
+    a.offset(10);
+    check(a.past(2044, 7044) == 0 && a.past(2044, 7043) == 1 && a.past(0, 100) == 4900 && a.past(8001, 8000) == 5001 && a.before(2043) == 1 && a.before(2044) == 0 && a.before(0) == 2044, "H4 how far a frame can go around its place");
+    a = gpuslots_zstdcheck::Reach();
+    gpuslots_zstdcheck::SeqTables t;
+    t.offsets.codes = 4;
+    a.block(10, 1000, t, 0);
+    a.block(10, 0, t, 0);
+    a.block(10, 24, t, 0);
+    check(a.followNs() == 8*1024+1300*2, "H4 what following a frame takes, reckoned from its headers: "+std::to_string(a.followNs())+" ns");
+    {
+        Ctx c;
+        std::vector<int64_t> at{c.roomAtNs};
+        for(const bool made : {false, false, false, false, false, false, false, false, true}){ c.followedNs = 5; roomAsked(c, made); at.push_back(c.followedNs ? -1 : (int64_t)c.roomAtNs); }
+        const int64_t ms = 1000000;
+        check(at == std::vector<int64_t>{20*ms, 40*ms, 80*ms, 160*ms, 320*ms, 640*ms, 1280*ms, 1280*ms, 1280*ms, 1280*ms}, "H4 when room behind the decoded blocks is asked for: after 20 ms, twice as many each time it is not had or let go for want of memory");
+    }
+    // Room behind the decoded blocks: the shortest that serves, its block at most a quarter of the buffers with it
+    const uint64_t all = ~(uint64_t)0, MB = (uint64_t)1 << 20;
+    const auto is = [](const RoomShape &s, const uint64_t front, const uint64_t behind){ return s.front == front && s.behind == behind; };
+    check(is(roomShape(0, 0, all, all), 0, 0) && is(roomShape(8, 256*MB, all, all), 16*MB, 256*MB) && is(roomShape(8, 256*MB+1, all, all), 64*MB, 1024*MB) && is(roomShape(16*MB+1, 0, all, all), 64*MB, 1024*MB) &&
+          is(roomShape(8, 2048*MB, all, all), 64*MB, 2048*MB) && is(roomShape(8, 2048*MB+1, all, all), 0, 0) && is(roomShape(64*MB+1, 0, all, all), 0, 0) &&
+          is(roomShape(8, 1, 255*MB, all), 0, 0) && is(roomShape(8, 1, 256*MB, all), 16*MB, 256*MB) && is(roomShape(8, 300*MB, 1023*MB, all), 16*MB, 512*MB) && is(roomShape(8, 513*MB, 1023*MB, all), 0, 0), "H4 the room for what frames allow: 256 MiB, 1 GiB, 2 GiB or none");
+    const auto fits = [&](const uint64_t behind, const uint64_t holds){ const RoomShape s = roomShape(8, behind, all, holds); return roomFits(s, holds); };
+    check(is(roomShape(8, 1, all, 48*MB), 16*MB, 256*MB) && fits(1, 48*MB) && is(roomShape(8, 1, all, 48*MB-1), 16*MB, 256*MB) && !fits(1, 48*MB-1) && is(roomShape(8, 300*MB, all, 192*MB), 64*MB, 1024*MB) && fits(300*MB, 192*MB) &&
+          is(roomShape(8, 300*MB, all, 192*MB-1), 16*MB, 512*MB) && fits(300*MB, 192*MB-1) && !fits(300*MB, 48*MB-1) && is(roomShape(8, 512*MB+1, all, 192*MB-1), 16*MB, 1024*MB) && fits(512*MB+1, 48*MB) && is(roomShape(8, 1024*MB+1, all, 192*MB-1), 0, 0) && is(roomShape(16*MB+1, 0, all, 192*MB-1), 0, 0) &&
+          is(roomShape(8, 300*MB, 511*MB, MB), 0, 0) && roomNeeds(false, RoomShape(16*MB, 256*MB, 16), 16*MB, 50*MB, 7*MB) == 214*MB && roomNeeds(false, RoomShape(16*MB, 256*MB, 16), 0, 50*MB, 7*MB) == 150*MB &&
+          roomNeeds(true, RoomShape(16*MB, 256*MB, 16), 16*MB, 50*MB, 7*MB) == 135*MB && roomNeeds(true, RoomShape(16*MB, 256*MB, 16), 0, 50*MB, 7*MB) == 135*MB,
+          "H4 its memory: at most a quarter of what the part's buffers hold with it, or 16 MiB; and how much is free where it is made");
+    // (the byte more a sequence: with it a frame goes 1948 bytes beyond 256 MiB, without it 100 less, so that the longer room is the one that serves)
+    gpuslots_zstdcheck::SeqTables u;
+    u.literals.names(gpuslots_zstdcheck::Literals, 1);
+    u.offsets.names(gpuslots_zstdcheck::Offsets, 2);
+    u.matches.names(gpuslots_zstdcheck::Matches, (uint64_t)1 << 52);
+    a = gpuslots_zstdcheck::Reach();
+    a.block(10, 2048, u, 0);
+    const uint64_t size = MB+10+2048*(uint64_t)u.matches.longest+100-256*MB;
+    const RoomShape s = roomShape(a.before(MB), a.past(MB, size), all, all);
+    check(size > MB && a.past(MB, size) == 256*MB-100+2048 && is(s, 64*MB, 1024*MB) && a.staysIn(s.front+MB, s.front+size+s.behind) && !a.staysIn(16*MB+MB, 16*MB+size+256*MB), "H4 the room for a frame that the byte more a sequence brings over 256 MiB: 1 GiB, and it stays in that");
+}
+
+// A frame followed (followFrame), beside a plain reader of the format: sound ones of every kind, block count and level come out at their size,
+// and at no other; of those with a byte changed the two say the same
+static void zstdFollowed(){
+    uint64_t x = 1181783497276652981ull;
+    auto next = [&](){ x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x >> 16; };
+    int sound = 0, right = 0, n = 0, fits = 0, differ = 0, passed = 0, lengths = 0, wrong = 0, front = 0, unread = 0, zstds = 0, refused = 0, again = 0, predefined = 0, uneven = 0;
+    static gpuslots_zstdcheck::FollowTables t;
+    for(const size_t bytes : {(size_t)90, (size_t)200, (size_t)600, (size_t)3000, (size_t)70001, (size_t)400000}) for(int kind = 0; kind < 6; kind++) for(const int level : {1, 3, 9, 19}){
+        std::vector<uint8_t> v(bytes), f(ZSTD_compressBound(bytes));
+        offsetframes::fill(v, kind, next);
+        f.resize(ZSTD_compress(f.data(), f.size(), v.data(), v.size(), level));
+        gpuslots_zstdcheck::Followed how;
+        auto follow = [&](const std::vector<uint8_t> &g, const uint64_t size){ return gpuslots_zstdcheck::followFrame(g.data(), g.size(), size, t, 0, &how); };
+        offsetframes::Whole w;
+        sound++;
+        right += follow(f, bytes) && !follow(f, bytes-1) && !follow(f, bytes+1) && !offsetframes::far(f, bytes, &w) && w.made == bytes &&
+                 gpuslots_zstdcheck::followFrame(f.data(), f.size(), bytes, t, 1 << 28, &how) && how.byLengths == (w.again ? 0 : w.lengths);
+        again += w.again;
+        // (its blocks with the predefined offsets' table, by themselves, as the look at the headers has them)
+        gpuslots_zstdcheck::FrameWalk blocks;
+        if(blocks.begin(f.data(), f.size(), bytes, 0, false)) while(!blocks.last && blocks.read(t.of[0])){
+            const gpuslots_zstdcheck::SeqBlock &b = blocks.next;
+            if(!b.nSeq || b.offs->kind != gpuslots_zstdcheck::SeqTable::Predefined) continue;
+            const uint8_t* const p = b.s;
+            const uint64_t many = b.nSeq;
+            auto walk = [&](const uint8_t* const from, const uint64_t count, uint64_t &seen){
+                return gpuslots_zstdcheck::walkSequences<gpuslots_zstdcheck::Walk::Offsets>(from, (uint64_t)(b.s+b.bytes-from), count, const_cast<gpuslots_zstdcheck::SeqTable&>(*b.lits),
+                    const_cast<gpuslots_zstdcheck::SeqTable&>(*b.offs), const_cast<gpuslots_zstdcheck::SeqTable&>(*b.matches), bytes, seen, nullptr); };
+            uint64_t codes = 0, other = 0;
+            predefined++;
+            uneven += !walk(p, many, codes) + walk(p, many + 1, other) + walk(p, many - 1, other) + walk(p + 1, many, other);
+        }
+        for(uint64_t inFront = 1; inFront < (uint64_t)1 << 33; inFront *= 2) front += gpuslots_zstdcheck::followFrame(f.data(), f.size(), bytes, t, inFront);
+        for(int i = 0; i < (kind == 4 ? 2000 : bytes > 4000 ? 40 : bytes > 600 ? 400 : 4000); i++){
+            std::vector<uint8_t> g = f;
+            g[4+next()%(g.size()-4)] ^= (uint8_t)(1+next()%255);
+            offsetframes::Whole c;
+            const int said = offsetframes::far(g, bytes, &c);
+            const bool ours = follow(g, bytes);
+            const size_t z = ZSTD_decompress(v.data(), bytes, g.data(), g.size());
+            const bool values = !ZSTD_isError(z) && z == bytes;
+            n++;
+            fits += ours;
+            unread += said < 0;
+            differ += said < 0 ? ours : ours != (said == 0) || (ours && !how.byLengths && !how.byNews && !std::equal(how.last, how.last+3, c.last));   // (and the last offsets are the same)
+            // (with bytes in front, where offsets may be passed over: what comes out without them does, and nothing that would go back before them)
+            const uint64_t inFront = i%3 == 0 ? 300 : i%3 == 1 ? 1 << 16 : 1 << 30;
+            const bool there = gpuslots_zstdcheck::followFrame(g.data(), g.size(), bytes, t, inFront, &how);
+            const int least = offsetframes::far(g, bytes, nullptr, 0) < 0 ? -1 : offsetframes::far(g, bytes, &(c = offsetframes::Whole()), inFront);
+            passed += there && !ours;
+            lengths += there && how.byLengths;
+            wrong += (ours && !there) || (there && least);
+            zstds += values;
+            refused += values && !ours;
+        }
+    }
+    check(right == sound && front == 33*sound && !differ && !wrong && lengths > 1000 && fits > 1000 && n-fits > 1000 && again && refused <= zstds/100, "H3 zstd frames followed: "+std::to_string(right)+" of "+std::to_string(sound)+
+          " sound ones come out at their size and no other, "+std::to_string(again)+" followed twice, "+std::to_string(front)+" of "+std::to_string(33*sound)+" times with bytes in front; of "+std::to_string(n)+" with a byte changed "+std::to_string(fits)+" do, "+std::to_string(differ)+
+          " otherwise for a plain reader of the format, which cannot read "+std::to_string(unread)+"; zstd has values for "+std::to_string(zstds)+", of which "+std::to_string(refused)+" are refused; with bytes in front "+std::to_string(passed)+" more come out, "+std::to_string(lengths)+" with blocks walked by their lengths, "+std::to_string(wrong)+" wrongly");
+    check(predefined && !uneven, "H3 and the sequences of each of the "+std::to_string(predefined)+" blocks of the sound ones with the predefined offsets come out even, but not with one more or less, nor without a byte"+(uneven ? ": NOT "+std::to_string(uneven) : std::string()));
+}
+
+// Which blocks of a frame are walked by their lengths alone: the ones of 32 sequences or more whose offset codes cannot name one that goes back
+// before what lies in front, at every edge of that, and the frame comes out at its size alone each time
+static void zstdLoops(){
+    static gpuslots_zstdcheck::SeqTables t, other;
+    static gpuslots_zstdcheck::FollowTables ft;
+    int n = 0, right = 0;
+    std::string bad;
+    // (the predefined tables are made once: every block that uses one has the same)
+    for(gpuslots_zstdcheck::SeqTables* x : {&t, &other}) for(gpuslots_zstdcheck::SeqTable* y : {&x->literals, &x->offsets, &x->matches}) y->set(gpuslots_zstdcheck::SeqTable::Predefined, nullptr, 0);
+    const bool once = gpuslots_zstdcheck::cellsOf(t.literals, gpuslots_zstdcheck::Literals) == gpuslots_zstdcheck::cellsOf(other.literals, gpuslots_zstdcheck::Literals) &&
+                      gpuslots_zstdcheck::cellsOf(t.offsets, gpuslots_zstdcheck::Offsets) == gpuslots_zstdcheck::cellsOf(other.offsets, gpuslots_zstdcheck::Offsets) &&
+                      gpuslots_zstdcheck::cellsOf(t.matches, gpuslots_zstdcheck::Matches) == gpuslots_zstdcheck::cellsOf(other.matches, gpuslots_zstdcheck::Matches);
+    // (each frame, and what its first blocks are alone: the last of these marked as the last)
+    std::vector<walkframes::Frame> frames;
+    for(const walkframes::Frame &f : walkframes::all()){
+        size_t p = 5+!(f.bytes[4] >> 5 & 1)+(f.bytes[4] >> 6 ? (size_t)1 << (f.bytes[4] >> 6) : f.bytes[4] >> 5 & 1);
+        walkframes::Frame g = {f.name, 0, {}, {}};
+        for(const walkframes::Block &b : f.blocks){
+            g.blocks.push_back(b);
+            g.size += b.makes;
+            g.bytes = f.bytes;
+            g.bytes[p] |= 1;
+            p += 3+((size_t)f.bytes[p] | (size_t)f.bytes[p+1] << 8 | (size_t)f.bytes[p+2] << 16)/8;
+            g.bytes.resize(p);
+            frames.push_back(g);
+        }
+    }
+    for(const walkframes::Frame &f : frames){
+        std::vector<uint64_t> fronts = {0, 7, 8, 1 << 20};
+        uint64_t at = 0;
+        for(const walkframes::Block &b : f.blocks){
+            if(b.offset > at) for(const uint64_t less : {0, 1}) fronts.push_back(b.offset-at-less);
+            at += b.makes;
+        }
+        for(const uint64_t front : fronts){
+            uint64_t want = 0, large = 0, least = 0, before = 0;
+            at = 0;
+            for(const walkframes::Block &b : f.blocks){ want += b.sequences >= 32 && b.offset <= front+at; least += b.sequences >= 32 && b.offset <= front+before; large += b.sequences >= 32; before = at; at += b.makes; }
+            gpuslots_zstdcheck::Followed how;
+            const bool ok = gpuslots_zstdcheck::followFrame(f.bytes.data(), f.bytes.size(), f.size, ft, front, &how) && how.at == f.size &&
+                            // (with nothing in front the others are walked by their new offsets, and so may a second block be that is sent before the first one's bytes count)
+                            (front ? how.byLengths == want && !how.byNews : how.byLengths >= least && how.byLengths <= want && how.byLengths+how.byNews == large) &&
+                            !gpuslots_zstdcheck::followFrame(f.bytes.data(), f.bytes.size(), f.size-1, ft, front) &&
+                            !gpuslots_zstdcheck::followFrame(f.bytes.data(), f.bytes.size(), f.size+1, ft, front);
+            n++;
+            right += ok;
+            if(!ok) bad += std::string(" ")+f.name+" with "+std::to_string(front)+" in front: "+std::to_string(how.byLengths)+" of "+std::to_string(want)+";";
+        }
+    }
+    check(right == n && n > 20 && once, "H5 zstd blocks walked by their lengths where no offset can go back too far, one by one elsewhere: "+std::to_string(right)+" of "+std::to_string(n)+bad+(once ? "" : "; the predefined tables are made more than once"));
+    // H6
+    const char* const agree = std::getenv("CPPZARR_TEST_ZSTDAGREE");
+    if(agree && std::string(agree) == "0") std::printf("H6 left out: CPPZARR_TEST_ZSTDAGREE=0\n");
+    else{
+        const zstdagree::Result a = zstdagree::compare([&](const uint8_t* const p, const size_t bytes, const uint64_t size, uint64_t &made){
+            gpuslots_zstdcheck::Followed how = {};
+            const bool comes = gpuslots_zstdcheck::followFrame(p, bytes, size, ft, 0, &how);
+            made = how.at;
+            return comes;
+        }, 400);
+        check(a.ok(), "H6 "+a.text());
+    }
+}
+
 int main(int argc, char** argv){
 #ifdef __linux__
     if(argc == 6 && std::string(argv[1]) == "--builds") return builds(argv[2], argv[3], argv[4], argv[5]);
@@ -1549,6 +1918,10 @@ int main(int argc, char** argv){
     (void)argv;
 #endif
     zstdTrees();
+    zstdOffsets();
+    zstdFollowed();
+    zstdLoops();
+    zstdPlaces();
     const Api* a = &table();
     const std::string lost = gpuText(lostWorkText());
     Ctx* pa = nullptr;

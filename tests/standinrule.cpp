@@ -34,7 +34,7 @@ namespace {
 typedef unsigned long long Ptr;
 std::recursive_mutex m;                                 // (all of the stand-in's state)
 struct Lock { std::lock_guard<std::recursive_mutex> g; Lock() : g(m) {} };
-struct Block { size_t bytes; bool big, program; };
+struct Block { size_t bytes; bool big, program; bool roomy = false; };   // (roomy: with room around it, see STANDIN_ROOM)
 std::map<uint64_t, Block> blocks;                       // (GPU buffers, by address)
 struct Pin { size_t bytes, room; bool program; };
 std::map<uint64_t, Pin> pins;
@@ -68,6 +68,7 @@ size_t pinCost(){ return taken; }
 size_t areaNeed = 0, atLaunch = 0;
 bool areaThere = false;
 long areaLost = 0, areaRefused = 0;
+size_t sharedBytes = 0;                                 // (of bigBytes: the blocks that lie in such room)
 size_t held(){ return bigBytes+(smallBytes+page-1)/page*page+pinCost()+(areaThere ? areaNeed : 0); }
 size_t freeNow(){ return deviceBytes > held() ? deviceBytes-held() : 0; }
 void take(size_t &has, const size_t want){ while(has < want && freeNow() >= page){ has += page; taken += page; } low = std::min(low, freeNow()); }
@@ -81,8 +82,9 @@ void isBad(const char* what, const uint64_t p){
 }
 // (memory a piece of GPU work uses: n bytes at p, GPU memory or (host) pinned)
 struct Use { uint64_t p; size_t n; };
+bool (*smallRange)(Ptr p, size_t n) = nullptr;       // (whether they are of a small range of addresses, see STANDIN_ROOM)
 void good(const Use &u, const char* what){
-    if(!u.n) return;
+    if(!u.n || (smallRange && smallRange(u.p, u.n))) return;
     auto b = blocks.upper_bound(u.p);
     if(b != blocks.begin() && (--b, u.p < b->first+b->second.bytes)){
         if(u.p+u.n > b->first+b->second.bytes) return isBad((std::string(what)+": past its buffer's end").c_str(), u.p);
@@ -107,6 +109,11 @@ int lag = 0;
 useconds_t makes = 0, freeTakes = 0;
 void making(){ if(makes && !program) holdUp(makes); }
 long stallAfter = -1;                                   // (-1: no stall; n: n more pieces of work run, then none)
+// (streams whose work goes on without an end, while the others' runs)
+std::map<void*, bool> endless;
+std::map<void*, bool> gone;                             // (streams and events of a context that was reset: every call with one fails)
+const int Destroyed = 709;
+std::vector<Op> orphans;                                // (such work whose context was reset)
 // (the program's own stream, the default one, is never stalled: the library's time limit begins once its work has ended)
 bool runStream(void* s, std::deque<Op> &q){
     bool any = false;
@@ -115,7 +122,7 @@ bool runStream(void* s, std::deque<Op> &q){
         Op &o = q.front();
         // (events and waits for them are no work: they go on until they come to some)
         const bool work = std::strcmp(o.what, "wait") && std::strcmp(o.what, "event");
-        if(work && !own && !stallAfter) break;
+        if(work && !own && (!stallAfter || endless.count(s))) break;
         const long was = bad;
         for(const Use &u : o.uses) good(u, o.what);
         if(bad != was){ q.pop_front(); any = true; continue; }   // (its memory may be gone)
@@ -127,9 +134,10 @@ bool runStream(void* s, std::deque<Op> &q){
     return any;
 }
 void runAll(){ for(bool any = true; any; ){ any = false; for(auto &q : queues) any = runStream(q.first, q.second) || any; } }
-bool stuck(){ if(stallAfter) return false; runAll(); for(auto &q : queues) if(!q.second.empty()) return true; return false; }
+bool stuck(){ if(stallAfter && endless.empty()) return false; runAll(); for(auto &q : queues) if(!q.second.empty()) return true; return false; }
 int push(void* s, const char* what, std::vector<Use> uses, std::function<bool()> f){
     Lock g;
+    if(gone.count(s)) return Destroyed;
     for(const Use &u : uses) good(u, what);
     queues[s].push_back({std::move(f), std::move(uses), what});
     if(!lag) runAll();
@@ -249,6 +257,7 @@ size_t standinAtLaunch(){ Lock g; return atLaunch; }
 // (f runs once, as the kernel of that number, from 1 in names' order, is about to be launched the next time: what the program does at that moment)
 static std::atomic<void (*)()> before{nullptr};
 static std::atomic<int> beforeKernel{0};
+// (k: from 1 on, the kernel in the order of its names; 0: any)
 void standinBefore(const int k, void (*f)()){ beforeKernel = k; before = f; }
 void standinRefuseAt(const long k){ Lock g; refuseAt = k; }
 // (from now on every launch of the kernel of that number, from 1 in names' order, fails, or every launch with 6; every copy to the GPU with
@@ -262,6 +271,8 @@ void standinLag(const int n){ lag = n; }
 // (each buffer of the library's, of the GPU's memory or pinned, takes so many ms to make and to free)
 void standinMaking(const double ms){ makes = (useconds_t)(1e3*ms); }
 void standinLooking(const double ms){ freeTakes = (useconds_t)(1e3*ms); }   // the library's calls for the free memory take that long
+// (on: the work queued now never ends, and what is queued on other streams runs again; 0: it ends)
+void standinEndless(const int on){ Lock g; endless.clear(); if(on) for(const auto &q : queues) if(!q.second.empty() && (uintptr_t)q.first > 2) endless[q.first] = true; stallAfter = -1; runAll(); }
 void standinStall(const long after){ Lock g; stallAfter = after; if(after < 0) runAll(); }
 // (work of the program's on its stream, the default one, that takes so many ms from now: standinBusy, with the clock below)
 void standinBusy(double ms);
@@ -299,6 +310,7 @@ void standinState(StandinState* s, const int clear){
         uint64_t h = b.second.bytes*0x9E3779B97F4A7C15ull; h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
         s->libHash += h; s->libBuffers++;
     }
+    s->libBytes += sharedBytes;
     s->libPinned = pinnedLib; s->pinCost = pinCost(); s->low = low; s->streams = counts[6]; s->events = counts[7]; s->bad = bad;
     for(int k = 0; k < 6; k++){ s->counts[k] = counts[k]; if(clear) counts[k] = 0; }
     s->early = early;
@@ -380,6 +392,7 @@ int cuMemFree_v2(Ptr p){
     if(stuck()){ if(!program) isBad("cuMemFree beside work that does not end", p); } else drain();
     auto it = blocks.find(p);
     if(it == blocks.end()){ isBad("cuMemFree of what is not there", p); return 1; }
+    if(it->second.roomy){ isBad("cuMemFree of a buffer with room around it", p); return 1; }
     if(it->second.program != program) isBad("cuMemFree of the other side's memory", p);
     const size_t n = it->second.bytes;
     if(it->second.big) bigBytes -= (n+page-1)/page*page;
@@ -392,13 +405,18 @@ int cuMemFree_v2(Ptr p){
     return 0;
 }
 int cuMemGetInfo_v2(size_t* f, size_t* t){ if(freeTakes && !program) holdUp(freeTakes); Lock g; *f = freeNow()+lie; *t = deviceBytes; counts[3]++; early += !launches; return 0; }
+// (the next so many questions for a buffer's ID fail, with an error that is not the one of a buffer that is gone)
+static long noAnswer = 0;
+void standinNoAnswer(const long n){ Lock g; noAnswer = n; }
+static Ptr resets = 0;                                  // (a buffer's ID: another one after a reset, at the same address too)
 int cuPointerGetAttribute(void* out, int what, Ptr p){
     Lock g;
     auto it = blocks.upper_bound(p);
     if(it == blocks.begin() || (--it, p >= it->first+it->second.bytes)) return 1;
+    if(what == 7 && noAnswer && !program){ noAnswer--; return 999; }
     if(what == 1) *(void**)out = theCtx;
     else if(what == 2) *(unsigned*)out = 2;
-    else if(what == 7) *(Ptr*)out = it->first;
+    else if(what == 7) *(Ptr*)out = it->first+resets;
     else if(what == 9) *(int*)out = 0;
     else return 1;
     return 0;
@@ -428,16 +446,20 @@ int cuModuleGetFunction(void** o, void*, const char* name){
 }
 static uint64_t placedFrom = 0;
 uint64_t standinPlaced(){ Lock g; return placedFrom; }   // (the bytes that kernels were asked to place from the host's memory, whether they have run or not)
+// (the next check of the marks finds one changed: 1, one of those before the last, 2, the last)
+static int guardSays = 0;
+void standinGuard(const int which){ Lock g; guardSays = which; }
 int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads, unsigned, unsigned, unsigned, void* st, void** v, void**){
-    int k = 0;
+    int k = 0, says = 0;
     while(k < NKernels && f != kernel[k]) k++;
-    if(k+1 == beforeKernel) if(void (*const now)() = before.exchange(nullptr)) now();
+    if(!beforeKernel || k+1 == beforeKernel) if(void (*const now)() = before.exchange(nullptr)) now();
     {
         Lock g;
         atLaunch = 0;
         for(const auto &b : blocks) if(!b.second.program) atLaunch += b.second.bytes;
         if(areaNeed && !areaThere){ if(freeNow() < areaNeed){ areaRefused++; return 2; } areaThere = true; }
     }
+    if(k == Check){ Lock g; std::swap(guardSays, says); }
     { Lock g; launches++; if(failKernel && (failKernel > NKernels || failKernel == k+1)) return 999; }
     if(k == NKernels) return push(st, "another kernel", {}, []{ return true; });
     static const int n[NKernels] = {18, 18, 13, 13, 5};
@@ -462,6 +484,7 @@ int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads,
         if(!place) return true;
         blockDim.x = threads; gridDim.x = grid;
         const std::vector<uint64_t> &b = a;
+        if(says) ((unsigned long long*)(uintptr_t)b[8])[says-1]++;
         // (the marks behind the decoded blocks, each 16 bytes: in memory that the call may use)
         if(k == Resolve) for(uint64_t i = 0; i < b[8]; i++){
             const long was = bad;
@@ -501,6 +524,132 @@ int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads,
         return true;
     });
 }
+// The context reset: its GPU buffers are gone, but for those with room around them, whose memory is the device's; so is the work queued on its streams
+void standinReset(){
+    Lock g;
+    resets++;
+    // (but for what never ends: it goes on in the memory that is left)
+    for(auto &q : queues) if((uintptr_t)q.first > 2){ if(endless.count(q.first)) for(Op &o : q.second) orphans.push_back(std::move(o)); q.second.clear(); }
+    endless.clear();
+    for(const auto &q : queues) if((uintptr_t)q.first > 2) gone[q.first] = true;
+    for(const auto &e : events) gone[e.first] = true;
+    for(auto b = blocks.begin(); b != blocks.end(); ){
+        if(b->second.program || b->second.roomy){ ++b; continue; }
+        if(b->second.big) bigBytes -= (b->second.bytes+page-1)/page*page;
+        else smallBytes -= b->second.bytes;
+        munmap((void*)(uintptr_t)b->first, b->second.bytes);
+        b = blocks.erase(b);
+    }
+}
+// (zstd frames that decompressions were given, and those of them that did not fill their room; and set to none)
+static long framesGiven = 0, framesWrong = 0;
+void standinFrames(long* given, long* wrong){ Lock g; *given = framesGiven; *wrong = framesWrong; framesGiven = framesWrong = 0; }
+
+#ifdef STANDIN_ROOM
+// ---- the driver's virtual memory calls: memory files mapped at many addresses. A buffer's own memory is told from what lies around it by its handle, which
+// is given back before its range is made accessible
+struct Handle { int file; size_t bytes; };
+struct Piece { size_t bytes; int file; };
+struct File { long users; size_t bytes; bool named; };  // (named: its handle is still there)
+static std::map<Ptr, Handle> handles;
+static std::map<Ptr, size_t> ranges;
+static std::map<Ptr, Piece> maps;
+static std::map<int, File> files;
+static long roomRefuse = 0, roomCalls = 0, roomsMade = 0, roomsGone = 0, tryLeft = 0;
+static bool refusedNow(){ return !program && ++roomCalls == roomRefuse; }
+static void shareAnew(){ sharedBytes = 0; for(const auto &f : files) if(f.second.named) sharedBytes += f.second.bytes; }
+static void letFile(const int f){ if(--files[f].users) return; bigBytes -= files[f].bytes; files.erase(f); close(f); }
+// (the library's first try, in addresses of a few pages: all that is mapped of them is there for it)
+static const bool smallSet = (smallRange = [](const Ptr p, const size_t n){ auto r = ranges.upper_bound(p); return r != ranges.begin() && (--r, r->second <= size_t(16) << 20 && p+n <= r->first+r->second); }) != nullptr;
+// (the k-th of these calls from now fails, 0: none; how many there were since then, how many buffers were made with room, what of it all is there)
+void standinRoomRefuse(const long k){ Lock g; roomRefuse = k; roomCalls = 0; }
+long standinRoomCalls(){ Lock g; return roomCalls; }
+long standinRoomsMade(){ Lock g; return roomsMade; }
+long standinRoomsGone(){ Lock g; return roomsGone; }
+long standinTryLeft(){ Lock g; return tryLeft; }   // (how often it was the first try's that the driver would not unmap)
+long standinRoomLeft(){ Lock g; return (long)(handles.size()+ranges.size()+maps.size()+files.size()); }
+int cuMemAddressReserve(Ptr* p, size_t n, size_t, Ptr, unsigned long long){
+    Lock g;
+    if(refusedNow()) return 801;
+    void* const q = mmap(nullptr, n+page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if(q == MAP_FAILED) return 2;
+    const Ptr from = (Ptr)(uintptr_t)q, a = (from+page-1)/page*page;
+    if(a > from) munmap(q, a-from);
+    munmap((void*)(uintptr_t)(a+n), from+page-a);
+    ranges[*p = a] = n;
+    return 0;
+}
+int cuMemAddressFree(Ptr p, size_t n){
+    Lock g;
+    auto r = ranges.find(p);
+    auto x = maps.lower_bound(p);
+    if(r == ranges.end() || r->second != n || (x != maps.end() && x->first < p+n)){ isBad("cuMemAddressFree of what is not there, or is mapped", p); return 1; }
+    ranges.erase(r);
+    roomsGone += n > size_t(16) << 20;
+    munmap((void*)(uintptr_t)p, n);
+    return 0;
+}
+int cuMemCreate(Ptr* h, size_t n, const void*, unsigned long long){
+    Lock g;
+    if(n % page){ isBad("cuMemCreate of no whole pages", n); return 1; }
+    if(refusedNow() || held()+n+(lastPage ? 0 : page)+reserveBytes > deviceBytes){ counts[1]++; return 2; }
+    const int f = memfd_create("room", 0);
+    if(f < 0 || ftruncate(f, (off_t)n)) return 999;
+    bigBytes += n;
+    files[f] = {1, n, true};
+    handles[*h = (Ptr)(uintptr_t)handle()] = {f, n};
+    low = std::min(low, freeNow());
+    shareAnew();
+    return 0;
+}
+int cuMemRelease(Ptr h){
+    Lock g;
+    auto x = handles.find(h);
+    if(x == handles.end()){ isBad("cuMemRelease of what is not there", h); return 1; }
+    const int f = x->second.file;
+    handles.erase(x);
+    files[f].named = false;
+    letFile(f);
+    shareAnew();
+    return refusedNow() ? 1 : 0;
+}
+int cuMemMap(Ptr p, size_t n, size_t, Ptr h, unsigned long long){
+    Lock g;
+    if(refusedNow()) return 1;
+    auto x = handles.find(h);
+    if(x == handles.end() || n > x->second.bytes || n % page || p % page) return 1;
+    if(mmap((void*)(uintptr_t)p, n, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, x->second.file, 0) == MAP_FAILED) return 999;
+    files[x->second.file].users++;
+    maps[p] = {n, x->second.file};
+    return 0;
+}
+int cuMemSetAccess(Ptr p, size_t n, const void*, size_t){
+    Lock g;
+    if(refusedNow()) return 801;
+    if(mprotect((void*)(uintptr_t)p, n, PROT_READ | PROT_WRITE)) return 1;
+    for(auto x = maps.lower_bound(p); x != maps.end() && x->first < p+n; ++x) if(!files[x->second.file].named) blocks[x->first] = {x->second.bytes, true, false, true};
+    if(n > 16*M){ roomsMade++; counts[0]++; }
+    return 0;
+}
+int cuMemUnmap(Ptr p, size_t n){
+    Lock g;
+    // (it waits for no work: none of the library's may be queued, but beside the small try's)
+    if(n > 16*M) for(const auto &q : queues) for(const Op &o : q.second)
+        if((uintptr_t)q.first > 2 && std::strcmp(o.what, "wait") && std::strcmp(o.what, "event")){ isBad("cuMemUnmap beside work that is queued", p); break; }
+    for(const Op &o : orphans) for(const Use &u : o.uses) if(u.p < p+n && u.p+u.n > p){ isBad("cuMemUnmap of memory that work of a context found reset uses", p); break; }
+    if(refusedNow()){ tryLeft += n <= 16*M; return 1; }
+    if(n > 16*M) counts[2]++;
+    for(auto x = maps.lower_bound(p); x != maps.end() && x->first < p+n; ){
+        blocks.erase(x->first);
+        letFile(x->second.file);
+        x = maps.erase(x);
+    }
+    mmap((void*)(uintptr_t)p, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    return 0;
+}
+int cuMemGetAllocationGranularity(size_t* n, const void*, int){ *n = page; Lock g; return refusedNow() ? 801 : 0; }
+#endif
+
 static std::multimap<size_t, void*> spare;              // (freed pinned memory, handed out again: making it takes time)
 int cuMemHostAlloc(void** p, size_t n, unsigned){
     making();
@@ -538,19 +687,24 @@ int cuMemcpyHtoDAsync_v2(Ptr d, const void* s, size_t n, void* st){
     return push(st, "copy to the GPU", {{d, n}, {(uint64_t)(uintptr_t)s, n}}, [=]{ if(place) std::memcpy((void*)(uintptr_t)d, s, n); return true; });
 }
 int cuMemcpyDtoHAsync_v2(void* d, Ptr s, size_t n, void* st){
-    return push(st, "copy to the host", {{(uint64_t)(uintptr_t)d, n}, {s, n}}, [=]{ std::memcpy(d, (void*)(uintptr_t)s, n); return true; });
+    // (the library's first try reads its small range back into memory of its own that is not pinned)
+    return push(st, "copy to the host", {{(uint64_t)(uintptr_t)d, smallRange && smallRange(s, n) ? 0 : n}, {s, n}}, [=]{ std::memcpy(d, (void*)(uintptr_t)s, n); return true; });
 }
 int cuMemcpyDtoDAsync_v2(Ptr d, Ptr s, size_t n, void* st){
     return push(st, "copy on the GPU", {{d, n}, {s, n}}, [=]{ if(place) std::memmove((void*)(uintptr_t)d, (void*)(uintptr_t)s, n); return true; });
 }
 int cuMemsetD8Async(Ptr d, unsigned char v, size_t n, void* st){
-    return push(st, "fill", {{d, n}}, [=]{ if(place || n < M) std::memset((void*)(uintptr_t)d, v, n); return true; });
+    return push(st, "fill", {{d, n}}, [=]{ if(place || n < M || (smallRange && smallRange(d, n))) std::memset((void*)(uintptr_t)d, v, n); return true; });
 }
 int cuStreamCreate(void** o, unsigned){ Lock g; counts[6]++; takeForStreams(); *o = handle(); queues[*o]; return 0; }
-int cuStreamSynchronize(void* s){ Lock g; runAll(); if(stuck() && !queues[s].empty()) isBad("cuStreamSynchronize beside work that does not end", 0); return 0; }
-int cuStreamQuery(void* s){ Lock g; runAll(); return queues[s].empty() ? 0 : 600; }
+// (the next so many looks at a stream say that its work goes on, and to wait for it meanwhile is reported)
+static long linger = 0;
+void standinLinger(const long n){ Lock g; linger = n; }
+int cuStreamSynchronize(void* s){ Lock g; if(gone.count(s)) return Destroyed; if(linger && !program) isBad("cuStreamSynchronize of a stream whose work goes on", 0); runAll(); if(stuck() && !queues[s].empty()) isBad("cuStreamSynchronize beside work that does not end", 0); return 0; }
+int cuStreamQuery(void* s){ Lock g; if(gone.count(s)) return Destroyed; runAll(); if(linger && !program){ linger--; return 600; } return queues[s].empty() ? 0 : 600; }
 int cuStreamWaitEvent(void* s, void* e, unsigned){
     Lock g;
+    if(gone.count(e) || gone.count(s)) return Destroyed;
     if(failWait && !--failWait) return 999;
     const long w = events[e].want;
     return push(s, "wait", {}, [=]{ auto it = events.find(e); return it == events.end() || it->second.done >= w; });
@@ -558,15 +712,17 @@ int cuStreamWaitEvent(void* s, void* e, unsigned){
 int cuEventCreate(void** o, unsigned){ Lock g; *o = handle(); events[*o] = Event(); counts[7]++; return 0; }
 int cuEventRecord(void* e, void* s){
     Lock g;
+    if(gone.count(e) || gone.count(s)) return Destroyed;
     if(!s && captured) isBad("an event recorded into a capture", 0);
     Event &v = events[e];
     const long w = ++v.want;
     v.polls = 0;
     return push(s, "event", {}, [=]{ auto it = events.find(e); if(it != events.end()) it->second.done = std::max(it->second.done, w); return true; });
 }
-int cuEventSynchronize(void* e){ Lock g; runAll(); const Event &v = events[e]; if(v.done < v.want) isBad("cuEventSynchronize beside work that does not end", 0); return 0; }
+int cuEventSynchronize(void* e){ Lock g; if(gone.count(e)) return Destroyed; runAll(); const Event &v = events[e]; if(v.done < v.want) isBad("cuEventSynchronize beside work that does not end", 0); return 0; }
 int cuEventQuery(void* e){
     Lock g;
+    if(gone.count(e)) return Destroyed;
     Event &v = events[e];
     clockMore += lookStep;
     if(v.done >= v.want) return 0;
@@ -678,6 +834,10 @@ static int decompress(const How how, const void* const* from, const size_t* byte
             if(got) got[i] = r < 0 ? 0 : (size_t)r;
             if(status) status[i] = r < 0 ? 12 : 0;
         });
+        if(!plain) for(size_t i = 0; i < n; i++){
+            framesGiven++;
+            framesWrong += got && got[i] != room[i];
+        }
         if(n && fine[0] && !plain && status && errorAt && !--errorAt) status[0] = 12;
         return true;
     });

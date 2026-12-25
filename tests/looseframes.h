@@ -74,8 +74,8 @@ inline std::vector<uint16_t> cube(const std::string &path, const uint64_t side, 
 }
 
 // Arrays of 4 chunks, all or one of them such frames: read right, nvCOMP given those with room and the ones that tell their size, the CPU the others.
-// reads: how many; also: another look at the first array. Returns what is wrong
-inline std::string check(const czcuda::Api* a, const std::string &path, int &reads, int &wrong, const std::function<std::string(const zarr&)> &also = {}){
+// reads: how many; also: another look at the first array; onGpu: how many of the 4 chunks of each read were nvCOMP's. Returns what is wrong
+inline std::string check(const czcuda::Api* a, const std::string &path, int &reads, int &wrong, const std::function<std::string(const zarr&)> &also = {}, size_t* const onGpu = nullptr){
     std::string bad;
     const std::vector<uint64_t> shape{64, 64, 256};
     std::vector<uint16_t> want(64*64*256), gpu(want.size());
@@ -106,6 +106,7 @@ inline std::string check(const czcuda::Api* a, const std::string &path, int &rea
         const size_t n0 = counter.n();
         const bool read = !gpuReadZarr(g, false, nullptr, 2, err);
         const size_t given = counter.n()-n0, toGpu = !counter.there(czcuda::Zstd) ? 0 : each != NoRoom ? 4 : 4-loose;
+        if(onGpu) *onGpu += given;
         std::fill(gpu.begin(), gpu.end(), (uint16_t)0);
         a->cuMemcpyDtoHAsync(gpu.data(), d, bytes, nullptr);
         a->cuStreamSynchronize(nullptr);

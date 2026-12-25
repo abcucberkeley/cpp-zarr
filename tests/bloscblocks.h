@@ -95,6 +95,23 @@ inline std::vector<std::pair<std::string, Bytes>> damaged(const Bytes &c){
     return d;
 }
 
+// where each of a zstd frame's Huffman trees of coded weights is described (its first byte is the number of bytes after it)
+inline std::vector<size_t> treesOf(const uint8_t* const f){
+    const int fcs = f[4] >> 6, single = (f[4] >> 5) & 1;
+    std::vector<size_t> at;
+    for(size_t q = 5+!single+(fcs ? (size_t)1 << fcs : (size_t)single);; ){
+        const size_t h = f[q] | (size_t)f[q+1] << 8 | (size_t)f[q+2] << 16, type = (h >> 1) & 3;
+        q += 3;
+        if(type == 2 && (f[q] & 3) == 2){
+            const int sf = (f[q] >> 2) & 3;
+            const size_t t = q+(sf <= 1 ? 3 : sf == 2 ? 4 : 5);
+            if(f[t] && f[t] < 128) at.push_back(t);
+        }
+        if(h & 1) return at;
+        q += type == 1 ? 1 : h >> 3;
+    }
+}
+
 // where a zstd frame's first Huffman tree of coded weights is described (its first byte is the number of bytes after it), if its first block
 // has one; else 0
 inline size_t treeOf(const uint8_t* const f){
