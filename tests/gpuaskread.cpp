@@ -244,6 +244,12 @@ bool quiet(){
 // (one gives what is wrong, or nothing, and is wrong once it was so many times with the machine quiet before and after it. On a machine that is never quiet it
 // is said that nothing was compared. always: false: one makes its comparison and says what is wrong, but that fails only with CPPZARR_TEST_TIMES=1)
 int notCompared = 0;
+// (whether this build is optimised: in one that is not, a read of 256^3 takes 15 to 36 ms of its own, in place of 1 to 7)
+#if defined(__GNUC__) && !defined(__OPTIMIZE__)
+constexpr bool timed = false;
+#else
+constexpr bool timed = true;
+#endif
 // Every case, in place of those that the faults it was tried with need: CPPZARR_TEST_LONG=1
 bool longForm(){ const char* const v = std::getenv("CPPZARR_TEST_LONG"); return v && std::atoi(v); }
 void whenQuiet(const std::string &name, const int times, const std::function<std::string()> &one, const bool always = true){
@@ -1215,13 +1221,29 @@ int main(int argc, char** argv){
         gpuReleaseBuffers();
         room(60*MiB);
         for(int i = 0; i < 3; i++) read(*a, {0, 0, 0}, 256);
-        const auto one = [&](const int slow, const double busy){ return least(isLong ? 7 : 5, [&](){ slowMs = slow; const Step t = read(*a, {0, 0, 0}, 256, busy); slowMs = 0; return t; }); };
+        const auto one = [&](const int slow, const double busy){ return least(countIt ? 1 : isLong ? 7 : 5, [&](){ slowMs = slow; const Step t = read(*a, {0, 0, 0}, 256, busy); slowMs = 0; return t; }); };
         const std::string name = a->shard ? "sharded: " : "chunk files: ";
-        whenQuiet(name+"slow files", 2, [&]() -> std::string {
+        const auto compared = [&]() -> std::string {
             const Step warm = one(0, 0), cold = one(isLong ? 50 : 10, 0);
-            std::printf("%stold %.3f ms with files in memory, %.3f with slow ones; before the question %.3f and %.3f\n", name.c_str(), warm.told, cold.told, warm.before, cold.before);
-            return warm.told > 0 && std::fabs(warm.told-cold.told) < 1 && std::fabs(warm.before-cold.before) < 1 ? "" : ": told "+num(warm.told)+" ms with files in memory, "+num(cold.told)+" with slow ones; before the question "+num(warm.before)+" and "+num(cold.before);
-        });
+            const double most = countIt ? 0.1 : 1;
+            std::printf("%stold %.3f ms with files in memory, %.3f with slow ones%s; before the question %.3f and %.3f\n", name.c_str(), warm.told, cold.told, countIt ? ", by the counted time" : "", warm.before, cold.before);
+            return warm.told > 0 && std::fabs(warm.told-cold.told) < most && std::fabs(warm.before-cold.before) < most ? "" : ": told "+num(warm.told)+" ms with files in memory, "+num(cold.told)+" with slow ones; before the question "+num(warm.before)+" and "+num(cold.before);
+        };
+        // Whether any of the wait for the files is counted: by the stand-in's counted time, in every build, as above
+        standinClock(10000);
+        standinSteps(1, 0.1);
+        countIt = true;
+        read(*a, {0, 0, 0}, 256);
+        const std::string counted = compared();
+        check(counted.empty(), name+"slow files, by the counted time"+counted);
+        countIt = false;
+        standinSteps(0, 0);
+        standinClock(1);
+        // (on the wall only in a build that is optimised. In one that is not the read's own work is so long that with files in memory its thread was seen to wait 2 to 5 ms for a
+        // CPU in it, beside the process's other threads, on a quiet machine too: these reads told 2 to 4 ms more than those of slow files, in which that comes while they wait
+        // for the files, which is not counted)
+        if(timed) whenQuiet(name+"slow files", 2, compared);
+        else{ notCompared++; std::printf("%sslow files: times not compared on the wall, this build is not optimised\n", name.c_str()); }
         // (work that ended while the files were read, before the question: how long it took is not known, but that it held nothing up)
         whenQuiet(name+"work that ended before the question", 2, [&]() -> std::string {
             slowMs = 10;
