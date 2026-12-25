@@ -313,7 +313,7 @@ struct Plan {
     CallWaits w;
     GrowPlan p;
     explicit Plan(const bool* dec = nullptr, const int comp = -1, const double own = 10, const double dflt = 10)
-        : p{dec, comp, (CUstream)(uintptr_t)0x61, own, dflt, w, g, nullptr} {}
+        : p{dec, comp, (CUstream)(uintptr_t)0x61, own, dflt, w, g, nullptr, nullptr} {}
 };
 CUresult launchOk(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream,
                   void**, void**){ return 0; }

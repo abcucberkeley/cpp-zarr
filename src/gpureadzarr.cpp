@@ -276,7 +276,13 @@ void makeRoom(const Api* a, Ctx &cx, Slot &slot, const size_t (&need)[4], const 
         made = s.behind && !rooms().make(calls, cx.device, &cx, n, s.front, s.behind, s.pieces, p);
     }
     // (the growth lock is held across no wait: the check comes after it. Nothing in between can throw, so that the buffer is either the slot's or gone)
-    made = made && roomTaken(a, cx, p, copy, g.own, g.after);
+    const bool given = made;
+    made = made && roomTaken(a, cx, p, copy, g.own, g.after, g.spent);
+    if(given && !made && rooms().of(p, &rooms()).behind){
+        // (its check was not seen to end: it is the rooms' own now, until that has)
+        std::lock_guard<std::mutex> l(cx.m);
+        cx.unseen = p;
+    }
     roomAsked(cx, made);
     if(!made) return;
     if(slot.dec) dev.push_back((uint64_t)slot.dec);
@@ -1609,7 +1615,9 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // known; timeoutDflt: the limit it has by default), and an event recorded on the stream as the call starts: the clock starts once the work the caller
     // queued before the call is done. lostWhy: why the read's GPU work may still run when the call returns (a
     // timeout, or a wait that ended in a CUDA error), which then starts its error.
-    double timeout = 30.0, timeoutDflt = 30.0;
+    // (spent: how much of the limit the check of a device's first spare block took, for the read's next wait, see waitFor; spentIn: the part that made it)
+    double timeout = 30.0, timeoutDflt = 30.0, spent = 0;
+    uint64_t spentIn = 0;
     CUevent callerDone = nullptr;
     std::string lostWhy;
     // (whether the read has queued work on its slots' streams: without, an error waits for nothing; ownWork: whether
@@ -1777,7 +1785,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
         // (into the staging buffer, over the streams' tables, which the GPU is done with)
         ck(a, a->cuMemcpyDtoHAsync(h+w.in, w.got, 8*n, q.slot->stream), "cuMemcpyDtoHAsync");
         ck(a, a->cuMemcpyDtoHAsync(h+w.bytes, w.status, 4*n, q.slot->stream), "cuMemcpyDtoHAsync");
-        lostWhy = waitForStreams(a, &q.slot->stream, 1, timeout, "read", callerDone, ownWork);
+        lostWhy = waitForStreams(a, &q.slot->stream, 1, timeout, "read", callerDone, ownWork, nullptr, &spent);
         if(!lostWhy.empty()) throw Fail(lostWhy);
         const uint64_t* got = reinterpret_cast<const uint64_t*>(h+w.in);
         const uint64_t* want = reinterpret_cast<const uint64_t*>(h+w.want);
@@ -1821,11 +1829,13 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
     // (keep: its slot stays the read's, for the next part)
     auto finishPart = [&](Pending &q, const bool keep = false){
         if(cpuDecoded && cpuAtWait < 0 && a->cuEventQuery(q.done)) cpuAtWait = (int64_t)cpuDecoded;
-        try{ waitFor(a, q.done, timeout, "read", callerDone, true, &callerSeen); }
+        try{ waitFor(a, q.done, timeout, "read", callerDone, true, &callerSeen, &spent); }
         catch(const std::exception &e){
             lostWhy = e.what();
             throw;
         }
+        // (the time of a check counts until the part that made it has ended, and no longer)
+        if(q.id >= spentIn) spent = 0;
         if(q.ev[0]){
             for(int k = 0; k < 3; k++){
                 float g = 0;
@@ -1875,7 +1885,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             CUstream st[2] = {nullptr, nullptr};
             size_t n = 0;
             for(auto &q : pending) if(q.slot && q.slot->stream && n < 2) st[n++] = q.slot->stream;
-            lostWhy = waitForStreams(a, st, n, timeout, "read", callerDone, ownWork);
+            lostWhy = waitForStreams(a, st, n, timeout, "read", callerDone, ownWork, nullptr, &spent);
         }
         if(cx){
             std::lock_guard<std::mutex> g(cx->m);
@@ -2072,7 +2082,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 const CUstream s = pending.back().slot->stream;
                 ownWork = true;
                 NvStartGuard guard;
-                const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard, callerDone};
+                const GrowPlan grow{nullptr, -1, s, timeout, timeoutDflt, turn.waits, guard, callerDone, nullptr};
                 if(same) fillMemory(a, *cx, grow, (CUdeviceptr)rout[i], r.fill[0], elems*r.outTs);
                 else{
                     uint64_t lo = 0, hi = 0;
@@ -2422,7 +2432,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             if(!other) return;
             // (the one guard of the pinned memory: nothing is written there before the part in front has sent all of its bytes)
             Pending &f = pending.front();
-            try{ waitFor(a, f.up, timeout, "read", callerDone, true, &callerSeen); }
+            try{ waitFor(a, f.up, timeout, "read", callerDone, true, &callerSeen, &spent); }
             catch(const std::exception &e){
                 lostWhy = e.what();
                 throw;
@@ -2545,7 +2555,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                 const CUstream st = pending.back().slot->stream;
                 if(!st || !a->cuStreamQuery(st)) return;
                 if(cpuAtWait < 0) cpuAtWait = (int64_t)cpuDecoded;
-                lostWhy = waitForStreams(a, &st, 1, timeout, "read", callerDone, ownWork, &callerSeen);
+                lostWhy = waitForStreams(a, &st, 1, timeout, "read", callerDone, ownWork, &callerSeen, &spent);
                 if(!lostWhy.empty()) throw Fail(lostWhy);
             };
             const auto letGo = [&](){
@@ -2578,7 +2588,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                     pending.pop_front();
                 }
                 if(fillsDone && !fillsWaited){
-                    try{ waitFor(a, fillsDone, timeout, "read", callerDone, true, &callerSeen); }
+                    try{ waitFor(a, fillsDone, timeout, "read", callerDone, true, &callerSeen, &spent); }
                     catch(const std::exception &x){
                         lostWhy = x.what();
                         throw;
@@ -3317,7 +3327,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             // (one call at a time grows GPU memory or starts nvCOMP in the context: the guard, taken where a buffer must grow or
             // a decompressor has not started, and held through the decompression that starts the last of them; see growBegin)
             NvStartGuard startGuard;
-            const GrowPlan grow{decNeed, -1, s, timeout, timeoutDflt, turn.waits, startGuard, callerDone};
+            const GrowPlan grow{decNeed, -1, s, timeout, timeoutDflt, turn.waits, startGuard, callerDone, &spent};
             const size_t workB = perCodec*NCodecs+16*NCodecs+64;
             // The part's needs, whole and for any run of its chunks (null: they do not add up as counted there). Changes nothing
             // (partFacts, fixed: what they were made from)
@@ -4338,6 +4348,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
                         if(i == askedOf.size()) askedOf.push_back({&slot, need});
                         for(int k = 0; k < 4; k++) askedOf[i].second[k] = std::max(askedOf[i].second[k], need[k]);
                     }
+                    if(!spent) spentIn = q.id;
                     if(roundNeed[0]) reservePart(a, cf, *cx, slot, roundNeed[0], 0, roundNeed[1], roundNeed[2], roundNeed[3], tight, laterDev, laterHost, freedIdle, grow);
                     else reservePart(a, cf, *cx, slot, total, cf ? stored : 0, decB, workB, tempBytes, tight, laterDev, laterHost, freedIdle, grow, wantedRoom());
                     if(!roundNeed[0] && partSize.chunks) slot.served.add(partSize, SlotHolds(slot).bytes);
@@ -4626,7 +4637,7 @@ static uint8_t gpuReadZarrCall(std::vector<GpuRegion> &regionsIn, const bool cOr
             catch(const NvStartFailed&){
                 startGone(a, *cx, grow);
                 if(strict) throw;
-                lostWhy = waitForStreams(a, &s, 1, timeout, "read", callerDone, true);
+                lostWhy = waitForStreams(a, &s, 1, timeout, "read", callerDone, true, nullptr, &spent);
                 if(!lostWhy.empty()) throw Fail(lostWhy);
                 for(CUevent &e : q.ev) if(e){ a->cuEventDestroy(e); e = nullptr; }
                 toHost(nvCannotStartWhy(nvPartName(std::max(nvCannotNow(*cx, decNeed, -1), 0), true)), [](const int st){ return st == NvCannotStart; });

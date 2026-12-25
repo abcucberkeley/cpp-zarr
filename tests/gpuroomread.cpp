@@ -51,6 +51,14 @@ long standinRoomsGone();
 long standinRoomLeft();
 const char* standinRoomRefused();
 void standinCheck(int, void (*)());
+void standinHold(double, double, double);
+void standinHoldNow(double);
+void standinClock(int);
+void standinLazy(int);
+void standinFail(long, long);
+void standinAtDone(void (*)());
+long standinAsked();
+long standinGoneAsked();
 long standinChecks();
 size_t standinRoomBlock();
 long standinQueued();
@@ -854,7 +862,7 @@ void released(const std::string &p){
     clean("released after each read");
 }
 // The first buffer with room is checked, once a process, with no lock held: other reads go on beside it, without room, and gpuReleaseBuffers too. Where the check fails, or
-// its work has not ended within the read's own time limit, the read goes on without room, and so do those after it. (how: standinCheck's; limit: CPPZARR_GPU_TIMEOUT; before: so many ms of
+// its work has not ended within nine tenths of the read's own time limit, the read goes on without room, and so do those after it. (how: standinCheck's; limit: CPPZARR_GPU_TIMEOUT; before: so many ms of
 // work the program queued before the read, from whose end on the limit counts)
 std::thread beside3;
 std::string beside3Said;
@@ -897,13 +905,185 @@ void checkedOnce(const std::string &p, const int how, const char* const limit, c
     const StandinState s = state();
     const long stays = standinRoomLeft();
     const double most = limit ? std::atof(limit) : 30;
-    const bool ends = how != 1 && (how < 2 || !most || how < before+1000*most);
-    const bool ok = ends ? more > 0 && !gone && !stays : !more && gone == (how == 1) && stays == (how == 1 ? 0 : left) && (how == 1 || left);
-    check(e.empty() && other && !s.bad && made == 1 && checks == 1 && standinChecks() == 1 && ok && (how < 2 || (took >= (ends ? how/1000. : most) && took < 2+how/1000.)),
+    const bool ends = how != 1 && (how < 2 || !most || how < before+900*most);
+    // (the last: its work has ended before all is given back)
+    const bool ok = ends ? more > 0 && !gone && !stays : !more && gone == (how == 1) && !stays && (how == 1 || left);
+    check(e.empty() && other && !s.bad && made == 1 && checks == 1 && standinChecks() == 1 && ok && (how < 2 || (took >= (ends ? how/1000. : 0.9*most) && took < 2+how/1000.)),
           std::string(!how ? "the first buffer with room is the one that is checked" : how == 1 ? "a check that fails" : "a check that takes "+std::to_string(how)+" ms, with "+(!limit ? "the read's own limit" : most ? "a limit of "+std::string(limit)+" s" : "no limit")+(before ? ", behind "+std::to_string(before)+" ms of the program's work" : ""))+": "+
           std::to_string(made)+" made, "+std::to_string(gone)+" let go, "+std::to_string(more)+" made by the reads after it, "+std::to_string(stays)+" parts of room there at the end, "+std::to_string(standinChecks())+" check; "+
           (how > 1 ? "the read took "+std::to_string(took)+" s" : beside3Late ? "reads and gpuReleaseBuffers beside it WAITED for it" : "reads and gpuReleaseBuffers beside it went on")+" "+e+(how > 1 ? "" : beside3Said)+(s.bad ? standinBadWhat() : ""));
-    if(ends || how == 1) clean("checked");
+    clean("checked");
+}
+bool apart(const std::function<void()> &f);
+// The check of a device's first room and the read around it have one time limit. Somebody else's work keeps the GPU busy from the check's first fill on: the check's fills, its
+// copies and the library's other work do not run for so many times the limit (-1: for good). All times are counted, not measured (standinClock). Limit "0": none, 1 s counts for it
+struct Limited {
+    const char* what;
+    double fills, copies, others;
+    bool right;              // (whether the read is; else it fails at its limit)
+    double least, most;      // (what it takes, in limits; and 0.3 s more)
+    bool serves;             // (whether the check is seen to end: later buffers have room)
+    int lag = 2;             // (so many looks at an event, before its work is seen to have ended)
+    bool parts = false;      // (8 parts, two at once)
+    bool second = false;     // (the check is made for the second one)
+    bool ended = false;      // (the first one has ended by then)
+    double later = 0;        // (the GPU is busy again from the launch on that is so far on in the read, for 0.8 of the limit)
+    double before = 0;       // (the program's own work before the read)
+    bool fails = false;      // (every launch after the check fails)
+    const char* limit = "2";
+    bool release = false;    // (what is held is let go by gpuReleaseBuffers; else by the end of the next read)
+};
+long launchesSeen = 0, busyAt = 0;
+double busyFor = 0;
+bool memoryAtFirst = false;
+void launched(){
+    if(++launchesSeen == 1 && memoryAtFirst) standinFree(size_t(16) << 30);
+    if(launchesSeen == busyAt) standinHoldNow(busyFor);
+    standinBefore(0, launched);
+}
+bool checkEnds = false, checkFails = false;
+void limited(const std::string &p, const Limited &c){
+    const double limit = std::atof(c.limit), s = limit ? limit : 1;
+    if(c.parts){
+        setenv("CPPZARR_GPU_PART_MB", "4", 1);
+        setenv("CPPZARR_GPU_PART_MAX_MB", "4", 1);
+    }
+    room("0");
+    std::string e = whole(p);
+    standinBefore(0, launched);
+    e += whole(p);
+    const long launches = launchesSeen;
+    launchesSeen = 0;
+    busyAt = (long)(c.later*(double)launches)+(c.later > 0);
+    busyFor = 800*s;
+    memoryAtFirst = c.second;
+    if(c.second) standinFree(4*MiB);
+    checkEnds = c.ended;
+    checkFails = c.fails;
+    standinCheck(0, []{ if(checkEnds) standinStall(-1); if(checkFails) standinFail(6, 0); });
+    const auto ms = [&](const double x){ return x < 0 ? -1 : 1000*s*x; };
+    standinHold(ms(c.fills), ms(c.copies), ms(c.others));
+    standinLag(c.lag);
+    standinLazy(1);
+    setenv("CPPZARR_GPU_TIMEOUT", c.limit, 1);
+    room("256");
+    standinClock(10000);
+    if(c.before > 0) standinBusy(ms(c.before));
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string said = whole(p);
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+    standinClock(1);
+    standinBefore(0, nullptr);
+    standinFail(0, 0);
+    standinLazy(0);
+    unsetenv("CPPZARR_GPU_TIMEOUT");
+    const long made = standinRoomsMade(), checks = standinChecks();
+    const bool as = c.right ? said.empty() : c.fails ? !said.empty() : said.find("within CPPZARR_GPU_TIMEOUT ("+std::string(c.limit)+" s)") != std::string::npos && said.find("may still write into out") != std::string::npos;
+    // (what the check was not seen to end in: there while its work goes on, after a read that ends beside it or, where that work holds up all, after all is given back; and gone after it)
+    const bool goesOn = c.copies < 0;
+    if(goesOn && c.right) e += whole(p);
+    else gpuReleaseBuffers();
+    const long held = standinRoomLeft();
+    standinHold(0, 0, 0);
+    standinLag(2);
+    if(c.release) gpuReleaseBuffers();
+    else e += whole(p);
+    const long then = standinRoomLeft();
+    for(int i = 0; i < 3; i++) e += whole(p);
+    const long more = standinRoomsMade()-made, slots = c.parts && c.right ? 2 : 1;
+    const StandinState st = state();
+    check(e.empty() && as && took >= c.least*s && took <= c.most*s+0.3 && made == slots && checks == 1 && !st.bad && (more > 0) == c.serves && (held > 0) == goesOn && (c.serves || !then), std::string("one limit of ")+c.limit+" s, "+c.what+": "+
+          (said.empty() ? "right" : "failed")+" after "+std::to_string(took)+" s, "+std::to_string(made)+" made, "+std::to_string(more)+" made by the reads after it, "+std::to_string(held)+" parts of room while it goes on, "+std::to_string(then)+" after it, "+std::to_string(launches)+" launches "+
+          (as ? "" : said.substr(0, 200))+e+(st.bad ? standinBadWhat() : ""));
+    if(c.parts){
+        unsetenv("CPPZARR_GPU_PART_MB");
+        unsetenv("CPPZARR_GPU_PART_MAX_MB");
+    }
+    clean("one limit");
+}
+void limits(const std::string &p){
+    Limited all[14] = {
+        {"the GPU busy for good", -1, -1, -1, false, 1, 1, false},
+        {"the GPU free after 0.7 of it", 0.7, 0.7, 0.7, true, 0.7, 1, true},
+        {"the GPU free after 0.95 of it", 0.95, 0.95, 0.95, true, 0.95, 1, false},
+        {"the check's stream alone held up for good", -1, -1, 0, true, 0.9, 1, false, 5},
+        {"the check's copies alone held up, after fills that took 0.6 of it", 0.6, -1, -1, false, 1, 1, false},
+        {"the program's own work of 1.5 of it before", 2, 2, 2, true, 2, 2, true, 5},
+        {"none, the GPU busy for 3 s", 3, 3, 3, true, 3, 3, true},
+        {"8 parts, the check of 0.7 in the first, 0.8 for a later one", 0.7, 0.7, 0.7, true, 1.5, 1.5, true},
+        {"the same, the first part ended at the first look", 0.7, 0.7, 0.7, true, 1.5, 1.5, true, 1},
+        {"8 parts, the check in the second, the first one ended, the GPU busy for good", -1, -1, -1, false, 1, 1, false},
+        {"8 parts, the check of 0.7 in the second, 0.8 for its own work", 0.7, 0.7, 0.75, true, 1.5, 1.6, true},
+        {"8 parts, the check in the second, every launch after it fails, the GPU busy for good", -1, -1, -1, false, 1, 1, false},
+        {"the check's stream alone held up for good, and all given back", -1, -1, 0, true, 0.9, 1, false, 5},
+        {"none, 8 parts, the GPU busy for 3 s, and again", 3, 3, 3, true, 3.8, 3.8, true}};
+    all[5].before = 1.5;
+    all[6].limit = all[13].limit = "0";
+    for(const int k : {7, 8, 9, 10, 11, 13}) all[k].parts = true;
+    for(const int k : {7, 8, 13}) all[k].later = 0.8;
+    all[10].later = 0.3;
+    for(const int k : {9, 10, 11}) all[k].second = true;
+    all[9].ended = all[11].fails = all[12].release = true;
+    for(const Limited &c : all) apart([&]{ limited(p, c); });
+}
+// A buffer whose check was not seen to end, and its context reset meanwhile (how 0: then all is given back, 1: then a read, 2: as the next read's work has ended): it stays, as its work may
+// still run for all that is known, and nobody asks the stream that is gone. 3: the driver cannot say whether the context is there as all is given back, 4: nor as the next read ends: it
+// stays until the driver can
+void limitedReset(const std::string &p, const int how){
+    room("0");
+    std::string e = whole(p);
+    standinCheck(0, nullptr);
+    standinHold(-1, -1, 0);
+    setenv("CPPZARR_GPU_TIMEOUT", "0.3", 1);
+    room("256");
+    e += whole(p);
+    unsetenv("CPPZARR_GPU_TIMEOUT");
+    const long held = standinRoomLeft();
+    long stays = held;
+    if(how < 2) standinReset();
+    if(how == 0) gpuReleaseBuffers();
+    if(how == 1) e += whole(p);
+    if(how == 2){ standinAtDone([]{ standinReset(); }); e += whole(p); }
+    if(how > 2){
+        standinHold(0, 0, 0);
+        if(how == 3){ standinNoAnswer(1L << 40); gpuReleaseBuffers(); }
+        else{ standinAtDone([]{ standinNoAnswer(1L << 40); }); e += whole(p); }
+        stays = standinRoomLeft();
+        standinNoAnswer(0);
+        gpuReleaseBuffers();
+    }
+    standinHold(0, 0, 0);
+    if(how < 3) for(int i = 0; i < 2; i++){ e += whole(p); gpuReleaseBuffers(); }
+    const long then = standinRoomLeft(), asked = standinGoneAsked();
+    const StandinState st = state();
+    static const char* const what[5] = {"its context reset, and all given back", "its context reset, and a read", "its context reset as a read's work has ended", "all given back while the driver cannot say whether the context is there", "a read that ends while the driver cannot say it"};
+    check(e.empty() && held && stays == held && then == (how < 3 ? held : 0) && !asked && !st.bad, std::string("a check not seen to end, ")+what[how]+": "+std::to_string(held)+" parts of room, "+std::to_string(stays)+", then "+std::to_string(then)+", "+std::to_string(asked)+
+          " questions about a stream that is gone "+e+(st.bad ? standinBadWhat() : ""));
+    e = whole(p);
+    check(e.empty(), "the read after it "+e);
+    if(how > 2) clean("a check not seen to end");
+}
+// Where no such buffer is there: how often a read asks the driver without room, with it, short of memory for it, and where it lets the room of the reads before it go for want of
+// memory. No oftener than before such buffers came back
+void asksNoMore(const std::string &p){
+    const long most[4] = {3, 3, 4, 6};
+    std::string e, s;
+    bool ok = true;
+    for(const int k : {0, 1, 2, 3}){
+        gpuReleaseBuffers();
+        standinFree(size_t(16) << 30);
+        room(k ? "256" : "0");
+        if(k != 2) e += whole(p, k == 3 ? 192 : N);
+        if(k > 1) standinFree(k == 2 ? 60*MiB : 0);
+        const long calls = standinRoomCalls(), gone = standinRoomsGone(), asked = standinAsked();
+        e += whole(p);
+        const long n = standinAsked()-asked, more = standinRoomCalls()-calls, went = standinRoomsGone()-gone;
+        ok = ok && n > 0 && n <= most[k] && (k == 3) == (went > 0) && (k > 1 || !more);
+        s += (k ? ", " : "")+std::to_string(n)+" ("+std::to_string(more)+", "+std::to_string(went)+")";
+    }
+    standinFree(size_t(16) << 30);
+    check(ok && e.empty(), "asked about streams and buffers (calls for room, let go) in a read without room, with it, short of memory, and where it lets room go for that: "+s+" "+e);
+    clean("what it asks");
 }
 // Reads beside the check, with frames enough to follow for a room of their own, go on without, and that does not count as one not had: the next one is due as soon as the first was
 void checkedBeside(const std::string &p){
@@ -1555,6 +1735,9 @@ int main(int argc, char** argv){
     apart([&]{ checkedOnce(p, 1300, "0"); });
     apart([&]{ checkedOnce(p, 3000, "1"); });
     apart([&]{ checkedOnce(p, 2000, "1", 1500); });
+    limits(p);
+    for(const int how : {0, 1, 2, 3, 4}) apart([&]{ limitedReset(p, how); });
+    apart([&]{ asksNoMore(p); });
     apart([&]{ checkedBeside(many); });
     apart([&]{ late(p); });
     apart([&]{ aside(p); });

@@ -349,20 +349,21 @@ cppzarr_gpuroom::Rooms& rooms(){
     return all;
 }
 
-// (Rooms::fit's wait for its own small work: roomTaken's, with its limit)
+// (Rooms::fit's waits for its own small work, one after another, within one limit: roomTaken's. waitTook: how long they have taken so far, in seconds)
 static std::atomic<const Api*> waitApi{nullptr};
-static thread_local double waitSeconds = 0;
+static thread_local double waitSeconds = 0, waitTook = 0;
 static thread_local CUevent waitAfter = nullptr;
 static int waitCheck(void* const s){
     const Api* const a = waitApi.load();
-    const double most = waitSeconds;
+    const double most = waitSeconds, before = waitTook;
     auto t0 = std::chrono::steady_clock::now();
     bool started = waitAfter == nullptr;
     while(true){
         const CUresult r = a->cuStreamQuery(s);
         // (as in waitFor: the clock starts once the caller's work before the call is done)
         if(!started && a->cuEventQuery(waitAfter) != 600){ started = true; t0 = std::chrono::steady_clock::now(); }
-        if(r != 600 /* CUDA_ERROR_NOT_READY */ || (started && most > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > most)) return r;
+        if(started) waitTook = before+std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        if(r != 600 /* CUDA_ERROR_NOT_READY */ || (most > 0 && waitTook > most)) return r;
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 }
@@ -386,10 +387,13 @@ cppzarr_gpuroom::Calls roomCalls(const Api* a){
     c.wait = waitCheck;
     return c;
 }
-bool roomTaken(const Api* a, const Ctx &c, const uint64_t p, CUstream s, const double seconds, CUevent after){
-    waitSeconds = seconds;
+bool roomTaken(const Api* a, const Ctx &c, const uint64_t p, CUstream s, const double seconds, CUevent after, double* const took){
+    waitSeconds = CheckShare*seconds;
+    waitTook = 0;
     waitAfter = after;
-    return rooms().fit(roomCalls(a), c.device, &c, p, s);
+    const bool fits = rooms().fit(roomCalls(a), c.device, &c, p, s);
+    if(took) *took += waitTook;
+    return fits;
 }
 
 // Whether the context's kernels and buffers are still its own: not after it was reset or
@@ -455,12 +459,15 @@ bool freeAll(const Api* a, Ctx &c, std::vector<uint64_t> &list, const RoomGoes g
     list.clear();
     int all = -1;
     letGoRooms(a, c, c.laterRooms, goes, [&]{ if(all < 0) all = streamsEnded(a, c); return all > 0; });
+    // (the one whose check was not seen to end: only once its stream, of a context that is there for certain, says that it has)
+    if(goes != RoomGoes::No && c.unseen && rooms().letGo(roomCalls(a), c.unseen, &rooms(), [&]{ return !c.stale && stillValid(a, c) && !a->cuStreamQuery(c.copyStream); }) != cppzarr_gpuroom::Let::Kept)
+        c.unseen = 0;
     return c.laterRooms.empty();
 }
 
 // The buffers with room of a context that is gone, in its lists and in the slots that no call holds: their memory is the device's and
 // outlives the context. Only those whose work was seen to end: a slot that was set aside (dead by now) keeps its own until the process ends, and so do
-// all of a context that was marked "cannot tell". One that the driver does not let go stays, for the next time. Under its lock
+// all of a context that was marked "cannot tell", and one whose check was not seen to end (Ctx's unseen). One that the driver does not let go stays, for the next time. Under its lock
 static void letRoomsGo(const Api* a, Ctx &x){
     if(x.roomsStay || !rooms().buffers()) return;
     const auto ended = []{ return true; };

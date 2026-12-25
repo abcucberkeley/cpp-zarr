@@ -266,6 +266,8 @@ struct Ctx {
     std::vector<uint64_t> laterDev, laterHost;
     // (those with room around them that could not be let go when the others were freed: tried again with each later free, see freeAll)
     std::vector<uint64_t> laterRooms;
+    // (one whose check, on copyStream, was not seen to end, 0: none. It is the rooms' own then (Rooms::fit), and goes in freeAll once that work has ended; where the context goes first, it stays until the process ends. Under m)
+    uint64_t unseen = 0;
     // (the GPU reads and writes under way in the context (counted once they have passed its entry gate: CtxCall); those
     // of them that wait for the others to end, for want of GPU memory, with none of their own GPU work queued and their
     // slots' GPU buffers handed to the context's list (frees do not wait for them); the lock of the one that then goes on,
@@ -584,14 +586,17 @@ struct EventSeen {
 // the first 5 ms, as a short wait, such as a write's of one chunk, ends sooner so; then 50 us apart.) work: whether the
 // call has queued work of its own before ev (see timeoutText).
 // seen: notes when after was last found not completed, and when completed.
+// spent: so many seconds of the limit are over already (roomTaken's): a wait that finds ev not completed takes them, and leaves 0 to the next.
 static inline void waitFor(const Api* a, CUevent ev, const double timeout, const char* what, CUevent after = nullptr,
-                           const bool work = true, EventSeen* const seen = nullptr){
+                           const bool work = true, EventSeen* const seen = nullptr, double* const spent = nullptr){
     auto t0 = std::chrono::steady_clock::now();
     const auto first = t0;
     bool started = after == nullptr;
+    double over = 0;
     for(;;){
         const CUresult r = a->cuEventQuery(ev);
         if(r == 0){ if(seen) seen->look(true); return; }
+        if(spent && *spent > 0){ over = *spent; *spent = 0; }
         // (a CUDA error, not the clock: whether the work has ended is not known)
         if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, r, errorText(a, r), work));
         // (the clock starts once the caller's work before the call is done: only the call's own work is timed)
@@ -601,7 +606,7 @@ static inline void waitFor(const Api* a, CUevent ev, const double timeout, const
             if(q == 0){ started = true; t0 = std::chrono::steady_clock::now(); }
             else if(q != 600) throw Fail(unconfirmedText(what, q, errorText(a, q), work));
         }
-        else if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > timeout)
+        else if(timeout > 0 && over+std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() > timeout)
             throw Fail(timeoutText(what, timeout, work));
         // (on Windows a sleep of 50 us lasts the system timer's period, 1 to 15.6 ms: a wait longer than 5 ms can end that
         // much after its work; not measured, as no Windows machine here has an NVIDIA GPU)
@@ -622,9 +627,10 @@ static inline void waitFor(const Api* a, CUevent ev, const double timeout, const
 // limit for all of them (the first stream waits for the others' events, then the host for one event after it), and
 // returns why that work may still run ("" once it has ended): a timeout, or a CUDA error. work: whether the call has
 // queued work of its own on them, which may touch the caller's memory; without, only their waits for the caller's
-// event are there, and the reason says so (see timeoutText).
+// event are there, and the reason says so (see timeoutText). spent: as waitFor's.
 CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream* s, const size_t n, const double timeout,
-                                         const char* what, CUevent after, const bool work = true, EventSeen* const seen = nullptr){
+                                         const char* what, CUevent after, const bool work = true, EventSeen* const seen = nullptr,
+                                         double* const spent = nullptr){
     CUevent ev[4] = {nullptr, nullptr, nullptr, nullptr};
     CUstream first = nullptr;
     std::string why;
@@ -641,7 +647,7 @@ CPPZARR_NOINLINE static std::string waitForStreams(const Api* a, const CUstream*
     if(first && !r) r = a->cuEventRecord(end, first);
     if(r) why = unconfirmedText(what, r, errorText(a, r), work);
     else if(first){
-        try{ waitFor(a, end, timeout, what, after, work, seen); }
+        try{ waitFor(a, end, timeout, what, after, work, seen, spent); }
         catch(const std::exception &e){ why = e.what(); }
     }
     if(end) a->cuEventDestroy(end);
@@ -987,9 +993,11 @@ cppzarr_gpuroom::Rooms& rooms();
 // The driver's calls for it
 cppzarr_gpuroom::Calls roomCalls(const Api* a);
 // Whether the buffer p that rooms().make has just made for c can be used (Rooms::fit). A device's first one is checked, on the stream s, once a process: that waits for its
-// own small work, as a part waits for its own: up to `seconds`, CPPZARR_GPU_TIMEOUT or the read's own limit (0: as long as it takes), once
-// `after` has completed (as waitFor). No lock may be held here
-bool roomTaken(const Api* a, const Ctx &c, uint64_t p, CUstream s, double seconds, CUevent after);
+// own small work, as a part waits for its own, once `after` has completed (as waitFor), and within the same limit: `seconds`, CPPZARR_GPU_TIMEOUT or the read's own
+// (0: as long as it takes). took: how long it waited is added to it, for the read's next wait (waitFor's spent). It gives up a little before the limit
+// (CheckShare of it): the stream s alone may be held up, and the read's own work, which nobody has waited for yet, end at once. No lock may be held here
+constexpr double CheckShare = 0.9;
+bool roomTaken(const Api* a, const Ctx &c, uint64_t p, CUstream s, double seconds, CUevent after, double* took = nullptr);
 // The room a buffer is made with: bytes in front and behind, and how often the block lies in the longer of the two. behind 0: none
 struct RoomShape {
     size_t front, behind, pieces;
@@ -1422,6 +1430,7 @@ struct GrowPlan {
     CallWaits &w;
     NvStartGuard &g;
     CUevent after;      // (a read's: when its caller's work before it is done, from when on its time limit counts; null: at once)
+    double* spent;      // (a read's: how much of that limit the check of a spare block took, see roomTaken; null where not given)
 };
 // Thrown where a part needs nvCOMP's start and the growth lock was not had in time (seconds: how long the call waited for
 // it): nothing of the part is queued. Not NoGpuMemory: the memory may well be there, and the call's ladder would wait anew

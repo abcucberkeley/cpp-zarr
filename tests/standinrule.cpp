@@ -30,7 +30,7 @@
 #define ZSTDWORK_NAMESPACE standin_zstdwork
 #include "gpu/zstdwork.h"
 
-extern "C" { static void holdUp(useconds_t); }          // (by the process's clock, below)
+extern "C" { static void holdUp(useconds_t); static int64_t clockNow(); }          // (by the process's clock, below)
 namespace {
 typedef unsigned long long Ptr;
 std::recursive_mutex m;                                 // (all of the stand-in's state)
@@ -128,6 +128,11 @@ std::map<void*, bool> endless;
 std::map<void*, bool> gone;                             // (streams and events of a context that was reset: every call with one fails)
 const int Destroyed = 709;
 std::vector<Op> orphans;                                // (such work whose context was reset)
+// (somebody else's work keeps the GPU busy until these times: the fills of a new room's check, its copies, and all other work of the library's; 0: does not. See standinHold)
+const int64_t ForGood = INT64_MAX;
+int64_t heldTo[3] = {0, 0, 0};
+bool heldNow(const int k){ return heldTo[k] && (heldTo[k] == ForGood || clockNow() < heldTo[k]); }
+bool heldUp(const Op &o){ return heldNow(!std::strcmp(o.what, "check") && inRoom && inRoom(o.uses.back().p, o.uses.back().n) ? o.uses.size() > 1 : 2); }
 // (the program's own stream, the default one, is never stalled: the library's time limit begins once its work has ended)
 // (upTo: no further than until that event is through)
 bool runStream(void* s, std::deque<Op> &q, const Event* const upTo = nullptr){
@@ -137,7 +142,7 @@ bool runStream(void* s, std::deque<Op> &q, const Event* const upTo = nullptr){
         Op &o = q.front();
         // (events and waits for them are no work: they go on until they come to some)
         const bool work = std::strcmp(o.what, "wait") && std::strcmp(o.what, "event");
-        if(work && !own && (!stallAfter || endless.count(s))) break;
+        if(work && !own && (!stallAfter || endless.count(s) || heldUp(o))) break;
         const long was = bad;
         for(const Use &u : o.uses) good(u, o.what);
         if(bad != was){ q.pop_front(); any = true; continue; }   // (its memory may be gone)
@@ -149,7 +154,7 @@ bool runStream(void* s, std::deque<Op> &q, const Event* const upTo = nullptr){
     return any;
 }
 void runAll(){ for(bool any = true; any; ){ any = false; for(auto &q : queues) any = runStream(q.first, q.second) || any; } }
-bool stuck(){ if(stallAfter && endless.empty()) return false; runAll(); for(auto &q : queues) if(!q.second.empty()) return true; return false; }
+bool stuck(){ if(stallAfter && endless.empty() && std::none_of(heldTo, heldTo+3, [](const int64_t to){ return to == ForGood; })) return false; runAll(); for(auto &q : queues) if(!q.second.empty()) return true; return false; }
 int push(void* s, const char* what, std::vector<Use> uses, std::function<bool()> f){
     Lock g;
     if(gone.count(s)) return Destroyed;
@@ -375,6 +380,22 @@ static void holdUp(const useconds_t us){ if(clockSlow > 1) clockMore += 1000*(in
 
 static int64_t busyUntil = 0;                           // (by the process's clock)
 void standinBusy(const double ms){ const int64_t until = clockNow()+(int64_t)(1e6*ms); { Lock g; busyUntil = std::max(busyUntil, until); } push(nullptr, "wait", {}, [until]{ return clockNow() >= until; }); }
+// (the GPU busy with somebody else's work from the next check of a new room on, as it queues its first fill: for so many ms the check's fills do not run, its copies, and the library's
+// other work; -1: until this is called again, 0: they do. standinHoldNow: all from now on. By standinClock's counted time each look at a stream or an event takes half a
+// millisecond meanwhile)
+static double holdMs[3] = {0, 0, 0};
+static void lookHeld(){ if(!program && clockSlow > 1 && (heldNow(0) || heldNow(1) || heldNow(2))) clockMore += 500000; }
+void standinHold(const double fills, const double copies, const double others){
+    Lock g;
+    const double ms[3] = {fills, copies, others};
+    for(int k = 0; k < 3; k++){ holdMs[k] = ms[k]; heldTo[k] = 0; }
+    runAll();
+}
+static void holdFrom(const double (&ms)[3]){
+    for(int k = 0; k < 3; k++) if(ms[k]) heldTo[k] = ms[k] < 0 ? ForGood : clockNow()+(int64_t)(1e6*ms[k]);
+    for(const int64_t to : heldTo) if(to != ForGood) busyUntil = std::max(busyUntil, to);
+}
+void standinHoldNow(const double ms){ Lock g; const double all[3] = {ms, ms, ms}; holdFrom(all); }
 // (what waits for all GPU work waits for that too)
 static void drain(){ for(int64_t n = busyUntil-clockNow(); n > 0; n = busyUntil-clockNow()) if(clockSlow > 1) clockMore += n; else usleep((useconds_t)(n/1000+1)); runAll(); }
 
@@ -433,8 +454,13 @@ int cuMemGetInfo_v2(size_t* f, size_t* t){ if(freeTakes && !program) holdUp(free
 static long noAnswer = 0;
 void standinNoAnswer(const long n){ Lock g; noAnswer = n; }
 static Ptr resets = 0;                                  // (a buffer's ID: another one after a reset, at the same address too)
+// (how often the library asked about a stream or a buffer; and about a stream of a context that was reset)
+static long asked = 0, goneAsked = 0;
+long standinAsked(){ Lock g; return asked; }
+long standinGoneAsked(){ Lock g; return goneAsked; }
 int cuPointerGetAttribute(void* out, int what, Ptr p){
     Lock g;
+    asked += !program;
     auto it = blocks.upper_bound(p);
     if(it == blocks.begin() || (--it, p >= it->first+it->second.bytes)) return 1;
     if(what == 7 && noAnswer && !program){ noAnswer--; return 999; }
@@ -603,6 +629,7 @@ void standinCheck(const int how, void (*f)()){ Lock g; checkHow = how; atCheck =
 long standinChecks(){ Lock g; return checks; }
 static std::function<bool()> checkFill(const Ptr d, const unsigned char v, const size_t n){
     void (*f)() = nullptr;
+    bool first = false;
     int64_t until = 0;
     Ptr own = 0;
     size_t bytes = 0;
@@ -611,6 +638,7 @@ static std::function<bool()> checkFill(const Ptr d, const unsigned char v, const
         const Ptr from = rangeOf(d)->first;
         if(checked.insert(from).second){
             checks++;
+            first = true;
             std::swap(f, atCheck);
             if(checkHow > 1) busyUntil = std::max(busyUntil, clockNow()+1000000*(int64_t)checkHow);
         }
@@ -619,6 +647,7 @@ static std::function<bool()> checkFill(const Ptr d, const unsigned char v, const
         if(checkHow == 1 && !(d >= b->first && d < b->first+b->second.bytes)){ own = b->first; bytes = std::min(n, b->second.bytes); }
     }
     if(f) f();
+    if(first){ Lock g; holdFrom(holdMs); for(double &ms : holdMs) ms = 0; }
     return [=]{
         if(clockNow() < until) return false;
         std::memset((void*)(uintptr_t)d, v, n);
@@ -802,7 +831,7 @@ int cuStreamCreate(void** o, unsigned){ Lock g; if(noStream) return 2; counts[6]
 static long linger = 0;
 void standinLinger(const long n){ Lock g; linger = n; }
 int cuStreamSynchronize(void* s){ Lock g; if(gone.count(s)) return Destroyed; if(linger && !program) isBad("cuStreamSynchronize of a stream whose work goes on", 0); runAll(); if(stuck() && !queues[s].empty()) isBad("cuStreamSynchronize beside work that does not end", 0); else waited(s, copied[s][0]); return 0; }
-int cuStreamQuery(void* s){ Lock g; if(gone.count(s)) return Destroyed; runAll(); if(linger && !program){ linger--; return 600; } if(!queues[s].empty()) return 600; waited(s, copied[s][0]); return 0; }
+int cuStreamQuery(void* s){ Lock g; asked += !program; if(gone.count(s)){ goneAsked += !program; return Destroyed; } lookHeld(); runAll(); if(linger && !program){ linger--; return 600; } if(!queues[s].empty()) return 600; waited(s, copied[s][0]); return 0; }
 int cuStreamWaitEvent(void* s, void* e, unsigned){
     Lock g;
     if(gone.count(e) || gone.count(s)) return Destroyed;
@@ -828,6 +857,7 @@ int cuEventQuery(void* e){
     if(gone.count(e)) return Destroyed;
     Event &v = events[e];
     clockMore += lookStep;
+    lookHeld();
     if(v.done >= v.want){ waited(v.on, v.at); return 0; }
     if(stallAfter < 0 && ++v.polls < lag) return 600;
     if(lazy) runStream(v.on, queues[v.on], &v);
@@ -836,7 +866,10 @@ int cuEventQuery(void* e){
     waited(v.on, v.at);
     return 0;
 }
-int cuEventDestroy_v2(void* e){ Lock g; if(events.erase(e)) counts[7]--; return 0; }
+// (f runs once, as the library is next done with an event: what the program does just then)
+static void (*atDone)() = nullptr;
+void standinAtDone(void (*f)()){ Lock g; atDone = f; }
+int cuEventDestroy_v2(void* e){ void (*f)() = nullptr; { Lock g; std::swap(f, atDone); } if(f) f(); Lock g; if(events.erase(e)) counts[7]--; return 0; }
 int cuEventElapsedTime(float* t, void*, void*){ *t = 0; return 0; }
 
 // ---- nvCOMP 6.1: zstd's temporary memory is 3.21 times the decoded bytes, gzip's 256 bytes a stream, lz4 and deflate need none
