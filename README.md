@@ -17,7 +17,7 @@ A Python version of cpp-zarr is available through pip
 ### Prerequisites
 
 #### Python
-1. Python version 3.9-3.15
+1. Python version 3.9-3.15 (free-threaded: 3.14 and 3.15, not on Windows)
 
 #### CPU
 1. Linux and Windows: an x86-64 CPU with SSE2 or AVX2 (Almost all modern CPUs should be compatible). Mac: Apple silicon
@@ -951,8 +951,9 @@ Set them before the program starts, since most are read once. [AGENTS.md](AGENTS
 
 #### Errors
 ````
-# A missing array and an argument that cannot be right raise a plain Exception; damaged data, a region out of
-# range and unsupported codecs a RuntimeError; what went wrong with the GPU cppzarr.GpuError, a RuntimeError
+# A missing array and most arguments that cannot be right raise a plain Exception; an out that does not fit, damaged
+# data, a region out of range and unsupported codecs a RuntimeError; what went wrong with the GPU cppzarr.GpuError,
+# a RuntimeError
 try:
     im = cppzarr.read_zarr('filename.zarr')
 except Exception as e:
@@ -968,7 +969,7 @@ calls share one blosc2 context, and overlapping calls can hang or crash.
 
 ### Prerequisites
 1. c-blosc, c-blosc2, zstd and nlohmann/json are fetched automatically at configure time via CMake FetchContent (each from GitHub, with two mirrors), so an internet connection is required for the first configure. zlib is the zlib-ng that c-blosc2 bundles, built as a static library of cpp-zarr's own (`zlibngstaticCPPZARR`). On Linux/Mac, libuuid is built in the build folder from the tarball in the dependencies folder.
-2. Currently the only officially supported compiler is gcc on Linux and Mac and MinGW on Windows but others may work
+2. Currently the only officially supported compiler is gcc (9 or newer; gcc 8 builds the library, but not its tests) on Linux and Mac and MinGW on Windows but others may work
 3. In a project that builds cpp-zarr inside its own build (`add_subdirectory`, FetchContent) and has a zlib or a zstd of its own: cpp-zarr makes no target named `zlib`, `zlibstatic` or after zstd (its own are `zlibngstaticCPPZARR` and `zstdstaticCPPZARR`), makes no CMake cache entry named after zlib or zstd but FetchContent's own for its zstd download, which it fetches under the name `cppzarr_zstd` (it neither reads nor changes `ZLIB_INCLUDE_DIR`, `ZLIB_LIBRARY`, `PREFER_EXTERNAL_ZLIB`, `ZSTD_INCLUDE_DIR`, `ZSTD_LIBRARY`, `ZSTD_DIR`, `PREFER_EXTERNAL_ZSTD` or `DEACTIVATE_ZSTD`), calls no `find_package` for a zlib or a zstd, and neither reads nor changes the cache entries `BUILD_SHARED`, `BUILD_STATIC`, `BUILD_TESTS`, `BUILD_BENCHMARKS`, `BUILD_FUZZERS` and `BUILD_EXAMPLES` (c-blosc's and c-blosc2's options, which it sets for them alone; its own tests are `CPPZARR_BUILD_TESTS`). It can be added before or after such a project's own zlib and zstd. `tests/parent_project` is such a project, built and tested in CI.
 
 ### Download and Install

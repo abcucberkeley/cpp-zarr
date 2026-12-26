@@ -132,7 +132,7 @@ Others in `src/` and the tests are for measurements and tests only ("Test" sets 
 
 - Damaged zstd or Blosc chunks without a checksum can read as wrong values without an error.
 - Python raises `RuntimeError` from the library (damaged data, coordinates out of range, unsupported codecs), plain
-  `Exception` for a missing array and arguments the wrapper checks (`order`, `chunks`' length, `shards`, `zarr_format`): catch `Exception`.
+  `Exception` for a missing array and arguments the wrapper checks (a read's `order`, too few `chunks`, `shards`, `zarr_format`): catch `Exception`.
 - `uuid=False` writes chunks in place (one writer per chunk). No wheels for free-threaded Pythons on Windows.
 
 ## Work on it
@@ -152,8 +152,9 @@ After a change to `src/gpu/kernels.cu`: `python3 src/gpu/gen_kernels_ptx.py` rem
 
 ### Build
 
-GCC with OpenMP (Linux; macOS: Homebrew `gcc@13`, as CI: Apple Clang has no OpenMP) or MinGW-w64 (Windows,
-MSYS2 UCRT64 in CI). CMake 3.16.3+. The first configure fetches c-blosc, c-blosc2, zstd and nlohmann/json.
+GCC 9+ with OpenMP (Linux; macOS: Homebrew `gcc@13`, as CI: Apple Clang has no OpenMP) or MinGW-w64 (Windows,
+MSYS2 UCRT64 in CI). CMake 3.16.3+ (`ctest --test-dir`: 3.20+; older ones run no test, exit 0).
+The first configure fetches c-blosc, c-blosc2, zstd and nlohmann/json.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCPPZARR_BUILD_TESTS=ON -DCMAKE_INSTALL_LIBDIR=lib # 10-30 s, downloads
@@ -162,7 +163,8 @@ cmake --install build --prefix install
 ```
 
 `pip install python/` fails in a Linux clone. Build the module as CI does, against `install` (Linux; macOS, Windows:
-tests.yml), in a fresh venv, not under `/tmp` or `$TMPDIR` (the RPATH fails the check):
+tests.yml), in a fresh venv, the clone not under `/tmp` or `$TMPDIR` (the RPATH fails the check);
+import it with `PYTHONPATH=python`:
 
 ```sh
 python -m pip install numpy pybind11 ml_dtypes
@@ -181,7 +183,7 @@ MEX files: `.github/scripts/build_mex.m` (MATLAB line under "Test") builds all s
 # other writers' arrays, CI's pins (Python 3.11+, network)
 python -m pip install $(grep -m1 -o '"zarr==.*numpy' .github/workflows/tests.yml | tr -d '"') && python tests/make_test_arrays.py
 export CPPZARR_REQUIRE_TEST_ARRAYS=1 # as CI: fail, not skip, without them
-ctest --test-dir build --output-on-failure # ~29 min on 4 cores; writes in build/
+ctest --test-dir build --output-on-failure # ~29 min on 4 cores; writes 3.7 GB in build/
 PYTHONPATH=python python python/tests/test_python.py # ~15 min on 4 cores; ends "cppzarr Python round-trip tests PASSED"
 # (Linux: it runs gpu_idle.py, gpu_lender.py and threads_walk.py beside it too, without a GPU; they need g++ with OpenMP and Python's headers, else say NOT RUN or skipped)
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
