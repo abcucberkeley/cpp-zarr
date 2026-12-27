@@ -1585,13 +1585,16 @@ int main(int argc, char** argv){
             for(const bool big : {false, true}){
                 total++;
                 const char* const what = big ? "a read of 4 MiB chunks" : "a read of 64 KiB chunks";
-                // (what a read without nvCOMP may keep there: what it kept before reads went on without the GPU's memory)
-                const size_t mayKeep = 1607520;
                 // (with no buffers kept, so that the read must make its own)
                 std::vector<CUdeviceptr> blocks = fillTo(0);
                 ck(A->cuMemFree(blocks.back()), "cuMemFree");
                 blocks.pop_back();
                 const uint64_t fb = below(blocks, (uint64_t)4 << 20);
+                // (what a read without nvCOMP may keep there: its parts are cut to 9 tenths of what is free, down to CPPZARR_GPU_PART_MB/4 = 1 MB;
+                // and 4 KiB for the small buffers beside. How much is free after the fill is not the same on every card. 4 MiB or more only where the
+                // driver gives none of it, not even 64 KiB: no more allowed for that)
+                const uint64_t room = std::min<uint64_t>(fb, uint64_t(4) << 20);
+                const size_t mayKeep = (size_t)std::max<uint64_t>(uint64_t(1) << 20, room-room/10)+4096;
                 const size_t n0 = counter.n();
                 r = read(err, big);
                 const size_t h = held(), given = counter.n()-n0;
@@ -1612,10 +1615,10 @@ int main(int argc, char** argv){
                 else if((!off && !strict) || (!withNvcomp && (!big || !r))){
                     // (no chunk has room, with the 2 MiB beside the decoded blocks that zstd's have: on the CPU, no stream given to nvCOMP. Without
                     // nvCOMP parts as small as fit take the GPU's own way, and such a read keeps its buffers as any other does: no more of them
-                    // than before, and gpuReleaseBuffers gives them back)
+                    // than mayKeep, and gpuReleaseBuffers gives them back)
                     const bool ok = !r && right() && (!kept || (!withNvcomp && h && h <= mayKeep && gaveBack)) && !given;
-                    printf("%s  %s with %llu MiB free%s: %s, %zu of %zu streams by nvCOMP; %zu bytes of GPU buffers held%s, %llu MiB free after\n", ok ? "ok  " : "FAIL", what, (unsigned long long)(fb >> 20), where,
-                           r ? err.c_str() : right() ? "the data" : "other data", given, atEase[big], h, !kept ? "" : gaveBack ? " and given back" : " and NOT given back", (unsigned long long)(fa >> 20));
+                    printf("%s  %s with %llu MiB free%s: %s, %zu of %zu streams by nvCOMP; %zu bytes of GPU buffers held%s, %llu bytes free before, %llu after\n", ok ? "ok  " : "FAIL", what, (unsigned long long)(fb >> 20), where,
+                           r ? err.c_str() : right() ? "the data" : "other data", given, atEase[big], h, !kept ? "" : gaveBack ? " and given back" : " and NOT given back", (unsigned long long)fb, (unsigned long long)fa);
                     failures += !ok;
                 }
                 else{

@@ -3685,6 +3685,11 @@ if sys.argv[4] == 'slowly': sys.stdout = Slow()
     cppzarr.write_zarr(os.path.join(tmp, 'exit_beside.zarr'), np.ones((64, 64, 64), np.uint16), chunks=[32, 32, 32])
     runs, bad, said = 8 if sys.version_info < (3, 13, 8) else 4, [], []
     host, gpu = ('read_zarr', 'write_zarr', 'read_zarr_batch'), ('gpu read', 'gpu write') if cppzarr.gpu_available()[0] else ()
+    # (without nvCOMP a process's first GPU call says so: this line once, and nothing else, is no error)
+    why = cppzarr.gpu_nvcomp_version()[1] if gpu else ''
+    note = why and (f"cpp-zarr: nvCOMP is not available ({why}), so GPU reads and writes decompress and compress chunks (blosc's zstd, lz4, zlib "
+                    'and snappy streams, and the zstd and gzip codecs) on the CPU, which can be much slower; CPPZARR_GPU_STRICT=1 makes them fail '
+                    'instead\n')
     for what, end in [(w, 'slowly') for w in host + gpu] + [(w, 'at once') for w in host[:2]]:
         wrong = []
         for first in range(0, runs, 4):
@@ -3698,6 +3703,8 @@ if sys.argv[4] == 'slowly': sys.stdout = Slow()
                 except subprocess.TimeoutExpired:
                     child.kill()
                     err = 'did not end: ' + child.communicate()[1]
+                if note and what in gpu:
+                    err = err.replace(note, '', 1)
                 if child.returncode or err:
                     wrong.append((child.returncode, err[-300:]))
         said.append(f'{what}{", at once" if end == "at once" else ""} {runs - len(wrong)} of {runs}')
@@ -12285,7 +12292,9 @@ def test_gpu_lent_in_vain(tmp, libs):
     went through the CPU, or failed with CPPZARR_GPU_STRICT=1, where 0 read them on the GPU. The driver may refuse a buffer although it
     says there is room, in one process and not in the next, with 0 as with 1: such a read takes smaller parts. So where all are right
     and nothing went through the CPU, but 1 took more parts than 0, both run again in the other order, four turns at most, and the row
-    fails if 1 took more in every turn. Anything else that differs fails at once."""
+    fails if 1 took more in every turn. Anything else that differs fails at once. Without nvCOMP every chunk is decompressed on the CPU,
+    with 1 as with 0; and with CPPZARR_GPU_STRICT=1 the first read, with room, must be refused: the error that names both, nothing written
+    into the output and no GPU memory kept."""
     if not sys.platform.startswith('linux') or not libs:
         print('reads with nothing to borrow  skipped (not Linux, or neither PyTorch nor CuPy)')
         return True
@@ -12317,7 +12326,17 @@ def read():
     else:
         cppzarr.read_zarr(path, out=outs[0])
 # (nvCOMP started, and the library's kernels loaded, with room; then the device filled with memory that nobody can give back)
-read()
+for x in outs:
+    x[...] = 7
+try:
+    read()
+except cppzarr.GpuError as e:
+    if cppzarr.gpu_nvcomp_version()[0] is not None:
+        raise
+    after = free()
+    cppzarr.gpu_release_buffers()
+    print(json.dumps({'refused': str(e), 'kept': free() - after, 'written': any((back(x) != 7).any() for x in outs)}), flush=True)
+    os._exit(0)
 cppzarr.gpu_release_buffers()
 empty()
 cu, held = ctypes.CDLL('libcuda.so.1'), []
@@ -12369,11 +12388,19 @@ os._exit(0)
         except (ValueError, IndexError):
             return {'free': None, 'rows': [['the child failed: ' + c.stderr[-300:], None, 0]] * 8}
 
-    good, gpu = True, 0
+    good, gpu, nvcomp = True, 0, cppzarr.gpu_nvcomp_version()[0] is not None
+    # (the chunks decompressed on the CPU where nothing is short: none, or without nvCOMP all 64)
+    host = '0' if nvcomp else '64'
     for lib, how, levels in [(m, 'one', (76, 100, 124, 140)) for m in ('torch', 'cupy')] + [('torch', 'batch', (76, 124))]:
         if lib not in libs:
             continue
-        for strict in ({}, {'CPPZARR_GPU_STRICT': '1'}):
+        if not nvcomp:
+            for lend in '10':
+                got = child(lib, levels[0], how, CPPZARR_GPU_LEND=lend, CPPZARR_GPU_STRICT='1')
+                ok = 'CPPZARR_GPU_STRICT is set' in got.get('refused', '') and 'nvCOMP is not available' in got['refused'] and abs(got['kept']) <= 64 << 10 and not got['written']
+                good = good and ok
+                print(f"  {lib} {how} strict without nvCOMP, CPPZARR_GPU_LEND={lend}: {'refused, nothing written, ' + str(got['kept']) + ' bytes kept  OK' if ok else f'{got}  FAIL'}")
+        for strict in ({}, {'CPPZARR_GPU_STRICT': '1'}) if nvcomp else ({},):
             for level in levels:
                 for turn in range(4):
                     order = ('1', '0') if turn % 2 == 0 else ('0', '1')
@@ -12386,18 +12413,19 @@ os._exit(0)
                     more = False
                     if ok and any(x[:2] != plain[-1][:2] for x in rows[2:]):
                         # (only the number of parts may differ, all right and on the GPU)
-                        ok = all(x[0] == 'right' and x[1] and x[1][0] == '0' for x in rows + plain)
+                        ok = all(x[0] == 'right' and x[1] and x[1][0] == host for x in rows + plain)
                         more = ok and any(int(x[1][1]) > int(plain[-1][1][1]) for x in rows[2:])
                     print(f"  {lib} {how}{' strict' if strict else ''} at {level} MiB (free {one['free']}, {off['free']}), turn {turn + 1}, "
                           f"{order[0]} first: 1 {rows[0]} then {rows[-1]}, calls {[x[2] for x in rows]}; 0 {plain[-1]}  "
                           f"{'FAIL' if not ok or (more and turn == 3) else 'MORE PARTS WITH 1, both again' if more else 'OK'}")
                     if not more:
                         break
-                gpu += plain[-1][0] == 'right' and plain[-1][1] is not None and plain[-1][1][0] == '0'
+                gpu += plain[-1][0] == 'right' and plain[-1][1] is not None and plain[-1][1][0] == host
                 good = good and ok and not more
     # (else no row shows anything)
     good = good and gpu > 0
-    print(f"reads with nothing to borrow go the way of CPPZARR_GPU_LEND=0 ({gpu} rows on the GPU)  {'OK' if good else 'FAIL'}")
+    print(f"reads with nothing to borrow go the way of CPPZARR_GPU_LEND=0 ({gpu} rows on the GPU{'' if nvcomp else ', decompressed on the CPU: no nvCOMP'})  "
+          f"{'OK' if good else 'FAIL'}")
     return good
 
 
@@ -13709,8 +13737,11 @@ if mode == 'managed':
             right += bool(np.array_equal(cupy.asnumpy(out, order='A'), x))
         except Exception as e:
             errs.append(f'{type(e).__name__}: {str(e)[:200]}')
-    # (a block is asked for, as only the driver tells what the pool is on, and given back: none was lent)
-    res = {'right': right, 'errors': errs[:2], 'taken': taken, 'used': pool.used_bytes(), 'ok': right == 4 and not errs and bool(taken) and not any(t[1] for t in taken) and not pool.used_bytes()}
+    # (a block is asked for, as only the driver tells what the pool is on, and given back: none was lent. Without nvCOMP these are small
+    # calls, for which nothing is asked: as X4 above)
+    small = not taken and cppzarr.gpu_nvcomp_version()[0] is None and any(k[0] == 'r' and k[1] is cupy.ndarray for k in wr._lend_small)
+    res = {'right': right, 'errors': errs[:2], 'taken': taken, 'used': pool.used_bytes(), 'small': small,
+           'ok': right == 4 and not errs and (bool(taken) or small) and not any(t[1] for t in taken) and not pool.used_bytes()}
 else:
     import torch
     cu = ctypes.CDLL('libcuda.so.1')
