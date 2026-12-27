@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -67,6 +68,7 @@ void standinStall(long);
 void standinLie(size_t);
 void standinFail(long, long);
 void standinError(long);
+void standinArea(size_t);
 int standinSpoil(int);
 void standinTemp(double);
 void standinCapture(int);
@@ -93,12 +95,12 @@ __attribute__((visibility("default"))) ssize_t pread(int fd, void* p, size_t n, 
     if(r > 0) fileBytes += r;
     return r;
 }
-// (the threads that were started)
-std::atomic<long> started{0};
+// (the threads that were started; the one of the number refused is not: there is no room for one more)
+std::atomic<long> started{0}, refused{-1};
 __attribute__((visibility("default"))) int pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*f)(void*), void* x) noexcept {
     typedef int (*Create)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
     static const Create next = (Create)dlsym(RTLD_NEXT, "pthread_create");
-    started++;
+    if(++started == refused) return EAGAIN;
     return next(t, a, f, x);
 }
 __attribute__((visibility("default"))) ssize_t pread64(int fd, void* p, size_t n, off_t at){ return pread(fd, p, n, at); }
@@ -1016,11 +1018,20 @@ int main(int argc, char** argv){
         {"host memory", Z::Unused, Z::NotGpuMemory, 1, [](const Z::Need&, Z::Piece* to, uint64_t k, Pool &p){ static std::vector<char> host; host.resize(p.given); to[0].base = host.data(); return k; }},
         {"taken back", Z::Unused, Z::TakenBack, 1, [](const Z::Need&, Z::Piece*, uint64_t k, Pool &p){ p.l.claim = Z::TakenByLender; return k; }},
         {"a capture begun meanwhile", Z::Unused, Z::Capture, 1, [](const Z::Need&, Z::Piece*, uint64_t k, Pool&){ standinCapture(1); return k; }},
+        // (the driver has dropped the kernels' memory meanwhile, and until the pieces are back it has no room for it)
+        {"no memory for the kernels", Z::Unused, Z::NoRoom, 1, [](const Z::Need&, Z::Piece*, uint64_t k, Pool &p){ standinArea(size_t(1) << 40); p.inBack = []{ standinArea(0); }; return k; }},
     };
     if(!several) cases.push_back({"work on the caller's stream", Z::Unused, Z::Busy, 1, [](const Z::Need&, Z::Piece*, uint64_t k, Pool&){ standinBusy(20); return k; }});
     // (between the claim and the first use: the read is made once more, without)
     cases.push_back({"a failure before the first use", Z::Unused, Z::NoReason, 1, [](const Z::Need&, Z::Piece*, uint64_t k, Pool&){ standinFailWait(1); return k; }});
     cases.push_back({"no kernel can be launched until they are back", Z::Unused, Z::NoReason, 1, [](const Z::Need&, Z::Piece*, uint64_t k, Pool &p){ standinFail(6, 0); p.inBack = []{ standinFail(0, 0); }; return k; }});
+    // (what it prints of a question that lent nothing: one word that says why, once)
+    const auto why = [](const std::string &line, const uint64_t reason){
+        static const char* const words[] = {"nothing", "context", "memory", "size", "room", "capture", "aside", "thread", "threw", "off", "unread", "busy", "back", "not now", "ending"};
+        const std::string word = std::string(" | not lent: ")+words[reason];
+        const size_t at = line.find(word);
+        return at != std::string::npos && (at+word.size() == line.size() || std::strchr(" \n", line[at+word.size()])) && line.find(" | not lent: ", at+1) == std::string::npos;
+    };
     for(const Case &c : cases){
         fresh(few);
         Pool p;
@@ -1036,12 +1047,67 @@ int main(int argc, char** argv){
         check(s.err.empty() && s.values, name+"values; "+s.err);
         check(p.lends == 1 && p.l.state == c.state && p.l.reason == c.reason && p.backs == c.backs && (!c.backs || (p.state == Z::Unused && p.reason == c.reason)), name+say(p));
         check(p.patternKept && !p.uses && !p.usedInBack, name+"the pieces as they were: "+say(p));
-        // (and one word that says why, once)
-        static const char* const words[] = {"nothing", "context", "memory", "size", "room", "capture", "aside", "thread", "threw", "off", "unread", "busy", "back", "not now", "ending"};
-        const std::string word = std::string(" | not lent: ")+words[c.reason];
-        const size_t at = line.find(word);
-        check(at != std::string::npos && (at+word.size() == line.size() || std::strchr(" \n", line[at+word.size()])) && line.find(" | not lent: ", at+1) == std::string::npos, name+"the profile's word: "+line);
+        check(why(line, c.reason), name+"the profile's word: "+line);
+        // (and from the files what a read that asks nobody reads, but for one that is made once more: that reads them again)
+        const bool again = c.state == Z::Unused && c.reason == Z::NoReason;
+        check(again ? s.bytes > as.bytes : s.bytes == as.bytes, name+std::to_string(s.bytes)+" bytes read, else "+std::to_string(as.bytes));
         check(alike(s, as), name+"left "+memory(s)+", else "+memory(as));
+        bad(name);
+    }
+    // No thread can be started for the question (the last one that was, where the same read asks): nobody is asked
+    {
+        long number = 0, last = 0;
+        Step s;
+        for(int i = 0; i < 2; i++){
+            fresh(few);
+            Pool p;
+            const long was = started;
+            p.before = [&](const Z::Need&, Z::Piece*, uint64_t) -> uint64_t { number = started-was; standinTake(idle); return 0; };
+            s = read(z, zero, 256, &p.l);
+            check(s.err.empty() && p.lends == 1 && number > 0, "the question's thread: "+say(p)+"; "+s.err);
+        }
+        fresh(few);
+        Pool p;
+        refused = last = started+number;
+        const std::string line = profiled(pre+"line.txt", [&]{ s = read(z, zero, 256, &p.l); });
+        refused = -1;
+        const std::string name = "no thread can be started: ";
+        check(started >= last, name+"none was refused");
+        check(s.err.empty() && s.values, name+"values; "+s.err);
+        check(!p.lends && !p.backs && p.l.state == Z::Nothing && p.l.reason == Z::NoThread, name+say(p));
+        check(why(line, Z::NoThread), name+"the profile's word: "+line);
+        check(s.bytes == as.bytes, name+std::to_string(s.bytes)+" bytes read, else "+std::to_string(as.bytes));
+        check(alike(s, as), name+"left "+memory(s)+", else "+memory(as));
+        bad(name);
+    }
+    // While the question is open another call's work does not end, and is set aside until the pieces are back: what was lent is not used
+    // (how much it reads of the files is not held against another read: none can begin beside such work)
+    {
+        fresh(few);
+        Pool p;
+        Step other;
+        p.before = [&](const Z::Need&, Z::Piece*, uint64_t k){
+            standinStall(2);
+            setenv("CPPZARR_GPU_TIMEOUT", "0.2", 1);
+            other = read(z, zero, 64, nullptr);
+            unsetenv("CPPZARR_GPU_TIMEOUT");
+            return k;
+        };
+        p.inBack = []{ standinStall(-1); };
+        Step s;
+        const std::string line = profiled(pre+"line.txt", [&]{ s = read(z, zero, 256, &p.l); }), name = "another call's work set aside: ";
+        standinStall(-1);
+        check(other.err.find("may still") != std::string::npos, name+"the other call: "+other.err);
+        check(s.err.empty() && s.values, name+"values; "+s.err);
+        check(p.lends == 1 && p.backs == 1 && p.l.state == Z::Unused && p.l.reason == Z::SetAside && p.state == Z::Unused && p.reason == Z::SetAside, name+say(p));
+        check(p.patternKept && !p.uses && !p.usedInBack, name+"the pieces as they were: "+say(p));
+        check(why(line, Z::SetAside), name+"the profile's word: "+line);
+        // (its slot goes back, and with it its buffers)
+        read(z, zero, 64, nullptr);
+        gpuReleaseBuffers();
+        StandinState left;
+        standinState(&left, 1);
+        check(left.libPinned == 0 && left.libBuffers <= 1, name+std::to_string(left.libPinned)+" bytes pinned and "+std::to_string(left.libBuffers)+" buffers left");
         bad(name);
     }
 

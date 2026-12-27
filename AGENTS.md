@@ -208,11 +208,12 @@ export CPPZARR_TEST_NVCOMP_VERSION=6.1 CPPZARR_GPU_STRICT=1 # 6.1: the major.min
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build -V -R gpu`, then `-R nvcomp` (~30 min; look for "skipped") |
+| C++ GPU reads and writes, nvCOMP loading | the build above | `ctest --test-dir build -V -R gpu`, then `-R nvcomp` (~30 min; look for `skipped`) |
 | Python GPU part of the suite | CuPy; PyTorch (CUDA), else its checks are skipped | the Python test line above; again with `CPPZARR_GPU_LEND=1`, `=0`; `CPPZARR_TEST_QUIET=1` where nothing else runs: counts borrowed reads too |
-| GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a scratch folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>`; likewise |
+| GPU work set aside after timeouts (~6 min) | CuPy; `<dir>`: a folder it makes | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>`; likewise |
+| random programs that borrow (~15 min) | PyTorch; CuPy (FAIL: see its top) | so too `gpu_idle.py real torch`; `real cupy` |
 | test_matlab.m's GPU sections | Parallel Computing Toolbox | the MATLAB line under "Test" |
-| release archives: build paths, symbol versions, shared names | the archives | `check_release_paths.py`, `check_release_abi.py`, `check_shared_exports.sh` in `.github/scripts/` (usage: their first lines) |
+| release archives: paths, symbol versions, shared names | the archives | `check_release_paths.py`, `check_release_abi.py`, `check_shared_exports.sh` in `.github/scripts/` (usage: first lines) |
 
 Run them after a change to GPU code (`src/gpu*`, `mexSrc/*gpumex.cpp`, `cppzarrwrappers.py`), and before a release.
 
