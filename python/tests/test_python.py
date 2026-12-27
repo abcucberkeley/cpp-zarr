@@ -5310,50 +5310,110 @@ def w4k():
     out['paused'] = (len(m), k in e, totals())
     m, e = run_seq(['GPU: cuModuleGetFunction: named symbol not found', ''])
     out['other'] = (len(m), 'named symbol' in e, totals())
-    # (a give-back that takes more than a second is its call's only one, and no block is asked for beside it: it would take of the kernels' memory)
+    # (a give-back that takes more than a second, and a call made again that does: its call's only one all the same, and no block is asked for
+    # beside it: it would take of the kernels' memory. The wrapper's clock goes on by 2 s in each, nothing waits)
     wr._lend_setup_gave.clear()
     asks.clear()
-    real = wr._Lend.caches_back
+    real, clock, ahead = wr._Lend.caches_back, wr.time, [0.0]
+    class Later:
+        monotonic = staticmethod(lambda: clock.monotonic() + ahead[0])
+        def __getattr__(self, name):
+            return getattr(clock, name)
     def slow(self):
         real(self)
-        wr._lend_setup_gave[self.device] -= 2
-    wr._Lend.caches_back = slow
+        ahead[0] += 2
+    slow_modes = []
+    def slow_call(mode, ptr, nbytes, holder):
+        slow_modes.append(mode)
+        ahead[0] += 2
+        r = (k, 4 * MiB, 0)
+        holder.extend((None, False, r))
+        return r
+    wr._Lend.caches_back, wr.time = slow, Later()
     try:
-        m, e = run_seq([k])
+        wr._lent_call(slow_call, T(), 'r', 64 * MiB, 0)
+        e = ''
+    except Exception as x:
+        e = str(x)
     finally:
-        wr._Lend.caches_back = real
-    out['slow'] = (len(m), k in e, totals(), len(asks))
+        wr._Lend.caches_back, wr.time = real, clock
+    out['slow'] = (len(slow_modes), k in e, totals(), len(asks))
     # (within the second after a give-back: made again, as another call may have made it, and no allocator asked for anything)
     wr._lend_setup_gave[0] = time.monotonic()
     asks.clear()
     m, e = run_seq([k])
     out['soon'] = (len(m), k in e, len(asks))
-    # (first calls of four threads that all found no memory: one gives the caches back, all are served)
-    wr._lend_setup_gave.clear()
-    asks.clear()
-    began, met, ends = set(), threading.Barrier(4), []
-    def call(mode, ptr, nbytes, holder):
-        me = threading.get_ident()
-        first = me not in began
-        began.add(me)
-        if first:
-            met.wait(30)
-        r = (k if first else '', 0 if first else 4 * MiB, 0)
-        holder.extend((None, False, r))
-        return r
-    def first_call():
+    # (first calls of some threads that all found no memory: one gives the caches back, all are served, by a call made again with no block. The
+    # give-back takes 30 ms and only its end frees the memory; a call made before that finds none again.
+    # hold 'line': the first that is to give the caches back is held before it stands in the line until another that failed is first there;
+    # 'look': two that failed are held together where they look whether one is to be made; 'interrupt': the first give-back is interrupted,
+    # which its caller gets, and the other call makes its own)
+    def together(n, hold=None):
+        wr._lend_setup_gave.clear()
+        asks.clear()
+        failed, looked, emptied, stands = set(), set(), threading.Event(), threading.Event()
+        met, pair, gate, ends, repeats, held = threading.Barrier(n), threading.Barrier(2), threading.Lock(), [], [], []
+        saved = wr._Lend.caches_back, wr._Lend.line_up, wr._Lend.checked, wr._lend_any_paused
+        def back(self):
+            if hold == 'interrupt' and gate.acquire(False):
+                time.sleep(0.03)
+                raise KeyboardInterrupt
+            saved[0](self)
+            time.sleep(0.03)
+            emptied.set()
+        def line_up(self, *a, **kw):
+            if hold == 'line' and self.give_back is not None and gate.acquire(False):
+                held.append(stands.wait(5))
+            return saved[1](self, *a, **kw)
+        def checked(self):
+            if threading.get_ident() in failed:
+                stands.set()
+            return saved[2](self)
+        def any_paused():
+            me = threading.get_ident()
+            if hold == 'look' and me in failed and me not in looked:
+                looked.add(me)
+                try:
+                    pair.wait(5)
+                    held.append(True)
+                except threading.BrokenBarrierError:
+                    held.append(False)
+            return saved[3]()
+        def call(mode, ptr, nbytes, holder):
+            me = threading.get_ident()
+            served = me in failed and emptied.is_set()
+            if me in failed:
+                repeats.append((ptr, nbytes))
+            else:
+                failed.add(me)
+                met.wait(30)
+            r = ('' if served else k, 4 * MiB if served else 0, 0)
+            holder.extend((None, False, r))
+            return r
+        def first_call():
+            try:
+                wr._lent_call(call, T(), 'r', 64 * MiB, 0)
+                ends.append('')
+            except BaseException as e:
+                ends.append(f'{type(e).__name__}: {e}'[:60])
+        wr._Lend.caches_back, wr._Lend.line_up, wr._Lend.checked, wr._lend_any_paused = back, line_up, checked, any_paused
         try:
-            wr._lent_call(call, T(), 'r', 64 * MiB, 0)
-            ends.append('')
-        except Exception as e:
-            ends.append(str(e)[:60])
-    ths = [threading.Thread(target=first_call) for _ in range(4)]
-    for t in ths:
-        t.start()
-    for t in ths:
-        t.join(60)
-    out['threads'] = (ends.count(''), len(ends), totals())
-    want = {'paused': (1, True, 0), 'other': (1, True, 0), 'slow': (2, True, 1, 1), 'soon': (2, True, 0), 'threads': (4, 4, 1)}
+            ths = [threading.Thread(target=first_call) for _ in range(n)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join(60)
+        finally:
+            wr._Lend.caches_back, wr._Lend.line_up, wr._Lend.checked, wr._lend_any_paused = saved
+        return ends.count(''), sorted(ends)[ends.count(''):], totals(), repeats, held
+    out['threads'] = together(4)
+    out['threads, the first held before the line'] = together(4, 'line')
+    out['threads, two held as they look'] = together(2, 'look')
+    out['threads, the first interrupted'] = together(2, 'interrupt')
+    want = {'paused': (1, True, 0), 'other': (1, True, 0), 'slow': (2, True, 1, 1), 'soon': (2, True, 0), 'threads': (4, [], 1, [(0, 0)] * 4, []),
+            'threads, the first held before the line': (4, [], 1, [(0, 0)] * 4, [True]),
+            'threads, two held as they look': (2, [], 1, [(0, 0)] * 2, [True, True]),
+            'threads, the first interrupted': (1, ['KeyboardInterrupt: '], 1, [(0, 0)], [])}
     for i in range(2):
         want.update({f'served {i}': (2, False, 1), f'short {i}': (2, True, 1), f'again {i}': (2, False, 1)})
     return {'got': out, 'ok': out == want}

@@ -1796,7 +1796,7 @@ _lend_unlendable = set()
 # (device, type of memory, its CUDA context): blocks of another context that the library refused for it, in a row
 _lend_misfits = {}
 # (device, a part of nvCOMP): the give-backs made for its start there, once a process each; device: when the give-back
-# for a setup was last made there (once a second). Keyed by device, while the library asks once per part and CUDA
+# for a setup, or for the library's own kernels, was last begun there (once a second). Keyed by device, while the library asks once per part and CUDA
 # context: after a context reset, or for a second context on that device, the library asks again and the wrapper makes
 # no give-back: the call made again does that part's work on the CPU or, with CPPZARR_GPU_STRICT=1, where that is an
 # error, gives the caches back then (_lent_call's last run)
@@ -2388,7 +2388,7 @@ class _Lend:
     # apart: a CUDA context of the program's own is its memory's, or the current one: it is lent nothing (see _lend_apart)
     __slots__ = ('mode', 'ptr', 'bytes', 'held', 'device', 'stream', 'key', 'asked', 'refusals', 'want', 'least', 'turn', 'queued',
                  'seconds', 'check_capture', 'recheck', 'own', 'chain', 'frm', 'by', 'waited', 'room', 'small', 'nbytes',
-                 'owner', 'keeps', 'got', 'expires', 'done', 'give_back', 'kind_key', 'lent_as', 'start_need', 'for_start', 'unblocked',
+                 'owner', 'keeps', 'got', 'expires', 'done', 'give_back', 'failed', 'kind_key', 'lent_as', 'start_need', 'for_start', 'unblocked',
                  'nested', 'trying', 'wanted', 'cut', 'more', 'late', 'context', 'apart')
 
     def __init__(self, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None, codec=None, nested=False):
@@ -2396,7 +2396,7 @@ class _Lend:
         # codec: a write's (cname), in its hint's key: a part's need depends on it, nvCOMP's zstd compressor alone
         # wanting about 630 MiB beside any part, so that an lz4 write's least would hold no part of a zstd write)
         self.mode, self.ptr, self.bytes, self.held, self.key, self.device, self.small = -1, 0, 0, None, None, None, None
-        self.give_back, self.nested, self.trying, self.wanted = None, nested, False, False
+        self.give_back, self.failed, self.nested, self.trying, self.wanted = None, None, nested, False, False
         self.kind_key, self.lent_as, self.start_need, self.for_start, self.unblocked = None, -1, 0, False, False
         self.asked, self.refusals, self.nbytes, self.stream, self.context = [], 0, nbytes, 0, 0
         self.cut, self.more, self.late, self.apart = None, 0, False, False
@@ -2594,13 +2594,21 @@ class _Lend:
                 if whole:
                     if not others or late:
                         self.late = self.late or bool(others)
-                        gave, self.give_back = self.give_back, None
+                        gave, failed, self.give_back, self.failed = self.give_back, self.failed, None, None
                         if gave is not None and not others and _lend_kept_gen[0] == gave:
                             _lend_clear_ours()
-                        if gave is not None and not others and not _lend_any_paused() and _lend_kept_gen[0] == gave:
+                        if gave is not None and not others and not _lend_any_paused() and _lend_kept_gen[0] == gave and (
+                                failed is None or _lend_setup_gave.get(self.device, failed - 1.0) <= failed - 1.0):
                             # (the library asked for the caches back, for nvCOMP's start or a setup: given back first, when
-                            # no other lent call is under way and no work was lost since the give-back was decided)
+                            # no other lent call is under way and no work was lost since the give-back was decided. For a
+                            # setup or the library's kernels (failed: when the call found no memory for them) only if none
+                            # was begun since then or in the second before: looked at and noted here, where the calls that
+                            # failed with it wait in line, so that one of them gives the caches back, whichever is first,
+                            # and none runs once more before that but one whose wait ran out)
+                            began = time.monotonic()
                             self.caches_back()
+                            if failed is not None:
+                                _lend_setup_gave[self.device] = began
                             if want and self.for_start:
                                 # (nvCOMP's start takes its memory from the device, beside any block: no block now where
                                 # the device has room for the start and the call's smallest part (start_need), which the
@@ -2717,22 +2725,23 @@ class _Lend:
                 if t.queue:
                     t.wake()
 
-    def again(self, needed, give_back=None, for_start=False):
+    def again(self, needed, give_back=None, for_start=False, failed=None):
         # After "Not enough GPU memory" with no work left running: the call's block given back, its turn waited for at
         # the head of the line until no other lent call is under way, then what it needed asked for whole of each of
         # its allocators (a refusal gives that allocator's cache back to the GPU, where the library's own buffers can
         # use it; CuPy's pool, where it must refuse, gives its free blocks back unasked: see line_up); it runs once more
         # with that block or with none, the line held to its end (given none after an error that named nvCOMP's start, _lent_call runs it lending nothing, lend -1, as CPPZARR_GPU_LEND=0 does). give_back (the generation of losses when the give-back was
         # decided): before that, at the head of the line, each allocator gives its cache on that GPU back to the device
-        # (caches_back), unless work was lost meanwhile (see "the line", above); for_start: it is for nvCOMP's start, and
-        # no block is then asked for where the device has room for the start and the call's own buffers (see line_up)
+        # (caches_back), unless work was lost meanwhile (see "the line", above); failed: it is for a setup or the library's
+        # kernels, which found no memory then (time.monotonic()): not where one was begun since, or in the second before;
+        # for_start: it is for nvCOMP's start, and no block is then asked for where the device has room for the start and the call's own buffers (see line_up)
         self.give()
         if self.apart:
             # (a small call kept on the slots: it runs once more as with CPPZARR_GPU_LEND=0)
             self.mode = -1
             return
         self.for_start, self.unblocked = for_start, False
-        self.mode, self.asked, self.give_back = 0, [], give_back
+        self.mode, self.asked, self.give_back, self.failed = 0, [], give_back, failed
         self.more += 1
         t = self.turn
         if t is None:
@@ -3343,7 +3352,8 @@ def _lend_give_back(call, lend, mem, err, needed, state, last=False):
         # (the kernels' error: one give-back a call, however long it took, and no block)
         kernels = _GIVE_BACK not in err
         need = None if kernels else needed
-        fresh = any(k not in _lend_gave_back for k in kinds) if m else (n == 1 or not kernels) and now - _lend_setup_gave.get(lend.device, -2.0) >= 1.0
+        # (a setup, the kernels: whether one was made meanwhile is looked at at the head of the line: see line_up)
+        fresh = not m or any(k not in _lend_gave_back for k in kinds)
         # (our paused GPUs asked first, so that a stale pause of ours does not spend the library's one ask: _lend_clear)
         if _lend_lost:
             _lend_clear_ours()
@@ -3351,17 +3361,15 @@ def _lend_give_back(call, lend, mem, err, needed, state, last=False):
         # a GPU is paused here or in cpp-tiff: the library's one ask for that part is then spent for the process, and the
         # call made again does that part's work on the CPU, as agreed with cpp-tiff)
         gen = _lend_kept_gen[0]
-        if fresh and not lend.apart and not _lend_any_paused():
-            if m:
-                _lend_gave_back.update(kinds)
-            else:
-                _lend_setup_gave[lend.device] = now
-            lend.again(need, give_back=gen, for_start=m is not None)
-        elif kernels and (n > 1 or lend.apart or _lend_any_paused()):
+        able = not lend.apart and not _lend_any_paused()
+        if kernels and (n > 1 or not able):
             # (nothing more to give back, and nothing else serves them)
             break
+        if fresh and able:
+            if m:
+                _lend_gave_back.update(kinds)
+            lend.again(need, give_back=gen, for_start=m is not None, failed=None if m else now)
         else:
-            # (the kernels too: another thread's call may have given the caches back since this one failed)
             lend.again(need)
         # (the call made again is sent its mode without the bit (nothingCached): it was asked for the give-back, so it
         # plans nvCOMP's start as a lender's. The give-back has just emptied the allocators' caches, so that a fresh look
