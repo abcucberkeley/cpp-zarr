@@ -3881,7 +3881,7 @@ def refused():
 case('refused: the sized error after one library call, nothing asked', refused)
 def others():
     bad = []
-    for e in ('the chunk file could not be opened (a stand-in)', 'GPU: a CUDA error (a stand-in)'):
+    for e in ('the chunk file could not be opened (a stand-in)', 'GPU: a CUDA error (a stand-in)', 'GPU: cuModuleGetFunction: out of memory'):
         fresh(None, 1 << 40, 1 << 40, error=e)
         for op in OPS:
             m, r, _ = one(op, TT(32))
@@ -5286,6 +5286,78 @@ def w4():
     return {'kinds': (m, e, both), 'setup': [(len(s[0]), s[1]) for s in (s1, s2, s3)], 'totals': (t1, t2, t3),
             'ok': len(m) == 2 and not e and both and all(len(s[0]) == 2 and not s[1] for s in (s1, s2, s3)) and (t1, t2, t3) == (1, 1, 2)}
 g_check('W4 two kinds noted; the setup once a second', w4)
+def w4k():
+    # the library's kernels without memory: the caches given back once and the call made again; without success its error, after no more than that;
+    # none within the second after one, none while its GPU is paused, none for another error
+    out = {}
+    for i, k in enumerate(('GPU: cuModuleGetFunction: out of memory', 'GPU: The GPU kernels could not be loaded (out of memory): x')):
+        for name, results in (('served', [k, '']), ('short', [k])):
+            wr._lend_setup_gave.clear()
+            asks.clear()
+            m, e = run_seq(results)
+            out[f'{name} {i}'] = (len(m), k in e, totals())
+        m, e = run_seq([k, ''])
+        out[f'again {i}'] = (len(m), k in e, totals())
+    wr._lend_setup_gave.clear()
+    asks.clear()
+    wr._lend_lose(5)
+    aside[5] = 1
+    try:
+        m, e = run_seq([k, ''])
+    finally:
+        wr._lend_lost.clear()
+        aside.pop(5, None)
+    out['paused'] = (len(m), k in e, totals())
+    m, e = run_seq(['GPU: cuModuleGetFunction: named symbol not found', ''])
+    out['other'] = (len(m), 'named symbol' in e, totals())
+    # (a give-back that takes more than a second is its call's only one, and no block is asked for beside it: it would take of the kernels' memory)
+    wr._lend_setup_gave.clear()
+    asks.clear()
+    real = wr._Lend.caches_back
+    def slow(self):
+        real(self)
+        wr._lend_setup_gave[self.device] -= 2
+    wr._Lend.caches_back = slow
+    try:
+        m, e = run_seq([k])
+    finally:
+        wr._Lend.caches_back = real
+    out['slow'] = (len(m), k in e, totals(), len(asks))
+    # (within the second after a give-back: made again, as another call may have made it, and no allocator asked for anything)
+    wr._lend_setup_gave[0] = time.monotonic()
+    asks.clear()
+    m, e = run_seq([k])
+    out['soon'] = (len(m), k in e, len(asks))
+    # (first calls of four threads that all found no memory: one gives the caches back, all are served)
+    wr._lend_setup_gave.clear()
+    asks.clear()
+    began, met, ends = set(), threading.Barrier(4), []
+    def call(mode, ptr, nbytes, holder):
+        me = threading.get_ident()
+        first = me not in began
+        began.add(me)
+        if first:
+            met.wait(30)
+        r = (k if first else '', 0 if first else 4 * MiB, 0)
+        holder.extend((None, False, r))
+        return r
+    def first_call():
+        try:
+            wr._lent_call(call, T(), 'r', 64 * MiB, 0)
+            ends.append('')
+        except Exception as e:
+            ends.append(str(e)[:60])
+    ths = [threading.Thread(target=first_call) for _ in range(4)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(60)
+    out['threads'] = (ends.count(''), len(ends), totals())
+    want = {'paused': (1, True, 0), 'other': (1, True, 0), 'slow': (2, True, 1, 1), 'soon': (2, True, 0), 'threads': (4, 4, 1)}
+    for i in range(2):
+        want.update({f'served {i}': (2, False, 1), f'short {i}': (2, True, 1), f'again {i}': (2, False, 1)})
+    return {'got': out, 'ok': out == want}
+g_check('W4k the kernels without memory: the caches given back once', w4k)
 def w5():
     saved5 = (wr.pybind11_read_zarr_gpu, wr._find_nvcomp, wr._check_current_stream, wr._stream_of)
     calls5 = []
@@ -9782,6 +9854,17 @@ def test_gpu_error_without_gpu(tmp, why):
         except Exception as e:
             good = False
             print(f'  a GPU {what} without a GPU raised {type(e).__name__}: {e}')
+    # (the library's two errors for want of memory for its kernels say what to do; no other one says it)
+    for text, told in (('GPU: cuModuleGetFunction: out of memory', True), ('GPU: The GPU kernels could not be loaded (out of memory): the NVIDIA driver may be too old', True),
+                       ('GPU: cuModuleGetFunction: named symbol not found', False), ('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free)', False)):
+        try:
+            cppzarr.cppzarrwrappers._raise_gpu_error(RuntimeError(text))
+            said = 'nothing raised'
+        except cppzarr.GpuError as e:
+            said = str(e)
+        if not (said.startswith(text) and ('make the process\'s first GPU read' in said and 'empty_cache()' in said) == told and (told or said == text)):
+            good = False
+            print(f'  the error {text!r} became {said!r}')
     print(f"GPU errors without a GPU (cppzarr.GpuError)  {'OK' if good else 'FAIL'}")
     return good
 

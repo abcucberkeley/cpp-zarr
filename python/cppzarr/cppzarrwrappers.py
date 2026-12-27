@@ -1373,6 +1373,12 @@ def _lend_grew(small, needed, least=0):
         _lend_learn(key, needed, small, least)
 
 
+def _asks_caches(err):
+    # Whether a call's error asks for its allocators' caches: the library's words, or its kernels having found no memory, which only what
+    # is free on the device itself serves
+    return _GIVE_BACK in err or err.startswith(_KERNELS_SHORT)
+
+
 def _lend_short(err, start_short):
     # Whether a call's return says it was short of GPU memory: a turn to the CPU for want of nvCOMP's start (startShort),
     # or the sized error, but not one that asks for the give-back (its call is made again at once), nor lost work
@@ -2734,7 +2740,8 @@ class _Lend:
         t.flying.pop(self, None)
         if t.queue:
             t.wake()
-        self.wanted = self.device not in _lend_lost
+        # (needed None: the library's kernels found no memory, which a block would take from them: none asked for)
+        self.wanted = needed is not None and self.device not in _lend_lost
         self.line_up((max(int(needed), 1) + (1 << 20) - 1) >> 20 << 20 if self.wanted else 0, whole=True)
 
     def caches_back(self):
@@ -2947,14 +2954,14 @@ class _Lend:
         # again at once, and that return is the one learnt: the first return's need is the GPU route's plan, which kept
         # the kind lent and its allocator asked for that block for the next 8 to 16 calls); and after a turn to the CPU
         # for want of nvCOMP's start, the allocators looked at again (_lend_nothing_refresh)
-        if not (err and _GIVE_BACK in err):
+        if not (err and _asks_caches(err)):
             self.learn(needed, state[2])
         if state[3] and self.device is not None:
             _lend_nothing_refresh(self.device, self.chain)
         self.note_start(err)
         # (its kind short of GPU memory as a small one beside a cache: lent from now on, while that works; see
         # _lend_starved. The mark goes with the bit, a small call that was not short, or a call that got no block)
-        if err and _GIVE_BACK in err:
+        if err and _asks_caches(err):
             return
         if self.lent_as == 1:
             if _lend_short(err, state[3]) or (state[4] and self.trying):
@@ -3327,13 +3334,16 @@ def _lend_give_back(call, lend, mem, err, needed, state, last=False):
     # (error, needed). A known limit: the kinds are noted as given back before the wait in line, so that an interrupt there
     # spends the process's one ask for them (that codec's work then stays on the CPU until its start finds the room)
     n = 0
-    while err and lend.mode >= 0 and _GIVE_BACK in err and not _work_may_run(err) and n < 3:
+    while err and lend.mode >= 0 and _asks_caches(err) and not _work_may_run(err) and n < 3:
         n += 1
         lend.note_start(err)
         m = _GIVE_BACK_KINDS.search(err)
         now = time.monotonic()
         kinds = [(lend.device, k) for k in m.group(1).split(' and ')] if m else []
-        fresh = any(k not in _lend_gave_back for k in kinds) if m else now - _lend_setup_gave.get(lend.device, -2.0) >= 1.0
+        # (the kernels' error: one give-back a call, however long it took, and no block)
+        kernels = _GIVE_BACK not in err
+        need = None if kernels else needed
+        fresh = any(k not in _lend_gave_back for k in kinds) if m else (n == 1 or not kernels) and now - _lend_setup_gave.get(lend.device, -2.0) >= 1.0
         # (our paused GPUs asked first, so that a stale pause of ours does not spend the library's one ask: _lend_clear)
         if _lend_lost:
             _lend_clear_ours()
@@ -3346,9 +3356,13 @@ def _lend_give_back(call, lend, mem, err, needed, state, last=False):
                 _lend_gave_back.update(kinds)
             else:
                 _lend_setup_gave[lend.device] = now
-            lend.again(needed, give_back=gen, for_start=m is not None)
+            lend.again(need, give_back=gen, for_start=m is not None)
+        elif kernels and (n > 1 or lend.apart or _lend_any_paused()):
+            # (nothing more to give back, and nothing else serves them)
+            break
         else:
-            lend.again(needed)
+            # (the kernels too: another thread's call may have given the caches back since this one failed)
+            lend.again(need)
         # (the call made again is sent its mode without the bit (nothingCached): it was asked for the give-back, so it
         # plans nvCOMP's start as a lender's. The give-back has just emptied the allocators' caches, so that a fresh look
         # would say they cache nothing and send it the CPU route for the start (the sibling library cpp-tiff's finding))
@@ -4619,6 +4633,12 @@ _kept_after_lost_work = []
 # The start of the library's errors of a GPU read or write that failed because the GPU path could not run
 # (CPPZARR_GPU_ERROR_PREFIX in gpureadzarr.h)
 _GPU_ERROR_PREFIX = 'GPU: '
+# The library's errors of a first GPU read or write on a GPU where the driver finds no memory for the library's kernels, and what is said
+# with them. (It must be free on the device: no block of PyTorch's or CuPy's serves it, so that nothing is lent for it)
+_KERNELS_SHORT = (_GPU_ERROR_PREFIX + 'cuModuleGetFunction: out of memory', _GPU_ERROR_PREFIX + 'The GPU kernels could not be loaded (out of memory')
+_KERNELS_ADVICE = ("; the library's kernels, which a process loads once on each GPU, need memory that is free on the GPU itself: make the "
+                   "process's first GPU read or write (a small one is enough) before the program fills the GPU, or have the memory that "
+                   "PyTorch or CuPy cache given back before it (torch.cuda.empty_cache(), cupy.get_default_memory_pool().free_all_blocks())")
 
 
 class GpuError(RuntimeError):
@@ -4657,7 +4677,8 @@ class GpuError(RuntimeError):
     what it caches first); the message ends with what the allocators refused and what was lent. Such a call whose
     nvCOMP start (once for each nvCOMP codec, GPU and process) or setup (at most once a second for each GPU) the library
     found short of GPU memory is made again first, after its allocators gave what they cache on that GPU back to the
-    device (unless a call's timed-out work may still run on a GPU of the process): that request is never raised."""
+    device (unless a call's timed-out work may still run on a GPU of the process): that request is never raised. A call that
+    found no memory on the GPU for the library's kernels is made again too, once, after such a give-back (at most one a second for each GPU)."""
 
     def __init__(self, message):
         super().__init__(message)
@@ -4701,7 +4722,7 @@ def _raise_gpu_error(e):
     # e (a RuntimeError from the library) raised again as a GpuError when its message says the GPU path could not run
     message = str(e)
     if message.startswith(_GPU_ERROR_PREFIX):
-        raise GpuError(message) from None
+        raise GpuError(message + (_KERNELS_ADVICE if message.startswith(_KERNELS_SHORT) else '')) from None
 
 
 # The threads that run batches of reads, one pool per number of threads each read uses:
