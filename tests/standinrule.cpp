@@ -293,6 +293,10 @@ static std::atomic<void (*)()> before{nullptr};
 static std::atomic<int> beforeKernel{0};
 // (k: from 1 on, the kernel in the order of its names; 0: any)
 void standinBefore(const int k, void (*f)()){ beforeKernel = k; before = f; }
+// (f runs each time, on the thread that calls, where reads side by side wait for each other: with a kernel's number as it is about to be launched, and with 0 as an event is
+// recorded on the default stream, which a read given no stream does first of all once it counts as under way beside the others)
+static std::atomic<void (*)(int)> each{nullptr};
+void standinEach(void (*f)(int)){ each = f; }
 void standinRefuseAt(const long k){ Lock g; refuseAt = k; }
 // (from now on every launch of the kernel of that number, from 1 in names' order, fails, or every launch with 6; every copy to the GPU with
 // copies. Not the k-th launch: a read that borrows launches others than one that does not, so that would be another failure)
@@ -520,6 +524,7 @@ int cuLaunchKernel(void* f, unsigned grid, unsigned, unsigned, unsigned threads,
     int k = 0, says = 0;
     while(k < NKernels && f != kernel[k]) k++;
     if(!beforeKernel || k+1 == beforeKernel) if(void (*const now)() = before.exchange(nullptr)) now();
+    if(void (*const now)(int) = each.load()) now(k+1);
     {
         Lock g;
         atLaunch = 0;
@@ -860,6 +865,7 @@ int cuStreamWaitEvent(void* s, void* e, unsigned){
 }
 int cuEventCreate(void** o, unsigned){ Lock g; *o = handle(); events[*o] = Event(); counts[7]++; return 0; }
 int cuEventRecord(void* e, void* s){
+    if(!s) if(void (*const now)(int) = each.load()) now(0);
     Lock g;
     if(gone.count(e) || gone.count(s)) return Destroyed;
     if(!s && captured) isBad("an event recorded into a capture", 0);

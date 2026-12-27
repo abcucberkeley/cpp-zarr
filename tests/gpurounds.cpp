@@ -42,6 +42,7 @@ void standinPinMost(size_t);
 void standinPinSum(size_t);
 void standinArea(size_t);
 void standinBefore(int, void (*)());
+void standinEach(void (*)(int));
 void standinLag(int);
 void standinTemp(double);
 void standinList(char*, size_t);
@@ -1518,6 +1519,26 @@ int choices(const std::vector<Array> &all){
 // where it has not. Both are made 64 times smaller here (CPPZARR_GPU_PART_SCALE). As ever: with CPPZARR_GPU_PART_MAX_MB set to what the 64 is then
 struct Loop { int parts[48]; long made[48], asked[48]; uint64_t calls[48]; size_t held[48], pinned[48]; long pins[48]; long placed; int lends, wrong; char what[240]; };
 struct Lends { GpuZarrScratch s; GpuZarrScratch::Lender l; int lends = 0; };
+// Reads side by side that meet for certain, however busy the machine is, reads of them: each waits in its first part until all are under way, and (both) in its second one until
+// all have come that far, so that none is over before each has two parts in flight. For 30000 looks in a process at most, 1 ms apart: the test fails then
+struct Meeting { std::atomic<int> reads{0}, under{0}, second{0}, looks{0}; std::atomic<bool> both{false}; };
+Meeting met;
+const int mostLooks = 30000;
+thread_local int partsHere = 0;
+void meet(const int reads, const bool both){
+    met.reads = reads;
+    met.both = both;
+    met.under = met.second = partsHere = 0;
+    standinEach([](const int kernel){
+        const auto until = [](const std::atomic<int> &n){ while(n < met.reads && met.looks < mostLooks){ met.looks++; std::this_thread::sleep_for(std::chrono::milliseconds(1)); } };
+        if(!kernel) met.under++;
+        // (the kernel that checks runs once a part)
+        if(kernel != 4) return;
+        partsHere++;
+        if(partsHere == 1) until(met.under);
+        if(partsHere == 2 && met.both){ met.second++; until(met.second); }
+    });
+}
 // A sequence of reads in a process of its own. most: CPPZARR_GPU_PART_MAX_MB, null: not set; before: called before read i, says which box it reads and sets the memory beside it
 // (begun: nvCOMP has started before the first of them, whose memory is asked for once)
 const Box* begun = nullptr;
@@ -1920,6 +1941,8 @@ int large(const std::string &dir){
                 standinState(&s, 1);
                 for(int turn = 0; turn < n+alone; turn++){
                     const int now = turn < n ? equal : 1;
+                    // (in the first turn the memory may be short, and one may wait for the others' end)
+                    meet(now, turn || total == plenty);
                     std::atomic<int> ready{0};
                     std::atomic<bool> over{false};
                     std::vector<std::thread> at;
@@ -1939,6 +1962,7 @@ int large(const std::string &dir){
                     if(beside.joinable()) beside.join();
                     standinState(&s, 1);
                     f->wrong += s.bad != 0;
+                    if(met.looks >= mostLooks && !f->wrong++) std::snprintf(f->what, sizeof(f->what), "the reads of turn %d did not meet", turn);
                     f->parts[turn] = s.counts[4];
                     f->made[turn] = s.counts[0];
                     f->asked[turn] = s.counts[3];
@@ -2020,7 +2044,10 @@ int large(const std::string &dir){
                         back++;
                     });
                     if(small && !turn) standinBefore(4, []{ go = 1; for(int i = 0; i < 5000 && !back; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1)); });
-                    else standinBefore(4, []{ go = 1; std::this_thread::sleep_for(std::chrono::milliseconds(5)); });
+                    else{
+                        standinBefore(4, []{ go = 1; });
+                        meet(others+1, turn || total == plenty);
+                    }
                     one(b, out);
                     f->wrong += small && !turn && !back;
                     go = 1;
@@ -2028,6 +2055,7 @@ int large(const std::string &dir){
                     standinBefore(0, nullptr);
                     standinState(&s, 1);
                     f->wrong += s.bad != 0;
+                    if(met.looks >= mostLooks && !f->wrong++) std::snprintf(f->what, sizeof(f->what), "the reads of turn %d did not meet", turn);
                     f->parts[turn] = s.counts[4];
                     f->made[turn] = s.counts[0];
                     f->asked[turn] = s.counts[3];
@@ -2047,8 +2075,8 @@ int large(const std::string &dir){
             const std::string t = name+", joined by two after its first part";
             std::printf("%s:%s; as ever:%s; one turn alone:%s; with room for all:%s\n", t.c_str(), row(l, 6).c_str(), row(e, 6).c_str(), row(one1, 1).c_str(), row(room, 1).c_str());
             check(!l.wrong && !e.wrong && !one1.wrong && !room.wrong, t+": "+(l.wrong ? l.what : e.wrong ? e.what : one1.wrong ? one1.what : room.what));
-            // (the first part large, the others as ever)
-            check(room.parts[0] > 2*ever.parts[1]+all4.parts[1]+1, t+": it went on in large parts");
+            // (the first part large, as nobody had come before it, and none after it; the others as ever)
+            check(room.parts[0] > 2*ever.parts[1]+all4.parts[1]+2, t+": it went on in large parts");
             check(one1.held <= e.held && l.held <= e.held && room.held <= e.held, t+": more held than as ever afterwards");
             bool same = true;
             for(int i = 1; i < 6; i++) same = same && l.parts[i] == e.parts[i];
