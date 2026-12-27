@@ -402,6 +402,24 @@ chunk itself can still read as other values (Blosc has no checksum); the healthy
 writes no checksum into its zstd chunks (Zarr v3's zstd codec with `checksum: false`), but compares those that other
 writers put there, as below.
 
+Where finding damage matters more than speed, give a Zarr v3 array the crc32c codec, whatever its compressor: each chunk is
+then stored with a checksum, which reads on the CPU and the GPU compare before they decompress it (a difference is a
+RuntimeError). It costs CPU time, about 2 ms a thread for each MB of stored data: with 4 threads and the files already in memory,
+CPU reads of 64 MiB took 1.5 to 1.8 times as long with zstd and 2 to 2.6 times with lz4, writes 1.3 to 1.8 and 2.6 to 3.2
+times. There is no option for it yet: add it to the new array's metadata, then write with start and end coordinates, which
+keeps the metadata:
+
+```python
+import json
+cppzarr.create_zarr("checked.zarr", im.shape, im.dtype, chunks=[64, 64, 64], zarr_format=3)
+with open("checked.zarr/zarr.json") as f:
+    meta = json.load(f)
+meta["codecs"].append({"name": "crc32c"})  # with shards: meta["codecs"][0]["configuration"]["codecs"]
+with open("checked.zarr/zarr.json", "w") as f:
+    json.dump(meta, f)
+cppzarr.write_zarr("checked.zarr", im, [0, 0, 0], im.shape)
+```
+
 A GpuError's `work_may_still_run` is True when the call's GPU work may still
 use the memory, as above: then `out` must not be reused, even for a read on the CPU. The chunks of arrays with checksums (Zarr v3's
 crc32c codec) are checked on the CPU before the GPU decompresses them. nvCOMP does not compare the checksums that some codecs keep
@@ -630,6 +648,15 @@ outside its allocator. If less is free at that moment, it fails with "CUDA error
 unusable in that process, even after memory is freed. So run one GPU operation before the memory fills up, for example
 `torch.zeros(1, device='cuda').add_(1)`, or leave about 80 MiB free.
 
+The library's own kernels need the same, though much less: a process's first GPU read or write on a GPU loads them, for
+which the driver takes a few MiB that must be free on the device itself. What PyTorch or CuPy keeps idle does not count, and
+lending a block of it does not help. On a full GPU that first call fails with "GPU: cuModuleGetFunction: out of memory",
+as in 1.9.0; in Python the error also says what to do: make one small GPU read before the program fills the GPU,
+or have the caches given back before the first call (`torch.cuda.empty_cache()`,
+`cupy.get_default_memory_pool().free_all_blocks()`). With CPPZARR_GPU_LEND=1 a Python call has the allocator of its
+output (a write: of its data) give back what it caches, at most once a second for each GPU, and tries again; that is
+PyTorch's or CuPy's, not the other one.
+
 nvCOMP's start: the first time a GPU (a CUDA context) decompresses or compresses with nvCOMP, the driver takes GPU
 memory for it that is never given back: 2 MiB, and for zstd decompression about 0.45 MiB for each of the GPU's
 multiprocessors more (38 MiB on a TITAN V, 50 on an A100, 70 on a B200), unless other kernels of the process have made it take that
@@ -660,8 +687,10 @@ the free memory, and start nvCOMP if it is there. A call whose buffers do not fi
 GPU memory as described above. The memory must be free on the device: what
 PyTorch's or CuPy's allocator caches does not count. So make a process's first GPU read and first GPU write of each codec before
 the program fills the GPU, or give the cache back once before it (`torch.cuda.empty_cache()`,
-`cupy.get_default_memory_pool().free_all_blocks()`): until nvCOMP has started, every such call uses the CPU. A start that fails all the same is tried once more; then this call and that GPU's later ones do that
-codec's work on the CPU (strict: they fail, this one with "nvCOMP's zstd decompressor could not start on this GPU ...").
+`cupy.get_default_memory_pool().free_all_blocks()`): until nvCOMP has started, every such call uses the CPU (one
+that finds no room for the library's own kernels fails, as above). A start that fails all the same is tried once
+more; then this call and that GPU's later ones do that codec's work on the CPU (strict: they fail, this one with
+"nvCOMP's zstd decompressor could not start on this GPU ...").
 The stderr note is the process's (and so is the reason C++'s
 gpuZarrNvcompVersion(..., false) and MATLAB's zarr:noNvcomp warning give): it then names that reason although other
 GPUs still use nvCOMP. A first use waits for the GPU work under way on that GPU, the caller's own
