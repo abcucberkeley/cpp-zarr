@@ -2126,6 +2126,39 @@ if 't' not in (abi or ''):
     there = t.inside is not None
     check(len(steps) == 2 and there, f'4 use_mem_pool: the numbers were asked {len(steps)} times in that read, a pool open after it {there}')
     t.close().read(*YES).end()
+
+    def imports_nothing(beside):
+        # (a program may have put a function of its own in place of __import__ that takes a lock, and read while it holds that lock, as in a module that reads as it is imported: so nothing
+        # is imported on the library's thread, each time as at the program's first question. The lock is waited for up to 2 s, not for good)
+        import builtins
+        whole, lock, here, found, stuck, counted = builtins.__import__, threading.RLock(), threading.get_ident(), [], [], []
+
+        def locking(name, *a, **k):
+            if threading.get_ident() != here:
+                found.append(name)
+            got = lock.acquire(timeout=2)
+            try:
+                return whole(name, *a, **k)
+            finally:
+                lock.release() if got else stuck.append(name)
+        t = Pooled(f'a read inside an import{", beside a thread" if beside else ""}')
+        with contextlib.ExitStack() as last:
+            if beside:
+                last.callback(with_thread(Mine)())
+                t.read(*YES)
+            last.callback(setattr, builtins, '__import__', whole)
+            builtins.__import__ = locking
+            for _ in range(3):
+                vars(wr._idle_pools).update(refs=None, of=None, free=None)
+                with lock:
+                    t.read(*YES)
+                counted.append(wr._idle_pools.free is not None)
+        kept = [k for ks in t.lib.kept for k in ks]
+        check(not found and not stuck and all(counted) and beside == bool(kept), f"4 use_mem_pool, a read inside an import{', beside a thread' if beside else ''}: imported on the library's thread {found}, "
+              f'waited for the lock in vain {stuck}, the references counted {counted}, the keeper there {bool(kept)}')
+        t.end()
+    imports_nothing(False)
+    imports_nothing(True)
 sys.abiflags = 't'
 Pooled('a free-threaded Python').read(*NOT).read(*NOT).end()
 if abi is None:
@@ -2312,28 +2345,34 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
                 wrong.append((came, got, state))
         vars(torch._C).pop('_MemPoolContext', None)
         check(40 < k < 4999 and not wrong and marks(got) == LENT, f'L {name}, {what} at each of {k - 1} lines on the library\'s thread: not as wanted after {len(wrong)} {wrong[:3]}')
-    # (what the library's thread calls)
+    # (what the library's thread calls; also with PyTorch 2.5 to 2.7, where it counts the references to PyTorch's class)
     import builtins
-    dev, A, lib = new(1088 * M, 600 * M)
-    idle(A, 1024 * M)
-    calls, whole, whole_current, err = [], builtins.__import__, threading.current_thread, io.StringIO()
+    for pools in (False, True)[:2 if name == 'PyTorch' and 't' not in (abi or '') else 1]:
+        dev, A, lib = new(1088 * M, 600 * M)
+        idle(A, 1024 * M)
+        if pools:
+            torch._C._MemPoolContext, wr._idle_pools.refs, wr._idle_pools.free = Binding, None, None
+        calls, whole, whole_current, err = [], builtins.__import__, threading.current_thread, io.StringIO()
 
-    def of_that_thread(what, f):
-        return lambda *a, **k: (threading.get_ident() != MAIN and calls.append(what), f(*a, **k))[1]
-    builtins.__import__, threading.current_thread = of_that_thread('import', whole), of_that_thread('current_thread', whole_current)
-    # (and a module looked for, as by importlib or a module's own __getattr__)
-    search = types.SimpleNamespace(find_spec=lambda name, *a: threading.get_ident() != MAIN and calls.append(f'search for {name}') or None)
-    sys.meta_path.insert(0, search)
-    os.environ['CPPZARR_GPU_PROFILE'] = '1'
-    try:
-        with contextlib.redirect_stderr(err):
-            lib.meanwhile = {'back': lambda: calls.append(err.getvalue())}
-            got = read(out)
-    finally:
-        builtins.__import__, threading.current_thread = whole, whole_current
-        sys.meta_path.remove(search)
-        del os.environ['CPPZARR_GPU_PROFILE']
-    check(marks(got) == LENT and calls == [''] and 'borrowed 600 MiB' in err.getvalue(), f"L {name}, imports, current_thread() and lines on stderr on the library's thread: {calls}")
+        def of_that_thread(what, f):
+            return lambda *a, **k: (threading.get_ident() != MAIN and calls.append(what), f(*a, **k))[1]
+        builtins.__import__, threading.current_thread = of_that_thread('import', whole), of_that_thread('current_thread', whole_current)
+        # (and a module looked for, as by importlib or a module's own __getattr__)
+        search = types.SimpleNamespace(find_spec=lambda name, *a: threading.get_ident() != MAIN and calls.append(f'search for {name}') or None)
+        sys.meta_path.insert(0, search)
+        os.environ['CPPZARR_GPU_PROFILE'] = '1'
+        try:
+            with contextlib.redirect_stderr(err):
+                lib.meanwhile = {'back': lambda: calls.append(err.getvalue())}
+                got = read(out)
+        finally:
+            builtins.__import__, threading.current_thread = whole, whole_current
+            sys.meta_path.remove(search)
+            del os.environ['CPPZARR_GPU_PROFILE']
+            vars(torch._C).pop('_MemPoolContext', None)
+        check(marks(got) == LENT and calls == [''] and 'borrowed 600 MiB' in err.getvalue() and (not pools or wr._idle_pools.free is not None),
+              f"L {name}{', PyTorch 2.5 to 2.7' if pools else ''}, imports, current_thread() and lines on stderr on the library's thread: {calls}"
+              + (', the references NOT counted' if pools and wr._idle_pools.free is None else ''))
 
 
 # ---- An allocator whose functions are not as known: the read goes as with 0, that allocator is not asked again, one warning a process and allocator, after the

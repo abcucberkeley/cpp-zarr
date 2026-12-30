@@ -1,6 +1,7 @@
 import atexit
 import collections
 import functools
+import gc
 import itertools
 import json
 import math
@@ -3984,7 +3985,6 @@ def _idle_pool_alone(torch, refs):
     # in descriptors and methods of its own; each of these places is counted once, by what it tells the garbage collector it holds. refs() itself holds as many as the same
     # way says of an object that is nowhere else. It takes microseconds. The number is taken last, so that a pool that opens meanwhile is in it; and no local variable
     # has the class: a trace function would have one more reference to it
-    import gc
     memory = torch.cuda.memory
     own = [memory.MemPoolContext.__mro__, vars(torch.cuda), vars(memory)]
     for x in list(vars(memory.MemPoolContext).values()):

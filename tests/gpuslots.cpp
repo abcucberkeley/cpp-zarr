@@ -177,6 +177,7 @@
 //      leaves it out)
 #ifdef __linux__
 #include <sched.h>
+#include <time.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -197,6 +198,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
+#include <sstream>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -250,7 +252,7 @@ static_assert(sizeof(GpuZarrScratch) == 120 && offsetof(GpuZarrScratch, nothingC
               offsetof(GpuZarrScratch, tight) == 50 && offsetof(GpuZarrScratch, lender) == 56 && offsetof(GpuZarrScratch, reserved) == 64, "GpuZarrScratch's layout");
 
 namespace {
-int failures = 0, total = 0;
+int failures = 0, total = 0, unjudged = 0;
 void check(const bool ok, const std::string &what){
     total++;
     std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -4044,11 +4046,33 @@ int main(int argc, char** argv){
         check(from && !p.narrow(Pool::Data), std::string("P8 items that wait 0.3 ms among many short ones: ")+(p.narrow(Pool::Data) ? "NOT FOUND in " : "found in ")+std::to_string(tries)+" runs");
     #ifdef __linux__
         // (all on one CPU: each item sleeps for a moment, computes for longer than that and waits longest for the CPU, which the others have.
-        // Now and then, in about one run in 200, one still counts as waiting: more than half of 10 runs do where that time is not taken off.
+        // It computes for 400 us of its thread's own time: by the wall clock one that lost the CPU at its start would be done as it came back, having slept for longer
+        // than it computed, which is what the pool takes for a wait. Now and then one still counts as waiting: in every run where the time waited for the CPU
+        // is not taken off. 10 runs in which no item lost its CPU to something outside of this system while it computed, where it can neither sleep nor wait for a
+        // lock: time that the kernel counts neither as its own nor as waited for the CPU. So it is where a virtual machine's CPU is taken away or the whole program is
+        // stopped, and the pool cannot tell that from a wait for the storage. A pool that holds its threads up between the items is judged. Up to 150 runs for the 10.
+        // Where the CPU is lost often, runs that lost it between two such loops are left among the 10, and more than 5 fail there too: the line says how many were left out,
+        // and in how many items the moment of sleep took over 300 us, which where nothing takes the CPU away are a few at most.
         // Not where the kernel does not tell it)
         {
-            const bool told = [](){ std::ifstream f("/proc/thread-self/schedstat"); uint64_t ran = 0, queued = 0; return (f >> ran >> queued) && ran; }();
-            int unsettled = 0, taken9 = 0;
+            const auto ns = [](clockid_t c){ timespec t{}; clock_gettime(c, &t); return (int64_t)t.tv_sec*1000000000+t.tv_nsec; };
+            // (how long this thread has waited for a CPU; -1: not told)
+            const auto queued = [](){ std::ifstream f("/proc/thread-self/schedstat"); int64_t ran = 0, q = 0; return (f >> ran >> q) && ran ? q : int64_t(-1); };
+            // (what other machines had of this CPU meanwhile, in ticks, where the kernel tells it)
+            const auto stolen = [](int c){
+                std::ifstream f("/proc/stat");
+                for(std::string l; std::getline(f, l);){
+                    std::istringstream w(l);
+                    std::string name;
+                    long v = 0;
+                    if(w >> name && name == "cpu"+std::to_string(c)){ for(int k = 0; k < 8; k++) w >> v; return v; }
+                }
+                return 0L;
+            };
+            const bool told = queued() >= 0;
+            int unsettled = 0, taken9 = 0, judged = 0, gone = 0;
+            long steal = 0;
+            std::atomic<int> late{0};   // (items whose moment of sleep took over 300 us, the wait for a CPU aside)
             std::thread one9([&](){
                 cpu_set_t may, cpu;
                 CPU_ZERO(&may);
@@ -4057,20 +4081,36 @@ int main(int argc, char** argv){
                 if(!sched_getaffinity(0, sizeof(may), &may)) while(c < CPU_SETSIZE-1 && !CPU_ISSET(c, &may)) c++;
                 CPU_SET(c, &cpu);
                 sched_setaffinity(0, sizeof(cpu), &cpu);
+                steal = stolen(c);
                 // (its threads are started by this one, and so stay on its CPU)
                 Pool &s = *new Pool(7);
-                for(int k = 0; k < 10; k++){
+                for(int k = 0; k < 150 && judged < 10; k++){
                     for(int n = 0; n < 100 && !s.narrow(Pool::Data); n++) look(s, Pool::Data, 20, false);
                     unsettled += !s.narrow(Pool::Data);
-                    s.run(128, 128, [](int64_t){
+                    std::atomic<bool> away{false};
+                    s.run(128, 128, [&](int64_t){
+                        const int64_t asked = queued(), slept = ns(CLOCK_MONOTONIC);
                         std::this_thread::sleep_for(std::chrono::microseconds(1));
-                        for(const auto t = std::chrono::steady_clock::now(); std::chrono::steady_clock::now()-t < std::chrono::microseconds(400);){}
+                        // (the wait is asked for before and after the clocks: one in between makes the difference smaller, never larger)
+                        const int64_t before = queued(), from = ns(CLOCK_MONOTONIC), own = ns(CLOCK_THREAD_CPUTIME_ID);
+                        if(from-slept-(before-asked) > 300000) late++;
+                        int64_t did = 0;
+                        while((did = ns(CLOCK_THREAD_CPUTIME_ID)-own) < 400000){}
+                        const int64_t took = ns(CLOCK_MONOTONIC)-from;
+                        if(took-did-(queued()-before) > 250000) away = true;
                     }, Pool::Data);
+                    if(told && away){ gone++; continue; }
+                    judged++;
                     taken9 += !s.narrow(Pool::Data);
                 }
+                steal = stolen(c)-steal;
             });
             one9.join();
-            check(!told || (!unsettled && taken9 <= 5), "P9 items that wait for a CPU, not for the storage: taken for the latter in "+std::to_string(taken9)+" of 10 runs"+(unsettled ? ", BUT not begun with few threads" : "")+(told ? "" : " (the kernel does not tell)"));
+            const std::string beside = " (the CPU was taken away in "+std::to_string(gone)+" more; steal "+std::to_string(steal)+" ticks; "+std::to_string(late.load())+" sleeps over 300 us)";
+            if(told && !unsettled && judged < 10)
+                unjudged++, std::printf("NOT JUDGED  P9 items that wait for a CPU, not for the storage: taken for the latter in %d of %d runs%s\n", taken9, judged, beside.c_str());
+            else check(!told || (!unsettled && taken9 <= 5), "P9 items that wait for a CPU, not for the storage: taken for the latter in "+std::to_string(taken9)+" of 10 runs"+(gone || steal || taken9 > 5 ? beside : "")+
+                       (unsettled ? ", BUT not begun with few threads" : "")+(told ? "" : " (the kernel does not tell)"));
         }
     #endif
     #ifdef __linux__
@@ -4102,7 +4142,7 @@ int main(int argc, char** argv){
                 judged++;
                 taken10 += !s.narrow(Pool::Data);
             }
-            if(judged < 20) std::printf("NOT JUDGED  P10 an item that computes behind short ones that slept: this machine sleeps too long (%d of 160 runs left)\n", judged);
+            if(judged < 20 && !unsettled) unjudged++, std::printf("NOT JUDGED  P10 an item that computes behind short ones that slept: this machine sleeps too long (%d of 160 runs left)\n", judged);
             else check(!unsettled && 8*taken10 <= judged, "P10 an item that computes behind short ones that slept: taken for one that waits in "+std::to_string(taken10)+" of "+std::to_string(judged)+" runs"+(unsettled ? ", BUT not begun with few threads" : ""));
         }
     #endif
@@ -4116,6 +4156,7 @@ int main(int argc, char** argv){
         check(whole && cut, "T1 rows of the placing table: a block of up to 65,536 elements, and a shuffled one of any size, takes one ("+std::to_string(whole)+
               "); a larger one that is not shuffled a row for each 65,536 begun ("+std::to_string(cut)+")");
     }
-    std::printf("%d of %d slot checks passed\n", total-failures, total);
-    return failures ? 1 : 0;
+    // (77: nothing failed, but not all could be judged on this machine, which is not passed: CTest says "Skipped", not "Passed")
+    std::printf("%d of %d slot checks passed%s\n", total-failures, total, unjudged ? (", "+std::to_string(unjudged)+" NOT JUDGED").c_str() : "");
+    return failures ? 1 : unjudged ? 77 : 0;
 }
