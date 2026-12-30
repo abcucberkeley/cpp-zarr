@@ -890,6 +890,10 @@ CALLER = [MAIN]
 NOBODY = ((NOT_ASKED, 0, 0, 0, 0.0, 0.0, None, False, False, False, 0),)
 
 
+# (opened once, here: each time that ctypes opens a library on Windows it imports a module, and nothing may be imported on the library's thread, see imports_nothing)
+SYSTEM, INTERPRETER = (ctypes.WinDLL('kernel32'), None) if sys.platform == 'win32' else (ctypes.CDLL(None), ctypes.PyDLL(None))
+
+
 def on_c_thread(f):
     # f() on a thread that Python did not start, while this one waits in C, where no signal handler runs, as the library asks its caller
     raised, begins = [], []
@@ -904,7 +908,7 @@ def on_c_thread(f):
         return 0
     if sys.platform == 'win32':
         code = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
-        lib, call = ctypes.WinDLL('kernel32'), code(run)
+        lib, call = SYSTEM, code(run)
         lib.CreateThread.argtypes, lib.CreateThread.restype = [ctypes.c_void_p, ctypes.c_void_p, code, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p
         lib.WaitForSingleObject.argtypes, lib.CloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_ulong], [ctypes.c_void_p]
         thread = lib.CreateThread(None, None, call, None, None, None)
@@ -914,10 +918,10 @@ def on_c_thread(f):
     else:
         # (not with ctypes.cast: what it makes is a reference cycle, which would keep the read's output)
         code = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
-        lib, call, thread = ctypes.CDLL(None), code(run), ctypes.c_ulong()
+        lib, call, thread = SYSTEM, code(run), ctypes.c_ulong()
         lib.pthread_join.argtypes = [ctypes.c_ulong, ctypes.c_void_p]
         # (with the GIL kept until this one waits, else the new one could be far enough by then to interrupt it outside of C, which the library's caller never is)
-        create, interval = ctypes.PyDLL(None).pthread_create, sys.getswitchinterval()
+        create, interval = INTERPRETER.pthread_create, sys.getswitchinterval()
         create.argtypes = [ctypes.c_void_p, ctypes.c_void_p, code, ctypes.c_void_p]
         begins.append(lambda: sys.setswitchinterval(interval))
         sys.setswitchinterval(1)

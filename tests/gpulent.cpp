@@ -1326,6 +1326,7 @@ int main(int argc, char** argv){
             const int left = way == "nothing found" ? 2 : 1;
             for(int k = 0; k < (timed ? 3 : 1); k++){
                 fresh(mib);
+                double over = 1e9;
                 for(int i = 0; i < 3; i++){
                     Told &u = t[(size_t)i];
                     Pool p;
@@ -1344,14 +1345,17 @@ int main(int argc, char** argv){
                     if(at != std::string::npos) std::sscanf(l.c_str()+at, " | told %lf ms of its own (%lf before", &ms, &before);
                     if(to != std::string::npos) std::sscanf(l.c_str()+to, " batches; %lf ms of asking for the free memory left out", &out);
                     if(by != std::string::npos) std::sscanf(l.c_str()+by, " ms, its own way %lf", &own);
-                    std::printf("%stold %.2f ms (%.2f before the question), %.2f left out, of %.2f; %ld looks\n", name.c_str(), ms, before, out, wall, s.s.counts[3]);
+                    std::printf("%stold %.2f ms (%.2f before the question, which came after %.2f), %.2f left out, of %.2f; %ld looks; its own way %.3f, forecast %.3f\n", name.c_str(), ms, before, wallThen, out, wall, s.s.counts[3], p.zeroMs, own);
                     check(ms > 0 && before >= 0 && out >= 0 && s.s.counts[3] > 0, name+"not told: "+l);
                     check(out >= left*held && ms+(double)s.s.counts[3]*held <= wall+0.01, name+"told "+std::to_string(ms)+" ms, "+std::to_string(out)+" left out, "+std::to_string(s.s.counts[3])+" looks, of "+std::to_string(wall)+" ms");
                     check(ms >= lends, name+"told "+std::to_string(ms)+" ms");
                     if(way != "nobody"){
-                        // (one look came before the question. The lender counts from the read's beginning, so that look is in what it hears of the read's own way)
+                        // (one look came before the question. The lender counts from the read's beginning, so that look is in what it hears of the read's own way, and so is what the read's
+                        // buffers took to make: together no more than the time gone by until the question without the read's own until then. The buffers take some us, on a busy machine more: how
+                        // much is not told. So that nothing else is in it: at the least in one of the three reads it is not 0.1 ms more than the looks)
                         check(p.lends == 1 && before+held <= wallThen+0.01, name+"told "+std::to_string(before)+" ms before the question, which came after "+std::to_string(wallThen));
-                        check(own > 0 && p.zeroMs-own >= held-0.01 && p.zeroMs-own <= out+0.01, name+"the lender hears of "+std::to_string(p.zeroMs)+" ms by its own way, forecast "+std::to_string(own)+", "+std::to_string(out)+" left out");
+                        check(own > 0 && p.zeroMs-own >= held-0.01 && p.zeroMs-own <= wallThen-before+0.01, name+"the lender hears of "+std::to_string(p.zeroMs)+" ms by its own way, forecast "+std::to_string(own)+", asked after "+std::to_string(wallThen)+" ms, "+std::to_string(before)+" of its own");
+                        over = std::min(over, p.zeroMs-own-out);
                     }
                     u.ms = std::min(u.ms, ms);
                     u.before = std::min(u.before, before);
@@ -1359,6 +1363,7 @@ int main(int argc, char** argv){
                     u.looks = std::max(u.looks, s.s.counts[3]);
                     bad(name);
                 }
+                check(way == "nobody" || over < 0.1, way+", "+std::to_string(mib)+" MiB"+(lends > 0 ? ", a slow lender" : "")+": the lender hears of "+std::to_string(over)+" ms and more by the read's own way that are neither forecast nor looks");
             }
             return t;
         };
