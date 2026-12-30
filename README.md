@@ -761,6 +761,8 @@ Borrowing by default is for programs that read and compute in turn on one thread
 - with an allocator that is not the library's usual one, CuPy's pool with a limit or managed memory (the latter whatever CPPZARR_GPU_LEND is), or PyTorch's
   `max_split_size_mb` or `roundup_power2_divisions`; while PyTorch records its memory history or a callback of the program's follows its memory.
   (A CuPy memory hook of the program's does not hear of what a read borrows)
+- in PyTorch 2.5 to 2.7: while any thread of the program is inside `torch.cuda.use_mem_pool`; in a program that has PyTorch's class `MemPoolContext` under a name of its own, or a
+  class made from it; and in a free-threaded Python
 - after an error that shows an allocator to be other than this version knows it, as after an update of PyTorch or CuPy: a `RuntimeWarning` says so once,
   and reads go on without its memory for the rest of the process
 - in a program with an audit hook (`sys.addaudithook`), which would run in the middle of the read

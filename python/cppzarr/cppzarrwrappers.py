@@ -3784,6 +3784,9 @@ _IDLE_TORCH_COUNTS = ((('num_alloc_retries',), 0), (('num_ooms',), 0), (('segmen
                       (('allocation', 'all', 'allocated'), 1), (('allocation', 'all', 'freed'), 0))
 # (code objects of the program's functions in which threads were found to stand, for _threads_at_rest.learn; True: there were some)
 _idle_strange = []
+_IDLE_OWN_POOL = "PyTorch's requests go to a memory pool of the program's own"
+# (for _idle_other_pool: a function that says how many references PyTorch's class MemPoolContext has, and a weak reference to it; their number when PyTorch's own were last shown to be all)
+_idle_pools = types.SimpleNamespace(refs=None, of=None, free=None)
 # Whether reads off the main thread borrow. While the main thread waits in the library no pending call and no signal handler can run, and Python cannot begin to end; beside a
 # read of another thread it can: the library's thread then waits for the GIL for good, and the read goes on without it (ending in lender.h). Only the thread that ends Python is
 # given a lender so far
@@ -3964,11 +3967,56 @@ def _idle_unfit(mem):
     return kind in _lend_unlendable or _lend_misfits.get(kind + (_lend_context_of(mem),), 0) > 1
 
 
+def _idle_pool_refs(torch):
+    # How many references PyTorch's class MemPoolContext has, by a function in C that is made once, so that it counts the same wherever it is called; None: PyTorch
+    # has no such class (before 2.5, and since 2.8). It keeps none itself: another library in this process that asks as this one does would take it for a pool. (`...` is what the
+    # class is never equal to; None, as it is once the class has gone, would end the iterator)
+    if '_MemPoolContext' not in torch._C.__dict__:
+        return None
+    if _idle_pools.refs is None:
+        _idle_pools.of = weakref.ref(torch.cuda.memory.MemPoolContext)
+        _idle_pools.refs = map(sys.getrefcount, iter(_idle_pools.of, ...)).__next__
+    return _idle_pools.refs
+
+
+def _idle_pool_alone(torch, refs):
+    # How many references that class has, if they are PyTorch's own alone, so that there is no object of it; None: there are others. PyTorch has it in its __mro__, by name in two modules, and
+    # in descriptors and methods of its own; each of these places is counted once, by what it tells the garbage collector it holds. refs() itself holds as many as the same
+    # way says of an object that is nowhere else. It takes microseconds. The number is taken last, so that a pool that opens meanwhile is in it; and no local variable
+    # has the class: a trace function would have one more reference to it
+    import gc
+    memory = torch.cuda.memory
+    own = [memory.MemPoolContext.__mro__, vars(torch.cuda), vars(memory)]
+    for x in list(vars(memory.MemPoolContext).values()):
+        if type(x) is types.GetSetDescriptorType:
+            own.append(x)
+        elif type(x) is types.FunctionType:
+            own.extend(x.__closure__ or ())
+    own = {id(x): x for x in own}.values()
+    known = sum(map(operator.is_, itertools.chain.from_iterable(map(gc.get_referents, own)), itertools.repeat(memory.MemPoolContext)))
+    known += map(sys.getrefcount, iter(object, ...)).__next__()
+    n = refs()
+    return n if n == known else None
+
+
 def _idle_other_pool(torch):
-    # Whether PyTorch may send this process's requests to a memory pool other than its allocator's own, whichever thread makes
-    # them: before 2.8 torch.cuda.use_mem_pool did. (The graphs of torch.compile do too: _idle_compiled)
-    context = getattr(torch._C, '_MemPoolContext', None)
-    return context is not None and context.active_pool() is not None
+    # Whether PyTorch may send this process's requests to a memory pool of the program's own: from 2.5 to 2.7 it does so with every thread's while one thread is inside
+    # torch.cuda.use_mem_pool (since 2.8 with that thread's alone, while the library's makes the read's request). active_pool() says so on that thread only, and is
+    # never asked: 2.5 and 2.6 hand out the pool as if nobody else had it, so one that is gone already would be destroyed twice. But use_mem_pool holds an object of
+    # the class MemPoolContext until it ends, and each object holds its class. So reads borrow only while the class has no references but PyTorch's own:
+    # never where the program has it by a name of its own. (The graphs of torch.compile have pools too: _idle_compiled)
+    refs = _idle_pool_refs(torch)
+    if refs is None:
+        return False
+    if 't' in getattr(sys, 'abiflags', '') or _idle_pools.of() is not torch.cuda.memory.MemPoolContext:
+        # (a free-threaded Python's references to a class are not exact. Another class in its place, as after a reload: a pool opened with an object of the
+        # old one would not be seen)
+        return True
+    n = refs()
+    if n != _idle_pools.free:
+        _idle_pools.free = None
+        _idle_pools.free = _idle_pool_alone(torch, refs)
+    return _idle_pools.free is None
 
 
 def _idle_compiled():
@@ -4076,7 +4124,7 @@ class _Idle:
         if most < min(sizes):
             return None, f'PyTorch holds {max(most, 0) >> 20} MiB idle', (), None
         if _idle_other_pool(torch):
-            return None, "PyTorch's requests go to a memory pool of the program's own", (), None
+            return None, _IDLE_OWN_POOL, (), None
         # (memory_snapshot's segments, with the settings in force, which a program can change as it runs)
         snap = torch.cuda.memory._snapshot()
         now = snap.get('allocator_settings')
@@ -4134,19 +4182,25 @@ class _Idle:
 
     def keep_torch(self, name, sizes, caller, look, resting, go):
         # As from_torch, by a keeper's go. The request is made as the program's own are, on the stream that is current: the function of _lend_alloc lets the
-        # GIL go. PyTorch counts its requests: what go compares says whether another one came between
+        # GIL go. PyTorch counts its requests: what go compares says whether another one came between, or a pool of the program's own was opened (_idle_other_pool;
+        # both asked by functions in C alone)
         torch = _loaded('torch')
-        stats = functools.partial(torch._C._cuda_memoryStats, self.device)
+        stats, refs, inside = functools.partial(torch._C._cuda_memoryStats, self.device), _idle_pool_refs(torch), ()
+        if refs is not None:
+            stats, inside = map(dict, map(zip, itertools.repeat(('stats', 'pools')), zip(iter(stats, None), iter(refs, None)))).__next__, ('stats',)
         before = stats()
         which, why, pieces, _ = self.torch_choice(torch, name, sizes, caller)
         if which is None:
             return None, why
+        if refs is not None and before['pools'] != _idle_pools.free:
+            # (a pool was open before the choice: another one that opens after it would not be seen)
+            return None, _IDLE_OWN_POOL
         n, storage = sizes[which], torch.UntypedStorage
         take = None if look else functools.partial(storage.__new__, storage, n, device=torch.device('cuda', self.device))
         takes = ((which + 1, take, tuple([d for _, d in _IDLE_TORCH_COUNTS]), self.torch_at(pieces, n)),)
 
         def asked():
-            self.go(go, takes, ((stats, tuple([path for path, _ in _IDLE_TORCH_COUNTS])),), before, resting, storage.data_ptr, None, None, None)
+            self.go(go, takes, ((stats, tuple([(*inside, *path) for path, _ in _IDLE_TORCH_COUNTS])),), before, resting, storage.data_ptr, None, None, None)
         _on_torch(torch, self.device, asked, lambda: torch.cuda.ExternalStream(self.stream, device=self.device) if self.stream else torch.cuda.default_stream(self.device))
         return self.went(name, sizes)
 
